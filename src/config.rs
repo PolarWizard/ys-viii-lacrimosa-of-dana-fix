@@ -18,11 +18,12 @@ const FILE_NAME: &str = "ys_viii_lacrimosa_of_dana_fix.toml";
 pub struct Config {
     pub super_enable: bool,
     pub resolution: ResolutionConfig,
+    pub hud: HudConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { super_enable: true, resolution: ResolutionConfig::default() }
+        Self { super_enable: true, resolution: ResolutionConfig::default(), hud: HudConfig::default() }
     }
 }
 
@@ -34,6 +35,25 @@ pub struct ResolutionConfig {
     /// auto-detects the primary display's current mode.
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default)]
+pub struct HudConfig {
+    /// Keeps the HUD, menus and dialogue in a centered 16:9 region
+    /// ([`crate::fixes::hud::fix_hud_viewport`]). When false they are
+    /// stretched across the screen ([`crate::fixes::hud::fill_fit_rect`]).
+    ///
+    /// No 21:9/32:9 presets: all 2D is laid out on a fixed 1920x1080 canvas
+    /// mapped onto the active viewport, so a region wider than 16:9 stretches
+    /// it rather than moving its elements apart.
+    pub enable: bool,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self { enable: true }
+    }
 }
 
 /// Reads `ys_viii_lacrimosa_of_dana_fix.toml` from the same directory as

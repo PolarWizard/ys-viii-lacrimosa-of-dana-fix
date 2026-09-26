@@ -89,6 +89,12 @@ fn main(this_module: HMODULE) {
         report("scene (render size)", fixes::scene::unclamp_render_size(&module));
         report("scene (camera aspect)", fixes::scene::fix_camera_aspect(&module, aspect));
 
+        if !config.hud.enable {
+            log("main: hud.enable is false in the config, the HUD is stretched across the screen");
+            report("hud (fit rect)", fixes::hud::fill_fit_rect(&module, h as f32 / w as f32));
+            report("scene (title and map aspect)", fixes::scene::fix_shared_3d_aspect(&module, aspect));
+            return;
+        }
         if !fixes::commands::init(&module) {
             log_error("main: the viewport fixes need the command recorder, mod not fully applied");
             return;

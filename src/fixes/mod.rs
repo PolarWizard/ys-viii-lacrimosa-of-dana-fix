@@ -34,8 +34,9 @@
 //!
 //! The fixes widen the 3D and leave the 2D in the fit rect: [`resolution`]
 //! forces the configured output size, [`scene`] removes the three 16:9 locks,
-//! and [`hud`] restores the fit-rect viewport for the 2D pass. [`commands`]
-//! records the viewport commands they rely on.
+//! and [`hud`] restores the fit-rect viewport for the 2D pass (or, with
+//! `[hud] enable = false`, makes the fit rect span the whole screen).
+//! [`commands`] records the viewport commands they rely on.
 
 pub mod commands;
 pub mod hud;

@@ -6,3 +6,8 @@ super_enable = true
 [resolution]
 width = 0
 height = 0
+
+# If enabled constrains the HUD, menus and dialogue to a centered 16:9 region.
+# If disabled they are stretched across the screen.
+[hud]
+enable = true

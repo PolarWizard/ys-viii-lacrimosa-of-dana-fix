@@ -5,10 +5,12 @@
 //! 3. [`fix_scene_viewport`]: the viewport the composite resolves to.
 //!
 //! [`fix_screen_copy_uv`] and [`fix_title_scene`] extend 3 to the blur/heat-haze
-//! copy and the title backdrop.
+//! copy and the title backdrop. With `[hud] enable = false`,
+//! [`crate::fixes::hud::fill_fit_rect`] replaces 3, and [`fix_shared_3d_aspect`]
+//! covers the title and full-screen map cameras.
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target, write_code};
 
 /// The title backdrop's projection setup in `FUN_14035b470`: the aspect load
 /// `MOVSS XMM2,[rip+disp32]` 14 bytes in, then the FOV load and the call to
@@ -92,6 +94,34 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> bool {
         log_error("camera_aspect: 16/9 stores not found");
     }
     !hits.is_empty()
+}
+
+/// Sets the 30/17 projection aspect shared by the title backdrop and the
+/// full-screen map to the output aspect (`[hud] enable = false` only).
+///
+/// # How it was found
+///
+/// The aspect is a single `.rdata` float, `04 E2 E1 3F` (1.76471, about 30/17).
+/// Its two readers are the perspective builds of the title backdrop
+/// (`FUN_14035b470`) and the full-screen map camera (`FUN_1401fcdc0`). Its
+/// address is the RIP-relative operand of the title's `MOVSS XMM2` load, 14
+/// bytes into [`TITLE_ASPECT_SIG`].
+///
+/// # Why it works
+///
+/// With the fit rect spanning the screen, both are drawn full-width and need
+/// the output aspect; patching the constant covers both.
+pub fn fix_shared_3d_aspect(module: &ModuleInfo, aspect: f32) -> bool {
+    const ASPECT_LOAD: usize = 14;
+
+    let Some(hit) = pattern_scan(module.address, TITLE_ASPECT_SIG) else {
+        log_error("shared_3d_aspect: title aspect load not found");
+        return false;
+    };
+    let constant = rip_target(hit + ASPECT_LOAD, 4, 8);
+    write_code(constant, &aspect.to_le_bytes());
+    log(&format!("shared_3d_aspect: 30/17 -> {aspect:.4} @ {}+{:x}", module.name, module.rva(constant)));
+    true
 }
 
 /// Makes COPY2FULLSCREEN, the composite of the scene render target onto the
@@ -189,8 +219,8 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 ///
 /// # How it was found
 ///
-/// The title projection loads its aspect, 1.76471 (about 30/17), from an
-/// `.rdata` constant it shares with the full-screen map camera. `FUN_14035b470` draws straight to the back
+/// The title projection is the other reader of the 30/17 constant (see
+/// [`fix_shared_3d_aspect`]). `FUN_14035b470` draws straight to the back
 /// buffer after a clear flagged "game area" (resolving to the fit rect),
 /// renders the 3D backdrop between two `FUN_140377dd0` calls, then draws the 2D
 /// logo and menu. A six-level call-graph walk from the backdrop draws

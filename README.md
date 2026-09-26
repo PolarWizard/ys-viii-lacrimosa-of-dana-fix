@@ -35,3 +35,6 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 
 ## License
 Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`.
+
+## Special Thanks
+- Thank you [SUWSF](https://github.com/PhantomGamers/SUWSF) for the Ys VIII patches the stretched HUD option follows!

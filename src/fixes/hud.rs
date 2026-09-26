@@ -42,3 +42,41 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
         commands::record_viewport(renderer, x, y, w, h);
     })
 }
+
+/// Makes the fit rect span the whole screen (`[hud] enable = false`): 3D and
+/// 2D alike are drawn full-width, with the 2D stretched.
+///
+/// # How it was found
+///
+/// `FUN_1401b3690` derives the fit rect from the back-buffer size (the render
+/// resolution in borderless mode) using one constant, 9/16, loaded once and
+/// used both ways:
+///
+/// ```text
+/// CMP   dword ptr [RCX+0x44],0x2   ; borderless: use the render resolution
+/// ...
+/// MOVSS XMM2,[0.5625]              <- hook after load: h/w
+/// ...
+/// MULSS XMM0,XMM2                  ; fit h = w * 9/16
+/// ...
+/// DIVSS XMM0,XMM2                  ; fit w = h / (9/16)
+/// ```
+///
+/// # Why it works
+///
+/// With the output's own h/w in XMM2 the fit rect degenerates to the full back
+/// buffer, and every consumer follows: the viewport, the screen captures, and
+/// the mouse rect set at the end of the same function. The value is replaced
+/// in the register, not in `.rdata`: six other functions read that constant,
+/// including the party HUD `FUN_1402abfb0`, where it is an atlas texture
+/// coordinate.
+pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
+    const FIT_ASPECT_SIG: &str = "83 79 44 02    44 8B 51 14    44 8B 41 18    0F 29 74 24 30    75 08    \
+         44 8B 51 2C    44 8B 41 30    F3 0F 10 15 ?? ?? ?? ??";
+    const AFTER_LOAD: usize = 35;
+
+    let sig = SignatureHook { tag: "fill_fit_rect", signature: FIT_ASPECT_SIG, offset: AFTER_LOAD };
+    inject_hook(true, module, &sig, move |ctx| {
+        ctx.xmm2.f32()[0] = height_over_width;
+    })
+}
