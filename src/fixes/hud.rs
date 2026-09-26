@@ -1,4 +1,5 @@
-//! Keeping the 2D pass in the fit rect.
+//! Keeping the 2D pass in the fit rect, plus the one 2D element whose geometry
+//! depends on the camera aspect: the full-screen map's fog of war.
 
 use crate::fixes::commands;
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook};
@@ -78,5 +79,49 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
     let sig = SignatureHook { tag: "fill_fit_rect", signature: FIT_ASPECT_SIG, offset: AFTER_LOAD };
     inject_hook(true, module, &sig, move |ctx| {
         ctx.xmm2.f32()[0] = height_over_width;
+    })
+}
+
+/// Pins the full-screen map's fog-of-war extent to 16:9.
+///
+/// # How it was found
+///
+/// With [`crate::fixes::scene::fix_camera_aspect`] applied, opening the
+/// full-screen map crashes. The port's crash handler (`FUN_14003aed0`) leaves a
+/// minidump in `%TEMP%\Ys8\`: a write AV just past the end of the 1 MB dynamic
+/// vertex buffer, in the vertex builder `FUN_14001b9c0`, reached through
+/// TexMgr_Draw3DPrims (`FUN_1400066b0`) from the fog-of-war draw in the map HUD
+/// function `FUN_1402b2a60`.
+/// That function sizes the fog's world rect from GameMain+0x2648, on both
+/// axes:
+///
+/// ```text
+/// MOVSS XMM6,[RAX+0x2648]   ; RAX = GameMain
+///                           <- hook after load: 16/9
+/// LEA   EDX,[R13+0x52]
+/// MULSS XMM6,[1.2]
+/// ...                       ; half extent = balance row 0x55 * zoom * scale * 0.5 * XMM6
+/// ```
+///
+/// GameMain+0x2648 is camera+0x830 (field camera at GameMain+0x1e18), i.e. the
+/// aspect [`crate::fixes::scene::fix_camera_aspect`] widens.
+///
+/// # Why it works
+///
+/// `FUN_14027e500` tessellates the explored-cell grid (6.25-unit cells) inside
+/// that rect, so the vertex count scales with its area: 4x at 32:9. The builder
+/// rolls to a fresh buffer when the next batch does not fit, but writes each
+/// batch contiguously, so a batch larger than the buffer overruns it. Vanilla
+/// always has 16/9 here, so feeding this one load 16/9 restores the vanilla mesh
+/// size, which is also what the map's 16:9 layout expects. The field's other
+/// readers, the sun shafts (`FUN_140282000`) and light-direction quads
+/// (`FUN_140277b80`), keep the wide aspect.
+pub fn fix_map_fog_extent(module: &ModuleInfo) -> bool {
+    const FOG_ASPECT_SIG: &str = "F3 0F 10 B0 48 26 00 00    41 8D 55 52    F3 0F 59 35";
+    const AFTER_LOAD: usize = 8;
+
+    let sig = SignatureHook { tag: "map_fog_extent", signature: FOG_ASPECT_SIG, offset: AFTER_LOAD };
+    inject_hook(true, module, &sig, move |ctx| {
+        ctx.xmm6.f32()[0] = 16.0 / 9.0;
     })
 }

@@ -88,6 +88,7 @@ fn main(this_module: HMODULE) {
 
         report("scene (render size)", fixes::scene::unclamp_render_size(&module));
         report("scene (camera aspect)", fixes::scene::fix_camera_aspect(&module, aspect));
+        report("hud (map fog)", fixes::hud::fix_map_fog_extent(&module));
 
         if !config.hud.enable {
             log("main: hud.enable is false in the config, the HUD is stretched across the screen");
