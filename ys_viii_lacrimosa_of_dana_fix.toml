@@ -1,7 +1,7 @@
 # Set to true/false to enable/disable this mod.
 super_enable = true
 
-# Enter your desired resolution. Set the game's own resolution to match it.
+# Enter your desired resolution. The game is forced to render at it.
 # A value of 0 in either width or height auto-detects your primary monitor's resolution.
 [resolution]
 width = 0

@@ -49,12 +49,12 @@ fn hud_region(w: i32, h: i32) -> (i32, i32, i32, i32) {
 
 /// Applies every fix, synchronously, from `DllMain`.
 ///
-/// The render-size clamp and the first fit-rect computation run once during
-/// startup, and Ultimate ASI Loader maps the plugin before the game reaches
-/// them, so patching here guarantees they are in place. Nothing here is
-/// unsafe under the loader lock: no `LoadLibrary`, no waiting on other
-/// threads; only file I/O, a display-mode query, pattern scans, byte patches
-/// and hook installs.
+/// The settings parse, the render-size clamp and the first fit-rect
+/// computation all run once during startup, and Ultimate ASI Loader maps the
+/// plugin before the game reaches them (the settings hook fires at startup), so
+/// patching here guarantees they are in place. Nothing here is unsafe under
+/// the loader lock: no `LoadLibrary`, no waiting on other threads; only file
+/// I/O, a display-mode query, pattern scans, byte patches and hook installs.
 ///
 /// Panics are isolated and captured so if one is thrown it does not crash the
 /// process and it is logged for debugging.
@@ -76,11 +76,12 @@ fn main(this_module: HMODULE) {
             log_error("main: no resolution to work with, mod not applied");
             return;
         };
+        report("resolution", fixes::resolution::force_resolution(&module, w, h));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
         if w * 9 <= h * 16 {
-            log(&format!("main: {w}x{h} is not wider than 16:9, mod not applied"));
+            log(&format!("main: {w}x{h} is not wider than 16:9, only the resolution is forced"));
             return;
         }
         let aspect = w as f32 / h as f32;

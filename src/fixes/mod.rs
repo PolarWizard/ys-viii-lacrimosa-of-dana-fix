@@ -32,10 +32,12 @@
 //!   bind and inherits that viewport, which is why the vanilla HUD already sits
 //!   in a centred 16:9 region.
 //!
-//! The fixes widen the 3D and leave the 2D in the fit rect: [`scene`] removes
-//! the three 16:9 locks, and [`hud`] restores the fit-rect viewport for the 2D
-//! pass. [`commands`] records the viewport commands they rely on.
+//! The fixes widen the 3D and leave the 2D in the fit rect: [`resolution`]
+//! forces the configured output size, [`scene`] removes the three 16:9 locks,
+//! and [`hud`] restores the fit-rect viewport for the 2D pass. [`commands`]
+//! records the viewport commands they rely on.
 
 pub mod commands;
 pub mod hud;
+pub mod resolution;
 pub mod scene;

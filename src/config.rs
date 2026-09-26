@@ -29,9 +29,9 @@ impl Default for Config {
 #[derive(Deserialize, Default, Debug)]
 #[serde(default)]
 pub struct ResolutionConfig {
-    /// The output size the fixes lay out for, which the game's own resolution
-    /// setting must match; 0 in either auto-detects the primary display's
-    /// current mode.
+    /// The output size the game is forced to render at
+    /// ([`crate::fixes::resolution::force_resolution`]); 0 in either
+    /// auto-detects the primary display's current mode.
     pub width: u32,
     pub height: u32,
 }

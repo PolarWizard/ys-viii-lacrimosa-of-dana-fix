@@ -6,6 +6,7 @@
 ## Fixes
 - Removes the pillarboxing on screens wider than 16:9: the 3D fills the screen (Hor+)
 - Constrains the HUD, menus and dialogue to a centered 16:9 region
+- Renders at the resolution set in the config
 
 ## Build and Install
 Requires:
