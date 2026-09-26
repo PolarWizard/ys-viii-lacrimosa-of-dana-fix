@@ -4,6 +4,8 @@
 ***This project is designed exclusively for Windows due to its reliance on Windows-specific APIs.***
 
 ## Fixes
+- Removes the pillarboxing on screens wider than 16:9: the 3D fills the screen (Hor+)
+- Constrains the HUD, menus and dialogue to a centered 16:9 region
 
 ## Build and Install
 Requires:

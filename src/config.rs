@@ -5,9 +5,11 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::core::PCWSTR;
 
-use crate::utils::{log, log_warn};
+use crate::utils::{log, log_error, log_warn};
 
 const FILE_NAME: &str = "ys_viii_lacrimosa_of_dana_fix.toml";
 
@@ -15,12 +17,23 @@ const FILE_NAME: &str = "ys_viii_lacrimosa_of_dana_fix.toml";
 #[serde(default)]
 pub struct Config {
     pub super_enable: bool,
+    pub resolution: ResolutionConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { super_enable: true }
+        Self { super_enable: true, resolution: ResolutionConfig::default() }
     }
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct ResolutionConfig {
+    /// The output size the fixes lay out for, which the game's own resolution
+    /// setting must match; 0 in either auto-detects the primary display's
+    /// current mode.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Reads `ys_viii_lacrimosa_of_dana_fix.toml` from the same directory as
@@ -81,3 +94,26 @@ pub fn module_dir(module: HMODULE) -> Option<PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
+/// The output resolution: the configured one, or the primary display's
+/// current mode when either dimension is 0.
+pub fn resolve_resolution(config: &Config) -> Option<(u32, u32)> {
+    if config.resolution.width != 0 && config.resolution.height != 0 {
+        log(&format!(
+            "config: using configured resolution {}x{}",
+            config.resolution.width, config.resolution.height
+        ));
+        return Some((config.resolution.width, config.resolution.height));
+    }
+
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+    if !ok || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
+        log_error("config: could not read the primary display's current mode, and no resolution is configured");
+        return None;
+    }
+    log(&format!(
+        "config: auto-detected resolution {}x{} from the primary display",
+        mode.dmPelsWidth, mode.dmPelsHeight
+    ));
+    Some((mode.dmPelsWidth, mode.dmPelsHeight))
+}

@@ -30,6 +30,23 @@ fn log_open(this_module: HMODULE, module: &ModuleInfo) {
     log("-------------------------------------");
 }
 
+/// Logs whether `fix` applied.
+fn report(fix: &str, applied: bool) {
+    if applied {
+        log(&format!("main: {fix} applied"));
+    } else {
+        log_error(&format!("main: {fix} not applied -- see the lines above"));
+    }
+}
+
+/// The fit rect `(x, y, w, h)` for an output wider than 16:9, with the same
+/// arithmetic as `FUN_1401b3690`: full height, `w = (int)(h / 0.5625)`,
+/// centred with integer division.
+fn hud_region(w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let region_w = (h as f32 / 0.5625) as i32;
+    ((w - region_w) / 2, 0, region_w, h)
+}
+
 /// Applies every fix, synchronously, from `DllMain`.
 ///
 /// The render-size clamp and the first fit-rect computation run once during
@@ -53,7 +70,32 @@ fn main(this_module: HMODULE) {
         let config = config::load(this_module);
         if !config.super_enable {
             log("main: super_enable is false in the config, mod not applied");
+            return;
         }
+        let Some((w, h)) = config::resolve_resolution(&config) else {
+            log_error("main: no resolution to work with, mod not applied");
+            return;
+        };
+
+        // At 16:9 and narrower the game's own layout is already right.
+        let (w, h) = (w as i32, h as i32);
+        if w * 9 <= h * 16 {
+            log(&format!("main: {w}x{h} is not wider than 16:9, mod not applied"));
+            return;
+        }
+        let aspect = w as f32 / h as f32;
+
+        report("scene (render size)", fixes::scene::unclamp_render_size(&module));
+        report("scene (camera aspect)", fixes::scene::fix_camera_aspect(&module, aspect));
+
+        if !fixes::commands::init(&module) {
+            log_error("main: the viewport fixes need the command recorder, mod not fully applied");
+            return;
+        }
+        let region = hud_region(w, h);
+        report("scene (viewport)", fixes::scene::fix_scene_viewport(&module, w, h));
+        report("scene (screen copy)", fixes::scene::fix_screen_copy_uv(&module, w, h));
+        report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region));
     });
 
     if result.is_err() {
