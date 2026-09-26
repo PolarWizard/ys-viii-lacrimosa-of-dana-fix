@@ -4,10 +4,17 @@
 //! 2. [`fix_camera_aspect`]: the field camera's aspect.
 //! 3. [`fix_scene_viewport`]: the viewport the composite resolves to.
 //!
-//! [`fix_screen_copy_uv`] extends 3 to the blur/heat-haze copy.
+//! [`fix_screen_copy_uv`] and [`fix_title_scene`] extend 3 to the blur/heat-haze
+//! copy and the title backdrop.
 
 use crate::fixes::commands;
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, write_code};
+
+/// The title backdrop's projection setup in `FUN_14035b470`: the aspect load
+/// `MOVSS XMM2,[rip+disp32]` 14 bytes in, then the FOV load and the call to
+/// the perspective builder (listing in [`fix_title_scene`]).
+const TITLE_ASPECT_SIG: &str =
+    "F3 0F 11 44 24 20    F3 0F 10 1D ?? ?? ?? ??    F3 0F 10 15 ?? ?? ?? ??    F3 0F 10 0D ?? ?? ?? ??    48 8D 4D 30    E8";
 
 /// Removes the 16:9 clamp on the internal 3D render size.
 ///
@@ -119,6 +126,11 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> bool {
 /// DRAW_OVERLAYS and DRAW_BLUR&KAGERO inherit this viewport until
 /// [`crate::fixes::hud::fix_hud_viewport`] restores the fit rect for the 2D
 /// pass.
+///
+/// Skipped while the full-screen map is open (game object +0x2c7100 == 1). Its
+/// terrain is drawn right after the composite with the composite's viewport,
+/// while its icons are laid out for 16:9 in the 2D pass, so both stay in the
+/// fit rect.
 pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const SCENE_BIND_SIG: &str =
         "44 88 6C 24 20    48 8B CF    E8 ?? ?? ?? ??    45 33 C9    44 89 6C 24 20    41 8D 55 07";
@@ -126,7 +138,11 @@ pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
 
     let sig = SignatureHook { tag: "scene_viewport", signature: SCENE_BIND_SIG, offset: AFTER_BIND };
     inject_hook(true, module, &sig, move |ctx| {
-        commands::record_viewport(ctx.rdi as usize, 0, 0, w, h);
+        let game_object = unsafe { *((ctx.r14 as usize + 0x1e00) as *const usize) };
+        let full_map_open = unsafe { *((game_object + 0x2c7100) as *const i32) } == 1;
+        if !full_map_open {
+            commands::record_viewport(ctx.rdi as usize, 0, 0, w, h);
+        }
     })
 }
 
@@ -166,4 +182,65 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
         ctx.r15 = w as u64;
         ctx.r12 = h as u64;
     })
+}
+
+/// Widens the title backdrop while the title logo and menu stay in the fit
+/// rect.
+///
+/// # How it was found
+///
+/// The title projection loads its aspect, 1.76471 (about 30/17), from an
+/// `.rdata` constant it shares with the full-screen map camera. `FUN_14035b470` draws straight to the back
+/// buffer after a clear flagged "game area" (resolving to the fit rect),
+/// renders the 3D backdrop between two `FUN_140377dd0` calls, then draws the 2D
+/// logo and menu. A six-level call-graph walk from the backdrop draws
+/// (`FUN_140396410`, `FUN_14037d060`, `FUN_14037e720`) finds no render-target
+/// bind or viewport change, so the viewport set before them holds throughout.
+///
+/// ```text
+/// MOVSS XMM2,[1.7647059]       ; aspect     <- hook after load: output aspect
+/// MOVSS XMM1,[0.001745]        ; fov
+/// LEA   RCX,[RBP+0x30]
+/// CALL  <perspective builder>
+/// ...
+/// CALL  FUN_140377dd0
+///                              <- hook: full-screen viewport
+/// MOV   RAX,[RDI+0x2f2050]     ; RDI = game object, renderer at [RDI+0x28]
+/// ...                          ; backdrop draws
+/// CALL  FUN_14037e720
+/// CALL  FUN_140377dd0
+///                              <- hook: fit-rect viewport
+/// MOVSS XMM7,[16.0]            ; 2D logo and menu follow
+/// ```
+///
+/// # Why it works
+///
+/// Same viewport technique as [`fix_scene_viewport`], bracketing the backdrop.
+/// The aspect is replaced in XMM2 after the load rather than in `.rdata`, so the
+/// full-screen map camera keeps 30/17 for its fit-rect layout.
+pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const AFTER_ASPECT_LOAD: usize = 22;
+    const TITLE_3D_BEGIN_SIG: &str = "E8 ?? ?? ?? ??    48 8B 87 50 20 2F 00    48 8D 48 18    66 0F 6E 80 FC 04 00 00";
+    const AFTER_BEGIN: usize = 5;
+    const TITLE_3D_END_SIG: &str = "E8 ?? ?? ?? ??    E8 ?? ?? ?? ??    F3 0F 10 3D ?? ?? ?? ??    F3 0F 11 BD 08 02 00 00";
+    const AFTER_END: usize = 10;
+
+    let renderer = |game_object: u64| unsafe { *((game_object as usize + 0x28) as *const usize) };
+
+    let sig = SignatureHook { tag: "title_aspect", signature: TITLE_ASPECT_SIG, offset: AFTER_ASPECT_LOAD };
+    let aspect_set = inject_hook(true, module, &sig, move |ctx| {
+        ctx.xmm2.f32()[0] = aspect;
+    });
+
+    let sig = SignatureHook { tag: "title_scene_begin", signature: TITLE_3D_BEGIN_SIG, offset: AFTER_BEGIN };
+    let widened = inject_hook(true, module, &sig, move |ctx| {
+        commands::record_viewport(renderer(ctx.rdi), 0, 0, w, h);
+    });
+
+    let (x, y, rw, rh) = region;
+    let sig = SignatureHook { tag: "title_scene_end", signature: TITLE_3D_END_SIG, offset: AFTER_END };
+    let boxed = inject_hook(true, module, &sig, move |ctx| {
+        commands::record_viewport(renderer(ctx.rdi), x, y, rw, rh);
+    });
+    aspect_set && widened && boxed
 }

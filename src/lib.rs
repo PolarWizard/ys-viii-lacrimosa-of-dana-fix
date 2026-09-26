@@ -95,6 +95,7 @@ fn main(this_module: HMODULE) {
         let region = hud_region(w, h);
         report("scene (viewport)", fixes::scene::fix_scene_viewport(&module, w, h));
         report("scene (screen copy)", fixes::scene::fix_screen_copy_uv(&module, w, h));
+        report("scene (title)", fixes::scene::fix_title_scene(&module, aspect, w, h, region));
         report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region));
     });
 
