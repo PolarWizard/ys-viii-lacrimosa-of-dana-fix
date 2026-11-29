@@ -106,6 +106,7 @@ fn main(this_module: HMODULE) {
         report("scene (title)", fixes::scene::fix_title_scene(&module, aspect, w, h, region));
         report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region));
         report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region));
+        report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
     });
 
     if result.is_err() {

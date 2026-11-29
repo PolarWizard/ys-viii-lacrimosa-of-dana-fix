@@ -36,9 +36,11 @@
 //! forces the configured output size, [`scene`] removes the three 16:9 locks,
 //! and [`hud`] restores the fit-rect viewport for the 2D pass (or, with
 //! `[hud] enable = false`, makes the fit rect span the whole screen).
-//! [`commands`] records the viewport commands they rely on.
+//! [`cutscenes`] draws the full-canvas cutscene effects across the whole
+//! screen. [`commands`] records the viewport commands they rely on.
 
 pub mod commands;
+pub mod cutscenes;
 pub mod hud;
 pub mod resolution;
 pub mod scene;

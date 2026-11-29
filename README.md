@@ -7,6 +7,7 @@
 - Removes the pillarboxing on screens wider than 16:9: the 3D fills the screen (Hor+)
 - Constrains the HUD, menus and dialogue to a centered 16:9 region
 - Places speech bubbles, damage numbers and enemy gauges over their characters
+- Stretches the cutscene subtitle band across the whole screen
 - Renders at the resolution set in the config
 - Fixes the crash on opening the full-screen map on screens wider than 16:9
 
