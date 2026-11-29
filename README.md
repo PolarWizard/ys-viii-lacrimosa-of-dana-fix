@@ -9,7 +9,7 @@
 - Places speech bubbles, damage numbers and enemy gauges over their characters
 - Draws fades, dims, loading screens, the subtitle band and the camera-cut crossfade across the whole screen
 - Renders at the resolution set in the config
-- Draws foliage and placed objects 16 times farther away
+- Draws foliage, placed objects and characters 16 times farther away
 - Shows Xbox or PlayStation button prompts to match the connected controller
 - Fixes the journal's page turn showing the page squashed and repeated
 - Fixes the crash on opening the full-screen map on screens wider than 16:9

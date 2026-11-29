@@ -1,4 +1,4 @@
-//! How far away the world's placed objects and foliage stay drawn.
+//! How far away the world's placed objects, foliage and characters stay drawn.
 
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at};
 
@@ -54,6 +54,77 @@ pub fn extend_draw_distance(module: &ModuleInfo) -> bool {
     found.into_iter().all(|addr| {
         hook_at(module, "draw_distance", addr, |ctx| {
             ctx.xmm0.f32()[0] *= DISTANCE_SCALE;
+        })
+    })
+}
+
+/// Keeps characters visible and updating [`DISTANCE_SCALE`] times farther from
+/// the camera than the game's draw-distance setting allows.
+///
+/// # How it was found
+///
+/// The per-character update `FUN_14021cb60` (a virtual method) keeps a
+/// visibility flag and a fade timer at +0xec8 (0..10, rising by the frame time
+/// while visible and falling otherwise); characters without the flag fade out
+/// and skip most of their update. The flag is set when the character is in
+/// range of the camera, a manhattan XY distance under a linear threshold and a
+/// weighted squared distance under a squared one, or when it is on screen (an
+/// NDC box test) within a third, linear radius. Each threshold is the setting's
+/// scale times a constant: 60 and 3600 by default, 38/1444, 60/3600 or 25/625
+/// for type 4 by sub-type, 30 and 900 for type 2, and 100 for the on-screen
+/// radius. Every one is computed right after its own call to the getter:
+///
+/// ```text
+/// CALL   FUN_1401b58a0         ; XMM0 = scale
+///                              <- hook
+/// MOVAPS XMM6,XMM0             ; linear threshold (XMM7 for the squared one)
+/// MULSS  XMM6,XMM8             ; * 60
+/// ```
+///
+/// # Why it works
+///
+/// Scaling XMM0 at the seven sites, by [`DISTANCE_SCALE`] for the linear
+/// thresholds and by its square for the squared ones, moves both range tests
+/// out together, so characters fade in and update from [`DISTANCE_SCALE`] times
+/// farther away. The checks against the player's position (interaction,
+/// events) use fixed constants and are unchanged.
+pub fn extend_character_range(module: &ModuleInfo) -> bool {
+    const LINEAR: f32 = DISTANCE_SCALE;
+    const SQUARED: f32 = DISTANCE_SCALE * DISTANCE_SCALE;
+    const SITES: [(&str, f32); 7] = [
+        // Default type: 60, then 3600.
+        ("F3 44 0F 10 05 ?? ?? ?? ??    0F 28 F0    F3 41 0F 59 F0", LINEAR),
+        ("48 8B 05 ?? ?? ?? ??    0F 28 F8    F3 44 0F 10 0D ?? ?? ?? ??    F3 44 0F 10 15", SQUARED),
+        // Type 4: 38, 60 or 25, then their squares.
+        ("0F 28 F0    E8 ?? ?? ?? ??    48 8B C8    E8 ?? ?? ?? ??    48 8B C8    E8 ?? ?? ?? ??    8B CB", LINEAR),
+        ("8B CB    0F 28 F8    83 E9 01    74 20", SQUARED),
+        // Type 2: 30, then 900.
+        (
+            "0F 28 F0    F3 0F 59 35 ?? ?? ?? ??    E8 ?? ?? ?? ??    48 8B C8    E8 ?? ?? ?? ??    48 8B C8    \
+             E8 ?? ?? ?? ??    0F 28 F8    F3 0F 59 3D",
+            LINEAR,
+        ),
+        (
+            "0F 28 F8    F3 0F 59 3D ?? ?? ?? ??    E8 ?? ?? ?? ??    48 8B C8    E8 ?? ?? ?? ??    48 8B C8    \
+             E8 ?? ?? ?? ??    44 0F 28 C8",
+            SQUARED,
+        ),
+        // On-screen radius: 100.
+        ("44 0F 28 C8    48 8D 4C 24 50    F3 44 0F 59 0D ?? ?? ?? ??", LINEAR),
+    ];
+
+    let Some(found) = SITES
+        .iter()
+        .map(|&(signature, factor)| {
+            find(module, &SignatureHook { tag: "character_range", signature, offset: 0 }).map(|addr| (addr, factor))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    found.into_iter().all(|(addr, factor)| {
+        hook_at(module, "character_range", addr, move |ctx| {
+            ctx.xmm0.f32()[0] *= factor;
         })
     })
 }
