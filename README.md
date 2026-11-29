@@ -9,6 +9,7 @@
 - Places speech bubbles, damage numbers and enemy gauges over their characters
 - Draws the cutscene subtitle band, pause tint and camera-cut crossfade across the whole screen
 - Renders at the resolution set in the config
+- Shows black bars beside loading screens
 - Shows Xbox or PlayStation button prompts to match the connected controller
 - Fixes the crash on opening the full-screen map on screens wider than 16:9
 
