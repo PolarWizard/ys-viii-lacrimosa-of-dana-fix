@@ -43,6 +43,7 @@ pub mod commands;
 pub mod cutscenes;
 pub mod hud;
 pub mod loading;
+pub mod menus;
 pub mod prompts;
 pub mod resolution;
 pub mod scene;

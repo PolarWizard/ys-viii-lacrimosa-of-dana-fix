@@ -11,6 +11,7 @@
 - Renders at the resolution set in the config
 - Draws foliage and placed objects 16 times farther away
 - Shows Xbox or PlayStation button prompts to match the connected controller
+- Fixes the journal's page turn showing the page squashed and repeated
 - Fixes the crash on opening the full-screen map on screens wider than 16:9
 
 ## Build and Install
