@@ -108,6 +108,7 @@ fn main(this_module: HMODULE) {
         report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
+        report("cutscenes (crossfade)", fixes::cutscenes::widen_crossfade(&module, w, h, region));
     });
 
     if result.is_err() {
