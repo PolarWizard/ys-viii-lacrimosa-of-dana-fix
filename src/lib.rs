@@ -113,6 +113,7 @@ fn main(this_module: HMODULE) {
         report("cutscenes (fades)", fixes::cutscenes::stretch_fades(&module, w, h, region));
         report("cutscenes (pause screen)", fixes::cutscenes::stretch_pause_screen(&module, w, h, region));
         report("cutscenes (picture dim)", fixes::cutscenes::stretch_picture_dim(&module, w, h, region));
+        report("cutscenes (fast-forward band)", fixes::cutscenes::stretch_fast_forward_band(&module, w, h, region));
         report("loading (black bars)", fixes::loading::black_bars(&module));
     });
 

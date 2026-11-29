@@ -297,3 +297,39 @@ pub fn stretch_picture_dim(module: &ModuleInfo, w: i32, h: i32, region: (i32, i3
     let renderer = |ctx: &Context| unsafe { *((ctx.rsi as usize + 0x28) as *const usize) };
     commands::full_screen_between(module, begin.tag, before, after, renderer, (w, h), region)
 }
+
+/// Stretches the dark band at the top of the screen during fast-forward
+/// across the whole screen.
+///
+/// # How it was found
+///
+/// Holding the fast-forward input in an event that allows it sets
+/// GameMain+0x19a9c2 to 120. While it is above 44, `FUN_1402a82c0` (after the
+/// subtitle band) draws a black gradient band across the canvas top
+/// (`FUN_1401dbe50` pattern 4, x 0..1920, feather 64), then a spinning ">>"
+/// glyph anchored at (144, 66). RDI holds GameMain:
+///
+/// ```text
+/// CALL  FUN_1405723b8              ; spinner phase
+/// MOVSS XMM3,[RBP+0x50]            <- hook: full-screen viewport
+/// ...
+/// CALL  FUN_1401dbe50              ; the band
+/// MOVSS XMM1,[RBP+0x58]            <- hook: fit-rect viewport (glyph follows)
+/// ```
+///
+/// # Why it works
+///
+/// See [`commands::full_screen_between`]. The band is a vertical gradient, so
+/// the horizontal stretch does not show; the glyph stays in the fit rect.
+pub fn stretch_fast_forward_band(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const BAND_BEGIN_SIG: &str = "F3 0F 10 5D 50    0F 57 FF    F3 0F 10 0D ?? ?? ?? ??    F3 0F 58 DE    F2 0F 5A F8";
+    const BAND_END_SIG: &str = "E8 ?? ?? ?? ??    F3 0F 10 4D 58    48 8D 4C 24 50    F3 0F 10 15";
+    const AFTER_BAND: usize = 5;
+
+    let begin = SignatureHook { tag: "fast_forward_band", signature: BAND_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "fast_forward_band", signature: BAND_END_SIG, offset: AFTER_BAND };
+    let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
+        return false;
+    };
+    commands::full_screen_between(module, begin.tag, before, after, |ctx| renderer_of(ctx.rdi), (w, h), region)
+}
