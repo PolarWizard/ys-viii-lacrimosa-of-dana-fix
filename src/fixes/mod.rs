@@ -49,3 +49,4 @@ pub mod resolution;
 pub mod scene;
 pub mod shadows;
 pub mod visibility;
+pub mod window;
