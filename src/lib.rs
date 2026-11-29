@@ -77,6 +77,7 @@ fn main(this_module: HMODULE) {
             return;
         };
         report("resolution", fixes::resolution::force_resolution(&module, w, h));
+        report("prompts", fixes::prompts::match_controller(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
