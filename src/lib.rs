@@ -110,6 +110,7 @@ fn main(this_module: HMODULE) {
         report("scene (title)", fixes::scene::fix_title_scene(&module, aspect, w, h, region));
         report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region));
         report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region));
+        report("menus (world map aspect)", fixes::menus::fix_world_map_aspect(&module));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
         report("scene (screen captures)", fixes::scene::capture_full_screen(&module, w, h));

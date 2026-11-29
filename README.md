@@ -11,6 +11,7 @@
 - Renders at the resolution set in the config
 - Draws foliage, placed objects and characters 16 times farther away
 - Shows Xbox or PlayStation button prompts to match the connected controller
+- Fixes the world map being squeezed horizontally
 - Fixes the journal's page turn showing the page squashed and repeated
 - Fixes the crash on opening the full-screen map on screens wider than 16:9
 
