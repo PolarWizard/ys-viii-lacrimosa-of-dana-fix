@@ -11,6 +11,7 @@
 - Renders at the resolution set in the config
 - Draws foliage, placed objects and characters 16 times farther away
 - Renders the shadow map at 16384x16384 for sharper shadows
+- Removes the round blob shadow under characters
 - Shows Xbox or PlayStation button prompts to match the connected controller
 - Fixes the world map being squeezed horizontally
 - Fixes the journal's page turn showing the page squashed and repeated
