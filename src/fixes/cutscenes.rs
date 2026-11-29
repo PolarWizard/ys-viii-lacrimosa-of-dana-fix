@@ -61,3 +61,53 @@ pub fn stretch_subtitle_band(module: &ModuleInfo, w: i32, h: i32, region: (i32, 
         commands::record_viewport(renderer_of(ctx.rdi), 0, 0, w, h);
     })
 }
+
+/// Stretches the grey tint behind yes/no prompts across the whole screen.
+/// Pausing a cutscene opens one (skip the event?), as do the game's other
+/// yes/no confirmations.
+///
+/// # How it was found
+///
+/// The skip input during an event with a skip script (`FUN_1402cf390`) opens
+/// the modal yes/no `FUN_1403262b0`, a nested frame loop whose prompt is drawn
+/// by `FUN_140315250`. That function first dims the canvas: eight black rects
+/// (`white.itp` tinted to RGB 0, alpha from the open timer) across x 0..1920 in
+/// 256-unit steps, submitted in one `FUN_1401d94e0` call, then draws the box
+/// centred on (960, 540). R14 holds the game object, loaded before the dim's
+/// branch (`MOV R14,[CGlobal+0x172178]`):
+///
+/// ```text
+/// CALL FUN_1401cc300           ; last dim vertex
+/// MOV  EDX,[R13+0x17219c]      <- hook: full-screen viewport
+/// LEA  R8,[RSP+0xb0]           ; 16 vertices
+/// MOV  RCX,[R14+0x38]          ; texture manager
+/// MOV  R9D,0x8
+/// ...
+/// CALL FUN_1401d94e0           ; the dim
+/// MOV  EDI,0xff000000          <- hook: fit-rect viewport (also the no-dim branch target)
+/// ```
+///
+/// # Why it works
+///
+/// Same technique as [`stretch_subtitle_band`]: the dim's 0..1920 span is
+/// converted relative to a full-screen viewport, and the prompt after it is
+/// drawn in the fit rect again. A flat tint shows no stretch. The game
+/// object's +0x28 is the renderer.
+pub fn stretch_pause_tint(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const DIM_BEGIN_SIG: &str = "41 8B 95 9C 21 17 00    4C 8D 84 24 B0 00 00 00    49 8B 4E 38    41 B9 08 00 00 00";
+    const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    BF 00 00 00 FF    0F 29 B4 24 C0 02 00 00";
+    const AFTER_DIM: usize = 5;
+
+    let begin = SignatureHook { tag: "pause_tint (full screen)", signature: DIM_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "pause_tint (fit rect)", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
+        return false;
+    };
+    let renderer = |game: u64| unsafe { *((game as usize + 0x28) as *const usize) };
+    let (x, y, rw, rh) = region;
+    hook_at(module, end.tag, after, move |ctx| {
+        commands::record_viewport(renderer(ctx.r14), x, y, rw, rh);
+    }) && hook_at(module, begin.tag, before, move |ctx| {
+        commands::record_viewport(renderer(ctx.r14), 0, 0, w, h);
+    })
+}
