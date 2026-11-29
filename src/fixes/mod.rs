@@ -46,3 +46,4 @@ pub mod loading;
 pub mod prompts;
 pub mod resolution;
 pub mod scene;
+pub mod visibility;
