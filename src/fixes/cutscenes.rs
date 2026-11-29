@@ -116,8 +116,9 @@ pub fn stretch_pause_tint(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32
     })
 }
 
-/// Widens the camera-cut crossfade to the whole screen: the outgoing frame is
-/// captured in full and drawn back 1:1 over the incoming one.
+/// Widens the camera-cut crossfade to the whole screen: the outgoing frame,
+/// captured in full by [`crate::fixes::scene::capture_full_screen`], is drawn
+/// back 1:1 over the incoming one.
 ///
 /// # How it was found
 ///
@@ -139,61 +140,23 @@ pub fn stretch_pause_tint(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32
 /// MOV   R9D,EDI                <- hook: fit-rect viewport
 /// ```
 ///
-/// The readback is replayed by `FUN_140016d00`. It copies the screen texture
-/// to a staging texture and point-samples the fit rect into the destination's
-/// width x height (request +0x10/+0x14):
-///
-/// ```text
-/// CALL <PC-system getter>
-/// ...
-/// MOV  EBX,[RAX+0x24]          ; fit x
-/// MOV  EBP,[RAX+0x28]          ; fit y
-/// MOV  R14D,[RAX+0x1c]         ; fit w
-/// MOV  R15D,[RAX+0x20]         ; fit h
-///                              <- hook; RDI = request ([RDI] = destination), R13 = renderer
-/// ```
-///
 /// # Why it works
 ///
-/// With the render size unclamped, `capbuf` is as wide as the screen, so the
-/// fit-rect readback fills it with the 16:9 region stretched, and the sprite
-/// squeezes that back into the fit rect. Sampling `(0, 0, w, h)` instead, only
-/// when the destination is `capbuf`, captures the whole screen; the same
-/// readback serves menu backgrounds and save thumbnails, which keep the fit
-/// rect. A full-screen viewport for the sprite then maps the capture back 1:1.
-/// When the sprite is the first command after the screen bind, the viewport
-/// command before it also makes the bind take its full-target branch.
+/// See [`commands::full_screen_between`]: the full-screen capture maps back
+/// 1:1. When the sprite is the first command after the screen bind, the
+/// viewport command before it also makes the bind take its full-target branch.
 pub fn widen_crossfade(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
-    const READBACK_CROP_SIG: &str = "8B 58 24    8B 68 28    44 8B 70 1C    44 8B 78 20";
-    const AFTER_CROP: usize = 14;
     const SPRITE_BEGIN_SIG: &str = "8B 93 4C 49 06 00    85 D2    0F 88 ?? ?? ?? ??    F3 0F 10 8B 44 49 06 00";
     const BEFORE_SPRITE: usize = 14;
     const SPRITE_END_SIG: &str = "E8 ?? ?? ?? ??    44 8B CF    44 89 74 24 20    41 B8 01 00 00 00";
     const AFTER_SPRITE: usize = 5;
-    const CROSSFADE_BUFFER: usize = 0x64950;
 
-    let crop = SignatureHook { tag: "crossfade (capture)", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
-    let begin = SignatureHook { tag: "crossfade (full screen)", signature: SPRITE_BEGIN_SIG, offset: BEFORE_SPRITE };
-    let end = SignatureHook { tag: "crossfade (fit rect)", signature: SPRITE_END_SIG, offset: AFTER_SPRITE };
-    let (Some(crop_at), Some(before), Some(after)) = (find(module, &crop), find(module, &begin), find(module, &end))
-    else {
+    let begin = SignatureHook { tag: "crossfade", signature: SPRITE_BEGIN_SIG, offset: BEFORE_SPRITE };
+    let end = SignatureHook { tag: "crossfade", signature: SPRITE_END_SIG, offset: AFTER_SPRITE };
+    let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
-    let (x, y, rw, rh) = region;
-    hook_at(module, end.tag, after, move |ctx| {
-        commands::record_viewport(ctx.rbx as usize, x, y, rw, rh);
-    }) && hook_at(module, begin.tag, before, move |ctx| {
-        commands::record_viewport(ctx.rbx as usize, 0, 0, w, h);
-    }) && hook_at(module, crop.tag, crop_at, move |ctx| {
-        let destination = unsafe { *(ctx.rdi as *const usize) };
-        let crossfade_buffer = unsafe { *((ctx.r13 as usize + CROSSFADE_BUFFER) as *const usize) };
-        if destination == crossfade_buffer {
-            ctx.rbx = 0;
-            ctx.rbp = 0;
-            ctx.r14 = w as u64;
-            ctx.r15 = h as u64;
-        }
-    })
+    commands::full_screen_between(module, begin.tag, before, after, |ctx| ctx.rbx as usize, (w, h), region)
 }
 
 /// Stretches fades, to and from black or a colour, across the whole screen.

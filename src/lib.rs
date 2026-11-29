@@ -110,14 +110,14 @@ fn main(this_module: HMODULE) {
         report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
+        report("scene (screen captures)", fixes::scene::capture_full_screen(&module, w, h));
         report("cutscenes (crossfade)", fixes::cutscenes::widen_crossfade(&module, w, h, region));
         report("cutscenes (fades)", fixes::cutscenes::stretch_fades(&module, w, h, region));
         report("cutscenes (pause screen)", fixes::cutscenes::stretch_pause_screen(&module, w, h, region));
         report("cutscenes (picture dim)", fixes::cutscenes::stretch_picture_dim(&module, w, h, region));
         report("cutscenes (fast-forward band)", fixes::cutscenes::stretch_fast_forward_band(&module, w, h, region));
         report("cutscenes (script fades)", fixes::cutscenes::stretch_script_fades(&module, w, h, region));
-        report("loading (black bars)", fixes::loading::black_bars(&module));
-        report("loading (white fade)", fixes::loading::stretch_white_fade(&module, w, h, region));
+        report("loading", fixes::loading::widen_loading_screen(&module, w, h));
     });
 
     if result.is_err() {

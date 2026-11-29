@@ -8,6 +8,7 @@
 //! copy and the title backdrop. With `[hud] enable = false`,
 //! [`crate::fixes::hud::fill_fit_rect`] replaces 3, and [`fix_shared_3d_aspect`]
 //! covers the title and full-screen map cameras.
+//! [`capture_full_screen`] widens the crossfade and loading-screen captures.
 
 use crate::fixes::commands;
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target, write_code};
@@ -211,6 +212,57 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
         ctx.r14 = 0;
         ctx.r15 = w as u64;
         ctx.r12 = h as u64;
+    })
+}
+
+/// Makes the crossfade and loading-screen captures sample the whole screen.
+///
+/// # How it was found
+///
+/// Both capture the last frame with a screen readback (cmd 8) into a buffer of
+/// the internal render size and upload it as a texture: the crossfade into
+/// `capbuf` at R+0x64950 (`FUN_1400168c0`, recorded in `FUN_14002f060`), the
+/// loading screen into its own buffer at R+0x648e0 (`FUN_140026b50`, freed and
+/// zeroed by `FUN_140026920` when the load ends). `FUN_140016d00` replays the
+/// readback: it copies the screen texture to a staging texture and
+/// point-samples the fit rect into the destination's width x height (request
+/// +0x10/+0x14):
+///
+/// ```text
+/// CALL <PC-system getter>
+/// ...
+/// MOV  EBX,[RAX+0x24]          ; fit x
+/// MOV  EBP,[RAX+0x28]          ; fit y
+/// MOV  R14D,[RAX+0x1c]         ; fit w
+/// MOV  R15D,[RAX+0x20]         ; fit h
+///                              <- hook; RDI = request ([RDI] = destination), R13 = renderer
+/// ```
+///
+/// # Why it works
+///
+/// With the render size unclamped those buffers are as wide as the screen, so
+/// a fit-rect readback fills them with the 16:9 region stretched. Sampling
+/// `(0, 0, w, h)` for these two destinations captures the whole screen 1:1,
+/// which [`crate::fixes::cutscenes::widen_crossfade`] and
+/// [`crate::fixes::loading::widen_loading_screen`] draw back full-screen. The
+/// same readback serves menu backgrounds and save thumbnails, which keep the
+/// fit rect.
+pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
+    const READBACK_CROP_SIG: &str = "8B 58 24    8B 68 28    44 8B 70 1C    44 8B 78 20";
+    const AFTER_CROP: usize = 14;
+    const CROSSFADE_BUFFER: usize = 0x64950;
+    const LOADING_BUFFER: usize = 0x648e0;
+
+    let sig = SignatureHook { tag: "screen_captures", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
+    inject_hook(true, module, &sig, move |ctx| {
+        let destination = unsafe { *(ctx.rdi as *const usize) };
+        let buffer = |offset: usize| unsafe { *((ctx.r13 as usize + offset) as *const usize) };
+        if destination == buffer(CROSSFADE_BUFFER) || destination == buffer(LOADING_BUFFER) {
+            ctx.rbx = 0;
+            ctx.rbp = 0;
+            ctx.r14 = w as u64;
+            ctx.r15 = h as u64;
+        }
     })
 }
 
