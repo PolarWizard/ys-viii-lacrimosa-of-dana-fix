@@ -47,4 +47,5 @@ pub mod menus;
 pub mod prompts;
 pub mod resolution;
 pub mod scene;
+pub mod shadows;
 pub mod visibility;

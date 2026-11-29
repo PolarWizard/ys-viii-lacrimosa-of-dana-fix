@@ -80,6 +80,7 @@ fn main(this_module: HMODULE) {
         report("prompts", fixes::prompts::match_controller(&module));
         report("draw distance", fixes::visibility::extend_draw_distance(&module));
         report("draw distance (characters)", fixes::visibility::extend_character_range(&module));
+        report("shadows (resolution)", fixes::shadows::max_shadow_resolution(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
