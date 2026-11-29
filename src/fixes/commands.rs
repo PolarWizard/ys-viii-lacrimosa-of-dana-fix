@@ -27,7 +27,9 @@
 
 use std::sync::OnceLock;
 
-use crate::utils::{ModuleInfo, log, log_error, pattern_scan, rip_target};
+use grapnel::Context;
+
+use crate::utils::{ModuleInfo, hook_at, log, log_error, pattern_scan, rip_target};
 
 /// `FUN_140012180(renderer, type, size, payload)`.
 type RecordCommandFn = unsafe extern "C" fn(renderer: usize, kind: i32, size: u32, payload: *const i32);
@@ -56,4 +58,26 @@ pub fn record_viewport(renderer: usize, x: i32, y: i32, w: i32, h: i32) {
     let Some(record) = RECORD_COMMAND.get() else { return };
     let payload = [x, y, x + w, y + h];
     unsafe { record(renderer, 0xd, size_of_val(&payload) as u32, payload.as_ptr()) };
+}
+
+/// Draws whatever the game records between `before` and `after` with a
+/// full-screen viewport, then records the fit rect back.
+///
+/// Every 2D call records its own draw command in order, and 2D vertices are
+/// converted relative to the viewport active at replay, so a full-canvas draw
+/// between the two spans the screen. The fit-rect hook goes in first, so a
+/// failed install never leaves the 2D pass full-screen.
+pub fn full_screen_between(
+    module: &ModuleInfo,
+    tag: &str,
+    before: usize,
+    after: usize,
+    renderer: fn(&Context) -> usize,
+    screen: (i32, i32),
+    region: (i32, i32, i32, i32),
+) -> bool {
+    let (w, h) = screen;
+    let (x, y, rw, rh) = region;
+    hook_at(module, tag, after, move |ctx| record_viewport(renderer(ctx), x, y, rw, rh))
+        && hook_at(module, tag, before, move |ctx| record_viewport(renderer(ctx), 0, 0, w, h))
 }

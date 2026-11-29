@@ -3,6 +3,8 @@
 //! one gets a full-screen viewport for its own draw and the fit rect back
 //! right after it.
 
+use grapnel::Context;
+
 use crate::fixes::commands;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at};
 
@@ -190,4 +192,37 @@ pub fn widen_crossfade(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i
             ctx.r15 = h as u64;
         }
     })
+}
+
+/// Stretches fades, to and from black or a colour, across the whole screen.
+///
+/// # How it was found
+///
+/// FadeIn/FadeOut fill the fade object at game object +0x2e6278.
+/// `FUN_14020a9e0`, called from DRAW_GAME2D after the portraits, draws it as
+/// one quad, (0, 0) to (1920, 1080) from immediates, through `FUN_1401d94e0`.
+/// RBX holds the fade object, whose +0x20 is the renderer:
+///
+/// ```text
+/// MOV  EDX,[RBX+0x10]          <- hook: full-screen viewport
+/// LEA  R9D,[RDI+0x2]
+/// MOV  RCX,[RBX+0x28]          ; texture manager
+/// ...
+/// CALL FUN_1401d94e0           ; the fade quad
+/// MOV  R15,[RSP+0x60]          <- hook: fit-rect viewport
+/// ```
+///
+/// # Why it works
+///
+/// See [`commands::full_screen_between`]. A flat colour shows no stretch.
+pub fn stretch_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const FADE_DRAW_SIG: &str = "8B 53 10    44 8D 4F 02    48 8B 4B 28    4D 8B C7    89 7C 24 38             C7 44 24 30 FF FF FF FF    C7 44 24 28 01 00 00 00    89 7C 24 20    E8 ?? ?? ?? ??    4C 8B 7C 24 60";
+    const AFTER_DRAW: usize = 43;
+
+    let sig = SignatureHook { tag: "fades", signature: FADE_DRAW_SIG, offset: 0 };
+    let Some(before) = find(module, &sig) else {
+        return false;
+    };
+    let renderer = |ctx: &Context| unsafe { *((ctx.rbx as usize + 0x20) as *const usize) };
+    commands::full_screen_between(module, sig.tag, before, before + AFTER_DRAW, renderer, (w, h), region)
 }
