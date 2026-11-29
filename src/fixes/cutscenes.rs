@@ -263,3 +263,37 @@ pub fn stretch_pause_screen(module: &ModuleInfo, w: i32, h: i32, region: (i32, i
     };
     commands::full_screen_between(module, begin.tag, before, after, |ctx| renderer_of(ctx.rdi), (w, h), region)
 }
+
+/// Stretches the dim behind script picture overlays across the whole screen.
+///
+/// # How it was found
+///
+/// While a picture overlay is up (GameMain+0x19a9c5), DRAW_GAME2D draws a dim
+/// from the same static full-canvas quad as the pause screen (`DAT_14068fd54`,
+/// black, alpha up to 175) through `FUN_1401d9b50`, then the 992x544 picture.
+/// RSI holds the game object, whose +0x28 is the renderer:
+///
+/// ```text
+/// MOV  RCX,[RSI+0x38]          <- hook: full-screen viewport  ; texture manager
+/// ...                          ; quad vertices
+/// CALL FUN_1401d9b50           ; the dim
+/// MOV  RAX,[RSI+0x251bf8]      <- hook: fit-rect viewport
+/// ```
+///
+/// # Why it works
+///
+/// See [`commands::full_screen_between`]. The picture after the dim stays in
+/// the fit rect.
+pub fn stretch_picture_dim(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const DIM_BEGIN_SIG: &str = "48 8B 4E 38    44 89 7C 24 30    C7 44 24 28 FF FF FF FF    F3 0F 11 45 9C";
+    const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    48 8B 86 F8 1B 25 00    83 B8 60 A9 19 00 FF";
+    const AFTER_DIM: usize = 5;
+
+    let begin = SignatureHook { tag: "picture_dim", signature: DIM_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "picture_dim", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
+        return false;
+    };
+    let renderer = |ctx: &Context| unsafe { *((ctx.rsi as usize + 0x28) as *const usize) };
+    commands::full_screen_between(module, begin.tag, before, after, renderer, (w, h), region)
+}
