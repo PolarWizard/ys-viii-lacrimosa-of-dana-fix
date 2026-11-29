@@ -116,6 +116,7 @@ fn main(this_module: HMODULE) {
         report("cutscenes (fast-forward band)", fixes::cutscenes::stretch_fast_forward_band(&module, w, h, region));
         report("cutscenes (script fades)", fixes::cutscenes::stretch_script_fades(&module, w, h, region));
         report("loading (black bars)", fixes::loading::black_bars(&module));
+        report("loading (white fade)", fixes::loading::stretch_white_fade(&module, w, h, region));
     });
 
     if result.is_err() {
