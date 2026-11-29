@@ -3,10 +3,12 @@
 //! one gets a full-screen viewport for its own draw and the fit rect back
 //! right after it.
 
+use std::sync::OnceLock;
+
 use grapnel::Context;
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, rip_target};
 
 /// The renderer of the game manager (GameMain) a cutscene draw runs on:
 /// GameMain+0x1e00 is the game object, whose +0x28 is the renderer.
@@ -332,4 +334,137 @@ pub fn stretch_fast_forward_band(module: &ModuleInfo, w: i32, h: i32, region: (i
         return false;
     };
     commands::full_screen_between(module, begin.tag, before, after, |ctx| renderer_of(ctx.rdi), (w, h), region)
+}
+
+/// `FUN_14034df70(manager, slot, pass, x0, y0, x1, y1, u0, v0, u1, v1, depth,
+/// alpha, ...)`, 17 parameters: x0 arrives in XMM3, everything from y0 on in
+/// 8-byte stack slots, which the detour passes through untouched.
+type PortraitQuadFn = unsafe extern "system" fn(
+    u64, u64, u64, f32, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+) -> u64;
+
+/// `FUN_140006eb0(texture_manager, x0, y0, x1, y1, rgb, depth, alpha,
+/// rotation)`: a filled rect in canvas units.
+type DrawRectFn = unsafe extern "system" fn(usize, f32, f32, f32, f32, u32, f32, f32, f32) -> u64;
+
+struct ScriptFades {
+    draw_rect: DrawRectFn,
+    screen: (i32, i32),
+    region: (i32, i32, i32, i32),
+}
+
+static PORTRAIT_QUAD: OnceLock<PortraitQuadFn> = OnceLock::new();
+static SCRIPT_FADES: OnceLock<ScriptFades> = OnceLock::new();
+
+/// The portrait manager's offset in the game object, whose +0x28 is the
+/// renderer and +0x38 the texture manager.
+const PORTRAIT_MANAGER: usize = 0x2e92c0;
+
+#[allow(clippy::too_many_arguments)] // Mirrors the game function it replaces.
+unsafe extern "system" fn portrait_quad(
+    manager: u64,
+    slot: u64,
+    pass: u64,
+    x0: f32,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    u0: u64,
+    v0: u64,
+    u1: u64,
+    v1: u64,
+    depth: u64,
+    alpha: u64,
+    a14: u64,
+    a15: u64,
+    a16: u64,
+    a17: u64,
+) -> u64 {
+    let (Some(original), Some(setup)) = (PORTRAIT_QUAD.get(), SCRIPT_FADES.get()) else {
+        return 0;
+    };
+    let draw =
+        || unsafe { original(manager, slot, pass, x0, y0, x1, y1, u0, v0, u1, v1, depth, alpha, a14, a15, a16, a17) };
+    let float = |arg: u64| f32::from_bits(arg as u32);
+    if !(x0 <= 0.0 && float(y0) <= 0.0 && float(x1) >= 1920.0 && float(y1) >= 1080.0) {
+        return draw();
+    }
+    let game = manager as usize - PORTRAIT_MANAGER;
+    let renderer = unsafe { *((game + 0x28) as *const usize) };
+    let (w, h) = setup.screen;
+    let (x, y, rw, rh) = setup.region;
+
+    // A fade card samples a 32x32 texture across the canvas, so its UVs run far past 1.
+    if float(u1) > 1.0 || float(v1) > 1.0 {
+        commands::record_viewport(renderer, 0, 0, w, h);
+        let result = draw();
+        commands::record_viewport(renderer, x, y, rw, rh);
+        return result;
+    }
+
+    let texture_manager = unsafe { *((game + 0x38) as *const usize) };
+    let side = x as f32 * 1920.0 / w as f32;
+    commands::record_viewport(renderer, 0, 0, w, h);
+    unsafe {
+        (setup.draw_rect)(texture_manager, 0.0, 0.0, side, 1080.0, 0, 0.0, float(alpha), 0.0);
+        (setup.draw_rect)(texture_manager, 1920.0 - side, 0.0, 1920.0, 1080.0, 0, 0.0, float(alpha), 0.0);
+    }
+    commands::record_viewport(renderer, x, y, rw, rh);
+    draw()
+}
+
+/// Stretches full-canvas script fade cards across the whole screen, and gives
+/// full-canvas script art black bars that fade with it.
+///
+/// # How it was found
+///
+/// Event scripts fade with portraits as well as with the fade object:
+/// `Portrait_Create(slot, 0, 0, 0, 0, 1920, 1080, alpha, ...)` after loading
+/// `system/black.itp` (31 of the 38 full-canvas creates in the shipped
+/// scripts) or `white.itp`, both 32x32. Other full-canvas portraits are 16:9
+/// art, such as the map cards that title a new area. `FUN_14034f450` draws
+/// each portrait of a layer through `FUN_14034df70`, passing the quad as
+/// x0 = x, y0 = y, x1 = x + |u1 - u0| * scale x, y1 = y + |v1 - v0| * scale y
+/// in canvas units, the UVs as source rect / texture size, and alpha as the
+/// entry's alpha byte / 255; `FUN_14034df70` converts the quad with
+/// hard-coded 960/540, i.e. relative to the viewport. Its first argument is the
+/// portrait manager, which GameMain's init (`FUN_140291820`) passes as game
+/// object +0x2e92c0. Filled rects come from `FUN_140006eb0`, reached through
+/// the jump at the end of its integer wrapper `FUN_140006e80`:
+///
+/// ```text
+/// MOVD     XMM5,[RSP+0x28]     ; y1
+/// MOVD     XMM3,R9D            ; x1
+/// MOVD     XMM2,R8D            ; y0
+/// MOVD     XMM1,EDX            ; x0
+/// CVTDQ2PS ...                 ; to float
+/// JMP      FUN_140006eb0
+/// ```
+///
+/// # Why it works
+///
+/// The detour acts only on quads covering the whole canvas. A fade card's
+/// UVs exceed 1, so it is drawn between a full-screen viewport and the fit rect
+/// (the technique of [`commands::full_screen_between`]) and spans the screen.
+/// Art keeps the fit rect; under a full-screen viewport the side areas are
+/// canvas x 0..s and 1920-s..1920 with s = fit_x * 1920 / W, so two black
+/// rects there, at the portrait's own alpha, fade in and out with the picture.
+/// Every smaller portrait draws as before.
+pub fn stretch_script_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const PORTRAIT_QUAD_SIG: &str = "48 8B C4    55    41 54    41 55    41 56    41 57    48 8D A8 88 FE FF FF    48 81 EC 50 02 00 00";
+    const DRAW_RECT_INT_SIG: &str = "66 0F 6E 6C 24 28    66 41 0F 6E D9    66 41 0F 6E D0    66 0F 6E CA    0F 5B ED";
+    const TAIL_JUMP: usize = 0x26;
+
+    let sig = SignatureHook { tag: "script_fades", signature: PORTRAIT_QUAD_SIG, offset: 0 };
+    let rect = SignatureHook { tag: "script_fades (rect)", signature: DRAW_RECT_INT_SIG, offset: 0 };
+    let (Some(addr), Some(wrapper)) = (find(module, &sig), find(module, &rect)) else {
+        return false;
+    };
+    let draw_rect = unsafe { std::mem::transmute::<usize, DrawRectFn>(rip_target(wrapper + TAIL_JUMP, 1, 5)) };
+    let _ = SCRIPT_FADES.set(ScriptFades { draw_rect, screen: (w, h), region });
+    let Some(original) = detour_at(module, sig.tag, addr, portrait_quad as *const u8) else {
+        return false;
+    };
+    let _ = PORTRAIT_QUAD.set(unsafe { std::mem::transmute::<usize, PortraitQuadFn>(original) });
+    true
 }
