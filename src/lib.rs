@@ -105,6 +105,7 @@ fn main(this_module: HMODULE) {
         report("scene (screen copy)", fixes::scene::fix_screen_copy_uv(&module, w, h));
         report("scene (title)", fixes::scene::fix_title_scene(&module, aspect, w, h, region));
         report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region));
+        report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region));
     });
 
     if result.is_err() {

@@ -1,8 +1,9 @@
-//! Keeping the 2D pass in the fit rect, plus the one 2D element whose geometry
-//! depends on the camera aspect: the full-screen map's fog of war.
+//! Keeping the 2D pass in the fit rect, placing world-anchored UI over what it
+//! belongs to, and the one 2D element whose geometry depends on the camera
+//! aspect: the full-screen map's fog of war.
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook};
+use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log_error, pattern_scan, rip_target};
 
 /// Restores the fit-rect viewport for the in-game 2D pass.
 ///
@@ -41,6 +42,75 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
     inject_hook(true, module, &sig, move |ctx| {
         let renderer = unsafe { *((ctx.rcx as usize + 0x28) as *const usize) };
         commands::record_viewport(renderer, x, y, w, h);
+    })
+}
+
+/// Places world-anchored UI (speech bubbles, damage numbers, overhead gauges,
+/// the lock-on reticle, text popups, hit sparks) over the character or point it
+/// belongs to.
+///
+/// # How it was found
+///
+/// Every one of these is projected on the CPU into the 1920x1080 canvas by one
+/// function, `FUN_1401cfed0(out, pos, rect, proj, view, world, useCache)`,
+/// mostly through the wrapper `FUN_1401ccbc0`, which passes the rect
+/// `{0, 0, 1920, 1080}` and the field camera's matrices. The projector maps NDC
+/// onto the rect:
+///
+/// ```text
+/// out.x = (c.x + 1) * (rect.r - rect.l) / 2 + rect.l
+/// out.y = (1 - c.y) * (rect.b - rect.t) / 2 + rect.t
+/// ```
+///
+/// The field camera's projection is GameMain+0x1e18. GameMain is cached in a
+/// global by `FUN_14024a920`, the one place that loads it from the game object:
+///
+/// ```text
+/// MOV RAX,[RAX+0x251bf8]      ; game object -> GameMain
+/// MOV [DAT_1406cac30],RAX     ; <- address read from this store
+/// ```
+///
+/// The projector's other callers pass another rect (camera and AI logic,
+/// 480x272) or other matrices (camera framing, the minimap camera at
+/// GameMain+0x1f18, the map screen's own camera), and are left alone.
+///
+/// # Why it works
+///
+/// With [`crate::fixes::scene::fix_camera_aspect`] the camera spans the whole
+/// screen, but the canvas is drawn into the fit rect, so a projected x lands
+/// at `o + x * fit_w / 1920` instead of its true screen position (`o` = fit-rect
+/// x). Projecting onto `{-s, 0, 1920 + s, 1080}` with `s = o * 1920 / fit_w`
+/// cancels that: `o + (-s + (n + 1) / 2 * (1920 + 2s)) * fit_w / 1920 =
+/// (n + 1) / 2 * W`. Sizes built around the anchor stay in canvas units. The
+/// rect pointer in R8 is swapped for one owned here, so callers' rects (some
+/// constants) are never written. Anchors outside the fit rect are clamped to
+/// it (bubbles) or clipped by its viewport (gauges, numbers).
+pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bool {
+    const GAME_MAIN_STORE_SIG: &str = "48 89 05 ?? ?? ?? ??    0F 57 C9    48 8B 80 F8 1B 25 00    48 89 05 ?? ?? ?? ??";
+    const GAME_MAIN_STORE: usize = 17;
+    const PROJECT_SIG: &str = "48 8B C4    55    48 8D 68 B9    48 81 EC D0 00 00 00    48 C7 45 0F FE FF FF FF             48 89 58 08    48 89 70 10    48 89 78 18";
+    const FIELD_CAMERA: usize = 0x1e18;
+
+    let Some(hit) = pattern_scan(module.address, GAME_MAIN_STORE_SIG) else {
+        log_error("world_anchored_ui: GameMain store not found");
+        return false;
+    };
+    let game_main = rip_target(hit + GAME_MAIN_STORE, 3, 7);
+
+    let (x, _, fit_w, _) = region;
+    let side = x as f32 * 1920.0 / fit_w as f32;
+    let wide_rect: &'static [f32; 4] = Box::leak(Box::new([-side, 0.0, 1920.0 + side, 1080.0]));
+    let wide_rect = wide_rect.as_ptr() as u64;
+
+    let sig = SignatureHook { tag: "world_anchored_ui", signature: PROJECT_SIG, offset: 0 };
+    inject_hook(true, module, &sig, move |ctx| {
+        let rect = unsafe { *(ctx.r8 as *const [f32; 4]) };
+        // The wrapper builds r/b as size * (1920/size), so allow float rounding.
+        let canvas = rect[0] == 0.0 && rect[1] == 0.0 && (rect[2] - 1920.0).abs() < 0.5 && (rect[3] - 1080.0).abs() < 0.5;
+        let field_camera = unsafe { *(game_main as *const usize) } + FIELD_CAMERA;
+        if canvas && ctx.r9 as usize == field_camera {
+            ctx.r8 = wide_rect;
+        }
     })
 }
 
