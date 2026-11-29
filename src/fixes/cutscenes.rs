@@ -226,3 +226,40 @@ pub fn stretch_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32
     let renderer = |ctx: &Context| unsafe { *((ctx.rbx as usize + 0x20) as *const usize) };
     commands::full_screen_between(module, sig.tag, before, before + AFTER_DRAW, renderer, (w, h), region)
 }
+
+/// Stretches the dim behind the PAUSE text across the whole screen.
+///
+/// # How it was found
+///
+/// With the pause flags set (GameMain+0x185768 & 0x28) for 15 frames,
+/// `FUN_1402b94f0`, the last call in DRAW_GAME2D, draws one quad from the
+/// static vertices at `DAT_14068fd54`, (0, 0) to (1920, 1080) in 50% black,
+/// through `FUN_1401d9b50`, then the blinking pause text centred at y 520. RDI
+/// holds GameMain throughout:
+///
+/// ```text
+/// CMP   dword ptr [RCX+0x2c705c],0x0
+/// JNZ   <skip>
+/// MOVSS XMM0,[DAT_14068fd54]       <- hook: full-screen viewport
+/// ...                              ; quad vertices
+/// CALL  FUN_1401d9b50              ; the dim
+/// MOV   RBX,[RDI+0x1e00]           <- hook: fit-rect viewport
+/// ```
+///
+/// # Why it works
+///
+/// See [`commands::full_screen_between`]. The text after the dim stays in the
+/// fit rect.
+pub fn stretch_pause_screen(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const DIM_BEGIN_SIG: &str = "83 B9 5C 70 2C 00 00    0F 85 ?? ?? ?? ??    F3 0F 10 05";
+    const BEFORE_DIM: usize = 13;
+    const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    48 8B 9F 00 1E 00 00    B8 89 88 88 88";
+    const AFTER_DIM: usize = 5;
+
+    let begin = SignatureHook { tag: "pause_screen", signature: DIM_BEGIN_SIG, offset: BEFORE_DIM };
+    let end = SignatureHook { tag: "pause_screen", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
+        return false;
+    };
+    commands::full_screen_between(module, begin.tag, before, after, |ctx| renderer_of(ctx.rdi), (w, h), region)
+}

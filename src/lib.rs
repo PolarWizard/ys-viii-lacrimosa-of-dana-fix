@@ -111,6 +111,7 @@ fn main(this_module: HMODULE) {
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
         report("cutscenes (crossfade)", fixes::cutscenes::widen_crossfade(&module, w, h, region));
         report("cutscenes (fades)", fixes::cutscenes::stretch_fades(&module, w, h, region));
+        report("cutscenes (pause screen)", fixes::cutscenes::stretch_pause_screen(&module, w, h, region));
         report("loading (black bars)", fixes::loading::black_bars(&module));
     });
 
