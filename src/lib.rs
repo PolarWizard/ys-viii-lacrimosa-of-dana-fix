@@ -83,6 +83,10 @@ fn main(this_module: HMODULE) {
         report("shadows (resolution)", fixes::shadows::max_shadow_resolution(&module));
         report("shadows (blobs)", fixes::shadows::remove_blob_shadows(&module));
         report("window (background pause)", fixes::window::keep_running_unfocused(&module));
+        report("framerate (re-hit eviction)", fixes::framerate::evict_oldest_rehit(&module));
+        report("framerate (re-hit lockouts)", fixes::framerate::decay_rehit_lockouts_in_time(&module));
+        report("framerate (hazard ticks)", fixes::framerate::count_hazard_ticks_in_time(&module));
+        report("framerate (water sinking)", fixes::framerate::damp_water_sink_in_time(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
