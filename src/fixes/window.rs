@@ -125,7 +125,8 @@ unsafe extern "system" fn get_async_key_state(key: i32) -> i16 {
 ///
 /// The rest of the keyboard and the mouse buttons bypass DirectInput: the
 /// game calls `GetKeyState` from 186 sites (keyboard movement in
-/// `FUN_140203860`, menus, the Flash UI's key natives such as Esc in
+/// `FUN_1400ca070`, camera keys in `FUN_140203860`, menus, the Flash UI's
+/// key natives such as Esc in
 /// `FUN_1400e02c0`, the map, fishing, the save dialog) and
 /// `GetAsyncKeyState` from 7 (F10, Ctrl, Shift, the \ key), all through
 /// its import table.
