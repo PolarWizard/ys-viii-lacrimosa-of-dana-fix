@@ -9,7 +9,7 @@
 //! 60 FPS, whatever the frame rate.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, inject_hook, read, rip_target, write, write_code};
 
@@ -334,4 +334,121 @@ pub fn damp_water_sink_in_time(module: &ModuleInfo) -> bool {
         let vz = ctx.xmm2.f32()[0];
         ctx.xmm0.f32()[0] = vz * DAMPING_AT_60_FPS.powf(dt / DT_AT_60_FPS);
     })
+}
+
+/// The game clock in double precision (f64 bits).
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+/// The f32 last stored from [`CLOCK`] into GameMain+0x185744.
+static CLOCK_STORED: AtomicU32 = AtomicU32::new(0);
+
+/// The value at which the game wraps its clock (`DAT_1405b9558`).
+const CLOCK_WRAP: f64 = 9_999_999.0;
+
+/// One game-clock step. `clock` is the f64 clock and `stored` the f32 last
+/// stored from it; `previous` is the clock the game kept as previous this
+/// update. Returns the new f64 clock and the previous and current values to
+/// store as f32.
+fn advance_clock(clock: f64, stored: f32, previous: f32, dt: f32) -> (f64, f32, f32) {
+    let old = if previous.to_bits() == stored.to_bits() { clock } else { f64::from(previous) };
+    let (old, new) = match old + f64::from(dt) {
+        new if new > CLOCK_WRAP => (old - CLOCK_WRAP, new - CLOCK_WRAP),
+        new => (old, new),
+    };
+    (new, old as f32, new as f32)
+}
+
+/// Keeps the game clock's interval ticks on time in long sessions above
+/// 60 FPS.
+///
+/// # How it was found
+///
+/// The per-update tick `FUN_14029d9e0` (RDI = GameMain) adds the game dt to
+/// a float game clock on every unpaused update, keeps the old value beside
+/// it, and wraps both at 9999999.0:
+///
+/// ```text
+/// MOVSS  XMM1,[RDI+0x185744]   ; clock
+/// MOVSS  XMM3,[RDI+0x18573c]   ; game dt
+/// MOVAPS XMM0,XMM1
+/// MOVSS  XMM2,[9999999.0]
+/// ADDSS  XMM0,XMM3
+/// ...
+/// MOVSS  [RDI+0x185748],XMM1   ; previous
+/// COMISS XMM0,XMM2
+/// MOVSS  [RDI+0x185744],XMM0   ; clock
+/// JBE    done
+/// SUBSS  XMM1,XMM2
+/// SUBSS  XMM0,XMM2
+/// MOVSS  [RDI+0x185748],XMM1
+/// MOVSS  [RDI+0x185744],XMM0
+/// done:
+/// MULSS  XMM3,[...]            <- hook
+/// ```
+///
+/// `FUN_1402a6130(GameMain, period, phase)` reports a tick when the whole
+/// part of the clock passes `phase` modulo `period` between the previous and
+/// the current value. Its 21 call sites include the status-effect damage and
+/// regeneration in `FUN_1402217c0` and the damage floors in `FUN_140224b00`.
+/// The clock restarts only with GameMain, at the title or a save load, and
+/// gains 30 per second of unpaused play. A float's spacing doubles with
+/// every power of two, so a sum of small steps rounds. At 60 FPS the step is
+/// about 0.5 ([`DT_AT_60_FPS`]) and the sum stays exact for 77 h. At 200 FPS
+/// (step 0.15), from 2^19 (4.9 h) every step adds 0.125 and the ticks come
+/// 17% late; from 2^21 (19 h) it adds 0.25 and they come 67% early; from
+/// 2^22 (39 h) it adds nothing and the ticks stop.
+///
+/// # Why it works
+///
+/// The hook keeps the clock in an f64, adds the same game dt (still in XMM3)
+/// and stores the previous and new values back rounded to f32. Whole numbers
+/// below 2^24 are exact in f32, so every tick fires once and on time. When
+/// the previous value the game kept is not the f32 the hook last stored,
+/// something else set the clock (a new GameMain, or the game's own wrap),
+/// and the f64 clock restarts from that value.
+pub fn keep_game_clock_exact(module: &ModuleInfo) -> bool {
+    const CLOCK_STORES_SIG: &str = "F3 0F 11 8F 48 57 18 00    F3 0F 11 87 44 57 18 00    F3 0F 59 1D";
+    const AFTER_STORES: usize = 16;
+
+    let sig = SignatureHook { tag: "framerate (game clock)", signature: CLOCK_STORES_SIG, offset: AFTER_STORES };
+    inject_hook(true, module, &sig, |ctx| {
+        let game_main = ctx.rdi as usize;
+        let clock = f64::from_bits(CLOCK.load(Ordering::Relaxed));
+        let stored = f32::from_bits(CLOCK_STORED.load(Ordering::Relaxed));
+        unsafe {
+            let previous = read::<f32>(game_main + 0x185748);
+            let (clock, previous, current) = advance_clock(clock, stored, previous, ctx.xmm3.f32()[0]);
+            write(game_main + 0x185748, previous);
+            write(game_main + 0x185744, current);
+            CLOCK.store(clock.to_bits(), Ordering::Relaxed);
+            CLOCK_STORED.store(current.to_bits(), Ordering::Relaxed);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advance_clock;
+
+    /// Runs `steps` updates of `dt` from the game's clock value `start`,
+    /// returning the stored clock.
+    fn run(start: f32, dt: f32, steps: usize) -> f32 {
+        let (mut clock, mut stored, mut previous) = (0.0, 0.0, start);
+        for _ in 0..steps {
+            let (next, _, current) = advance_clock(clock, stored, previous, dt);
+            (clock, stored, previous) = (next, current, current);
+        }
+        stored
+    }
+
+    #[test]
+    fn game_clock_steps_exactly() {
+        // At 60 FPS: the same as the game's own f32 sum.
+        assert_eq!(run(0.0, 0.5, 1000), 500.0);
+        // At 200 FPS from 2^19, where the f32 sum gains 0.125 per 0.15 step.
+        let start = 524_288.0;
+        assert_eq!((0..1000).fold(start, |t: f32, _| t + 0.15), start + 125.0);
+        assert!((run(start, 0.15, 1000) - (start + 150.0)).abs() <= 0.0625);
+        // Wrap at 9999999, as the game does.
+        assert_eq!(advance_clock(9_999_998.5, 9_999_998.0, 9_999_998.0, 1.0), (0.5, -0.5, 0.5));
+    }
 }
