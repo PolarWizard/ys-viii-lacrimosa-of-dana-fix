@@ -455,6 +455,40 @@ where
     }
 }
 
+/// The import address table slot through which `module` calls `dll!name`,
+/// or `None`, logged, if the module does not import it by name. Writing a
+/// function's address into the slot redirects every call the module makes
+/// through it, and only those.
+pub fn find_import(module: &ModuleInfo, tag: &str, dll: &str, name: &str) -> Option<usize> {
+    let base = module.address.0 as usize;
+    let c_str = |at: usize| unsafe { std::ffi::CStr::from_ptr(at as *const std::ffi::c_char) }.to_bytes();
+    // PE32+: e_lfanew at 0x3c; the import directory is data directory 1 of
+    // the optional header, at 0x90 from the NT headers.
+    let nt_headers = base + unsafe { read::<u32>(base + 0x3c) } as usize;
+    let mut descriptor = base + unsafe { read::<u32>(nt_headers + 0x90) } as usize;
+    loop {
+        let [names, _, _, dll_name, slots] = unsafe { read::<[u32; 5]>(descriptor) }.map(|v| v as usize);
+        if slots == 0 {
+            log_error(&format!("{tag} : {} does not import {dll}!{name}", module.name));
+            return None;
+        }
+        if c_str(base + dll_name).eq_ignore_ascii_case(dll.as_bytes()) {
+            let names = if names == 0 { slots } else { names };
+            for i in 0.. {
+                let thunk = unsafe { read::<u64>(base + names + i * 8) };
+                if thunk == 0 {
+                    break;
+                }
+                // High bit set: imported by ordinal. Else the RVA of a u16 hint and the name.
+                if thunk >> 63 == 0 && c_str(base + thunk as usize + 2) == name.as_bytes() {
+                    return Some(base + slots + i * 8);
+                }
+            }
+        }
+        descriptor += 20;
+    }
+}
+
 /// Detours the function at `addr`, an address inside `module` found by an
 /// earlier scan, to `detour` for the rest of the process. Returns the address
 /// that runs the original function (grapnel's trampoline: the relocated
@@ -471,5 +505,23 @@ pub fn detour_at(module: &ModuleInfo, tag: &str, addr: usize, detour: *const u8)
             log_error(&format!("{tag} : Failed to install detour @ {}+{rel_addr:x}: {e}", module.name));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{s, w};
+
+    use super::*;
+
+    #[test]
+    fn find_import_finds_the_bound_slot() {
+        let module = ModuleInfo::new(unsafe { GetModuleHandleW(None) }.unwrap());
+        let slot = find_import(&module, "test", "KERNEL32.dll", "GetLastError").expect("the test binary imports GetLastError");
+        let kernel32 = unsafe { GetModuleHandleW(w!("kernel32.dll")) }.unwrap();
+        let real = unsafe { GetProcAddress(kernel32, s!("GetLastError")) }.unwrap() as usize;
+        assert_eq!(unsafe { read::<usize>(slot) }, real);
+        assert!(find_import(&module, "test", "KERNEL32.dll", "NoSuchFunction").is_none());
     }
 }

@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, pattern_scan, write_code};
+use crate::utils::{
+    ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, log_error, pattern_scan, read, write_code,
+};
 
 /// Keeps the game running and audible while its window is in the background.
 ///
@@ -67,6 +69,28 @@ unsafe extern "system" fn read_pad(input: usize, n: i32) -> u64 {
     unsafe { READ_PAD.get().unwrap()(input, n) }
 }
 
+/// `GetKeyState` and `GetAsyncKeyState`.
+type KeyStateFn = unsafe extern "system" fn(i32) -> i16;
+
+static GET_KEY_STATE: OnceLock<KeyStateFn> = OnceLock::new();
+static GET_ASYNC_KEY_STATE: OnceLock<KeyStateFn> = OnceLock::new();
+
+/// Reports every key and mouse button up while another application is in front.
+unsafe extern "system" fn get_key_state(key: i32) -> i16 {
+    if !game_in_front() {
+        return 0;
+    }
+    unsafe { GET_KEY_STATE.get().unwrap()(key) }
+}
+
+/// Reports every key and mouse button up while another application is in front.
+unsafe extern "system" fn get_async_key_state(key: i32) -> i16 {
+    if !game_in_front() {
+        return 0;
+    }
+    unsafe { GET_ASYNC_KEY_STATE.get().unwrap()(key) }
+}
+
 /// Ignores the keyboard, the pads and the mouse buttons while another
 /// application's window is in front, so typing or using a controller
 /// elsewhere does not play the game in the background.
@@ -99,13 +123,23 @@ unsafe extern "system" fn read_pad(input: usize, n: i32) -> u64 {
 /// LEA  RDX,[RBX+0x68e]       ; edges = current XOR previous
 /// ```
 ///
+/// The rest of the keyboard and the mouse buttons bypass DirectInput: the
+/// game calls `GetKeyState` from 186 sites (keyboard movement in
+/// `FUN_140203860`, menus, the Flash UI's key natives such as Esc in
+/// `FUN_1400e02c0`, the map, fishing, the save dialog) and
+/// `GetAsyncKeyState` from 7 (F10, Ctrl, Shift, the \ key), all through
+/// its import table.
+///
 /// # Why it works
 ///
 /// While the foreground window belongs to another process, the detoured
 /// merger returns 0 for every n, as the vanilla gate does for an inactive
-/// window, and the edge read's buffer is cleared after the read, so every
-/// key reads as released and no press edges form. Coming back to the game,
-/// the next frame's reads are used as before.
+/// window, the edge read's buffer is cleared after the read, and the
+/// imported `GetKeyState` and `GetAsyncKeyState` report every key up, so
+/// every key reads as released and no press edges form. Only the game's own
+/// calls go through its import table, so other modules in the process are
+/// unaffected. Coming back to the game, the next frame's reads are used as
+/// before.
 pub fn ignore_input_unfocused(module: &ModuleInfo) -> bool {
     const READ_PAD_SIG: &str = "89 54 24 10    55 56 57    48 8D AC 24 30 FF FF FF    48 81 EC D0 01 00 00    48 8B 05 ?? ?? ?? ??    8B FA    48 8B F1    83 B8 90 44 06 00";
     const EDGES_READ_SIG: &str = "FF 50 48    48 8D 93 8E 06 00 00    41 BB 00 01 00 00";
@@ -123,6 +157,18 @@ pub fn ignore_input_unfocused(module: &ModuleInfo) -> bool {
         return false;
     };
     let _ = READ_PAD.set(unsafe { std::mem::transmute::<usize, ReadPadFn>(original) });
+    for (name, hook, original) in [
+        ("GetKeyState", get_key_state as KeyStateFn, &GET_KEY_STATE),
+        ("GetAsyncKeyState", get_async_key_state as KeyStateFn, &GET_ASYNC_KEY_STATE),
+    ] {
+        let Some(slot) = find_import(module, tag, "USER32.dll", name) else {
+            return false;
+        };
+        // The original must be in place before the slot sends calls to the hook.
+        let _ = original.set(unsafe { std::mem::transmute::<usize, KeyStateFn>(read::<usize>(slot)) });
+        write_code(slot, &(hook as usize).to_le_bytes());
+        log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
+    }
     hook_at(module, tag, edges, |ctx| {
         if !game_in_front() {
             unsafe { std::ptr::write_bytes((ctx.rbx as usize + KEYS) as *mut u8, 0, 0x100) };
