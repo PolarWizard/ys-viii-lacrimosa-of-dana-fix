@@ -89,7 +89,8 @@ static GAME_STATE: OnceLock<usize> = OnceLock::new();
 unsafe extern "system" fn decay_rehit_lockouts(chr: usize) {
     let Some(&global) = GAME_STATE.get() else { return };
     unsafe {
-        let frame = read::<i32>(read::<usize>(global) + 0x2c6a00);
+        let game = read::<usize>(global);
+        let frame = read::<i32>(game + 0x2c6a00);
         let last = read::<i32>(chr + 0xffc);
         if frame == last {
             return;
@@ -99,7 +100,9 @@ unsafe extern "system" fn decay_rehit_lockouts(chr: usize) {
             let timer = chr + 0x356c + slot * 8;
             let remaining = read::<f32>(timer);
             if remaining > 0.0 {
-                write(timer, (remaining - elapsed).max(0.0));
+                // GameMain is read only here, under a live lockout, as the game reads it.
+                let speed = read::<f32>(read::<usize>(game + 0x251bf8) + 0x18574c);
+                write(timer, (remaining - elapsed * speed).max(0.0));
             }
         }
         write(chr + 0xffc, frame);
@@ -129,13 +132,20 @@ unsafe extern "system" fn decay_rehit_lockouts(chr: usize) {
 /// lockout of 50 lasts 11 s instead of 3.3 s; multi-hit attacks land fewer
 /// hits and the tables fill up. Below 60 FPS the opposite: lockouts end early.
 ///
+/// The game dt is the real dt times the script game speed GameMain+0x18574c
+/// (`MULSS XMM6,[RDI+0x18574c]` in `FUN_14029d9e0`), which is 1.0 except
+/// while the script command Slow (`MOVSS [R10+0x18574c],XMM0` at 0x1404684fe)
+/// slows the game down. GameMain is `*(CGame+0x251bf8)`, the value the game
+/// copies into `DAT_1406cac30` (`FUN_14024a920`).
+///
 /// # Why it works
 ///
 /// The replacement subtracts the number of 30 Hz ids that passed, each worth
-/// the 0.5 it is worth at 60 FPS, so every lockout lasts as long as at 60 FPS
-/// whatever the frame rate. A gap of more than 4 ids (a stall, or a character
-/// that was not updated) counts as 4: 2.0, the most the game's capped dt
-/// subtracts in one update.
+/// what it is worth at 60 FPS, 0.5 times the script game speed, so every
+/// lockout lasts as long as at 60 FPS whatever the frame rate, in slow motion
+/// too. A gap of more than 4 ids (a stall, or a character that was not
+/// updated) counts as 4: 2.0, the most the game's capped dt subtracts in one
+/// update.
 pub fn decay_rehit_lockouts_in_time(module: &ModuleInfo) -> bool {
     const DECAY_SIG: &str = "48 8B 05 ?? ?? ?? ??    4C 8B C9    8B 90 00 6A 2C 00    39 91 FC 0F 00 00    0F 84";
 
