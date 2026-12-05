@@ -41,7 +41,6 @@
 
 pub mod commands;
 pub mod cutscenes;
-pub mod framerate;
 pub mod hud;
 pub mod loading;
 pub mod menus;
