@@ -3,15 +3,41 @@
 //! Field gameplay runs one update per rendered frame at up to 200 FPS: the
 //! field update `FUN_14022b9b0` calls `FUN_14025b290`, which raises the frame
 //! limiter's cap to 200.0 every frame (`FUN_14003ac30`). Most timers scale by
-//! the game's dt, in 60 Hz units (GameMain+0x18573c, 1.0 at 60 FPS); the ones
-//! below count updates or apply a per-update factor instead, so they run at
-//! the wrong speed above 60 FPS. Each fix makes them behave as at 60 FPS,
-//! whatever the frame rate.
+//! the game's dt (GameMain+0x18573c, [`DT_AT_60_FPS`] per update at 60 FPS);
+//! the ones below count updates or apply a per-update factor instead, so they
+//! run at the wrong speed above 60 FPS. Each fix makes them behave as at
+//! 60 FPS, whatever the frame rate.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, inject_hook, read, rip_target, write, write_code};
+
+/// The game dt of one update at 60 FPS: the game counts time in 1/30 s.
+///
+/// The frame time is measured at Present in `FUN_14002f060` as
+/// `ms * 60 / 1000` (R+0x64510, 1.0 at 60 FPS; R = CGame+0x28). The
+/// per-update tick `FUN_14029d9e0` caps it and halves it while R+0x20 is 1
+/// before storing the real dt (GameMain+0x185740) and the game dt
+/// (GameMain+0x18573c, the real dt times the script game speed):
+///
+/// ```text
+/// MOV    RDX,[RAX+0x28]          ; R
+/// MOV    ECX,[RAX+0x24ed10]      ; 2
+/// ...
+/// MINSS  XMM6,[RDX+0x64510]      ; min(4.0, frame time)
+/// ...
+/// CMP    dword ptr [RDX+0x20],1
+/// JNZ    +5
+/// MULSS  XMM6,XMM12              ; * 0.5 (DAT_1405a8cdc)
+/// ```
+///
+/// R+0x20 is set to 1 at startup (0x1401b9a64); the loading screen
+/// (`FUN_140026610`) sets it to 2 and `FUN_140026920` restores the saved
+/// value when the load ends. The game's 30 Hz frame id (CGame+0x2c6a00, the
+/// floor of the summed R+0x64514 = frame time / 2) advances by the same
+/// amount, one id per 1.0 of dt.
+const DT_AT_60_FPS: f32 = 0.5;
 
 /// Lets a hit on a character whose re-hit table is full evict the table's
 /// oldest lockout, as it does for the first character an attack touches.
@@ -68,7 +94,7 @@ unsafe extern "system" fn decay_rehit_lockouts(chr: usize) {
         if frame == last {
             return;
         }
-        let elapsed = frame.wrapping_sub(last).clamp(1, 4) as f32;
+        let elapsed = frame.wrapping_sub(last).clamp(1, 4) as f32 * DT_AT_60_FPS;
         for slot in 0..32 {
             let timer = chr + 0x356c + slot * 8;
             let remaining = read::<f32>(timer);
@@ -86,8 +112,8 @@ unsafe extern "system" fn decay_rehit_lockouts(chr: usize) {
 ///
 /// `FUN_1404c48f0(chr)` ages a character's 32 re-hit lockouts (timers at
 /// chr+0x356c + 8i). It acts only when the 30 Hz frame id CGame+0x2c6a00
-/// (the floor of the summed dt / 2) has changed since its last call, kept in
-/// chr+0xffc, and then subtracts one update's dt:
+/// (the floor of the summed frame time in 1/30 s) has changed since its last
+/// call, kept in chr+0xffc, and then subtracts one update's game dt:
 ///
 /// ```text
 /// MOV  RAX,[DAT_1406cac28]     <- detour
@@ -98,17 +124,18 @@ unsafe extern "system" fn decay_rehit_lockouts(chr: usize) {
 /// ...  timer = max(timer - [GameMain+0x18573c], 0), 32 times
 /// ```
 ///
-/// At 60 FPS the id changes every other update and dt is 1.0: 30 units per
-/// second. At 200 FPS it still changes 30 times per second but dt is 0.3, so
-/// a lockout of 50 lasts 5.6 s instead of 1.7 s; multi-hit attacks land fewer
+/// The id changes 30 times per second at any frame rate. At 60 FPS dt is
+/// 0.5 ([`DT_AT_60_FPS`]): 15 units per second. At 200 FPS dt is 0.15, so a
+/// lockout of 50 lasts 11 s instead of 3.3 s; multi-hit attacks land fewer
 /// hits and the tables fill up. Below 60 FPS the opposite: lockouts end early.
 ///
 /// # Why it works
 ///
 /// The replacement subtracts the number of 30 Hz ids that passed, each worth
-/// the 1.0 it is worth at 60 FPS, so every lockout lasts as long as at 60 FPS
+/// the 0.5 it is worth at 60 FPS, so every lockout lasts as long as at 60 FPS
 /// whatever the frame rate. A gap of more than 4 ids (a stall, or a character
-/// that was not updated) counts as 4, the same cap the game puts on its dt.
+/// that was not updated) counts as 4: 2.0, the most the game's capped dt
+/// subtracts in one update.
 pub fn decay_rehit_lockouts_in_time(module: &ModuleInfo) -> bool {
     const DECAY_SIG: &str = "48 8B 05 ?? ?? ?? ??    4C 8B C9    8B 90 00 6A 2C 00    39 91 FC 0F 00 00    0F 84";
 
@@ -131,9 +158,9 @@ static UPDATES: AtomicU32 = AtomicU32::new(0);
 /// # How it was found
 ///
 /// The per-update game tick `FUN_14029d9e0` (called once per update from
-/// `FUN_140288610`) stores the new real-time dt (GameMain+0x185740, 60 Hz
-/// units) and then walks the actor list, decrementing two counters by one per
-/// update:
+/// `FUN_140288610`) stores the new real-time dt (GameMain+0x185740,
+/// [`DT_AT_60_FPS`] at 60 FPS) and then walks the actor list, decrementing two
+/// counters by one per update:
 ///
 /// ```text
 /// MOVSS [RDI+0x185740],XMM2    <- hook 1: count whole 60 Hz updates
@@ -157,9 +184,10 @@ static UPDATES: AtomicU32 = AtomicU32::new(0);
 ///
 /// # Why it works
 ///
-/// Hook 1 adds each update's dt to a running total and keeps its whole part,
-/// the number of 60 Hz updates that passed (1 every update at 60 FPS, 0 or 1
-/// above it). Hook 2 subtracts that number from both counters, stopping at 0,
+/// Hook 1 adds each update's dt, divided by its 60 FPS value, to a running
+/// total and keeps its whole part, the number of 60 Hz updates that passed
+/// (1 every update at 60 FPS, 0 or 1 above it). Hook 2 subtracts that number
+/// from both counters, stopping at 0,
 /// and the game's own decrements are removed, so the counters run at the
 /// 60 FPS speed. The game's stores then write back the values hook 2 set.
 pub fn count_hazard_ticks_in_time(module: &ModuleInfo) -> bool {
@@ -179,7 +207,7 @@ pub fn count_hazard_ticks_in_time(module: &ModuleInfo) -> bool {
     write_code(counters + COOLDOWN_DEC, &[0x90; 2]);
     write_code(counters + F08_DEC, &[0x90; 2]);
     hook_at(module, tag, dt_store, |ctx| {
-        let total = f32::from_bits(UPDATE_REMAINDER.load(Ordering::Relaxed)) + ctx.xmm2.f32()[0];
+        let total = f32::from_bits(UPDATE_REMAINDER.load(Ordering::Relaxed)) + ctx.xmm2.f32()[0] / DT_AT_60_FPS;
         let whole = total.floor();
         UPDATE_REMAINDER.store((total - whole).to_bits(), Ordering::Relaxed);
         UPDATES.store(whole as u32, Ordering::Relaxed);
@@ -205,7 +233,7 @@ pub fn count_hazard_ticks_in_time(module: &ModuleInfo) -> bool {
 ///
 /// The character physics `FUN_140227cf0` damps the falling speed of a party
 /// member in water (chr+0x9b8 bit 27, vz = chr+0x8d8 < 0) once per update,
-/// with chr+0xe0 the character's dt in 60 Hz units:
+/// with chr+0xe0 the character's dt:
 ///
 /// ```text
 /// MOVSS  XMM1,[RBX+0xe0]       ; dt
@@ -220,25 +248,25 @@ pub fn count_hazard_ticks_in_time(module: &ModuleInfo) -> bool {
 /// JMP    store                 ; chr+0x8d8 = XMM0
 /// ```
 ///
-/// At 60 FPS that is vz * 0.15 per update. At 144 FPS (dt 0.417) it is
-/// vz * 0.86 per update, which damps far less per second, and from about
-/// 155 FPS the factor passes 1 and the sinking speeds up instead.
+/// At 60 FPS (dt 0.5, [`DT_AT_60_FPS`]) that is vz * 0.6 per update. The
+/// factor passes 1 at dt 0.387 (78 FPS), so above that the sinking speeds up
+/// instead: at 144 FPS (dt 0.208) vz grows 3.5 times per update.
 ///
 /// # Why it works
 ///
-/// vz * 0.15^dt is the per-update factor that compounds to 0.15 every 1/60 s,
-/// so the sinking matches 60 FPS at any frame rate; at dt 1.0 it is the
-/// game's own value.
+/// vz * 0.6^(dt / 0.5) is the per-update factor that compounds to 0.6 every
+/// 1/60 s, so the sinking matches 60 FPS at any frame rate; at dt 0.5 it is
+/// the game's own value.
 pub fn damp_water_sink_in_time(module: &ModuleInfo) -> bool {
     const DAMPING_SIG: &str = "F3 0F 10 8B E0 00 00 00    F3 0F 10 05 ?? ?? ?? ??    0F 2F C1    76 04    F3 0F 59 C9    \
          F3 0F 10 05 ?? ?? ?? ??    F3 0F 5E C1    F3 0F 59 C2";
     const AFTER_DAMPING: usize = 41;
-    const DAMPING: f32 = 0.15;
+    const DAMPING_AT_60_FPS: f32 = 0.15 / (DT_AT_60_FPS * DT_AT_60_FPS);
 
     let sig = SignatureHook { tag: "framerate (water sinking)", signature: DAMPING_SIG, offset: AFTER_DAMPING };
     inject_hook(true, module, &sig, |ctx| {
         let dt = unsafe { read::<f32>(ctx.rbx as usize + 0xe0) };
         let vz = ctx.xmm2.f32()[0];
-        ctx.xmm0.f32()[0] = vz * DAMPING.powf(dt);
+        ctx.xmm0.f32()[0] = vz * DAMPING_AT_60_FPS.powf(dt / DT_AT_60_FPS);
     })
 }
