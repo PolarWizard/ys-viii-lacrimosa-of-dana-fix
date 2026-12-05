@@ -88,6 +88,7 @@ fn main(this_module: HMODULE) {
         report("framerate (re-hit lockouts)", fixes::framerate::decay_rehit_lockouts_in_time(&module));
         report("framerate (hazard ticks)", fixes::framerate::count_hazard_ticks_in_time(&module));
         report("framerate (water sinking)", fixes::framerate::damp_water_sink_in_time(&module));
+        report("framerate (bullets)", fixes::framerate::move_bullets_in_time(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);

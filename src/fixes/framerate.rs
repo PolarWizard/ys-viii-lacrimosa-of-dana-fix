@@ -237,6 +237,61 @@ pub fn count_hazard_ticks_in_time(module: &ModuleInfo) -> bool {
     })
 }
 
+/// Moves effect bullets, the projectiles bosses and monsters fire, at their
+/// 60 FPS speed above 60 FPS.
+///
+/// # How it was found
+///
+/// The scene update `FUN_140288610` (CGame in R14 for the whole function)
+/// advances the effect-bullet pool `FUN_140149540` once per update with a
+/// constant step, 1.0, or 0 while paused, never the frame's dt:
+///
+/// ```text
+/// MOV    RAX,[R14+0x251bf8]    ; GameMain
+/// MOVSS  XMM0,[RAX+0x185740]   ; real dt
+/// CALL   FUN_140261520         ; a different pool, given the dt
+/// ...
+/// TEST   R12D,R12D             ; paused?
+/// JZ     +6
+/// MOVAPS XMM0,XMM10            ; 0
+/// JMP    +4
+/// MOVAPS XMM0,XMM8             ; 1.0
+/// CALL   FUN_140149540         <- hook: XMM0 *= min(dt / 0.5, 1)
+/// MOV    RCX,[R14+0x251bf8]
+/// ```
+///
+/// The pool passes the step to each bullet's update `FUN_14014a960`, which
+/// multiplies the bullet's speed (+0xc0) by it and adds the result to the
+/// bullet's time (+0x130). Movement, turning, lifetime (+0x128 against
+/// +0x130) and the periodic impacts (+0x144/+0x148 and +0x14c/+0x150, fired
+/// when the time crosses a multiple of their period) all follow that step.
+/// Bullets are created by `FUN_140148e00`, called from 22 functions of the
+/// boss and monster code (0x1400424c0 to 0x14013ddb0) and from the handler
+/// of the motion-script command FireBullet (`FUN_1404b0630`). At 144 FPS they
+/// fly, expire and fire their impacts 2.4 times as fast as at 60 FPS, at
+/// 200 FPS 3.3 times.
+///
+/// # Why it works
+///
+/// Multiplying the step by the real dt (GameMain+0x185740, what the update
+/// gives the other pool just before) over its 60 FPS value
+/// ([`DT_AT_60_FPS`]) gives every bullet 1.0 per 1/60 s, so it covers its
+/// path in its 60 FPS time at any rate above 60, and the crossing tests
+/// still fire each impact once. The factor is capped at 1.0: at 60 FPS and
+/// below bullets step as they always have, never farther per update than at
+/// 60 FPS, so a stall does not make them jump. A paused update's 0 stays 0.
+pub fn move_bullets_in_time(module: &ModuleInfo) -> bool {
+    const POOL_CALL_SIG: &str =
+        "45 85 ??    74 06    41 0F 28 ??    EB 04    41 0F 28 ??    E8 ?? ?? ?? ??    49 8B 8E F8 1B 25 00";
+    const CALL: usize = 15;
+
+    let sig = SignatureHook { tag: "framerate (bullets)", signature: POOL_CALL_SIG, offset: CALL };
+    inject_hook(true, module, &sig, |ctx| {
+        let dt = unsafe { read::<f32>(read::<usize>(ctx.r14 as usize + 0x251bf8) + 0x185740) };
+        ctx.xmm0.f32()[0] *= (dt / DT_AT_60_FPS).min(1.0);
+    })
+}
+
 /// Slows a party member sinking into water the same amount at any frame rate.
 ///
 /// # How it was found
