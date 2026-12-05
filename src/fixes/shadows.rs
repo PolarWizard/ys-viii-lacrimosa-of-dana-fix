@@ -34,8 +34,9 @@ use crate::utils::{ModuleInfo, log, log_error, pattern_scan, write_code};
 /// Replacing the getter's first bytes with `MOV EAX,0x4000; RET` makes every
 /// caller agree on 16384, so the size ratio stays 1.0 and the one
 /// orthographic shadow map covers the same area with 4x the texels per side
-/// of the game's highest setting (16x those of the default). It costs about 1 GiB of video memory for a 32-bit depth
-/// map, and more fill when rendering casters.
+/// of the game's highest setting (16x those of the default). It costs about
+/// 1 GiB of video memory for a 32-bit depth map, and more fill when
+/// rendering casters.
 pub fn max_shadow_resolution(module: &ModuleInfo) -> bool {
     const RESOLUTION_GETTER_SIG: &str =
         "8B 51 3C    85 D2    74 16    83 EA 01    74 0B    83 FA 01    75 11    B8 00 20 00 00    C3";

@@ -197,9 +197,9 @@ static UPDATES: AtomicU32 = AtomicU32::new(0);
 /// Hook 1 adds each update's dt, divided by its 60 FPS value, to a running
 /// total and keeps its whole part, the number of 60 Hz updates that passed
 /// (1 every update at 60 FPS, 0 or 1 above it). Hook 2 subtracts that number
-/// from both counters, stopping at 0,
-/// and the game's own decrements are removed, so the counters run at the
-/// 60 FPS speed. The game's stores then write back the values hook 2 set.
+/// from both counters, stopping at 0, and the game's own decrements are
+/// removed, so the counters run at the 60 FPS speed. The game's stores then
+/// write back the values hook 2 set.
 pub fn count_hazard_ticks_in_time(module: &ModuleInfo) -> bool {
     const DT_STORE_SIG: &str = "F3 0F 11 97 40 57 18 00    F3 0F 11 8F 3C 57 18 00";
     const COUNTERS_SIG: &str = "8B 83 54 35 00 00    85 C0    74 08    FF C8    89 83 54 35 00 00    \
