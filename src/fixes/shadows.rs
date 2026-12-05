@@ -22,15 +22,19 @@ use crate::utils::{ModuleInfo, log, log_error, pattern_scan, write_code};
 /// ```
 ///
 /// Its callers create the square shadow render target (`FUN_14027ed00`, which
-/// also stores the size for the pass viewport at CGame+0x24ecf4/f8) and snap
-/// the light camera to whole texels (`FUN_1401ffaa0`).
+/// also stores the size for the pass viewport at CGame+0x24ecf4/f8) and fit
+/// the light camera (`FUN_1401ffaa0`). The fitter scales the shadow-texture
+/// matrix by the stored size over the getter's value, per axis
+/// (`(float)[CGame+0x24ecf4] / (float)FUN_1401b5f50(...)`); nothing in it
+/// rounds the light camera to whole texels. The box it fits follows the
+/// camera's position, yaw, pitch and field of view, not the map's extent.
 ///
 /// # Why it works
 ///
 /// Replacing the getter's first bytes with `MOV EAX,0x4000; RET` makes every
-/// caller agree on 16384, so the one orthographic shadow map covers the same
-/// area with 4x the texels per side of the game's highest setting (16x those
-/// of the default). It costs about 1 GiB of video memory for a 32-bit depth
+/// caller agree on 16384, so the size ratio stays 1.0 and the one
+/// orthographic shadow map covers the same area with 4x the texels per side
+/// of the game's highest setting (16x those of the default). It costs about 1 GiB of video memory for a 32-bit depth
 /// map, and more fill when rendering casters.
 pub fn max_shadow_resolution(module: &ModuleInfo) -> bool {
     const RESOLUTION_GETTER_SIG: &str =
