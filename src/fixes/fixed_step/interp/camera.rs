@@ -43,6 +43,9 @@ const PRESENTS: usize = 0x6450c; // R+0x644fc, u32, +1 per Present
 /// above `MIN_JUMP`, is a cut.
 const JUMP: f32 = 0.5;
 const MIN_JUMP: f32 = 1.0;
+/// Such a move is a cut only above this many times the same point's move
+/// over the step before: a fast but steady sweep is motion.
+const SURGE: f32 = 2.0;
 /// An FOV change above this ratio is a cut.
 const FOV_JUMP: f32 = 1.5;
 
@@ -155,9 +158,18 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// How far the eye and the target moved from `prev` to `cur`, each the larger
+/// of its two copies.
+fn motion(prev: &Shot, cur: &Shot) -> (f32, f32) {
+    (
+        distance(prev.eye(), cur.eye()).max(distance(prev.final_eye(), cur.final_eye())),
+        distance(prev.look(), cur.look()).max(distance(prev.target(), cur.target())),
+    )
+}
+
 /// Why the camera jumped from `prev` to `cur` in one step instead of moving,
-/// if it did.
-fn cut(prev: &Shot, cur: &Shot) -> Option<Cut> {
+/// if it did; `before` is the eye and target motion of the step before.
+fn cut(prev: &Shot, cur: &Shot, before: (f32, f32)) -> Option<Cut> {
     match (prev.prescam, cur.prescam) {
         (Some(_), None) => return Some(Cut { what: "prescam", detail: "PreSCam released".into() }),
         (before, Some((mode, frames))) if before.map(|(m, _)| m) != Some(mode) && frames <= 0 => {
@@ -170,11 +182,10 @@ fn cut(prev: &Shot, cur: &Shot) -> Option<Cut> {
         .flat_map(|s| [distance(s.eye(), s.look()), distance(s.final_eye(), s.target())])
         .fold(0.0, f32::max);
     let limit = (JUMP * reach).max(MIN_JUMP);
-    let eye = distance(prev.eye(), cur.eye()).max(distance(prev.final_eye(), cur.final_eye()));
-    let target = distance(prev.look(), cur.look()).max(distance(prev.target(), cur.target()));
-    for (what, moved) in [("eye", eye), ("target", target)] {
-        if moved > limit {
-            return Some(Cut { what, detail: format!("{what} moved {moved:.2}, limit {limit:.2}") });
+    let (eye, target) = motion(prev, cur);
+    for (what, moved, before) in [("eye", eye, before.0), ("target", target, before.1)] {
+        if moved > limit && moved > SURGE * before {
+            return Some(Cut { what, detail: format!("{what} moved {moved:.2} after {before:.2}, limit {limit:.2}") });
         }
     }
     let ratio = prev.fov.max(cur.fov) / prev.fov.min(cur.fov);
@@ -258,6 +269,10 @@ pub(super) struct Camera {
     fit_shadow: FitShadowFn,
     /// GameMain and its camera before the last step, or `cur` once A snapped.
     prev: Option<(usize, Shot)>,
+    /// GameMain and its camera as the last D found it, and the eye and target
+    /// motion from the D before to that one: the step before the last's.
+    at_step: Option<(usize, Shot)>,
+    before: (f32, f32),
     /// GameMain and its view at the end of the last step: the light upload's.
     upload_view: Option<(usize, [f32; 16])>,
     open: Option<Open>,
@@ -266,7 +281,13 @@ pub(super) struct Camera {
 impl Channel for Camera {
     fn snapshot(&mut self, cglobal: usize) {
         let gm = game_main(cglobal);
-        self.prev = (gm != 0).then(|| (gm, unsafe { Shot::read(cglobal, gm + CAMERA) }));
+        let now = (gm != 0).then(|| (gm, unsafe { Shot::read(cglobal, gm + CAMERA) }));
+        self.before = match (self.at_step, now) {
+            (Some((owner, then)), Some((gm, now))) if owner == gm => motion(&then, &now),
+            _ => (0.0, 0.0),
+        };
+        self.at_step = now;
+        self.prev = now;
     }
 
     fn step_end(&mut self, cglobal: usize) {
@@ -282,7 +303,7 @@ impl Channel for Camera {
         let camera = gm + CAMERA;
         let cur = unsafe { Shot::read(cglobal, camera) };
         let (prev, jump) = match self.prev {
-            Some((owner, prev)) if owner == gm && !snap => match cut(&prev, &cur) {
+            Some((owner, prev)) if owner == gm && !snap => match cut(&prev, &cur, self.before) {
                 Some(jump) => (cur, Some(jump)),
                 None => (prev, None),
             },
@@ -339,6 +360,7 @@ impl Channel for Camera {
 
     fn forget(&mut self) {
         self.prev = None;
+        self.at_step = None;
         self.upload_view = None;
     }
 }
@@ -450,9 +472,13 @@ impl Channel for Camera {
 ///   B puts the key and the matrix back, so the steps and the code after B
 ///   read the cache as they would without the window.
 /// - Cuts: a cut is an eye or target move above half the eye-to-look
-///   distance (at least 1 unit; 3.5 at the default follow distance of 7), an
-///   FOV ratio above 1.5, a PreSCam release, or a PreSCam start whose ease
-///   has no updates left. Eye and target are each compared on their own, so
+///   distance (at least 1 unit; 3.5 at the default follow distance of 7) and
+///   above twice that point's move over the step before, an FOV ratio above
+///   1.5, a PreSCam release, or a PreSCam start whose ease has no updates
+///   left. A close camera sweeping fast moves about as far every step, so
+///   only a jump stands out from the step before; the motion is measured
+///   between the Ds, so a cut's own snap never hides it. Eye and target are
+///   each compared on their own, so
 ///   a cut that keeps one of them is still seen, and the FOV on its own
 ///   catches the talk-zoom snap. A step's walking, turning and shake move the
 ///   camera far less; the follow resume would pass the eye limit only from
@@ -476,6 +502,8 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Camera> 
     Some(Camera {
         fit_shadow: unsafe { std::mem::transmute::<usize, FitShadowFn>(fit_shadow) },
         prev: None,
+        at_step: None,
+        before: (0.0, 0.0),
         upload_view: None,
         open: None,
     })
@@ -487,7 +515,12 @@ mod tests {
 
     /// A camera 7 units behind `look` on -y, FOV 0.8.
     fn shot(look: [f32; 3]) -> Shot {
-        let eye = [look[0], look[1] - 7.0, look[2]];
+        shot_at(look, 7.0)
+    }
+
+    /// A camera `back` units behind `look` on -y, FOV 0.8.
+    fn shot_at(look: [f32; 3], back: f32) -> Shot {
+        let eye = [look[0], look[1] - back, look[2]];
         Shot {
             matrices: [0.0; 64],
             eye_look: [eye[0], eye[1], eye[2], 1.0, look[0], look[1], look[2], 1.0],
@@ -501,7 +534,18 @@ mod tests {
     }
 
     fn what(prev: &Shot, cur: &Shot) -> Option<&'static str> {
-        cut(prev, cur).map(|c| c.what)
+        cut(prev, cur, (0.0, 0.0)).map(|c| c.what)
+    }
+
+    #[test]
+    fn a_steady_sweep_is_not_a_cut() {
+        // A close camera (reach 3, limit 1.5) moving 2 units a step.
+        let (a, b) = (shot_at([0.0; 3], 3.0), shot_at([2.0, 0.0, 0.0], 3.0));
+        assert_eq!(what(&a, &b), Some("eye"));
+        assert_eq!(cut(&a, &b, (1.9, 1.9)).map(|c| c.what), None);
+        // A jump in the middle of the sweep is still a cut.
+        let far = shot_at([6.0, 0.0, 0.0], 3.0);
+        assert_eq!(cut(&a, &far, (2.0, 2.0)).map(|c| c.what), Some("eye"));
     }
 
     #[test]
