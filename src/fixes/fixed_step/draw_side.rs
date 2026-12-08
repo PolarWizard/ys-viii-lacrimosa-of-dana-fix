@@ -55,7 +55,7 @@ fn ramps() -> MutexGuard<'static, Vec<(usize, f32)>> {
 }
 
 /// Called by the limiter hook before every frame: `steps` is `None` while
-/// the fixed step or the draw side is off.
+/// the fixed step is off.
 pub(super) fn begin_frame(cglobal: usize, steps: Option<u32>) {
     CGLOBAL.store(cglobal, Relaxed);
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
@@ -68,7 +68,7 @@ pub(super) fn on_main_thread() -> bool {
 }
 
 /// K for a draw-side site; `None` where the draw keeps its own pacing: the
-/// draw side off, a thread other than the main loop's (the loading screen),
+/// fixed step off, a thread other than the main loop's (the loading screen),
 /// or the frames of a yes/no box, which run their own 60 FPS steps.
 fn draw_steps() -> Option<u32> {
     let steps = STEPS.load(Relaxed);
@@ -311,8 +311,7 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 
 /// Paces the draw's own state changes by the fixed step: each advances
 /// once per step the accumulator pays for, as at 60 FPS, instead of once per
-/// drawn frame. Runs only while the fixed step runs; F7 switches it off and
-/// on, and every F8 switch-on turns it on.
+/// drawn frame. Runs whenever the fixed step runs.
 ///
 /// # How it was found
 ///

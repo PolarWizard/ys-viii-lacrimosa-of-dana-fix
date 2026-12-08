@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F5, VK_F6, VK_F8, VK_F9};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::PCWSTR;
 
@@ -69,9 +69,6 @@ struct State {
     /// and every other site in that frame reads it.
     on: bool,
     key_down: bool,
-    /// The draw side (`draw_side`); on whenever F8 turns `on` on.
-    draw_side: bool,
-    draw_side_key_down: bool,
     /// Interpolation (`interp`); on whenever F8 turns `on` on.
     interp: bool,
     interp_key_down: bool,
@@ -128,8 +125,6 @@ impl State {
         Self {
             on: false,
             key_down: false,
-            draw_side: false,
-            draw_side_key_down: false,
             interp: false,
             interp_key_down: false,
             models: false,
@@ -159,7 +154,6 @@ impl State {
         self.owed = 0.0;
         self.drift = 0.0;
         if self.on {
-            self.draw_side = true;
             self.interp = true;
             self.models = true;
             // The frame before ran the game's own steps: one draw's worth for K.
@@ -167,7 +161,7 @@ impl State {
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
             log(&format!(
-                "fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7), \
+                "fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, \
                  interpolation on (F5), models on (F9)",
                 self.limit()
             ));
@@ -219,7 +213,7 @@ impl State {
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
              {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
-             draw side {}, {} actor ramp steps, interpolation {}, models {}, {}",
+             {} actor ramp steps, interpolation {}, models {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
             s.steps,
@@ -230,7 +224,6 @@ impl State {
             s.resets_paid,
             s.map_loads,
             self.limit(),
-            if self.draw_side { "on" } else { "off" },
             s.ramps,
             if self.interp { "on" } else { "off" },
             if self.models { "on" } else { "off" },
@@ -353,12 +346,6 @@ fn at_limiter(ctx: &mut Context) {
             s.toggle();
         }
         s.key_down = down;
-        let down = pressed(VK_F7);
-        if down && !s.draw_side_key_down && s.on {
-            s.draw_side = !s.draw_side;
-            log(if s.draw_side { "fixed step: draw side on (F7)" } else { "fixed step: draw side off (F7)" });
-        }
-        s.draw_side_key_down = down;
         let down = pressed(VK_F5);
         if down && !s.interp_key_down && s.on {
             s.interp = !s.interp;
@@ -383,7 +370,7 @@ fn at_limiter(ctx: &mut Context) {
     }
     // K: the vanilla draws the last batch stands for, one per paid step.
     let k = s.steps_since_draw.min(s.paid as u32);
-    draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(k));
+    draw_side::begin_frame(cglobal, s.on.then_some(k));
     interp::begin_frame(s.on && s.interp, s.models, s.alpha());
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
@@ -490,7 +477,7 @@ fn at_step(ctx: &mut Context, game: &Game) {
         // The draw side runs on paid steps. A catch-up step is a paid one with no draw since the step before.
         let paid_step = i64::from(s.steps_since_draw) < i64::from(s.paid);
         let catch_up = s.steps_since_draw > 0;
-        let draw_side = (s.on && s.draw_side && paid_step).then_some(catch_up);
+        let draw_side = (s.on && paid_step).then_some(catch_up);
         (reset, poll.then_some(0.5 * f32::from(s.paid)), draw_side, s.on && s.interp)
     };
     if interp {
@@ -601,11 +588,9 @@ where
 /// is in front. The camera, the models and the actors are drawn between the
 /// last two steps (`interp`), which F5 switches off and on while the step
 /// runs, and F9 the models and actors alone. Effects other than their model
-/// elements move in 60 Hz steps.
-/// The draw's own clocks and state changes follow the steps
-/// too (`draw_side`), which F7 switches off and on while the step runs. F6
-/// caps the frame rate at 60, 40 or 30 FPS, or not at all, with the step on
-/// or off.
+/// elements move in 60 Hz steps. The draw's own clocks and state changes
+/// follow the steps too (`draw_side`). F6 caps the frame rate at 60, 40 or
+/// 30 FPS, or not at all, with the step on or off.
 ///
 /// # How it was found
 ///
