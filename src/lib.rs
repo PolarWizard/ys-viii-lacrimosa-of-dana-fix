@@ -92,6 +92,7 @@ fn main(this_module: HMODULE) {
         report("window (debug keys)", fixes::window::ignore_debug_keys(&module));
         report("pad (rumble strength)", fixes::pad::fix_rumble_strength(&module));
         report("pad (trigger threshold)", fixes::pad::apply_trigger_threshold(&module));
+        report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
