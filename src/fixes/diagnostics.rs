@@ -41,7 +41,8 @@ impl Repeats {
     }
 }
 
-/// Every format seen so far, keyed by its address.
+/// Every message seen so far, keyed by its format's address in the exe, or
+/// by its call site for a format built at run time.
 static SEEN: Mutex<BTreeMap<u64, Repeats>> = Mutex::new(BTreeMap::new());
 
 /// The C string at `ptr`, at most `max` bytes of it, or `None` if its first
@@ -215,8 +216,10 @@ fn printable(bytes: &[u8]) -> String {
 ///
 /// The spills mark a variadic printf-style function: the format in RCX, the
 /// arguments in RDX, R8, R9, then on the stack. The literal formats use only
-/// `%d` and `%s`, at most three per message. About a hundred call sites pass
-/// a string the caller built on its own stack. The allocator `FUN_1403c9110`
+/// `%d` and `%s`, at most three per message. 112 call sites pass a string
+/// the caller built on its own stack, and two in the model loaders
+/// (0x14038badc, 0x14038f70a) pass a node or motion name right after "node
+/// over". The allocator `FUN_1403c9110`
 /// passes "mem tarine" when its 3000 MB arena has no free block of the size
 /// asked for, and RDX still holds that size at the call (`MOV RDX,RDI` for
 /// the empty `FUN_1403c9500` just before it).
@@ -231,7 +234,10 @@ fn printable(bytes: &[u8]) -> String {
 /// and stops at 512 bytes, so a stray `%` in a built string prints garbage
 /// instead of crashing. The body stays empty, so the game runs as before.
 /// Messages are counted by format address, so a message fired every frame
-/// costs one line per 5 seconds. It applies at every aspect ratio: the
+/// costs one line per 5 seconds. A format outside the exe image (built on
+/// the stack, or a name passed as the format after "node over") is
+/// counted by the return address at `[RSP]` instead, so the count stays
+/// bounded by the call sites. It applies at every aspect ratio: the
 /// messages have nothing to do with the output size.
 pub fn log_engine_messages(module: &ModuleInfo) -> bool {
     const LOG_PRINT_SIG: &str = "48 89 54 24 10    4C 89 44 24 18    4C 89 4C 24 20    48 83 EC 18    48 83 C4 18    C3";
@@ -241,10 +247,15 @@ pub fn log_engine_messages(module: &ModuleInfo) -> bool {
     let Some(entry) = find(module, &SignatureHook { tag, signature: LOG_PRINT_SIG, offset: 0 }) else {
         return false;
     };
-    hook_at(module, tag, entry, |ctx| {
+    let base = module.address.0 as usize;
+    // SizeOfImage, at +0x50 in the PE32+ optional header.
+    let image = base..base + unsafe { read::<u32>(base + read::<u32>(base + 0x3c) as usize + 0x50) } as usize;
+    hook_at(module, tag, entry, move |ctx| {
+        // A format built at run time has no fixed address: its call site stands in for it.
+        let key = if image.contains(&(ctx.rcx as usize)) { ctx.rcx } else { unsafe { read::<u64>(ctx.rsp as usize) } };
         let now = Instant::now();
         let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(calls) = seen.entry(ctx.rcx).or_insert_with(|| Repeats::new(now)).admit(now) else { return };
+        let Some(calls) = seen.entry(key).or_insert_with(|| Repeats::new(now)).admit(now) else { return };
         drop(seen);
         let Some(format) = read_c_string(ctx.rcx as usize, MAX_LINE) else {
             log(&format!("engine: unreadable format pointer {:#x}", ctx.rcx));

@@ -8,7 +8,8 @@ use windows::Win32::System::LibraryLoader::GetModuleFileNameA;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::utils::{
-    ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, log_error, read, rip_target, write_code,
+    ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, log_error, read, rip_target, write,
+    write_code,
 };
 
 /// `FUN_140303900(game)`: merges progress into the system save and writes it.
@@ -31,14 +32,22 @@ static GAME: OnceLock<Game> = OnceLock::new();
 static SYSTEM_SAVE: OnceLock<SystemSaveFn> = OnceLock::new();
 static WRITE_SECTION: OnceLock<WriteSectionFn> = OnceLock::new();
 /// The section, file and text of the last write that succeeded.
-static LAST_WRITE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static LAST_WRITE: Mutex<[Vec<u8>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+/// The settings block the writer refreshes: PC-system +0xd8..+0xf0.
+const SETTINGS_BLOCK: usize = 0xd8;
 
-/// Runs the system save, then writes settings.ini when on the main thread.
+/// Runs the system save, then, on the main thread, writes settings.ini and
+/// puts the settings block back as it was.
 unsafe extern "system" fn system_save(game: usize) {
     unsafe { SYSTEM_SAVE.get().unwrap()(game) };
     let g = GAME.get().unwrap();
     if unsafe { GetCurrentThreadId() } == g.main_thread {
-        unsafe { (g.save_settings)((g.pc_system)()) };
+        unsafe {
+            let pc_system = (g.pc_system)();
+            let block = read::<[u8; 0x18]>(pc_system + SETTINGS_BLOCK);
+            (g.save_settings)(pc_system);
+            write(pc_system + SETTINGS_BLOCK, block);
+        }
     }
 }
 
@@ -57,19 +66,15 @@ unsafe fn multi_string<'a>(ptr: *const c_char) -> &'a [u8] {
 
 /// Writes the section unless the same text already went to the same file.
 unsafe extern "system" fn write_section(app: *const c_char, text: *const c_char, file: *const c_char) -> i32 {
-    let mut key = Vec::new();
-    for part in unsafe { [CStr::from_ptr(app).to_bytes(), CStr::from_ptr(file).to_bytes(), multi_string(text)] } {
-        key.extend_from_slice(part);
-        key.push(0);
-    }
+    let parts = unsafe { [CStr::from_ptr(app).to_bytes(), CStr::from_ptr(file).to_bytes(), multi_string(text)] };
     let mut last = LAST_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
-    if *last == key {
+    if last.iter().map(Vec::as_slice).eq(parts) {
         return 1;
     }
     let written = unsafe { WRITE_SECTION.get().unwrap()(app, text, file) };
     if written != 0 {
         log(&format!("settings : wrote {}", unsafe { CStr::from_ptr(file) }.to_string_lossy()));
-        *last = key;
+        *last = parts.map(<[u8]>::to_vec);
     }
     written
 }
@@ -111,12 +116,16 @@ unsafe extern "system" fn write_section(app: *const c_char, text: *const c_char,
 /// writes only on the thread that runs the window procedure, where `WM_CLOSE`
 /// writes: this hook is installed from `DllMain` on the process's first
 /// thread, the thread on which `WinMain` creates the window and runs the frame
-/// loop. The writer also stores the window rect into the settings block, as it
-/// does at close. Of that block, play reads only `RenderRes` (+0x14, in
-/// `FUN_140291820` when a game starts from the title), which is then the one a
-/// relaunch would load. The detoured `WritePrivateProfileSectionA` skips a
-/// write whose text and file match the last one, so the many system saves
-/// while returning to the title cost no disk writes. It applies at every aspect
+/// loop. The writer also copies the window rect, size, mode, VSync and
+/// `RenderRes` into the settings block at PC-system +0xd8..+0xf0, as it does
+/// at close. The detour puts those 0x18 bytes back afterwards: `FUN_140291820`
+/// reads `RenderRes` (+0x14) from the block whenever a game starts from the
+/// title and turns it into the anti-aliasing strength at GameMain+0x19a948
+/// (read by `FUN_14027cf10`), which must keep matching the render targets
+/// built at startup. The detoured `WritePrivateProfileSectionA` skips a write
+/// whose section, file and text match the last one, compared in place, so the
+/// system save that `FUN_14028ff30` repeats every frame while returning to the
+/// title costs no disk write and no allocation. It applies at every aspect
 /// ratio.
 pub fn save_with_system_save(module: &ModuleInfo) -> bool {
     const SYSTEM_SAVE_SIG: &str = "48 89 6C 24 10    48 89 74 24 18    57    48 81 EC 70 06 00 00    33 ED    48 39 A9";
