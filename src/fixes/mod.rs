@@ -42,9 +42,9 @@
 pub mod combat;
 pub mod commands;
 pub mod cutscenes;
+pub mod diagnostics;
 pub mod display;
 pub mod events;
-pub mod diagnostics;
 pub mod fixed_step;
 pub mod heap;
 pub mod hud;
