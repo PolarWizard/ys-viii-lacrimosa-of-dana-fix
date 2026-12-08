@@ -1,5 +1,6 @@
-//! The camera channel: the field camera, the shadow camera fitted to it, and
-//! the point lights it puts in view space.
+//! The camera channel: the field camera, the shadow camera fitted to it, the
+//! point lights and the directional light it puts in view space, and the
+//! projection the battle popups cache from it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -13,6 +14,8 @@ const LIGHTS: usize = 0x14508; // the packed point lights, 0x20 bytes each, view
 const LIGHT_COUNT: usize = 0x1bf08; // i32, LIGHTS+0x7a00
 const LIGHT_SIZE: usize = 0x20;
 const MAX_LIGHTS: i32 = 0x40;
+const LIGHT_DIR: usize = 0x1dba4; // the directional light, world space
+const LIGHT_DIR_VIEW: usize = 0x1dbb4; // minus LIGHT_DIR in view space, then w
 
 // Camera fields.
 const VIEW: usize = 0x80;
@@ -31,6 +34,10 @@ const PRESCAM_FRAMES: usize = 0x28; // in the PreSCam state: updates its ease ha
 
 /// CGlobal+0xdc, the look target the map draw culls by.
 const LOOK_TARGET: usize = 0xdc;
+// `ProjectToRect`'s cached matrix, and its key: the Present count it was built at.
+const PROJECTION: usize = 0x16bb38;
+const PROJECTION_KEY: usize = 0x172110;
+const PRESENTS: usize = 0x6450c; // R+0x644fc, u32, +1 per Present
 
 /// An eye or target move above this share of the eye-to-look distance, and
 /// above `MIN_JUMP`, is a cut.
@@ -177,10 +184,16 @@ fn cut(prev: &Shot, cur: &Shot) -> Option<Cut> {
     })
 }
 
+/// `d` times the 3x3 part of the row-vector matrix `m`, as a direction.
+fn rotate(d: [f32; 3], m: &[f32; 16]) -> [f32; 3] {
+    std::array::from_fn(|j| d[0] * m[j] + d[1] * m[4 + j] + d[2] * m[8 + j])
+}
+
 /// `p` times the row-vector matrix `m` (row-major, translation in row 3), as
 /// a point.
 fn transform(p: [f32; 3], m: &[f32; 16]) -> [f32; 3] {
-    std::array::from_fn(|j| p[0] * m[j] + p[1] * m[4 + j] + p[2] * m[8 + j] + m[12 + j])
+    let r = rotate(p, m);
+    std::array::from_fn(|j| r[j] + m[12 + j])
 }
 
 /// The inverse of an affine row-vector matrix (last column 0, 0, 0, 1), or
@@ -236,6 +249,9 @@ struct Open {
     cur: Shot,
     shadow: Option<([u8; SHADOW_LEN], [u8; SPLITS_LEN])>,
     lights: Vec<[f32; 3]>,
+    light_dir: [f32; 3],
+    /// The projection cache's key and matrix.
+    projection: (u32, [f32; 16]),
 }
 
 pub(super) struct Camera {
@@ -286,7 +302,17 @@ impl Channel for Camera {
             Some((owner, view)) if owner == gm => unsafe { move_lights(gm, &view, &shot.view()) },
             _ => Vec::new(),
         };
-        self.open = Some(Open { gm, cur, shadow, lights });
+        let light_dir = unsafe {
+            let saved = read(gm + LIGHT_DIR_VIEW);
+            write(gm + LIGHT_DIR_VIEW, rotate(read(gm + LIGHT_DIR), &shot.view()).map(|v| -v));
+            saved
+        };
+        let projection = unsafe {
+            let saved = (read(cglobal + PROJECTION_KEY), read(cglobal + PROJECTION));
+            write(cglobal + PROJECTION_KEY, !read::<u32>(cglobal + PRESENTS));
+            saved
+        };
+        self.open = Some(Open { gm, cur, shadow, lights, light_dir, projection });
         jump
     }
 
@@ -297,6 +323,9 @@ impl Channel for Camera {
         FOV_CAMERA.store(0, Relaxed);
         let camera = open.gm + CAMERA;
         unsafe {
+            write(cglobal + PROJECTION_KEY, open.projection.0);
+            write(cglobal + PROJECTION, open.projection.1);
+            write(open.gm + LIGHT_DIR_VIEW, open.light_dir);
             for (i, &p) in open.lights.iter().enumerate() {
                 write(open.gm + LIGHTS + i * LIGHT_SIZE, p);
             }
@@ -316,8 +345,9 @@ impl Channel for Camera {
 
 /// Blends the field camera GameMain+0x1e18 between the last two steps
 /// inside the draw window, with its FOV, the shadow camera fitted to it, the
-/// map's visible-group target and the point lights in view space; a cut
-/// shows the last step.
+/// map's visible-group target, the point lights and the directional light
+/// in view space, and the battle popups' cached projection; a cut shows the
+/// last step.
 ///
 /// # How it was found
 ///
@@ -352,6 +382,26 @@ impl Channel for Camera {
 ///   count at +0x7a00. It animates the lights per call, so it cannot run
 ///   again. `Mesh_BuildDrawConstants` 0x1403040b0, the list's only reader,
 ///   copies it into the constant buffers as the draw records a mesh.
+/// - `Field_UpdateLightDirection` 0x14027be00, the only writer of
+///   GameMain+0x1dbb4, runs in the step while GameMain+0x185768 is 0
+///   (`Field_UpdateEnvironment` tests it at 0x14027969e). It copies the light direction into +0x1dba4
+///   (0x14027c19c), transforms it by the 3x3 part of the view +0x1e98
+///   (`Vec3_TransformNormal` at 0x14027c19f, w = 1) and stores it times -1
+///   at +0x1dbb4 (0x14027c1cd..0x14027c1de). `SceneConstants_Copy`
+///   0x14030ab30 and `SceneConstants_SetShadowFlag` 0x14030b070 copy
+///   +0x1dbb4 into the scene constants at 0x1406cb670. The draw calls them
+///   (`Game_Draw3DPass` 0x14028e7d5, 0x14028e7e1, `Camera_SelectActive`
+///   0x140209419), and `Mesh_BuildDrawConstants` (0x1403040d3) reads the
+///   block as it records.
+/// - `ProjectToRect` 0x1401cfed0 with its last argument 1 reuses the matrix
+///   at CGlobal+0x16bb38 while CGlobal+0x172110 equals R+0x644fc, which
+///   each Present adds 1 to (0x14002f2f1). Otherwise it builds the matrix
+///   and stores both. Steps store it after the Present
+///   (`BtlParticles_SpawnFromWorld` 0x140260777, `Actor_UpdateFollowHeight`
+///   0x140231e22), and the next draw's battle popups reuse it
+///   (`CBattlePopup_DrawAll` 0x1403468f8 and 0x14034693d, with the camera
+///   GameMain+0x1e18). `MMapPopup_Project` 0x14033ad20 guards its own call:
+///   it saves the key and the matrix, sets the key to 0, and puts both back.
 /// - Cuts: `Camera_UpdateFrame` with R8D = 1 and about 15 snap functions
 ///   (`Camera_SnapToLeader`, `Camera_ApplyImmediate`, `Camera_CommitGoal`
 ///   with 1, `Camera_SetOrbitView` with 0 frames, ...) from the step, the
@@ -389,6 +439,16 @@ impl Channel for Camera {
 ///   the blended camera by up to one step. When the upload skips a step
 ///   (GameMain+0x185768, +0x18576c or stop flags 0x208), the list is older
 ///   than E's view, as in vanilla, where it is drawn under a newer camera.
+/// - Directional light: A writes -(+0x1dba4 times the blended view's 3x3)
+///   over the xyz of +0x1dbb4, the step's own formula, and B puts the
+///   step's value back. The draw's copies then light the scene with the
+///   view it is drawn with. While +0x185768 is set the step skips the
+///   update, and vanilla draws an older value under a newer camera; A
+///   computes it from the drawn view.
+/// - Battle popups: A writes the bitwise NOT of R+0x644fc as the cache key,
+///   so the draw's first cached projection builds from the blended camera.
+///   B puts the key and the matrix back, so the steps and the code after B
+///   read the cache as they would without the window.
 /// - Cuts: a cut is an eye or target move above half the eye-to-look
 ///   distance (at least 1 unit; 3.5 at the default follow distance of 7), an
 ///   FOV ratio above 1.5, a PreSCam release, or a PreSCam start whose ease

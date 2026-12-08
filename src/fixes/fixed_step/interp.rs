@@ -93,6 +93,7 @@ pub(super) fn begin_frame(active: bool, alpha: f32) {
     if active && !w.active {
         w.channels.iter_mut().for_each(|c| c.forget());
         w.jump = true;
+        w.stats = Stats::NEW;
     }
     w.active = active;
     w.alpha = alpha;
@@ -116,7 +117,8 @@ pub(super) fn at_step_end(cglobal: usize) {
     window().channels.iter_mut().for_each(|c| c.step_end(cglobal));
 }
 
-/// The counts since the last call, for the fixed step's summary.
+/// The counts since the last call or since interpolation switched on, for
+/// the fixed step's summary.
 pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut window().stats);
     let what: Vec<String> = s.by_what.iter().map(|(what, n)| format!("{what} {n}")).collect();
@@ -161,7 +163,7 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 /// Shows the state the draw reads between the last two fixed steps, at the
 /// point of the frame the accumulator has reached, instead of the last step
 /// alone. Runs while the fixed step runs; F5 switches it off and on, and
-/// every F8 switch-on turns it on. One channel so far: the field camera
+/// every F8 switch-on turns it on. Its channel is the field camera
 /// (`camera`).
 ///
 /// # How it was found
@@ -217,8 +219,9 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 ///   steps of a yes/no box or showed a loading screen between prev and cur.
 ///   The next D clears it: prev is then taken after the jump. A channel adds
 ///   its own (`camera`).
-/// - Off, A and B return at once and D and E are not called: the game
-///   behaves as with the fixed step alone.
+/// - Off, A returns at once, B finds nothing to write back, and D and E are
+///   not called: the game behaves as with the fixed step alone. Switching
+///   on also starts the counts and the cut log lines afresh.
 pub(super) fn install(module: &ModuleInfo) -> bool {
     const DRAW_START_SIG: &str = "41 8D 56 17    48 8D 4F 10    E8 ?? ?? ?? ??    48 8B 87 18 21 17 00";
     const DRAW_END_SIG: &str = "41 8D 51 1E    E8 ?? ?? ?? ??    0F B6 87 FA 23 17 00";
