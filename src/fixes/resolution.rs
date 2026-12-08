@@ -1,8 +1,12 @@
-//! The resolution the game renders at.
+//! The resolution the game renders at, and where its window opens.
 
 use std::sync::OnceLock;
 
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, inject_hook, log, log_warn};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, inject_hook, log, log_warn, read, write};
 
 /// Forces the configured output resolution, overriding `settings.ini`.
 ///
@@ -139,6 +143,75 @@ pub fn cap_render_size(module: &ModuleInfo) -> bool {
     true
 }
 
+/// The top-left corner that centres a `size` window on a `screen`-sized
+/// primary monitor, as the settings loader computes it, but never negative.
+fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
+    (((screen.0 - size.0) / 2).max(0), ((screen.1 - size.1) / 2).max(0))
+}
+
+/// Moves a saved window position that lies on no monitor to the centre of
+/// the primary monitor.
+///
+/// # How it was found
+///
+/// The settings loader `FUN_1401afbb0` stores `WindowPosX`/`WindowPosY` from
+/// settings.ini at PC-system +0xd8/+0xdc without a range check; only when
+/// settings.ini is missing does it centre the window, at
+/// `(GetSystemMetrics(SM_CXSCREEN) - w) / 2` and the same for y. The window
+/// is created at `CW_USEDEFAULT` and placed once, at startup, by
+/// `FUN_14002ade0`, which reads the settings block (PC-system +0xd8:
+/// position at +0x0/+0x4, size at +0x8/+0xc, mode at +0x10) and passes it to
+/// the display-mode apply `FUN_1401b2d60`:
+///
+/// ```text
+/// CALL  <settings block getter>
+/// MOV   RBX,RAX               ; RBX = settings block
+/// CALL  <PC-system getter>
+///                             <- hook
+/// MOV   ECX,[RBX+0x4]         ; y
+/// MOVZX EDX,byte ptr [RBX+0x10] ; mode
+/// MOV   R9D,[RBX+0xc]         ; h
+/// MOV   R8D,[RBX+0x8]         ; w
+/// ...
+/// MOV   ECX,[RBX]             ; x
+/// CALL  FUN_1401b2d60
+/// ```
+///
+/// In windowed mode `FUN_1401b2d60` hands x and y to `SetWindowPos`
+/// unchanged; a negative coordinate keeps the window where it was created.
+/// A position saved on a monitor that is no longer connected therefore opens
+/// the window where it cannot be seen.
+///
+/// # Why it works
+///
+/// Before the block is read, the hook asks `MonitorFromRect` with
+/// `MONITOR_DEFAULTTONULL` whether the window rect (saved position, client
+/// size) touches any monitor. If none, it writes the loader's centred
+/// position on the primary monitor into the block, raised to 0 when the
+/// window is larger than the screen, since a negative coordinate would keep
+/// the creation position. A position on any monitor is left alone. The size
+/// at +0x8/+0xc is already the one [`force_resolution`] forces: the graphics
+/// init it hooks runs earlier in startup. Exclusive and borderless modes
+/// ignore the position. It applies at every aspect ratio, as the position
+/// does not depend on it.
+pub fn restore_window_position(module: &ModuleInfo) -> bool {
+    const BLOCK_READS_SIG: &str = "8B 4B 04    0F B6 53 10    44 8B 4B 0C    44 8B 43 08";
+
+    let sig = SignatureHook { tag: "restore_window_position", signature: BLOCK_READS_SIG, offset: 0 };
+    inject_hook(true, module, &sig, |ctx| {
+        let block = ctx.rbx as usize;
+        let [x, y, w, h] = unsafe { read::<[i32; 4]>(block) };
+        let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
+        if !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_invalid() {
+            return;
+        }
+        let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let (cx, cy) = centered(screen, (w, h));
+        unsafe { write(block, [cx, cy]) };
+        log_warn(&format!("restore_window_position: {x},{y} is on no monitor, opening the window at {cx},{cy}"));
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +227,11 @@ mod tests {
         assert_eq!(cap_to_texture_limit([20480, 5760]), [16384, 4608]);
         assert_eq!(cap_to_texture_limit([23040, 12960]), [16384, 9216]);
         assert_eq!(cap_to_texture_limit([4320, 32768]), [2160, 16384]);
+    }
+
+    #[test]
+    fn centered_is_never_negative() {
+        assert_eq!(centered((2560, 1440), (1280, 720)), (640, 360));
+        assert_eq!(centered((1920, 1080), (7680, 2160)), (0, 0));
     }
 }
