@@ -195,8 +195,7 @@ impl State {
                     continue;
                 }
             } else {
-                // Written this way, a NaN is not blended either.
-                if !(moved <= MAX_MOVE) {
+                if moved.is_nan() || moved > MAX_MOVE {
                     self.stats.far += 1;
                     continue;
                 }
