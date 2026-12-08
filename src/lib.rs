@@ -95,6 +95,8 @@ fn main(this_module: HMODULE) {
         report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));
         report("events (pending map entry)", fixes::events::reset_entry_on_load(&module));
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));
+        report("diagnostics (engine log)", fixes::diagnostics::log_engine_messages(&module));
+        report("diagnostics (crash dumps)", fixes::diagnostics::write_full_crash_dumps(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
