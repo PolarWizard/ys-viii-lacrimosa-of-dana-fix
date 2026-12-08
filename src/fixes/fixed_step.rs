@@ -2,6 +2,7 @@
 //! development key.
 
 mod draw_side;
+mod interp;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F6, VK_F7, VK_F8};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F5, VK_F6, VK_F7, VK_F8};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::PCWSTR;
 
@@ -71,6 +72,9 @@ struct State {
     /// The draw side (`draw_side`); on whenever F8 turns `on` on.
     draw_side: bool,
     draw_side_key_down: bool,
+    /// Interpolation (`interp`); on whenever F8 turns `on` on.
+    interp: bool,
+    interp_key_down: bool,
     /// F6's frame cap, applied with the fixed step on or off.
     cap: Option<f64>,
     cap_key_down: bool,
@@ -123,6 +127,8 @@ impl State {
             key_down: false,
             draw_side: false,
             draw_side_key_down: false,
+            interp: false,
+            interp_key_down: false,
             cap: None,
             cap_key_down: false,
             owed: 0.0,
@@ -149,11 +155,15 @@ impl State {
         self.drift = 0.0;
         if self.on {
             self.draw_side = true;
+            self.interp = true;
             // The frame before ran the game's own steps: one draw's worth for K.
             self.paid = 1;
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
-            log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7)", self.limit()));
+            log(&format!(
+                "fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7), interpolation on (F5)",
+                self.limit()
+            ));
         } else {
             log("fixed step: off (F8)");
         }
@@ -162,6 +172,13 @@ impl State {
     /// The frame limit while the fixed step runs.
     fn limit(&self) -> f64 {
         self.cap.map_or(self.target, |cap| self.target.min(cap))
+    }
+
+    /// The last step's weight in the next draw: what `owed` holds past the
+    /// steps the last loop paid, in steps. It is read before the frame's own
+    /// count, and grows on a frame without a step.
+    fn alpha(&self) -> f32 {
+        self.owed.clamp(0.0, 1.0)
     }
 
     /// Adds one measured frame, in 60 FPS frames, to `owed`.
@@ -176,6 +193,17 @@ impl State {
         }
     }
 
+    /// Adds one measured frame and returns the whole steps owed, at most
+    /// `MAX_STEPS`; the rest of a longer debt is dropped.
+    fn plan(&mut self, frame: f32) -> i8 {
+        self.owe(frame);
+        let whole = self.owed.floor();
+        if whole > MAX_STEPS {
+            self.owed -= whole - MAX_STEPS;
+        }
+        whole.min(MAX_STEPS) as i8
+    }
+
     /// Logs the counts since the last summary and starts the next period.
     fn summarise(&mut self) {
         let s = &self.stats;
@@ -184,7 +212,7 @@ impl State {
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
              {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
-             draw side {}, {} actor ramp steps",
+             draw side {}, {} actor ramp steps, interpolation {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
             s.steps,
@@ -197,6 +225,8 @@ impl State {
             self.limit(),
             if self.draw_side { "on" } else { "off" },
             s.ramps,
+            if self.interp { "on" } else { "off" },
+            interp::take_summary(),
         ));
         self.stats = Stats::new(Some(Instant::now()));
         if game_in_front() {
@@ -321,6 +351,12 @@ fn at_limiter(ctx: &mut Context) {
             log(if s.draw_side { "fixed step: draw side on (F7)" } else { "fixed step: draw side off (F7)" });
         }
         s.draw_side_key_down = down;
+        let down = pressed(VK_F5);
+        if down && !s.interp_key_down && s.on {
+            s.interp = !s.interp;
+            log(if s.interp { "fixed step: interpolation on (F5)" } else { "fixed step: interpolation off (F5)" });
+        }
+        s.interp_key_down = down;
         let down = pressed(VK_F6);
         if down && !s.cap_key_down {
             s.cap = next_cap(s.cap);
@@ -334,6 +370,7 @@ fn at_limiter(ctx: &mut Context) {
     // K: the vanilla draws the last batch stands for, one per paid step.
     let k = s.steps_since_draw.min(s.paid as u32);
     draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(k));
+    interp::begin_frame(s.on && s.interp, s.alpha());
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
     if !s.on {
@@ -351,6 +388,7 @@ fn at_limiter(ctx: &mut Context) {
     }
     if presents_at_f.is_some_and(|n| unsafe { read::<u32>(cglobal + PRESENT_COUNT) } != n) {
         s.stats.after_loop += 1;
+        interp::jump();
     }
     if s.stats.since.is_some_and(|t| t.elapsed() >= SUMMARY_PERIOD) {
         s.summarise();
@@ -407,13 +445,9 @@ fn at_count(ctx: &mut Context) {
     }
     if unsafe { read::<u32>(cglobal + PRESENT_COUNT) }.wrapping_sub(s.presents_at_p) > 1 {
         s.stats.prelude += 1;
+        interp::jump();
     }
-    s.owe(measured.0);
-    let whole = s.owed.floor();
-    if whole > MAX_STEPS {
-        s.owed -= whole - MAX_STEPS;
-    }
-    let steps = whole.min(MAX_STEPS) as i8;
+    let steps = s.plan(measured.0);
     let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
     // The game's count is above 1 only in fast-forward (x8 or x16 of 1).
     (s.count, s.paid) = match (vanilla > 1, steps > 0) {
@@ -428,7 +462,7 @@ fn at_count(ctx: &mut Context) {
 fn at_step(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
-    let (reset, poll, draw_side) = {
+    let (reset, poll, draw_side, interp) = {
         let mut s = state();
         let reset = std::mem::take(&mut s.reset_owed);
         if s.on {
@@ -442,8 +476,12 @@ fn at_step(ctx: &mut Context, game: &Game) {
         // The draw side runs on paid steps. A catch-up step is a paid one with no draw since the step before.
         let paid_step = i64::from(s.steps_since_draw) < i64::from(s.paid);
         let catch_up = s.steps_since_draw > 0;
-        (reset, poll.then_some(0.5 * f32::from(s.paid)), (s.on && s.draw_side && paid_step).then_some(catch_up))
+        let draw_side = (s.on && s.draw_side && paid_step).then_some(catch_up);
+        (reset, poll.then_some(0.5 * f32::from(s.paid)), draw_side, s.on && s.interp)
     };
+    if interp {
+        interp::at_step(cglobal);
+    }
     if let Some(catch_up) = draw_side {
         let ramps = draw_side::at_step(cglobal, catch_up);
         state().stats.ramps += ramps;
@@ -474,6 +512,10 @@ fn at_step_end(ctx: &mut Context) {
     s.stats.steps += 1;
     if unsafe { read::<u64>(cglobal + PRESENT_STAMP) } != s.stamp_at_step {
         s.stats.nested += 1;
+        interp::jump();
+    }
+    if s.interp {
+        interp::at_step_end(cglobal);
     }
 }
 
@@ -541,10 +583,12 @@ where
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
 /// frame, while frames are drawn at the refresh rate of the monitor that
 /// holds the game window. Off at start; F8 switches it while the game window
-/// is in front. Motion is not interpolated: it moves in 60 Hz steps. The
-/// draw's own clocks and state changes follow the steps too (`draw_side`),
-/// which F7 switches off and on while the step runs. F6 caps the frame rate
-/// at 60, 40 or 30 FPS, or not at all, with the step on or off.
+/// is in front. The camera is drawn between the last two steps (`interp`),
+/// which F5 switches off and on while the step runs; everything else moves
+/// in 60 Hz steps. The draw's own clocks and state changes follow the steps
+/// too (`draw_side`), which F7 switches off and on while the step runs. F6
+/// caps the frame rate at 60, 40 or 30 FPS, or not at all, with the step on
+/// or off.
 ///
 /// # How it was found
 ///
@@ -660,9 +704,10 @@ where
 ///   the post slot (an event's, at one step per frame) or the loading thread
 ///   presenting after the loop; a movie frame never reaches F and compares
 ///   nothing. The stamp R+0x64508, noted at D and compared at E, catches a
-///   yes/no box or the loading thread presenting inside a step. One log line
-///   every 5 s counts the frames, the steps per frame, the movie frames and
-///   each of these events.
+///   yes/no box or the loading thread presenting inside a step. Each of
+///   these, and a map load, is a discontinuity for the interpolation. One
+///   log line every 5 s counts the frames, the steps per frame, the movie
+///   frames and each of these events.
 ///
 /// The limiter hook reads the key once per frame, before the frame, and
 /// every site follows that value until the next frame; a toggle empties the
@@ -751,8 +796,10 @@ pub fn install(module: &ModuleInfo) -> bool {
             let mut s = state();
             s.map_loaded = true;
             s.stats.map_loads += 1;
+            interp::jump();
         })
         && draw_side::install(module)
+        && interp::install(module)
         && hook_at(module, tag, limiter, at_limiter)
 }
 
@@ -788,6 +835,34 @@ mod tests {
             assert_eq!(s.owed.floor(), 1.0);
             s.owed -= 1.0;
         }
+    }
+
+    /// Alpha at the draw after each of `frames` frames that measure `frame`,
+    /// as C plans the steps and F pays them.
+    fn alphas(frame: f32, frames: usize) -> Vec<f32> {
+        let mut s = State::new();
+        (0..frames)
+            .map(|_| {
+                let steps = s.plan(frame);
+                s.owed -= f32::from(steps);
+                s.alpha()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn alpha_is_the_step_left_over() {
+        // 60 Hz snaps to one step a frame: the draw shows prev.
+        assert!(alphas(1.0, 120).iter().all(|&a| a == 0.0));
+        assert!(alphas(1.03, 120).iter().all(|&a| a == 0.0));
+        assert_eq!(alphas(0.25, 8), [0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75, 0.0]);
+        // A catch-up frame pays 2 of 2.5 steps; past the cap the rest is dropped.
+        assert_eq!(alphas(2.5, 1), [0.5]);
+        assert_eq!(alphas(6.25, 1), [0.25]);
+        // A fast-forward frame pays one step of several owed.
+        let mut s = State::new();
+        s.owed = 3.5;
+        assert_eq!(s.alpha(), 1.0);
     }
 
     #[test]
