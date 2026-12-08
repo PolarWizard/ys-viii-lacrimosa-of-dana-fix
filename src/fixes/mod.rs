@@ -51,6 +51,7 @@ pub mod hud;
 pub mod loading;
 pub mod menus;
 pub mod pad;
+pub mod profile;
 pub mod prompts;
 pub mod resolution;
 pub mod scene;

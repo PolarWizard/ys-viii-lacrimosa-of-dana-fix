@@ -100,6 +100,7 @@ fn main(this_module: HMODULE) {
         report("settings (written with the system save)", fixes::settings::save_with_system_save(&module));
         report("settings (beside the exe)", fixes::settings::keep_beside_exe(&module));
         report("heap (arena fill)", fixes::heap::skip_arena_zero_fill(&module));
+        report("profile", fixes::profile::install(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
