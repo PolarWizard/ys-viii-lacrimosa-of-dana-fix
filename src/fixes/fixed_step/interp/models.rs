@@ -510,6 +510,7 @@ fn at_free(node: usize) {
 
 /// `Node_ResetIkHistory_Recurse` (RCX = node).
 fn at_ik_reset(node: usize) {
+    super::effects::jump();
     if ENABLED.load(Relaxed) && !IN_DRAW.load(Relaxed) {
         with(|m| m.jump(node, "ik reset"));
     }
@@ -766,6 +767,7 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Models> 
     *registry() = Some(Registry::default());
     let party = |at| {
         hook_at(module, tag, at, |_| {
+            super::effects::jump();
             if ENABLED.load(Relaxed) {
                 with(|m| m.jump_all("party"));
             }
