@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::super::{CGAME, draw_side};
+use super::super::CGAME;
 use super::{Channel, Cut, game_main, lerp, mix, models};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
@@ -196,12 +196,11 @@ impl Debris {
     /// Whether `self` is the debris `prev` one step on, moved within the
     /// limit. Written so that a NaN is not blended.
     fn follows(&self, prev: &Self) -> bool {
-        let moved = (0..3).map(|i| (self.position[i] - prev.position[i]).powi(2)).sum::<f32>().sqrt();
         self.object == prev.object
             && self.vftable == prev.vftable
             && self.age >= prev.age
             && (self.position, self.ground) != (prev.position, prev.ground)
-            && moved <= MAX_MOVE
+            && (0..3).map(|i| (self.position[i] - prev.position[i]).powi(2)).sum::<f32>() <= MAX_MOVE * MAX_MOVE
     }
 }
 
@@ -305,6 +304,7 @@ impl Tweens {
 }
 
 /// GameMain's state at the last D.
+#[derive(Default)]
 struct Prev {
     gm: usize,
     /// Each popup's update count.
@@ -375,16 +375,20 @@ impl State {
         let tweens = self.tweens();
         tweens.step = tweens.step.wrapping_add(1);
         self.hold = false;
-        self.prev = Some(unsafe {
-            Prev {
-                gm,
-                popups: popups.iter().map(|&popup| (popup, read(popup + POPUP_UPDATES))).collect(),
-                numbers: (0..NUMBER_COUNT).map(|i| Number::read(gm + NUMBERS + i * NUMBER_SIZE)).collect(),
-                tails: (0..WINDOW_COUNT).map(|i| Tail::read(gm + WINDOWS + i * WINDOW_SIZE)).collect(),
-                debris: objects.iter().filter_map(|&object| Debris::read(object)).collect(),
-                clock: read(gm + CLOCK),
-            }
-        });
+        let mut prev = self.prev.take().unwrap_or_default();
+        prev.gm = gm;
+        prev.popups.clear();
+        prev.numbers.clear();
+        prev.tails.clear();
+        prev.debris.clear();
+        unsafe {
+            prev.popups.extend(popups.iter().map(|&popup| (popup, read(popup + POPUP_UPDATES))));
+            prev.numbers.extend((0..NUMBER_COUNT).map(|i| Number::read(gm + NUMBERS + i * NUMBER_SIZE)));
+            prev.tails.extend((0..WINDOW_COUNT).map(|i| Tail::read(gm + WINDOWS + i * WINDOW_SIZE)));
+            prev.debris.extend(objects.iter().filter_map(|&object| Debris::read(object)));
+            prev.clock = read(gm + CLOCK);
+        }
+        self.prev = Some(prev);
     }
 
     /// A, after the camera and the models opened.
@@ -466,7 +470,7 @@ impl State {
             unsafe { self.put(gm + CLOCK, lerp(prev.clock, clock, alpha)) };
         }
         for cur in objects.iter().filter_map(|&object| unsafe { Debris::read(object) }) {
-            if let Some(was) = prev.debris.iter().find(|was| cur.follows(was)) {
+            if let Some(was) = prev.debris.iter().find(|was| was.object == cur.object).filter(|was| cur.follows(was)) {
                 unsafe {
                     write(cur.object + DEBRIS_POSITION, mix(was.position, cur.position, alpha));
                     write(cur.object + DEBRIS_GROUND, mix(was.ground, cur.ground, alpha));
@@ -485,11 +489,12 @@ impl State {
     ///
     /// # Safety
     ///
-    /// `popups` are the live popups and `objects` the game's object list.
+    /// `popups` are the live popups and `objects` the game's object list,
+    /// sorted.
     unsafe fn restore(&mut self, gm: usize, popups: &[usize], objects: &[usize]) {
         unsafe { self.tweens().restore() };
         for cur in self.open_debris.drain(..) {
-            if objects.contains(&cur.object) && unsafe { read::<usize>(cur.object) } == cur.vftable {
+            if objects.binary_search(&cur.object).is_ok() && unsafe { read::<usize>(cur.object) } == cur.vftable {
                 unsafe {
                     write(cur.object + DEBRIS_POSITION, cur.position);
                     write(cur.object + DEBRIS_GROUND, cur.ground);
@@ -520,7 +525,7 @@ impl State {
 /// The float store of `Rsf_EvalTracks` (RAX = slot, XMM5 = value, RDX = the
 /// VM context, R15D = the track's flags).
 fn at_track_store(slot: usize, bits: u32, vm: usize, flags: u64) {
-    if !ENABLED.load(Relaxed) || flags & MOVIE_VARIABLE != 0 || !draw_side::on_main_thread() {
+    if !ENABLED.load(Relaxed) || flags & MOVIE_VARIABLE != 0 {
         return;
     }
     let action = unsafe { read::<usize>(vm + VM_ACTION) };
@@ -567,7 +572,11 @@ impl Channel for Hud {
         if !(h.open_floats.is_empty() && h.open_popups.is_empty() && h.open_debris.is_empty())
             || h.tweens.as_ref().is_some_and(|t| !t.open.is_empty())
         {
-            unsafe { h.restore(game_main(cglobal), &popups(), &models::objects(cglobal)) };
+            // The lists only for what A wrote: the billboard matrix opens every field frame.
+            let popups = if h.open_popups.is_empty() { Vec::new() } else { popups() };
+            let mut objects = if h.open_debris.is_empty() { Vec::new() } else { models::objects(cglobal) };
+            objects.sort_unstable();
+            unsafe { h.restore(game_main(cglobal), &popups, &objects) };
         }
     }
 
@@ -697,7 +706,12 @@ impl Channel for Hud {
 ///   and the hook skips bit 15. The free hook drops every kept slot inside
 ///   the array before its memory is released, so A and B never write
 ///   through a freed slot. Slots without a store for two steps are dropped
-///   at A.
+///   at A. Script reads of a node's place (`RsfNative_MouseInNodeRect`
+///   0x1400e0020, ops 0x68 and 0x69, through CRsf slot 45 0x1400c9740) get
+///   the translation +0x30 and +0x34 that `CRsf_CalcNodeTransform`
+///   0x1400b8000 composed at the last draw. For a node mid-tween that is a
+///   blended place, up to one step behind the step's, so a sliding panel's
+///   mouse hover area trails it by that much.
 /// - A snapped draw of the window holds every blend until the next D and
 ///   drops the kept Flash slots. The popups and the billboard matrix are
 ///   still rebuilt, from the camera and actors as that draw shows them.

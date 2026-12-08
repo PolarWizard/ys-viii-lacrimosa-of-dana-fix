@@ -614,10 +614,11 @@ where
 /// is in front. The camera, the models and the actors are drawn between the
 /// last two steps (`interp`), which F5 switches off and on while the step
 /// runs, F9 the models and actors alone, F4 the effects alone, and F3 the
-/// popups, debris, damage numbers and menu tweens alone. Trail
-/// ribbons move in 60 Hz steps. The draw's own clocks and state changes
-/// follow the steps too (`draw_side`). F6 caps the frame rate at 60, 40 or
-/// 30 FPS, or not at all, with the step on or off.
+/// popups, the billboard matrix, debris, damage numbers, bubble tails, the
+/// map clock and menu tweens alone. Trail ribbons move in 60 Hz steps. The
+/// draw's own clocks and state changes follow the steps too (`draw_side`).
+/// F6 caps the frame rate at 60, 40 or 30 FPS, or not at all, with the step
+/// on or off.
 ///
 /// # How it was found
 ///

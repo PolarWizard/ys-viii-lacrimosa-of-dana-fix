@@ -185,7 +185,8 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 /// alone. Runs while the fixed step runs; F5 switches it off and on, and
 /// every F8 switch-on turns it on. Its channels are the field camera
 /// (`camera`), the models with their actors (`models`), the effect elements
-/// (`effects`), and the popups, debris, numbers and menu tweens (`hud`).
+/// (`effects`), and the popups, the billboard matrix, debris, damage
+/// numbers, bubble tails, the map clock and menu tweens (`hud`).
 ///
 /// # How it was found
 ///
