@@ -154,10 +154,11 @@ fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
 ///
 /// # How it was found
 ///
-/// The settings loader `FUN_1401afbb0` stores `WindowPosX`/`WindowPosY` from
-/// settings.ini at PC-system +0xd8/+0xdc without a range check; only when
-/// settings.ini is missing does it centre the window, at
-/// `(GetSystemMetrics(SM_CXSCREEN) - w) / 2` and the same for y. The window
+/// The settings loader `FUN_1401afbb0` first sets a default position that
+/// centres its default 1280x720 window on the primary monitor,
+/// `(GetSystemMetrics(SM_CXSCREEN) - w) / 2` and the same for y, then
+/// overwrites it with `WindowPosX`/`WindowPosY` from settings.ini at
+/// PC-system +0xd8/+0xdc, without a range check. The window
 /// is created at `CW_USEDEFAULT` and placed once, at startup, by
 /// `FUN_14002ade0`, which reads the settings block (PC-system +0xd8:
 /// position at +0x0/+0x4, size at +0x8/+0xc, mode at +0x10) and passes it to
@@ -178,22 +179,26 @@ fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
 /// ```
 ///
 /// In windowed mode `FUN_1401b2d60` hands x and y to `SetWindowPos`
-/// unchanged; a negative coordinate keeps the window where it was created.
-/// A position saved on a monitor that is no longer connected therefore opens
-/// the window where it cannot be seen.
+/// unchanged, except that it replaces a negative coordinate with the
+/// window's current one (PC-system +0x3c/+0x40, from `GetWindowRect`),
+/// which at startup is the creation position. A position saved on a monitor
+/// that is no longer connected therefore opens the window where it cannot
+/// be seen.
 ///
 /// # Why it works
 ///
 /// Before the block is read, the hook asks `MonitorFromRect` with
 /// `MONITOR_DEFAULTTONULL` whether the window rect (saved position, client
-/// size) touches any monitor. If none, it writes the loader's centred
-/// position on the primary monitor into the block, raised to 0 when the
-/// window is larger than the screen, since a negative coordinate would keep
-/// the creation position. A position on any monitor is left alone. The size
-/// at +0x8/+0xc is already the one [`force_resolution`] forces: the graphics
-/// init it hooks runs earlier in startup. Exclusive and borderless modes
-/// ignore the position. It applies at every aspect ratio, as the position
-/// does not depend on it.
+/// size) touches any monitor. If none, it writes into the block the
+/// position the loader's centring formula gives for the window's size,
+/// raised to 0 when the window is larger than the screen, since a negative
+/// coordinate would keep the creation position. A position on any monitor
+/// is left alone. The write lasts for this start only: on exit
+/// `FUN_1401b31d0` saves the window's real position from `GetWindowRect`.
+/// The size at +0x8/+0xc is already the one [`force_resolution`] forces:
+/// the graphics init it hooks runs earlier in startup. Exclusive and
+/// borderless modes ignore the position. It applies at every aspect ratio,
+/// as the position does not depend on it.
 pub fn restore_window_position(module: &ModuleInfo) -> bool {
     const BLOCK_READS_SIG: &str = "8B 4B 04    0F B6 53 10    44 8B 4B 0C    44 8B 43 08";
 

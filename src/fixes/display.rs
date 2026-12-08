@@ -117,9 +117,10 @@ unsafe extern "system" fn create_device(
 /// in `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` order and creates the device on
 /// it, with `D3D_DRIVER_TYPE_UNKNOWN` as D3D11 requires for an explicit
 /// adapter. With one GPU that is the same adapter the default order gives.
-/// `FUN_14002a820` still reads the display-mode list from adapter 0 of its
-/// own `CreateDXGIFactory` factory, as before. If there is no
-/// `IDXGIFactory6` (Windows 10 before 1803), adapter 0 is a software
+/// `FUN_14002a820` reads the display-mode list from adapter 0 of its own
+/// `CreateDXGIFactory` factory, in the default order, so on a hybrid laptop
+/// the list comes from the integrated GPU that drives the panel. If there
+/// is no `IDXGIFactory6` (Windows 10 before 1803), adapter 0 is a software
 /// adapter, or creating the device on it fails, the hook makes the original
 /// call unchanged. The log names the adapter it used.
 pub fn prefer_high_performance_gpu(module: &ModuleInfo) -> bool {
@@ -163,16 +164,16 @@ unsafe extern "system" fn apply_display_mode(pc_system: usize, mode: i32, w: i32
 
 /// Falls back to windowed mode when switching to exclusive fullscreen or
 /// borderless leaves the swap chain without a back buffer, which would crash
-/// the next frame and, in exclusive mode, every later start.
+/// the next frame and, because the failed mode is saved, every later start.
 ///
 /// # How it was found
 ///
 /// Every swap-chain resize goes through the display-mode apply
 /// `FUN_1401b2d60` (startup, `WM_SIZE`, `WM_ACTIVATEAPP`,
 /// `WM_EXITSIZEMOVE`, the options menu) into `FUN_14002a820`. After
-/// `ResizeTarget` succeeds, that releases the back-buffer view and clears
-/// its pointer (0x14002aa04), then rebuilds it only if `ResizeBuffers`
-/// (0x14002aa53), `SetFullscreenState(mode == 1)` (0x14002aa70),
+/// `ResizeTarget` succeeds, that releases the back-buffer view (0x14002aa04)
+/// and clears its pointer (0x14002aa0e), then rebuilds it only if
+/// `ResizeBuffers` (0x14002aa53), `SetFullscreenState(mode == 1)` (0x14002aa70),
 /// `GetBuffer` and `CreateRenderTargetView` all succeed. It reports no
 /// failure, and the caller records the new mode at PC-system +0x44 anyway.
 /// The Present command then reads the view with no null check:
