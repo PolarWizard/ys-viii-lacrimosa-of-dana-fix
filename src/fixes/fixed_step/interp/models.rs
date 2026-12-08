@@ -248,18 +248,23 @@ fn too_far(prev: &Mtx, cur: &Mtx) -> bool {
     distance(position(prev), position(cur)) > MAX_MOVE || turned(prev, cur, 0) || turned(prev, cur, 2)
 }
 
+/// Every object in the game's list: actors, debris, event and arrangement
+/// objects.
+pub(super) fn objects(cglobal: usize) -> Vec<usize> {
+    unsafe {
+        let list = read::<usize>(read::<usize>(cglobal + CGAME) + ACTOR_LIST);
+        let count = if list == 0 { 0 } else { read::<i32>(ACTOR_COUNT.load(Relaxed)).clamp(0, MAX_ACTORS) };
+        (0..count as usize).map(|i| read::<usize>(list + i * 8)).filter(|&object| object != 0).collect()
+    }
+}
+
 /// The actors in the game's object list: the entries whose vftable slot 13
 /// is `Actor_PerFrameFlagReset`.
 fn actor_list() -> Vec<usize> {
     let key = ACTOR_RESET.load(Relaxed);
-    unsafe {
-        let list = read::<usize>(read::<usize>(CGLOBAL.load(Relaxed) + CGAME) + ACTOR_LIST);
-        let count = if list == 0 { 0 } else { read::<i32>(ACTOR_COUNT.load(Relaxed)).clamp(0, MAX_ACTORS) };
-        (0..count as usize)
-            .map(|i| read::<usize>(list + i * 8))
-            .filter(|&object| object != 0 && read::<usize>(read::<usize>(object) + RESET_SLOT) == key)
-            .collect()
-    }
+    let mut actors = objects(CGLOBAL.load(Relaxed));
+    actors.retain(|&object| unsafe { read::<usize>(read::<usize>(object) + RESET_SLOT) } == key);
+    actors
 }
 
 impl Registry {

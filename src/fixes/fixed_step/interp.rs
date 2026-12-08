@@ -3,6 +3,7 @@
 
 mod camera;
 mod effects;
+mod hud;
 mod models;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -90,8 +91,9 @@ fn game_main(cglobal: usize) -> usize {
 }
 
 /// Called by the limiter hook before every frame: `active` with the fixed
-/// step and F5 both on, `models` with F9 on, `effects` with F4 on.
-pub(super) fn begin_frame(active: bool, models: bool, effects: bool, alpha: f32) {
+/// step and F5 both on, `models` with F9 on, `effects` with F4 on, `hud`
+/// with F3 on.
+pub(super) fn begin_frame(active: bool, models: bool, effects: bool, hud: bool, alpha: f32) {
     let mut w = window();
     if active != w.active {
         w.channels.iter_mut().for_each(|c| c.forget());
@@ -100,6 +102,7 @@ pub(super) fn begin_frame(active: bool, models: bool, effects: bool, alpha: f32)
     }
     models::enable(active && models);
     effects::enable(active && effects);
+    hud::enable(active && hud);
     w.active = active;
     w.alpha = alpha;
 }
@@ -139,8 +142,8 @@ pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut window().stats);
     let what: Vec<String> = s.by_what.iter().map(|(what, n)| format!("{what} {n}")).collect();
     let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
-    let (models, effects) = (models::take_summary(), effects::take_summary());
-    format!("{} frames blended, {} snapped, {} camera cuts{what}, {models}, {effects}", s.blended, s.snapped, s.cuts)
+    let (models, effects, hud) = (models::take_summary(), effects::take_summary(), hud::take_summary());
+    format!("{} frames blended, {} snapped, {} camera cuts{what}, {models}, {effects}, {hud}", s.blended, s.snapped, s.cuts)
 }
 
 /// A, before the draw (RDI = CGlobal).
@@ -181,8 +184,8 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 /// point of the frame the accumulator has reached, instead of the last step
 /// alone. Runs while the fixed step runs; F5 switches it off and on, and
 /// every F8 switch-on turns it on. Its channels are the field camera
-/// (`camera`), the models with their actors (`models`) and the effect
-/// elements (`effects`).
+/// (`camera`), the models with their actors (`models`), the effect elements
+/// (`effects`), and the popups, debris, numbers and menu tweens (`hud`).
 ///
 /// # How it was found
 ///
@@ -256,7 +259,15 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
     let Some(models) = models::install(module, tag) else {
         return false;
     };
-    window().channels.extend([Box::new(camera) as Box<dyn Channel>, Box::new(models), Box::new(effects::channel())]);
+    let Some(hud) = hud::install(module, tag) else {
+        return false;
+    };
+    window().channels.extend([
+        Box::new(camera) as Box<dyn Channel>,
+        Box::new(models),
+        Box::new(effects::channel()),
+        Box::new(hud),
+    ]);
     hook_at(module, tag, end, at_draw_end) && hook_at(module, tag, start, at_draw_start)
 }
 
