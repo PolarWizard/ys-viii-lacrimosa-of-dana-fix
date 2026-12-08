@@ -1,6 +1,6 @@
 //! XInput controllers.
 
-use crate::utils::{ModuleInfo, log, log_error, pattern_scan, write_code};
+use crate::utils::{ModuleInfo, log, log_error, pattern_scan, read, write_code};
 
 /// Gives pad rumble the strength the game asks for, instead of a value that
 /// is right only at full strength.
@@ -54,5 +54,56 @@ pub fn fix_rumble_strength(module: &ModuleInfo) -> bool {
     };
     write_code(hit + IMM_OFFSET, &1u32.to_le_bytes());
     log(&format!("pad (rumble strength): widening removed @ {}+{:x}", module.name, module.rva(hit)));
+    true
+}
+
+/// Counts LT and RT as pressed only past XInput's trigger threshold of 30
+/// (`XINPUT_GAMEPAD_TRIGGER_THRESHOLD`), so a trigger that rests slightly
+/// above zero no longer holds its action down.
+///
+/// # How it was found
+///
+/// `FUN_14001eb40` (`Input_ReadPad`) turns the triggers of all four XInput
+/// slots into the button bits 0x80 (right) and 0x40 (left). It is the
+/// game's only read of an XInput trigger: the other `XInputGetState` callers,
+/// `FUN_14040abd0` and the co-op reads in `FUN_140288610`, test buttons
+/// only.
+///
+/// ```text
+/// CALL XInputGetState(slot, &state)   ; XINPUT_STATE at RSP+0x70
+/// TEST EAX,EAX / JNZ next
+///                                     ; sig start, 0x1400200eb
+/// CMP  byte ptr [RSP+0x77],R14B       ; bRightTrigger, R14 = 0   <- CMP byte ptr [RSP+0x77],0x1E
+/// JZ   +3                                                        <- JBE +3
+/// OR   EBX,R15D                       ; right-trigger bit
+/// CMP  byte ptr [RSP+0x76],R14B       ; bLeftTrigger             <- CMP byte ptr [RSP+0x76],0x1E
+/// JZ   +3                                                        <- JBE +3
+/// OR   EBX,0x40                       ; left-trigger bit
+/// ```
+///
+/// # Why it works
+///
+/// Each 5-byte `CMP` against the zero register becomes a 5-byte `CMP`
+/// against the immediate 30, and each `JZ` the 2-byte `JBE`, so a bit is set
+/// only for a trigger value above 30, the test Microsoft's XInput guide
+/// gives. Every instruction keeps its length, so both branch targets
+/// (0x1400200f5 and 0x1400200ff) still start instructions. A full pull reads
+/// 255, so every normal press still counts. The stack offsets of the two
+/// trigger bytes are wildcarded in the signature and copied into the new
+/// `CMP`s. Nothing here depends on the aspect ratio.
+pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
+    const TRIGGER_TEST_SIG: &str = "44 38 74 24 ??    74 03    41 0B DF    44 38 74 24 ??    74 03    83 CB 40";
+    const XINPUT_GAMEPAD_TRIGGER_THRESHOLD: u8 = 30;
+    const JBE_SHORT: u8 = 0x76;
+
+    let Some(hit) = pattern_scan(module.address, TRIGGER_TEST_SIG) else {
+        log_error("pad (trigger threshold): trigger tests not found");
+        return false;
+    };
+    for test in [hit, hit + 10] {
+        let disp = unsafe { read::<u8>(test + 4) };
+        write_code(test, &[0x80, 0x7C, 0x24, disp, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, JBE_SHORT]);
+    }
+    log(&format!("pad (trigger threshold): threshold 30 @ {}+{:x}", module.name, module.rva(hit)));
     true
 }
