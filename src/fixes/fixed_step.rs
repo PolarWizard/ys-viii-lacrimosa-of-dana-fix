@@ -66,7 +66,7 @@ struct State {
     /// and every other site in that frame reads it.
     on: bool,
     key_down: bool,
-    /// Phase 1b, the draw-side changes; on whenever F8 turns `on` on.
+    /// The draw side (`draw_side`); on whenever F8 turns `on` on.
     draw_side: bool,
     draw_side_key_down: bool,
     /// Steps owed, in 60 FPS frames.
@@ -142,6 +142,8 @@ impl State {
         self.drift = 0.0;
         if self.on {
             self.draw_side = true;
+            // The frame before ran the game's own steps: one draw's worth for K.
+            self.paid = 1;
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
             log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7)", self.target));
@@ -300,7 +302,9 @@ fn at_limiter(ctx: &mut Context) {
         }
         s.draw_side_key_down = down;
     }
-    draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(s.steps_since_draw));
+    // K: the vanilla draws the last batch stands for, one per paid step.
+    let k = s.steps_since_draw.min(s.paid as u32);
+    draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(k));
     let presents_at_f = s.presents_at_f.take();
     if !s.on {
         return;
@@ -395,9 +399,10 @@ fn at_step(ctx: &mut Context, game: &Game) {
             }
         }
         let poll = s.on && s.steps_since_draw == 0 && !game.save_dialog_open(cgame);
-        // A catch-up step: no draw since the step before, and the accumulator paid for it.
-        let catch_up = s.steps_since_draw > 0 && i64::from(s.steps_since_draw) < i64::from(s.paid);
-        (reset, poll.then_some(0.5 * f32::from(s.paid)), (s.on && s.draw_side).then_some(catch_up))
+        // The draw side runs on paid steps. A catch-up step is a paid one with no draw since the step before.
+        let paid_step = i64::from(s.steps_since_draw) < i64::from(s.paid);
+        let catch_up = s.steps_since_draw > 0;
+        (reset, poll.then_some(0.5 * f32::from(s.paid)), (s.on && s.draw_side && paid_step).then_some(catch_up))
     };
     if let Some(catch_up) = draw_side {
         let ramps = draw_side::at_step(cglobal, catch_up);

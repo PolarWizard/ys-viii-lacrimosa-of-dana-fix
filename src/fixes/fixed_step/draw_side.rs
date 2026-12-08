@@ -1,7 +1,7 @@
 //! The draw's own state changes, paced by the fixed step instead of the
 //! drawn frame.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use grapnel::Context;
@@ -36,14 +36,18 @@ const MINIMAP_DEBOUNCE: usize = 0x2f204a;
 const POPUP_Y: usize = 0xf4;
 const MENCAP_ALPHA: usize = 0x38;
 
-/// Steps the last batch ran, while phase 1b runs; -1 otherwise. The limiter
-/// hook sets it before each frame, with the two values below.
+/// K, the steps the accumulator paid for in the last batch, while the draw
+/// side runs; -1 otherwise. The limiter hook sets it before each frame, with
+/// the two values below.
 static STEPS: AtomicI32 = AtomicI32::new(-1);
 static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 
+/// The game's count byte, kept while the draw-alpha call reads K there.
+static GAME_COUNT: AtomicI8 = AtomicI8::new(0);
+
 /// The actors the last draw would have ramped, each with its target. D
-/// replays them once per step and F clears them.
+/// replays them once per paid step and F clears them.
 static RAMPS: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
 
 fn ramps() -> MutexGuard<'static, Vec<(usize, f32)>> {
@@ -51,17 +55,16 @@ fn ramps() -> MutexGuard<'static, Vec<(usize, f32)>> {
 }
 
 /// Called by the limiter hook before every frame: `steps` is `None` while
-/// phase 1 or phase 1b is off.
+/// the fixed step or the draw side is off.
 pub(super) fn begin_frame(cglobal: usize, steps: Option<u32>) {
     CGLOBAL.store(cglobal, Relaxed);
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
     STEPS.store(steps.map_or(-1, |k| k as i32), Relaxed);
 }
 
-/// K, the steps the last batch ran, for a draw-side site; `None` where the
-/// draw keeps its own pacing: phase 1b off, a thread other than the main
-/// loop's (the loading screen), or the frames of a yes/no box, which run
-/// their own 60 FPS steps.
+/// K for a draw-side site; `None` where the draw keeps its own pacing: the
+/// draw side off, a thread other than the main loop's (the loading screen),
+/// or the frames of a yes/no box, which run their own 60 FPS steps.
 fn draw_steps() -> Option<u32> {
     let steps = STEPS.load(Relaxed);
     if steps < 0 || unsafe { GetCurrentThreadId() } != MAIN_THREAD.load(Relaxed) {
@@ -71,11 +74,12 @@ fn draw_steps() -> Option<u32> {
     (unsafe { read::<u32>(cgame + STOP_FLAGS) } & STOPFLAG_YESNO == 0).then_some(steps as u32)
 }
 
-/// One step of the targeting fade, as the draw runs it at
-/// 0x140240b58..0x140240bbb: toward `target` by `d`, floored at 0 on the
-/// way down and capped at the target on the way up.
+/// One step of the targeting fade, as the main pass leaves it: toward
+/// `target` by `d`, floored at 0 on the way down and capped at the target on
+/// the way up (0x140240b58..0x140240bbb), then 0 below 0.001 (0x140240bd3),
+/// the value 0x140240c0d stores back.
 fn ramp(alpha: f32, target: f32, d: f32) -> f32 {
-    if alpha > target {
+    let alpha = if alpha > target {
         let alpha = alpha - d;
         if 0.0 > alpha { 0.0 } else { alpha }
     } else if target > alpha {
@@ -83,7 +87,8 @@ fn ramp(alpha: f32, target: f32, d: f32) -> f32 {
         if alpha >= target { target } else { alpha }
     } else {
         alpha
-    }
+    };
+    if 0.001 > alpha { 0.0 } else { alpha }
 }
 
 /// The ramp in `CCharMgr::Draw` (RDI = actor, XMM6 = target): records the
@@ -102,8 +107,9 @@ fn at_ramp(ctx: &mut Context) {
     ctx.xmm6.f32()[0] = unsafe { read::<f32>(actor + TARGET_ALPHA) };
 }
 
-/// D, while phase 1b runs: one ramp step for each recorded actor, and on a
-/// catch-up step the HUD's ailment hand-off. Returns the ramp steps run.
+/// D, on a step the accumulator paid for while the draw side runs: one ramp
+/// step for each recorded actor, and on a catch-up step the HUD's ailment
+/// hand-off. Returns the ramp steps run.
 pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
     let gm = unsafe { read::<usize>(cgame + GAME_MAIN) };
@@ -229,7 +235,14 @@ fn minimap_debounce(ctx: &mut Context, k: u32) {
 
 /// Before the draw-alpha call, which scales its advance by the count byte.
 fn draw_alpha_count(_: &mut Context, k: u32) {
-    unsafe { write(CGLOBAL.load(Relaxed) + STEP_COUNT, k as i8) };
+    let at = CGLOBAL.load(Relaxed) + STEP_COUNT;
+    GAME_COUNT.store(unsafe { read(at) }, Relaxed);
+    unsafe { write(at, k as i8) };
+}
+
+/// After the draw-alpha call, under the same gate: the game's count goes back.
+fn restore_count(_: &mut Context, _: u32) {
+    unsafe { write(CGLOBAL.load(Relaxed) + STEP_COUNT, GAME_COUNT.load(Relaxed)) };
 }
 
 /// Before `Math_LerpLinear(a = XMM0, b = XMM1, t = XMM2)`, which returns
@@ -292,9 +305,9 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 }
 
 /// Paces the draw's own state changes by the fixed step: each advances
-/// once per 60 Hz step, as at 60 FPS, instead of once per drawn frame. Runs
-/// only while the fixed step runs; F7 switches it off and on, and every F8
-/// switch-on turns it on.
+/// once per step the accumulator pays for, as at 60 FPS, instead of once per
+/// drawn frame. Runs only while the fixed step runs; F7 switches it off and
+/// on, and every F8 switch-on turns it on.
 ///
 /// # How it was found
 ///
@@ -306,9 +319,11 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 /// - `CCharMgr::Draw` 0x1402406b0 moves actor+0x5dc toward a target once per
 ///   main-pass draw (0x140240b58..0x140240bbb; the shadow pass, GM+0x1dd48
 ///   != 0, branches away at 0x140240b4b): down by GM+0x185738 x 0.1 and
-///   floored at 0, or up and capped at the target. The target in XMM6 is 0,
-///   half the draw alpha, or the full alpha within GM+0x19a714 of the
-///   leader, for actors with a type-4 entry among the six bytes at
+///   floored at 0, or up and capped at the target. The draw's colour takes
+///   the result, 0 below 0.001 (0x140240bd3), and the main pass stores the
+///   colour back at +0x5d0, alpha at +0x5dc (0x140240c0d). The target in
+///   XMM6 is 0, half the draw alpha, or the full alpha within GM+0x19a714 of
+///   the leader, for actors with a type-4 entry among the six bytes at
 ///   actor+0x10b0. `FUN_1402a5680` rejects a target at 0.01 or below, and
 ///   the target pickers and the homing effects read the value: the draw rate
 ///   decides when a hidden actor can be targeted.
@@ -339,7 +354,8 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 ///   - the draw alpha call 0x140240c1a: while stop flag 0x8000 is set, its
 ///     callees advance actor+0xcdc by the count byte CGlobal+0x1723fc
 ///     (0x14024303d), which at the draw holds the count the frame function
-///     wrote at 0x1401c601a, 1 outside fast-forward;
+///     wrote at 0x1401c601a, 1 outside fast-forward. After the draw, the
+///     play-time call (0x1401c65fb) and the fixed step's C read the byte;
 ///   - the minimap mode debounce `INC word [CGame+0x2f204a]` 0x140285ef4,
 ///     latched at 2;
 ///   - `FUN_14037d060`'s zone fade node+0x10e, one of 30 per drawn pass,
@@ -368,11 +384,14 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 ///
 /// # Why it works
 ///
-/// - K: the limiter hook publishes the steps the last batch ran before each
-///   frame draws. At 60 FPS vanilla draws once per step, so a clock that
-///   gains K draw advances per draw gains one per step. A frame without a
-///   step advances nothing, a catch-up frame advances 2 to 4, and a
-///   fast-forward frame as many as its steps. K = 1 leaves the draw's own
+/// - K: before each frame draws, the limiter hook publishes the steps the
+///   accumulator paid for in the last batch: the vanilla draws that batch
+///   stands for. At 60 FPS vanilla draws once per paid step, so a clock that
+///   gains K draw advances per draw gains one per paid step. A frame without
+///   a step advances nothing, and a catch-up frame advances 2 to 4. A
+///   fast-forward frame pays for one step, and the extra step that closing a
+///   menu requests (0x1400e6a31, 0x1402892f1) pays for none: vanilla at 60
+///   FPS draws once for each of those batches. K = 1 leaves the draw's own
 ///   code alone. Off the main thread (the loading screen draws from its own)
 ///   and inside a yes/no box's frames (bit 0x200 of CGame+0x2ebbb0), which
 ///   run their own steps at 60, every site keeps vanilla behaviour.
@@ -382,14 +401,18 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 ///   runs the last, or gets t = 0 for K = 0. The minimap alpha and the popup
 ///   glide repeat the draw's own rule K times from the stored value, so the
 ///   result has the same bits as K draws. The count byte gets K before the
-///   alpha call. Its one reader before C rewrites it, 0x1401c65fb, passes it
-///   to `FUN_140037760`, the Steam save code, which never reads it.
+///   alpha call, and the game's count goes back at the next instruction,
+///   0x140240c20. The call changes neither K nor the stop flags, so both
+///   hooks pass the same gate. The play-time call and C read the game's own
+///   count, and C takes a count above 1 as fast-forward.
 /// - Targeting fade: the draw's ramp records the actor and its target and
 ///   sets XMM6 to the current value, so both of its compares fail and it
-///   draws the value unchanged. D runs the same ramp once per step for every
-///   recorded actor, with GM+0x185738 as the step finds it, and F empties
-///   the list. An actor ramps once per step exactly when the draw before the
-///   batch drew it, under every condition that draw tested.
+///   draws the value unchanged. D runs the same ramp, with the zeroing below
+///   0.001, once per paid step for every recorded actor, with GM+0x185738 as
+///   the step finds it, and F empties the list. An actor ramps once per paid
+///   step exactly when the draw before the batch drew it, under every
+///   condition that draw tested. At 60 FPS every step reads the value it
+///   reads in vanilla, and the draw shows each value one frame later.
 /// - Ailment hand-off: the draw's own move stays. A copy runs at D only on a
 ///   catch-up step, a step with no draw since the one before, when the draw
 ///   that vanilla would have run between them is missing. It tests the
@@ -398,12 +421,14 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 pub(super) fn install(module: &ModuleInfo) -> bool {
     const RAMP_SIG: &str = "44 39 AA 48 DD 01 00    74 ??    F3 0F 11 74 24 ??    E9 ?? ?? ?? ??    \
          F3 0F 10 8F DC 05 00 00";
+    const DRAW_ALPHA_SIG: &str = "48 8B 07    48 8B CF    FF 90 70 02 00 00    F3 0F 11 87 6C 07 00 00";
     type Clock = (&'static str, usize, fn(&mut Context, u32));
-    let clocks: [Clock; 20] = [
+    let clocks: [Clock; 21] = [
         ("48 8D 9F C0 39 00 00    0F 28 CE    48 8B CB    E8 ?? ?? ?? ??    48 8B 4B 50", 0xd, scale_xmm1),
         ("F3 0F 10 81 3C 57 18 00    48 8B F9    F3 0F 58 81 FC A8 19 00", 0xb, scale_xmm0),
         ("8B 81 7C 57 18 00    85 C0    7E ??    FF C8    89 81 7C 57 18 00", 0xc, count_down),
-        ("48 8B 07    48 8B CF    FF 90 70 02 00 00    F3 0F 11 87 6C 07 00 00", 0x6, draw_alpha_count),
+        (DRAW_ALPHA_SIG, 0x6, draw_alpha_count),
+        (DRAW_ALPHA_SIG, 0xc, restore_count),
         ("3B C8    74 ??    66 FF 82 4A 20 2F 00", 0x4, minimap_debounce),
         ("0F B6 82 0E 01 00 00    84 C0    0F 84 ?? ?? ?? ??    FE C8    88 82 0E 01 00 00", 0x11, zone_fade_out),
         ("0F B6 82 0E 01 00 00    3C 1E    73 ??    FE C0    88 82 0E 01 00 00", 0xd, zone_fade_in),
@@ -466,6 +491,9 @@ mod tests {
         // Down, it can pass below the target: only 0 stops it.
         assert_eq!(ramp(0.3, 0.25, 0.1), 0.3 - 0.1);
         assert_eq!(ramp(0.7, 0.7, 0.1), 0.7);
+        // The main pass stores a result below 0.001 as 0.
+        assert_eq!(ramp(0.0505, 0.0, 0.05), 0.0);
+        assert_eq!(ramp(0.0, 0.0005, 0.1), 0.0);
     }
 
     #[test]
