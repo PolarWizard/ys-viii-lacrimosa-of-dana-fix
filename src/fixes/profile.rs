@@ -466,12 +466,14 @@ impl Profiler {
     }
 
     fn frame_begin(&mut self, cglobal: usize) {
-        let now = now();
+        // The last frame ends here, and this one starts after the summary and
+        // the cleanup, so the profiler's own logging is in no frame.
+        let end = now();
         if self.frame_start != 0 {
-            self.push_row(now);
+            self.push_row(end);
         }
-        if ms(now - self.since) >= SUMMARY_MS {
-            self.summarise(now);
+        if ms(end - self.since) >= SUMMARY_MS {
+            self.summarise(end);
         }
         self.renderer = cglobal + RENDERER;
         if self.gpu.is_open() {
@@ -481,6 +483,7 @@ impl Profiler {
                 self.gpu.abandon(ctx);
             }
         }
+        let now = now();
         (self.frame_start, self.wait, self.steps, self.passes) = (now, 0, 0, 0);
         self.gpu_started = false;
         self.base = unsafe { read::<u32>(self.renderer + CUE_WRITE) };
@@ -627,7 +630,9 @@ impl Profiler {
             }
         }
         if std::mem::take(&mut self.info_due) {
+            self.clock.enter(PROFILER, now());
             self.log_engine(swap_chain, sync_interval);
+            self.clock.leave(now());
         }
         self.clock.enter(PRESENT, now());
     }
@@ -939,10 +944,11 @@ fn jump_to(module: &ModuleInfo, tag: &str, at: usize, target: *const u8) {
 }
 
 /// An in-game profiler that F11 switches on and off, with the game window in
-/// front. Off at start; off, each hook costs one atomic load. On, it logs two
-/// `profile:` lines every 5 s: per drawn frame, the mean and the 99th
-/// percentile of the frame, the limiter's wait, each phase of the main
-/// thread, the GPU frame and its passes, and a verdict.
+/// front. Off at start; off, each hook costs one atomic load, and the frame
+/// function's also reads the key. On, it logs two `profile:` lines every 5 s:
+/// per drawn frame, the mean and the 99th percentile of the frame, the
+/// limiter's wait, each phase of the main thread, the GPU frame and its
+/// passes, and a verdict.
 ///
 /// # How it was found
 ///
@@ -984,9 +990,11 @@ fn jump_to(module: &ModuleInfo, tag: &str, at: usize, target: *const u8) {
 ///   per frame that steps.
 /// - Labels: the 3D and 2D passes call `FUN_140028670(R, label, -1)` before
 ///   each section ("RENDER_SHADOWMAP", "DRAWMAP", "DRAW_DOF_GLARE",
-///   "DRAW_GAME2D", ... from 37 sites) and `FUN_1400285e0(R)` after it (35
-///   sites). Both are `RET 0` followed by 13 bytes of `INT3` padding; every
-///   call site writes the volatile registers before it reads them.
+///   "DRAW_GAME2D", ... from 37 sites) and `FUN_1400285e0(R)` after it (37
+///   sites, 2 of them tail jumps from void functions). Both are `RET 0`
+///   followed by 13 bytes of `INT3` padding, and nothing holds a pointer to
+///   either; after each call the caller writes the volatile registers before
+///   it reads them.
 /// - `FUN_1400274a0(R)` and `FUN_14002f700(R)` enter and leave the recursive
 ///   lock R+0x1e98 that the game holds around its context calls.
 ///
@@ -1002,12 +1010,13 @@ fn jump_to(module: &ModuleInfo, tag: &str, at: usize, target: *const u8) {
 ///   to the bucket on top, so each phase is its own time without the phases
 ///   nested in it: the step (update and post slots), record 3D, record 2D
 ///   (from the 3D pass's return to the scene's hand-off), hand-off, replay,
-///   flush, Present, occlusion spin, the profiler's own GPU readback, and
-///   other (the frame function's own code). The frame is the time from one
-///   frame function entry to the next; the wait is the limiter's time between
-///   them. The two Present points are mid-function hooks; the rest are
-///   function-entry detours, and the label stubs become jumps to functions of
-///   the same arguments.
+///   flush, Present, occlusion spin, the profiler's own GPU readback and
+///   engine line, and other (the frame function's own code). The frame is the
+///   time from one frame function entry to the next, less the profiler's
+///   summary, which runs between the two; the wait is the limiter's time
+///   between them. The three Present points are mid-function hooks; the rest
+///   are function-entry detours, and the label stubs become jumps to
+///   functions of the same arguments.
 /// - Threads: the profiler lives in the main thread's thread-local storage, so
 ///   the loading thread's calls find none and pass through, and no counter is
 ///   shared between threads. Only the key's state is shared, as an atomic.
@@ -1015,8 +1024,8 @@ fn jump_to(module: &ModuleInfo, tag: &str, at: usize, target: *const u8) {
 ///   only the game's own context lock, around its own query calls.
 /// - GPU: at the first replay of a frame, a timestamp-disjoint query begins
 ///   with a timestamp; each render-target pass and each edge of the HBAO+
-///   command add one; the Present command's entry ends the frame, so the GPU
-///   frame covers the replay up to the copy to the swap chain. Results are
+///   command add one; the point before `Present` ends the frame, so the GPU
+///   frame covers the replay and the copy to the swap chain. Results are
 ///   read back frames later without a flush, and a disjoint frame is dropped.
 ///   Each span goes to the pass it starts at: its innermost label, matched by
 ///   cue index against the labels recorded in the frame, and a bucket from
@@ -1025,7 +1034,7 @@ fn jump_to(module: &ModuleInfo, tag: &str, at: usize, target: *const u8) {
 ///   before them.
 /// - Verdict: `cap` while the mean frame is within 2% of the limiter's
 ///   period. Otherwise the main thread's busy time (every phase except the
-///   wait, Present, the spin and the profiler's readback) is compared with
+///   wait, Present, the spin and the profiler's own work) is compared with
 ///   the GPU frame, and the larger is what holds the frame rate: `gpu`, or
 ///   `cpu-main` (step, record, other) or `cpu-render` (hand-off, replay,
 ///   flush) by the larger share.
