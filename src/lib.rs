@@ -97,6 +97,8 @@ fn main(this_module: HMODULE) {
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));
         report("diagnostics (engine log)", fixes::diagnostics::log_engine_messages(&module));
         report("diagnostics (crash dumps)", fixes::diagnostics::write_full_crash_dumps(&module));
+        report("settings (written with the system save)", fixes::settings::save_with_system_save(&module));
+        report("settings (beside the exe)", fixes::settings::keep_beside_exe(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
