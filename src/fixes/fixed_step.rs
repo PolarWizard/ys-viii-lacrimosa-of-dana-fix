@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F7, VK_F8};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F6, VK_F7, VK_F8};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::PCWSTR;
 
@@ -49,6 +49,8 @@ const MAX_STEPS: f32 = 4.0;
 /// A measured frame this close to one 60 FPS frame counts as exactly one.
 const SNAP: f32 = 0.05;
 const VANILLA_RATE: f64 = 60.0;
+/// The frame caps F6 steps through, in order, before it turns the cap off.
+const CAPS: [f64; 3] = [60.0, 40.0, 30.0];
 const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
 /// A 5-byte NOP over a `CALL rel32`.
 const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
@@ -69,6 +71,9 @@ struct State {
     /// The draw side (`draw_side`); on whenever F8 turns `on` on.
     draw_side: bool,
     draw_side_key_down: bool,
+    /// F6's frame cap, applied with the fixed step on or off.
+    cap: Option<f64>,
+    cap_key_down: bool,
     /// Steps owed, in 60 FPS frames.
     owed: f32,
     /// What the snapped frames measured beyond 1.0, short of a whole step.
@@ -118,6 +123,8 @@ impl State {
             key_down: false,
             draw_side: false,
             draw_side_key_down: false,
+            cap: None,
+            cap_key_down: false,
             owed: 0.0,
             drift: 0.0,
             paid: 0,
@@ -146,10 +153,15 @@ impl State {
             self.paid = 1;
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
-            log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7)", self.target));
+            log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7)", self.limit()));
         } else {
             log("fixed step: off (F8)");
         }
+    }
+
+    /// The frame limit while the fixed step runs.
+    fn limit(&self) -> f64 {
+        self.cap.map_or(self.target, |cap| self.target.min(cap))
     }
 
     /// Adds one measured frame, in 60 FPS frames, to `owed`.
@@ -182,7 +194,7 @@ impl State {
             s.after_loop,
             s.resets_paid,
             s.map_loads,
-            self.target,
+            self.limit(),
             if self.draw_side { "on" } else { "off" },
             s.ramps,
         ));
@@ -283,8 +295,16 @@ impl Game {
     }
 }
 
-/// Limiter call in the main loop (RAX = timer, RDI = CGlobal): latches the
-/// key, then owns the target.
+/// The cap after `cap` in F6's cycle: off, then each of `CAPS`, then off.
+fn next_cap(cap: Option<f64>) -> Option<f64> {
+    match cap {
+        None => Some(CAPS[0]),
+        Some(cap) => CAPS.into_iter().find(|&next| next < cap),
+    }
+}
+
+/// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
+/// CGlobal): latches the keys, then owns the target.
 fn at_limiter(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let mut s = state();
@@ -301,12 +321,32 @@ fn at_limiter(ctx: &mut Context) {
             log(if s.draw_side { "fixed step: draw side on (F7)" } else { "fixed step: draw side off (F7)" });
         }
         s.draw_side_key_down = down;
+        let down = pressed(VK_F6);
+        if down && !s.cap_key_down {
+            s.cap = next_cap(s.cap);
+            match s.cap {
+                Some(cap) => log(&format!("fixed step: frames capped at {cap} Hz (F6)")),
+                None => log("fixed step: frame cap off (F6)"),
+            }
+        }
+        s.cap_key_down = down;
     }
     // K: the vanilla draws the last batch stands for, one per paid step.
     let k = s.steps_since_draw.min(s.paid as u32);
     draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(k));
     let presents_at_f = s.presents_at_f.take();
+    let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
     if !s.on {
+        // The game's own target, or the one-shot override that replaces it.
+        if let Some(cap) = s.cap.filter(|_| !movie) {
+            let over = ctx.rax as usize + LIMITER_OVERRIDE;
+            unsafe {
+                if read::<f64>(over) > cap {
+                    write(over, cap);
+                }
+            }
+            ctx.xmm1.f64()[0] = ctx.xmm1.f64()[0].min(cap);
+        }
         return;
     }
     if presents_at_f.is_some_and(|n| unsafe { read::<u32>(cglobal + PRESENT_COUNT) } != n) {
@@ -317,8 +357,8 @@ fn at_limiter(ctx: &mut Context) {
     }
     unsafe {
         write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
-        if read::<usize>(cglobal + MOVIE) == 0 {
-            ctx.xmm1.f64()[0] = s.target;
+        if !movie {
+            ctx.xmm1.f64()[0] = s.limit();
         } else {
             s.stats.movie_frames += 1;
         }
@@ -503,7 +543,8 @@ where
 /// holds the game window. Off at start; F8 switches it while the game window
 /// is in front. Motion is not interpolated: it moves in 60 Hz steps. The
 /// draw's own clocks and state changes follow the steps too (`draw_side`),
-/// which F7 switches off and on while the step runs.
+/// which F7 switches off and on while the step runs. F6 caps the frame rate
+/// at 60, 40 or 30 FPS, or not at all, with the step on or off.
 ///
 /// # How it was found
 ///
@@ -579,7 +620,8 @@ where
 ///
 /// - Limiter: the target is the monitor's refresh rate, and the one-shot
 ///   override is cleared. While a movie plays the target stays 60: the movie
-///   branch runs no step and counts Presents.
+///   branch runs no step and counts Presents. F6's cap lowers the target, and
+///   with the step off the override too, so the limiter waits for the cap.
 /// - C: an accumulator in 60 FPS frames takes the measured R+0x64510. A value
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
 ///   waits until it adds up to a whole step, so a 60 Hz display runs one step
@@ -746,5 +788,11 @@ mod tests {
             assert_eq!(s.owed.floor(), 1.0);
             s.owed -= 1.0;
         }
+    }
+
+    #[test]
+    fn f6_cycles_the_caps_then_off() {
+        let seen: Vec<_> = std::iter::successors(Some(None), |&cap| Some(super::next_cap(cap))).take(5).collect();
+        assert_eq!(seen, [None, Some(60.0), Some(40.0), Some(30.0), None]);
     }
 }
