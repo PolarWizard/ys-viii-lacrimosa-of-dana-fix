@@ -59,8 +59,8 @@ static ACTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// `Model_Free` runs on the loading thread too, so the hooks share the
 /// registry through this lock. No hook calls into the game while it holds
-/// it. A and B take it while they hold the window's, never the other way
-/// round.
+/// it. A and B take it while they hold the window's, and the effect
+/// channel's A while it holds the effect lock, never the other way round.
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn registry() -> MutexGuard<'static, Option<Registry>> {
@@ -470,6 +470,26 @@ impl Registry {
         }
     }
 
+    /// Keeps in `at` the matrices that the last A left as the step had them:
+    /// the world matrix of a node under a root that the last step posed and
+    /// A did not blend, and the world matrix of an actor that A did not
+    /// blend. Every other address is dropped. Addresses are only compared.
+    fn keep_held(&self, at: &mut Vec<usize>) {
+        let left: Vec<&Walk> = self
+            .roots
+            .iter()
+            .filter(|&(root, r)| r.posed == Some(self.epoch) && !self.picked.contains(root))
+            .map(|(_, r)| &r.walk)
+            .collect();
+        at.retain(|&matrix| {
+            if self.actors.contains_key(&matrix.wrapping_sub(ACTOR_WORLD)) {
+                !self.open_actors.iter().any(|&(actor, ..)| actor + ACTOR_WORLD == matrix)
+            } else {
+                left.iter().any(|walk| walk.nodes.iter().any(|&node| node + WORLD == matrix))
+            }
+        });
+    }
+
     fn restore_if_open(&mut self) -> bool {
         let open = !self.open.is_empty() || !self.open_actors.is_empty();
         if open {
@@ -527,6 +547,12 @@ pub(super) fn enable(on: bool) {
 /// `Map_Load`: its frees and placements leave nothing to blend from.
 pub(super) fn clear() {
     with(Registry::clear);
+}
+
+/// The effect channel's A: keeps in `at` the matrices that this draw shows
+/// as the last step left them.
+pub(super) fn keep_held(at: &mut Vec<usize>) {
+    with(|m| m.keep_held(at));
 }
 
 /// The loop exit.
@@ -986,6 +1012,34 @@ mod tests {
         step(&mut m, [21.0, 11.0, 12.0]);
         assert_eq!(drawn(&mut m), [21.0, 11.0, 12.0]);
         assert_eq!(m.stats.held, 1);
+    }
+
+    #[test]
+    fn held_matrices_are_those_a_left_alone() {
+        let mut t = Tree(Vec::new());
+        let child = t.node(0.0, &[]);
+        let (near, far) = (t.node(0.0, &[child]), t.node(0.0, &[]));
+        let live = [near, far].map(|root| {
+            let actor = t.block(0x8c0);
+            unsafe { write(actor + MODEL, root) };
+            actor
+        });
+        let mut m = Registry::default();
+        for to in [1.0, 2.0] {
+            unsafe {
+                m.step(&live);
+                m.pose(near, true);
+                m.pose(far, true);
+            }
+            set_x(near + WORLD, to);
+            set_x(far + WORLD, 10.0 * to);
+        }
+        // `far` moved 10 units: it and its actor are drawn as the step left them.
+        unsafe { m.blend(0.5, &live) };
+        let mut at = vec![near + WORLD, child + WORLD, far + WORLD, live[0] + ACTOR_WORLD, live[1] + ACTOR_WORLD, 8];
+        m.keep_held(&mut at);
+        assert_eq!(at, [far + WORLD, live[1] + ACTOR_WORLD]);
+        unsafe { m.restore(&live) };
     }
 
     #[test]
