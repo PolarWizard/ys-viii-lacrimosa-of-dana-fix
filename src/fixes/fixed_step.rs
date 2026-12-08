@@ -106,6 +106,8 @@ struct Stats {
     steps: u32,
     /// Frames by steps run: 0, 1, 2, 3, 4, more (fast-forward).
     per_frame: [u32; 6],
+    /// Frames of the movie branch, which runs no step.
+    movie_frames: u32,
     nested: u32,
     prelude: u32,
     resets_paid: u32,
@@ -152,10 +154,12 @@ impl State {
         let [s0, s1, s2, s3, s4, more] = s.per_frame;
         log(&format!(
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
-             {} steps with a nested Present, {} frames with prelude Presents, {} resets paid, {} map loads, limit {} Hz",
+             {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, {} resets paid, \
+             {} map loads, limit {} Hz",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
             s.steps,
+            s.movie_frames,
             s.nested,
             s.prelude,
             s.resets_paid,
@@ -171,7 +175,17 @@ impl State {
 
 impl Stats {
     const fn new(since: Option<Instant>) -> Self {
-        Self { since, frames: 0, steps: 0, per_frame: [0; 6], nested: 0, prelude: 0, resets_paid: 0, map_loads: 0 }
+        Self {
+            since,
+            frames: 0,
+            steps: 0,
+            per_frame: [0; 6],
+            movie_frames: 0,
+            nested: 0,
+            prelude: 0,
+            resets_paid: 0,
+            map_loads: 0,
+        }
     }
 }
 
@@ -259,6 +273,8 @@ fn at_limiter(ctx: &mut Context) {
         write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
         if read::<usize>(ctx.rdi as usize + MOVIE) == 0 {
             ctx.xmm1.f64()[0] = s.target;
+        } else {
+            s.stats.movie_frames += 1;
         }
     }
 }
@@ -532,7 +548,8 @@ where
 ///   R+0x64508, noted at D and compared at E, catches a yes/no box or the
 ///   loading thread presenting inside a step. These two, a map load and a
 ///   toggle each set a flag for the next draw. One log line every 5 s counts
-///   the frames, the steps per frame and each of these events.
+///   the frames, the steps per frame, the movie frames and each of these
+///   events.
 ///
 /// The limiter hook reads the key once per frame, before the frame, and
 /// every site follows that value until the next frame; a toggle empties the
