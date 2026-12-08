@@ -43,6 +43,7 @@ pub mod combat;
 pub mod commands;
 pub mod cutscenes;
 pub mod display;
+pub mod events;
 pub mod fixed_step;
 pub mod hud;
 pub mod loading;
