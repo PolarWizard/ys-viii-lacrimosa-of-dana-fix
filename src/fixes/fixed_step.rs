@@ -51,12 +51,6 @@ const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
 /// A 5-byte NOP over a `CALL rel32`.
 const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
 
-// Discontinuity flags: the next draw follows something no step accounts for.
-const MAP_LOADED: u32 = 1;
-const NESTED_PRESENT: u32 = 2;
-const PRELUDE_PRESENT: u32 = 4;
-const TOGGLED: u32 = 8;
-
 /// The loop's bookkeeping.
 ///
 /// Every hook site runs on the main thread: the loading thread presents
@@ -72,32 +66,27 @@ struct State {
     key_down: bool,
     /// Steps owed, in 60 FPS frames.
     owed: f32,
+    /// What the snapped frames measured beyond 1.0, short of a whole step.
+    drift: f32,
     /// Steps the loop exit takes off `owed`.
     paid: i8,
     /// The step count written for this frame; 0 skips the post slot.
     count: i8,
     /// R+0x64510 and R+0x64514 as this frame's Present measured them.
     measured: (f32, f32),
+    steps_since_draw: u32,
     map_loaded: bool,
     presents_at_p: u32,
+    /// R+0x24 at the loop exit, for the next frame's limiter call.
+    presents_at_f: Option<u32>,
     stamp_at_step: u64,
     reset_owed: bool,
-    /// GameMain+0x185740 summed over the steps since the play-time call.
+    /// GameMain+0x185740 summed over the paid steps since the play-time call.
     play_sum: f32,
     /// GameMain and its own +0x185740, put back after the play-time call.
     play_saved: Option<(usize, f32)>,
     target: f64,
-    shared: Shared,
     stats: Stats,
-}
-
-/// Kept current for the draw-time code that blends between steps; nothing
-/// reads `in_step` or `discontinuity` yet.
-#[allow(dead_code)]
-struct Shared {
-    in_step: bool,
-    steps_since_draw: u32,
-    discontinuity: u32,
 }
 
 struct Stats {
@@ -110,6 +99,7 @@ struct Stats {
     movie_frames: u32,
     nested: u32,
     prelude: u32,
+    after_loop: u32,
     resets_paid: u32,
     map_loads: u32,
 }
@@ -120,17 +110,19 @@ impl State {
             on: false,
             key_down: false,
             owed: 0.0,
+            drift: 0.0,
             paid: 0,
             count: 0,
             measured: (0.0, 0.0),
+            steps_since_draw: 0,
             map_loaded: false,
             presents_at_p: 0,
+            presents_at_f: None,
             stamp_at_step: 0,
             reset_owed: false,
             play_sum: 0.0,
             play_saved: None,
             target: VANILLA_RATE,
-            shared: Shared { in_step: false, steps_since_draw: 0, discontinuity: 0 },
             stats: Stats::new(None),
         }
     }
@@ -138,7 +130,7 @@ impl State {
     fn toggle(&mut self) {
         self.on = !self.on;
         self.owed = 0.0;
-        self.shared.discontinuity |= TOGGLED;
+        self.drift = 0.0;
         if self.on {
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
@@ -148,20 +140,33 @@ impl State {
         }
     }
 
+    /// Adds one measured frame, in 60 FPS frames, to `owed`.
+    fn owe(&mut self, frame: f32) {
+        if (frame - 1.0).abs() <= SNAP {
+            self.drift += frame - 1.0;
+            let carry = self.drift.trunc();
+            self.drift -= carry;
+            self.owed += 1.0 + carry;
+        } else {
+            self.owed += frame;
+        }
+    }
+
     /// Logs the counts since the last summary and starts the next period.
     fn summarise(&mut self) {
         let s = &self.stats;
         let [s0, s1, s2, s3, s4, more] = s.per_frame;
         log(&format!(
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
-             {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, {} resets paid, \
-             {} map loads, limit {} Hz",
+             {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
+             {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
             s.steps,
             s.movie_frames,
             s.nested,
             s.prelude,
+            s.after_loop,
             s.resets_paid,
             s.map_loads,
             self.target,
@@ -183,6 +188,7 @@ impl Stats {
             movie_frames: 0,
             nested: 0,
             prelude: 0,
+            after_loop: 0,
             resets_paid: 0,
             map_loads: 0,
         }
@@ -195,6 +201,11 @@ fn state() -> MutexGuard<'static, State> {
 
 /// The refresh rate of the monitor that holds the foreground window, or
 /// `None` if Windows reports the hardware default (0 or 1).
+///
+/// Windows reports whole hertz, and a 1000/1001 mode as the integer below it
+/// (59 for 59.94 Hz). Those rates count as the next integer, as vanilla's 60
+/// does on a 59.94 Hz display: a limit just below the refresh rate leaves
+/// about one refresh a second without a new frame.
 fn display_rate() -> Option<f64> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -204,7 +215,11 @@ fn display_rate() -> Option<f64> {
         GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
             && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
     };
-    (ok && mode.dmDisplayFrequency > 1).then_some(f64::from(mode.dmDisplayFrequency))
+    let hz = match mode.dmDisplayFrequency {
+        hz @ (23 | 29 | 47 | 59 | 119 | 143 | 239) => hz + 1,
+        hz => hz,
+    };
+    (ok && hz > 1).then_some(f64::from(hz))
 }
 
 /// The engine functions the hooks call, read from the `CALL rel32`s inside
@@ -255,6 +270,7 @@ impl Game {
 /// Limiter call in the main loop (RAX = timer, RDI = CGlobal): latches the
 /// key, then owns the target.
 fn at_limiter(ctx: &mut Context) {
+    let cglobal = ctx.rdi as usize;
     let mut s = state();
     if game_in_front() {
         let down = unsafe { GetAsyncKeyState(i32::from(VK_F8.0)) } as u16 & 0x8000 != 0;
@@ -263,15 +279,19 @@ fn at_limiter(ctx: &mut Context) {
         }
         s.key_down = down;
     }
+    let presents_at_f = s.presents_at_f.take();
     if !s.on {
         return;
+    }
+    if presents_at_f.is_some_and(|n| unsafe { read::<u32>(cglobal + PRESENT_COUNT) } != n) {
+        s.stats.after_loop += 1;
     }
     if s.stats.since.is_some_and(|t| t.elapsed() >= SUMMARY_PERIOD) {
         s.summarise();
     }
     unsafe {
         write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
-        if read::<usize>(ctx.rdi as usize + MOVIE) == 0 {
+        if read::<usize>(cglobal + MOVIE) == 0 {
             ctx.xmm1.f64()[0] = s.target;
         } else {
             s.stats.movie_frames += 1;
@@ -285,8 +305,7 @@ fn at_play_time(ctx: &mut Context, game: &Game) {
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
     let poll = {
         let mut s = state();
-        s.shared.steps_since_draw = 0;
-        s.shared.discontinuity = 0;
+        s.steps_since_draw = 0;
         s.presents_at_p = unsafe { read::<u32>(cglobal + PRESENT_COUNT) };
         let sum = std::mem::take(&mut s.play_sum);
         let gm = unsafe { read::<usize>(cgame + GAME_MAIN) };
@@ -318,13 +337,12 @@ fn at_count(ctx: &mut Context) {
     s.measured = measured;
     if map_loaded {
         s.owed = 0.0;
-        s.shared.discontinuity |= MAP_LOADED;
+        s.drift = 0.0;
     }
     if unsafe { read::<u32>(cglobal + PRESENT_COUNT) }.wrapping_sub(s.presents_at_p) > 1 {
-        s.shared.discontinuity |= PRELUDE_PRESENT;
         s.stats.prelude += 1;
     }
-    s.owed += if (measured.0 - 1.0).abs() <= SNAP { 1.0 } else { measured.0 };
+    s.owe(measured.0);
     let whole = s.owed.floor();
     if whole > MAX_STEPS {
         s.owed -= whole - MAX_STEPS;
@@ -353,9 +371,9 @@ fn at_step(ctx: &mut Context, game: &Game) {
                 write(cglobal + HALF_FRAME_TIME, 0.5f32);
                 s.stamp_at_step = read::<u64>(cglobal + PRESENT_STAMP);
             }
-            s.shared.in_step = true;
         }
-        (reset, s.on && !game.save_dialog_open(cgame))
+        let poll = s.on && s.steps_since_draw == 0 && !game.save_dialog_open(cgame);
+        (reset, poll.then_some(0.5 * f32::from(s.paid)))
     };
     // Off, a debt exists only if the key went off before a step paid it.
     let gm = if reset { unsafe { read::<usize>(cgame + GAME_MAIN) } } else { 0 };
@@ -363,8 +381,8 @@ fn at_step(ctx: &mut Context, game: &Game) {
         unsafe { (game.reset_frame_flags)(gm) };
         state().stats.resets_paid += 1;
     }
-    if poll {
-        game.poll_input(cglobal, 0.5);
+    if let Some(half_frame_time) = poll {
+        game.poll_input(cglobal, half_frame_time);
     }
 }
 
@@ -373,17 +391,15 @@ fn at_step_end(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let gm = unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) };
     let mut s = state();
-    if gm != 0 {
+    if gm != 0 && (!s.on || i64::from(s.steps_since_draw) < i64::from(s.paid)) {
         s.play_sum += unsafe { read::<f32>(gm + STEP_FACTOR) };
     }
-    s.shared.steps_since_draw += 1;
+    s.steps_since_draw += 1;
     if !s.on {
         return;
     }
-    s.shared.in_step = false;
     s.stats.steps += 1;
     if unsafe { read::<u64>(cglobal + PRESENT_STAMP) } != s.stamp_at_step {
-        s.shared.discontinuity |= NESTED_PRESENT;
         s.stats.nested += 1;
     }
 }
@@ -395,14 +411,14 @@ fn at_loop_exit(ctx: &mut Context) {
     if !s.on {
         return;
     }
-    s.shared.in_step = false;
     unsafe {
         write(cglobal + FRAME_TIME, s.measured.0);
         write(cglobal + HALF_FRAME_TIME, s.measured.1);
+        s.presents_at_f = Some(read::<u32>(cglobal + PRESENT_COUNT));
     }
     s.owed -= f32::from(s.paid);
     s.stats.frames += 1;
-    let bucket = (s.shared.steps_since_draw as usize).min(5);
+    let bucket = (s.steps_since_draw as usize).min(5);
     s.stats.per_frame[bucket] += 1;
 }
 
@@ -495,15 +511,22 @@ where
 ///   step sets them again, so a second draw without a step shows no
 ///   characters. The call is skipped in the inactive pause and the overlay
 ///   menus (0x14028f96f..0x14028f993).
-/// - `FUN_1401b6920` adds GameMain+0x185740 to the play time once per call
-///   and runs the PC save dialog (`FUN_14040ac30`), which reads the input
-///   edges per Present. While it works (`DAT_1406a1410 != 0` and
+/// - `FUN_1401b6920` adds GameMain+0x185740 to the play time, the leader's
+///   time and a countdown once per call, whatever the step count, and runs
+///   the PC save dialog (`FUN_14040ac30`), which reads the input edges per
+///   Present. While the dialog works (`DAT_1406a1410 != 0` and
 ///   CGame+0x2c71c4 == 0, CGame = `[CGlobal+0x172178]`) the loop clears the
 ///   pad state before each step (0x1401c66ec..0x1401c671f).
+/// - The loop passes the update slot i == 0 as its third argument
+///   (0x1401c66b2), and on that step `FUN_140288610` skips the event queue
+///   `FUN_14027b870` (0x140288773). The post slot runs the queue once more
+///   (0x140290335). The event skip test `FUN_1402cf390` and the script
+///   prompts read press edges there, and `FUN_1401d2cc0` sets an edge only on
+///   the call that first sees the key down.
 /// - The yes/no boxes `FUN_1403262b0` and `FUN_140325cc0` run whole frames of
 ///   their own (input, draw slots, update slot, Present at 60 FPS) with bit
-///   0x200 of CGame+0x2ebbb0 set, nested inside a step or inside
-///   `FUN_1401b6920`.
+///   0x200 of CGame+0x2ebbb0 set, nested inside a step, inside
+///   `FUN_1401b6920` or inside the post slot.
 /// - `FUN_14003a920` replaces its target with the one-shot timer+0x208 (200
 ///   from the player update, 72 from climbing) and clears it.
 /// - `FUN_1402f0580` loads a map, only after the post slot (from the deferred
@@ -521,35 +544,47 @@ where
 /// - Limiter: the target is the monitor's refresh rate, and the one-shot
 ///   override is cleared. While a movie plays the target stays 60: the movie
 ///   branch runs no step and counts Presents.
-/// - C: an accumulator in 60 FPS frames takes the measured R+0x64510; a value
-///   within 5% of 1.0 counts as exactly 1.0, so a 60 Hz display runs one step
-///   per frame. Whole frames become the count, at most 4: the rest is
-///   dropped, and the game slows down as it does past 100 ms. A game count
-///   above 1 is fast-forward: a frame that owes a step keeps that count and
-///   pays one. A map load empties the accumulator.
+/// - C: an accumulator in 60 FPS frames takes the measured R+0x64510. A value
+///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
+///   waits until it adds up to a whole step, so a 60 Hz display runs one step
+///   per frame and a steady rate near 60 still keeps real time. Whole frames
+///   become the count, at most 4: the rest is dropped, and the game slows
+///   down as it does past 100 ms. A game count above 1 is fast-forward: a
+///   frame that owes a step keeps that count and pays one. A map load empties
+///   the accumulator.
 /// - D, every step: R+0x64510 = 1.0 and R+0x64514 = 0.5, the times of an
 ///   exact 60 FPS frame, so every value the step derives is the 60 FPS one.
 ///   F puts the measured times back for the per-Present readers and takes
 ///   the paid steps off the accumulator.
-/// - Input: the four producers are NOPed and run at D, so every step sees
-///   its own edges and a frame without a step polls nothing. While the save
-///   dialog works, P runs them in their own place instead: the dialog reads
+/// - Input: the four producers are NOPed and run at the first D of a frame,
+///   with R+0x64514 times the steps the frame pays for, so a frame without a
+///   step polls nothing and the pad's hold timers keep wall time. Every later
+///   step and the post slot read the same edges, as in vanilla fast-forward.
+///   The event queue runs only on those, so a poll per step would hide every
+///   press from it on a frame with 2 or more steps. While the save dialog
+///   works, P runs the producers in their own place instead: the dialog reads
 ///   them once per Present, and the steps clear the pad anyway.
 /// - H turns the reset into a debt that D pays before the next step, so a
 ///   draw without a step before it still shows the characters. Inside a
 ///   yes/no box (bit 0x200) H resets at once, as the box's own frames need,
 ///   and that reset settles the debt.
 /// - Play time: P hands `FUN_1401b6920` the sum of GameMain+0x185740 over the
-///   steps since the last P, and C puts the last step's value back.
+///   steps the accumulator paid for since the last P, so the clocks gain wall
+///   time. A fast-forward frame adds one step's value, as in vanilla, and the
+///   extra step that the menu update `FUN_1400e69a0` requests by raising the
+///   count inside the loop (0x1400e6a31) adds nothing. C puts the last step's
+///   value back.
 /// - G: with no step this frame, RAX = 0 makes the `JZ` skip the post slot,
 ///   so events and scripts run once per step.
-/// - Discontinuities: the Present count R+0x24, noted at P and compared at C,
-///   catches the save dialog's yes/no box presenting in between; the stamp
-///   R+0x64508, noted at D and compared at E, catches a yes/no box or the
-///   loading thread presenting inside a step. These two, a map load and a
-///   toggle each set a flag for the next draw. One log line every 5 s counts
-///   the frames, the steps per frame, the movie frames and each of these
-///   events.
+/// - Presents outside the frame's own: the Present count R+0x24, noted at P
+///   and compared at C, catches the save dialog's yes/no box. Noted at F and
+///   compared at the next limiter call, it catches a yes/no box opened from
+///   the post slot (an event's, at one step per frame) or the loading thread
+///   presenting after the loop; a movie frame never reaches F and compares
+///   nothing. The stamp R+0x64508, noted at D and compared at E, catches a
+///   yes/no box or the loading thread presenting inside a step. One log line
+///   every 5 s counts the frames, the steps per frame, the movie frames and
+///   each of these events.
 ///
 /// The limiter hook reads the key once per frame, before the frame, and
 /// every site follows that value until the next frame; a toggle empties the
@@ -557,9 +592,9 @@ where
 /// producers in order with the frame function's arguments (nothing between
 /// the calls reads their output, and the counter CGlobal+0x172400 that gates
 /// the last call goes from 0 to 1 every frame, so it always runs), H calls
-/// the reset at once, and
-/// the other sites change nothing. Every hook is in before the limiter hook
-/// goes in last, so a failed install leaves the key unread.
+/// the reset at once, and the other sites change nothing. Every hook is in
+/// before the limiter hook goes in last, so a failed install leaves the key
+/// unread.
 pub fn install(module: &ModuleInfo) -> bool {
     const LIMITER_SIG: &str = "0F 28 CE    48 8B C8    E8 ?? ?? ?? ??    48 8B CF    E8 ?? ?? ?? ??    85 C0    75 E4";
     const RESET_SIG: &str = "F6 85 68 57 18 00 20    75 25    48 83 BD 10 1E 00 00 00    74 13    8B 85 08 1E 00 00    \
@@ -640,4 +675,39 @@ pub fn install(module: &ModuleInfo) -> bool {
             s.stats.map_loads += 1;
         })
         && hook_at(module, tag, limiter, at_limiter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+
+    /// Steps paid over `frames` frames that each measure `frame`.
+    fn steps(frame: f32, frames: u32) -> f32 {
+        let mut s = State::new();
+        let mut paid = 0.0;
+        for _ in 0..frames {
+            s.owe(frame);
+            let whole = s.owed.floor();
+            s.owed -= whole;
+            paid += whole;
+        }
+        paid
+    }
+
+    #[test]
+    fn snapped_frames_keep_real_time() {
+        assert_eq!(steps(1.0, 600), 600.0);
+        assert!((steps(60.0 / 58.0, 580) - 600.0).abs() <= 1.0);
+        assert!((steps(60.0 / 62.0, 620) - 600.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn jitter_around_60_runs_one_step_per_frame() {
+        let mut s = State::new();
+        for i in 0..600 {
+            s.owe(if i % 2 == 0 { 0.97 } else { 1.03 });
+            assert_eq!(s.owed.floor(), 1.0);
+            s.owed -= 1.0;
+        }
+    }
 }
