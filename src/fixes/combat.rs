@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read};
 
-/// Victim checks that found every re-hit slot in use, for the log.
-static FULL_TABLES: AtomicU32 = AtomicU32::new(0);
+/// Searches that found a slot only because of the reset, for the log.
+static SLOTS_FOUND: AtomicU32 = AtomicU32::new(0);
 
-/// Whether every slot of a re-hit table holds a running lockout, as the game
-/// tests it: a slot whose timer is 0 or less is free.
-fn table_full(table: &[[f32; 2]; 32]) -> bool {
-    table.iter().all(|&[_, timer]| timer > 0.0)
+/// Whether the game's search of a re-hit table, `{attack id, timer bits}`
+/// pairs, picks no slot when its running minimum starts at `carried` instead
+/// of `start`: every timer runs (above 0, so no slot is free), none is below
+/// `carried`, and none reaches `start`.
+fn picks_no_slot(table: &[[u32; 2]; 32], carried: f32, start: f32) -> bool {
+    table.iter().map(|&[_, timer]| f32::from_bits(timer)).all(|t| t > 0.0 && t >= carried && t < start)
 }
 
 /// Lets an attack that overlaps several characters record its re-hit lockout
@@ -31,11 +33,15 @@ fn table_full(table: &[[f32; 2]; 32]) -> bool {
 /// MOVAPS  XMM7,XMM8            ; once, before the loop over characters
 /// ...
 /// CMP     byte ptr [RSP+0x70],0
-/// LEA     R15,[RAX+0x3568]     <- hook (per character): XMM7 = 999999.0
+/// LEA     R15,[RAX+0x3568]     <- hook (per character): XMM7 = XMM8
 /// MOV     ESI,-1               ; free slot
 /// MOV     EDI,ESI              ; smallest-timer slot
 /// ...
-/// COMISS  XMM7,XMM0            ; per occupied slot: timer below the minimum?
+/// MOV     RCX,[RBX+0x18]       ; per occupied slot: the attack
+/// MOV     EAX,[R8]             ; the slot's attack id
+/// CMP     [RCX+0x28c],EAX      ; the attack's own id: locked out, no hit
+/// ...
+/// COMISS  XMM7,XMM0            ; timer below the minimum: new minimum
 /// ...
 /// TEST    EDI,EDI
 /// JS      no_slot              ; at 0x1402e0b54: the hit lands, no lockout
@@ -46,32 +52,49 @@ fn table_full(table: &[[f32; 2]; 32]) -> bool {
 /// characters' minimum. A later character whose full table holds only larger
 /// timers gets no slot (EDI = -1): the attack hits it, records nothing, and
 /// hits it again on the next update while it still overlaps. Multi-part bosses
-/// share the parent's table (RAX = R14+0x8b0), and a party with many
-/// multi-hit skills on one large target is what fills a table.
+/// share the parent's table (RAX = [R14+0x8b0]), and a party using many
+/// multi-hit skills on one large target can fill a table.
 ///
 /// # Why it works
 ///
-/// Reloading XMM7 with the loop's own start value at the per-character slot
-/// reset makes every character's search start fresh, so a full table always
-/// yields its smallest timer, as it already does for the first character
-/// tested. A table with a free slot never reads XMM7, so nothing changes
-/// there. The hit test runs the same at every frame rate and aspect ratio.
+/// XMM8 holds 999999.0 until the loop ends: the function writes it once, at
+/// 0x1402e07ad, and every call in the loop preserves it. Copying it into XMM7
+/// at the per-character slot reset makes every character's search start
+/// fresh, so a full table always yields its smallest timer, as it already
+/// does for the first character tested. A table with a free slot never needs
+/// XMM7, so nothing changes there. The hit test runs the same at every frame
+/// rate and aspect ratio.
 ///
-/// The hook also counts the searches that met a full table (ZF from the
-/// `CMP` above is set when the search runs) and logs the total at 1, 2, 4,
-/// 8, ... checks, which shows in a player's log whether the case occurred.
+/// Before the copy, XMM7 still holds the minimum the game would have carried
+/// over. The hook counts the searches that minimum would have lost: the
+/// search runs (ZF from the `CMP` above is set), every timer lies between
+/// that minimum and 999999.0, and no slot holds the attack's own id. The
+/// total is logged at 1, 2, 4, 8, ... searches, which shows in a player's log
+/// whether the fix changed a hit.
 pub fn evict_oldest_rehit(module: &ModuleInfo) -> bool {
     const SLOT_RESET_SIG: &str = "4C 8D B8 68 35 00 00    BE FF FF FF FF    8B FE";
     const TABLE: usize = 0x3568;
+    const ATTACK: usize = 0x18;
+    const ATTACK_ID: usize = 0x28c;
     const ZF: u64 = 1 << 6;
 
     let sig = SignatureHook { tag: "combat (re-hit eviction)", signature: SLOT_RESET_SIG, offset: 0 };
     inject_hook(true, module, &sig, |ctx| {
-        ctx.xmm7.f32()[0] = 999_999.0;
-        if ctx.rflags & ZF != 0 && table_full(&unsafe { read(ctx.rax as usize + TABLE) }) {
-            let n = FULL_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
+        let carried = ctx.xmm7.f32()[0];
+        ctx.xmm7 = ctx.xmm8.clone();
+        if ctx.rflags & ZF == 0 {
+            return;
+        }
+        let table = unsafe { read::<[[u32; 2]; 32]>(ctx.rax as usize + TABLE) };
+        if !picks_no_slot(&table, carried, ctx.xmm8.f32()[0]) {
+            return;
+        }
+        // Every slot is occupied, so the game's search reads this pointer too.
+        let id = unsafe { read::<u32>(read::<usize>(ctx.rbx as usize + ATTACK) + ATTACK_ID) };
+        if table.iter().all(|&[slot_id, _]| slot_id != id) {
+            let n = SLOTS_FOUND.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                log(&format!("combat (re-hit eviction): {n} hit checks met a full re-hit table"));
+                log(&format!("combat (re-hit eviction): {n} re-hit searches found a slot the game would have missed"));
             }
         }
     })
@@ -82,12 +105,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_table_is_full_only_when_every_timer_runs() {
-        let mut table = [[0.0, 3.0]; 32];
-        assert!(table_full(&table));
-        table[31][1] = 0.0;
-        assert!(!table_full(&table));
-        table[31][1] = -0.5;
-        assert!(!table_full(&table));
+    fn a_carried_minimum_misses_a_full_table_of_larger_timers() {
+        let start = 999_999.0;
+        let mut table = [[7, 3.0f32.to_bits()]; 32];
+        assert!(picks_no_slot(&table, 2.0, start));
+        assert!(!picks_no_slot(&table, 4.0, start));
+        assert!(!picks_no_slot(&table, start, start));
+        table[31][1] = 0.0f32.to_bits();
+        assert!(!picks_no_slot(&table, 2.0, start));
+        table[31][1] = start.to_bits();
+        assert!(!picks_no_slot(&table, 2.0, start));
     }
 }
