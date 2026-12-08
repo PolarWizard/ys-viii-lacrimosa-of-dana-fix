@@ -84,6 +84,7 @@ fn main(this_module: HMODULE) {
         report("shadows (blobs)", fixes::shadows::remove_blob_shadows(&module));
         report("window (background pause)", fixes::window::keep_running_unfocused(&module));
         report("window (background input)", fixes::window::ignore_input_unfocused(&module));
+        report("fixed step", fixes::fixed_step::install(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);

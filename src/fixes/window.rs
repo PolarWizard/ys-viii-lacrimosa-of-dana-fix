@@ -50,7 +50,7 @@ pub fn keep_running_unfocused(module: &ModuleInfo) -> bool {
 }
 
 /// Whether the foreground window belongs to this process.
-fn game_in_front() -> bool {
+pub fn game_in_front() -> bool {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     pid == unsafe { GetCurrentProcessId() }

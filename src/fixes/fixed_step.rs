@@ -1,0 +1,626 @@
+//! A fixed 60 Hz simulation step under a free draw rate, behind a
+//! development key.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use grapnel::Context;
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::core::PCWSTR;
+
+use crate::fixes::window::game_in_front;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
+
+// CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
+const RENDERER: usize = 0x10;
+const INPUT_MODE: usize = 0x30; // R+0x20, the touch update's second argument
+const PRESENT_COUNT: usize = 0x34; // R+0x24, u32, +1 per Present
+const PRESENT_STAMP: usize = 0x64518; // R+0x64508, f64 ms of the last Present
+const FRAME_TIME: usize = 0x64520; // R+0x64510, f32, time since the last Present in 60 FPS frames
+const HALF_FRAME_TIME: usize = 0x64524; // R+0x64514
+const PAD_STATE: usize = 0x120448;
+const TOUCH: usize = 0x123eb0;
+const CPAD: usize = 0x16b2d0;
+const LEVEL_MASK: usize = 0x16c0c8;
+const MOVIE: usize = 0x16bbb0;
+const CGAME: usize = 0x172178;
+const STEP_COUNT: usize = 0x1723fc; // i8, re-read by the loop every iteration
+
+// CGame, GameMain and the frame limiter.
+const LAST_DEVICE: usize = 0x60; // CGame+0x60, the last-device update's argument
+const SAVE_DIALOG_BUSY: usize = 0x2c71c4;
+const GAME_MAIN: usize = 0x251bf8;
+const STOP_FLAGS: usize = 0x2ebbb0;
+const STOPFLAG_YESNO: u32 = 0x200;
+const GM_CGAME: usize = 0x1e00;
+const STEP_FACTOR: usize = 0x185740; // f32, the filtered frame factor of the last step
+const PC_MOUSE: usize = 0x68; // in the PC system object
+const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limiter
+
+/// Steps run per drawn frame at most; the rest of a long frame is dropped.
+const MAX_STEPS: f32 = 4.0;
+/// A measured frame this close to one 60 FPS frame counts as exactly one.
+const SNAP: f32 = 0.05;
+const VANILLA_RATE: f64 = 60.0;
+const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
+/// A 5-byte NOP over a `CALL rel32`.
+const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
+
+// Discontinuity flags: the next draw follows something no step accounts for.
+const MAP_LOADED: u32 = 1;
+const NESTED_PRESENT: u32 = 2;
+const PRELUDE_PRESENT: u32 = 4;
+const TOGGLED: u32 = 8;
+
+/// The loop's bookkeeping.
+///
+/// Every hook site runs on the main thread: the loading thread presents
+/// through its own frame callback, which reaches none of them. No hook holds
+/// the lock across a call into the game, so the reset hook, which the nested
+/// frames of a yes/no box reach between the step hooks, never finds it taken.
+static STATE: Mutex<State> = Mutex::new(State::new());
+
+struct State {
+    /// The key's latched value. The limiter hook sets it before each frame,
+    /// and every other site in that frame reads it.
+    on: bool,
+    key_down: bool,
+    /// Steps owed, in 60 FPS frames.
+    owed: f32,
+    /// Steps the loop exit takes off `owed`.
+    paid: i8,
+    /// The step count written for this frame; 0 skips the post slot.
+    count: i8,
+    /// R+0x64510 and R+0x64514 as this frame's Present measured them.
+    measured: (f32, f32),
+    map_loaded: bool,
+    presents_at_p: u32,
+    stamp_at_step: u64,
+    reset_owed: bool,
+    /// GameMain+0x185740 summed over the steps since the play-time call.
+    play_sum: f32,
+    /// GameMain and its own +0x185740, put back after the play-time call.
+    play_saved: Option<(usize, f32)>,
+    target: f64,
+    shared: Shared,
+    stats: Stats,
+}
+
+/// Kept current for the draw-time code that blends between steps; nothing
+/// reads `in_step` or `discontinuity` yet.
+#[allow(dead_code)]
+struct Shared {
+    in_step: bool,
+    steps_since_draw: u32,
+    discontinuity: u32,
+}
+
+struct Stats {
+    since: Option<Instant>,
+    frames: u32,
+    steps: u32,
+    /// Frames by steps run: 0, 1, 2, 3, 4, more (fast-forward).
+    per_frame: [u32; 6],
+    nested: u32,
+    prelude: u32,
+    resets_paid: u32,
+    map_loads: u32,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            on: false,
+            key_down: false,
+            owed: 0.0,
+            paid: 0,
+            count: 0,
+            measured: (0.0, 0.0),
+            map_loaded: false,
+            presents_at_p: 0,
+            stamp_at_step: 0,
+            reset_owed: false,
+            play_sum: 0.0,
+            play_saved: None,
+            target: VANILLA_RATE,
+            shared: Shared { in_step: false, steps_since_draw: 0, discontinuity: 0 },
+            stats: Stats::new(None),
+        }
+    }
+
+    fn toggle(&mut self) {
+        self.on = !self.on;
+        self.owed = 0.0;
+        self.shared.discontinuity |= TOGGLED;
+        if self.on {
+            self.target = display_rate().unwrap_or(VANILLA_RATE);
+            self.stats = Stats::new(Some(Instant::now()));
+            log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz", self.target));
+        } else {
+            log("fixed step: off (F8)");
+        }
+    }
+
+    /// Logs the counts since the last summary and starts the next period.
+    fn summarise(&mut self) {
+        let s = &self.stats;
+        let [s0, s1, s2, s3, s4, more] = s.per_frame;
+        log(&format!(
+            "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
+             {} steps with a nested Present, {} frames with prelude Presents, {} resets paid, {} map loads, limit {} Hz",
+            s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
+            s.frames,
+            s.steps,
+            s.nested,
+            s.prelude,
+            s.resets_paid,
+            s.map_loads,
+            self.target,
+        ));
+        self.stats = Stats::new(Some(Instant::now()));
+        if game_in_front() {
+            self.target = display_rate().unwrap_or(self.target);
+        }
+    }
+}
+
+impl Stats {
+    const fn new(since: Option<Instant>) -> Self {
+        Self { since, frames: 0, steps: 0, per_frame: [0; 6], nested: 0, prelude: 0, resets_paid: 0, map_loads: 0 }
+    }
+}
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The refresh rate of the monitor that holds the foreground window, or
+/// `None` if Windows reports the hardware default (0 or 1).
+fn display_rate() -> Option<f64> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let ok = unsafe {
+        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+            && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+    };
+    (ok && mode.dmDisplayFrequency > 1).then_some(f64::from(mode.dmDisplayFrequency))
+}
+
+/// The engine functions the hooks call, read from the `CALL rel32`s inside
+/// the signatures, and the save worker's state word.
+#[derive(Clone, Copy)]
+struct Game {
+    input_frame_update: InputUpdateFn,
+    pc_system: GetterFn,
+    pc_mouse_update: ObjectFn,
+    touch_update: TouchUpdateFn,
+    detect_last_device: ObjectFn,
+    reset_frame_flags: ObjectFn,
+    save_worker_state: usize,
+}
+
+/// `FUN_1401d2cc0(pad state, R, CPad, level mask, R+0x64514)`.
+type InputUpdateFn = unsafe extern "C" fn(usize, usize, usize, usize, f32);
+/// `FUN_1401d37c0(touch, R+0x20, pad state)`.
+type TouchUpdateFn = unsafe extern "C" fn(usize, i32, usize);
+type GetterFn = unsafe extern "C" fn() -> usize;
+type ObjectFn = unsafe extern "C" fn(usize);
+
+impl Game {
+    /// The four input producers, in the frame function's order, with the
+    /// arguments it builds at 0x1401c6585..0x1401c65f6.
+    fn poll_input(&self, cglobal: usize, half_frame_time: f32) {
+        unsafe {
+            (self.input_frame_update)(
+                cglobal + PAD_STATE,
+                cglobal + RENDERER,
+                cglobal + CPAD,
+                cglobal + LEVEL_MASK,
+                half_frame_time,
+            );
+            (self.pc_mouse_update)((self.pc_system)() + PC_MOUSE);
+            (self.touch_update)(cglobal + TOUCH, read::<i32>(cglobal + INPUT_MODE), cglobal + PAD_STATE);
+            (self.detect_last_device)(read::<usize>(cglobal + CGAME) + LAST_DEVICE);
+        }
+    }
+
+    /// The PC save or load dialog owns the input: the loop clears the pad
+    /// state before every step.
+    fn save_dialog_open(&self, cgame: usize) -> bool {
+        unsafe { read::<i32>(self.save_worker_state) != 0 && read::<i32>(cgame + SAVE_DIALOG_BUSY) == 0 }
+    }
+}
+
+/// Limiter call in the main loop (RAX = timer, RDI = CGlobal): latches the
+/// key, then owns the target.
+fn at_limiter(ctx: &mut Context) {
+    let mut s = state();
+    if game_in_front() {
+        let down = unsafe { GetAsyncKeyState(i32::from(VK_F8.0)) } as u16 & 0x8000 != 0;
+        if down && !s.key_down {
+            s.toggle();
+        }
+        s.key_down = down;
+    }
+    if !s.on {
+        return;
+    }
+    if s.stats.since.is_some_and(|t| t.elapsed() >= SUMMARY_PERIOD) {
+        s.summarise();
+    }
+    unsafe {
+        write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
+        if read::<usize>(ctx.rdi as usize + MOVIE) == 0 {
+            ctx.xmm1.f64()[0] = s.target;
+        }
+    }
+}
+
+/// P, after the draw and the NOPed producers, before the play-time call.
+fn at_play_time(ctx: &mut Context, game: &Game) {
+    let cglobal = ctx.rdi as usize;
+    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+    let poll = {
+        let mut s = state();
+        s.shared.steps_since_draw = 0;
+        s.shared.discontinuity = 0;
+        s.presents_at_p = unsafe { read::<u32>(cglobal + PRESENT_COUNT) };
+        let sum = std::mem::take(&mut s.play_sum);
+        let gm = unsafe { read::<usize>(cgame + GAME_MAIN) };
+        if s.on && gm != 0 {
+            s.play_saved = Some((gm, unsafe { read::<f32>(gm + STEP_FACTOR) }));
+            unsafe { write(gm + STEP_FACTOR, sum) };
+        }
+        !s.on || game.save_dialog_open(cgame)
+    };
+    if poll {
+        game.poll_input(cglobal, unsafe { read::<f32>(cglobal + HALF_FRAME_TIME) });
+    }
+}
+
+/// C, after the Present: plans this frame's steps.
+fn at_count(ctx: &mut Context) {
+    let cglobal = ctx.rdi as usize;
+    let mut s = state();
+    if let Some((gm, value)) = s.play_saved.take()
+        && unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) } == gm
+    {
+        unsafe { write(gm + STEP_FACTOR, value) };
+    }
+    let map_loaded = std::mem::take(&mut s.map_loaded);
+    if !s.on {
+        return;
+    }
+    let measured = unsafe { (read::<f32>(cglobal + FRAME_TIME), read::<f32>(cglobal + HALF_FRAME_TIME)) };
+    s.measured = measured;
+    if map_loaded {
+        s.owed = 0.0;
+        s.shared.discontinuity |= MAP_LOADED;
+    }
+    if unsafe { read::<u32>(cglobal + PRESENT_COUNT) }.wrapping_sub(s.presents_at_p) > 1 {
+        s.shared.discontinuity |= PRELUDE_PRESENT;
+        s.stats.prelude += 1;
+    }
+    s.owed += if (measured.0 - 1.0).abs() <= SNAP { 1.0 } else { measured.0 };
+    let whole = s.owed.floor();
+    if whole > MAX_STEPS {
+        s.owed -= whole - MAX_STEPS;
+    }
+    let steps = whole.min(MAX_STEPS) as i8;
+    let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
+    // The game's count is above 1 only in fast-forward (x8 or x16 of 1).
+    (s.count, s.paid) = match (vanilla > 1, steps > 0) {
+        (true, true) => (vanilla, 1),
+        (true, false) => (0, 0),
+        (false, _) => (steps, steps),
+    };
+    unsafe { write(cglobal + STEP_COUNT, s.count) };
+}
+
+/// D, the top of every step.
+fn at_step(ctx: &mut Context, game: &Game) {
+    let cglobal = ctx.rdi as usize;
+    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+    let (reset, poll) = {
+        let mut s = state();
+        let reset = std::mem::take(&mut s.reset_owed);
+        if s.on {
+            unsafe {
+                write(cglobal + FRAME_TIME, 1.0f32);
+                write(cglobal + HALF_FRAME_TIME, 0.5f32);
+                s.stamp_at_step = read::<u64>(cglobal + PRESENT_STAMP);
+            }
+            s.shared.in_step = true;
+        }
+        (reset, s.on && !game.save_dialog_open(cgame))
+    };
+    // Off, a debt exists only if the key went off before a step paid it.
+    let gm = if reset { unsafe { read::<usize>(cgame + GAME_MAIN) } } else { 0 };
+    if gm != 0 {
+        unsafe { (game.reset_frame_flags)(gm) };
+        state().stats.resets_paid += 1;
+    }
+    if poll {
+        game.poll_input(cglobal, 0.5);
+    }
+}
+
+/// E, after the update slot returns.
+fn at_step_end(ctx: &mut Context) {
+    let cglobal = ctx.rdi as usize;
+    let gm = unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) };
+    let mut s = state();
+    if gm != 0 {
+        s.play_sum += unsafe { read::<f32>(gm + STEP_FACTOR) };
+    }
+    s.shared.steps_since_draw += 1;
+    if !s.on {
+        return;
+    }
+    s.shared.in_step = false;
+    s.stats.steps += 1;
+    if unsafe { read::<u64>(cglobal + PRESENT_STAMP) } != s.stamp_at_step {
+        s.shared.discontinuity |= NESTED_PRESENT;
+        s.stats.nested += 1;
+    }
+}
+
+/// F, the loop exit.
+fn at_loop_exit(ctx: &mut Context) {
+    let cglobal = ctx.rdi as usize;
+    let mut s = state();
+    if !s.on {
+        return;
+    }
+    s.shared.in_step = false;
+    unsafe {
+        write(cglobal + FRAME_TIME, s.measured.0);
+        write(cglobal + HALF_FRAME_TIME, s.measured.1);
+    }
+    s.owed -= f32::from(s.paid);
+    s.stats.frames += 1;
+    let bucket = (s.shared.steps_since_draw as usize).min(5);
+    s.stats.per_frame[bucket] += 1;
+}
+
+/// G, after the post slot's load into RAX.
+fn at_post_slot(ctx: &mut Context) {
+    let s = state();
+    if s.on && s.count == 0 {
+        ctx.rax = 0;
+    }
+}
+
+/// H, the NOPed actor reset at the end of the 3D pass (RBP = GameMain).
+fn at_reset(ctx: &mut Context, game: &Game) {
+    let gm = ctx.rbp as usize;
+    let yes_no = unsafe { read::<u32>(read::<usize>(gm + GM_CGAME) + STOP_FLAGS) } & STOPFLAG_YESNO != 0;
+    {
+        let mut s = state();
+        if s.on && !yes_no {
+            s.reset_owed = true;
+            return;
+        }
+        s.reset_owed = false;
+    }
+    unsafe { (game.reset_frame_flags)(gm) };
+}
+
+/// Replaces each `CALL rel32` in `calls` with a NOP and installs `hook` at
+/// `at`, or puts the calls back if the hook does not go in.
+fn move_calls<F>(module: &ModuleInfo, tag: &str, calls: &[usize], at: usize, hook: F) -> bool
+where
+    F: FnMut(&mut Context) + Send + 'static,
+{
+    let saved: Vec<[u8; 5]> = calls.iter().map(|&call| unsafe { read(call) }).collect();
+    for &call in calls {
+        write_code(call, &NOP5);
+    }
+    if hook_at(module, tag, at, hook) {
+        return true;
+    }
+    for (&call, bytes) in calls.iter().zip(&saved) {
+        write_code(call, bytes);
+    }
+    false
+}
+
+/// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
+/// frame, while frames are drawn at the refresh rate of the monitor that
+/// holds the game window. Off at start; F8 switches it while the game window
+/// is in front. Motion is not interpolated: it moves in 60 Hz steps.
+///
+/// # How it was found
+///
+/// The main loop `FUN_1401c4910` calls the limiter `FUN_14003a920(timer,
+/// 60.0)` and then `FUN_1401c5ec0(CGlobal)`, which runs one drawn frame with
+/// CGlobal in RDI and the renderer R at CGlobal+0x10:
+///
+/// ```text
+/// 0x1401c49f8  MOV  RCX,RAX / CALL FUN_14003a920   ; limiter            <- limiter hook
+/// 0x1401c5f2a  CALL FUN_140021f20         ; 1 or 2 from R+0x64510, divided
+///                                         ; and floored to 1; x8 or x16 in fast-forward
+/// 0x1401c601a  MOV  [RDI+0x1723fc],BL     ; the step count
+/// 0x1401c6027  JZ                         ; CGlobal+0x16bbb0 != 0: movie, no step
+///              draw slots                 ; FUN_14028e4b0 draws the 3D
+/// 0x1401c65ac  CALL FUN_1401d2cc0         ; pad and keyboard edges      <- NOP
+/// 0x1401c65ba  CALL FUN_14002ae30         ; mouse                       <- NOP
+/// 0x1401c65d0  CALL FUN_1401d37c0         ; touch                       <- NOP
+/// 0x1401c65f6  CALL FUN_1401d44d0         ; last input device           <- NOP
+/// 0x1401c65fb  ... CALL FUN_1401b6920     ; play time, PC save dialog   <- P
+/// 0x1401c6616  CALL FUN_1401c8310         ; Present
+/// 0x1401c661b                                                           <- C
+/// 0x1401c6640  loop top                                                 <- D
+/// 0x1401c6860  CALL RAX                   ; the update slot: one step
+/// 0x1401c6862  MOV  [RDI+0x1723fa],AL     ; its result                  <- E
+///              JL loop top                ; i < [RDI+0x1723fc], re-read every pass
+/// 0x1401c68a1  loop exit                                                <- F
+/// 0x1401c6a7b  MOV  RAX,[RDI+0x172160]    ; the post slot
+/// 0x1401c6a82  TEST RAX,RAX / JZ                                        <- G
+/// ```
+///
+/// - Every Present (`FUN_14002f060`) stamps R+0x64508 (f64 ms), stores
+///   R+0x64510 = clamp(ms since the last stamp, 1, 100) * 60 / 1000 and half
+///   of it in R+0x64514, and adds 1 to R+0x24. The step derives every rate
+///   from R+0x64510 (`FUN_14029d9e0`: the filtered factor GameMain+0x185740,
+///   the actor factors and timers), and the loop body adds R+0x64514 to the
+///   30 Hz counter, the sound clocks and the autosave indicator. Outside
+///   fast-forward the count is 1: one step per drawn frame, of that frame's
+///   length.
+/// - `FUN_14028e4b0` ends with `FUN_140274a90(GameMain)` (H, 0x14028f998),
+///   which clears every actor's drawn flags (+0xefb, +0xf05, +0x1a0); only a
+///   step sets them again, so a second draw without a step shows no
+///   characters. The call is skipped in the inactive pause and the overlay
+///   menus (0x14028f96f..0x14028f993).
+/// - `FUN_1401b6920` adds GameMain+0x185740 to the play time once per call
+///   and runs the PC save dialog (`FUN_14040ac30`), which reads the input
+///   edges per Present. While it works (`DAT_1406a1410 != 0` and
+///   CGame+0x2c71c4 == 0, CGame = `[CGlobal+0x172178]`) the loop clears the
+///   pad state before each step (0x1401c66ec..0x1401c671f).
+/// - The yes/no boxes `FUN_1403262b0` and `FUN_140325cc0` run whole frames of
+///   their own (input, draw slots, update slot, Present at 60 FPS) with bit
+///   0x200 of CGame+0x2ebbb0 set, nested inside a step or inside
+///   `FUN_1401b6920`.
+/// - `FUN_14003a920` replaces its target with the one-shot timer+0x208 (200
+///   from the player update, 72 from climbing) and clears it.
+/// - `FUN_1402f0580` loads a map, only after the post slot (from the deferred
+///   queue) or from a save load.
+///
+/// Every signature below matches once in `.text`, and no branch lands inside
+/// the bytes a hook replaces. E hooks the 6-byte store alone: a longer patch
+/// would cover 0x1401c6868, the target of the null-slot `JZ`. The post-slot
+/// signature keeps the trailing `MOV EDX,R15D`; without it, it also matches
+/// the post-slot calls of the two yes/no boxes. The save worker's state word
+/// `DAT_1406a1410` comes from the loop's own test of it at 0x1401c66f5.
+///
+/// # Why it works
+///
+/// - Limiter: the target is the monitor's refresh rate, and the one-shot
+///   override is cleared. While a movie plays the target stays 60: the movie
+///   branch runs no step and counts Presents.
+/// - C: an accumulator in 60 FPS frames takes the measured R+0x64510; a value
+///   within 5% of 1.0 counts as exactly 1.0, so a 60 Hz display runs one step
+///   per frame. Whole frames become the count, at most 4: the rest is
+///   dropped, and the game slows down as it does past 100 ms. A game count
+///   above 1 is fast-forward: a frame that owes a step keeps that count and
+///   pays one. A map load empties the accumulator.
+/// - D, every step: R+0x64510 = 1.0 and R+0x64514 = 0.5, the times of an
+///   exact 60 FPS frame, so every value the step derives is the 60 FPS one.
+///   F puts the measured times back for the per-Present readers and takes
+///   the paid steps off the accumulator.
+/// - Input: the four producers are NOPed and run at D, so every step sees
+///   its own edges and a frame without a step polls nothing. While the save
+///   dialog works, P runs them in their own place instead: the dialog reads
+///   them once per Present, and the steps clear the pad anyway.
+/// - H turns the reset into a debt that D pays before the next step, so a
+///   draw without a step before it still shows the characters. Inside a
+///   yes/no box (bit 0x200) H resets at once, as the box's own frames need,
+///   and that reset settles the debt.
+/// - Play time: P hands `FUN_1401b6920` the sum of GameMain+0x185740 over the
+///   steps since the last P, and C puts the last step's value back.
+/// - G: with no step this frame, RAX = 0 makes the `JZ` skip the post slot,
+///   so events and scripts run once per step.
+/// - Discontinuities: the Present count R+0x24, noted at P and compared at C,
+///   catches the save dialog's yes/no box presenting in between; the stamp
+///   R+0x64508, noted at D and compared at E, catches a yes/no box or the
+///   loading thread presenting inside a step. These two, a map load and a
+///   toggle each set a flag for the next draw. One log line every 5 s counts
+///   the frames, the steps per frame and each of these events.
+///
+/// The limiter hook reads the key once per frame, before the frame, and
+/// every site follows that value until the next frame; a toggle empties the
+/// accumulator. Off, the game behaves as without the hooks: P runs the NOPed
+/// producers in order with the frame function's arguments (nothing between
+/// the calls reads their output, and the counter CGlobal+0x172400 that gates
+/// the last call goes from 0 to 1 every frame, so it always runs), H calls
+/// the reset at once, and
+/// the other sites change nothing. Every hook is in before the limiter hook
+/// goes in last, so a failed install leaves the key unread.
+pub fn install(module: &ModuleInfo) -> bool {
+    const LIMITER_SIG: &str = "0F 28 CE    48 8B C8    E8 ?? ?? ?? ??    48 8B CF    E8 ?? ?? ?? ??    85 C0    75 E4";
+    const RESET_SIG: &str = "F6 85 68 57 18 00 20    75 25    48 83 BD 10 1E 00 00 00    74 13    8B 85 08 1E 00 00    \
+         83 F8 03    74 10    83 C0 F7    83 F8 02    76 08    48 8B CD    E8 ?? ?? ?? ??";
+    const INPUT_SIG: &str = "4C 8D 8F C8 C0 16 00    48 8D 57 10    F3 0F 11 44 24 20    48 8D 8F 48 04 12 00    \
+         E8 ?? ?? ?? ??    E8 ?? ?? ?? ??    48 8D 48 68    E8 ?? ?? ?? ??";
+    const TOUCH_SIG: &str = "8B 57 30    48 8D 8F B0 3E 12 00    4C 8D 87 48 04 12 00    E8 ?? ?? ?? ??    \
+         FF 87 ?? ?? ?? ??    44 39 AF 00 24 17 00    7E 17    48 8B 8F 78 21 17 00    48 83 C1 60    \
+         44 89 AF 00 24 17 00    E8 ?? ?? ?? ??";
+    const PLAY_TIME_SIG: &str = "0F BE 97 FC 23 17 00    45 0F B6 C7    48 8B 8F 78 21 17 00    E8 ?? ?? ?? ??";
+    const COUNT_SIG: &str = "48 8B 0D ?? ?? ?? ??    E8 ?? ?? ?? ??    41 8B ED    40 38 AF FC 23 17 00";
+    const STEP_SIG: &str = "F3 0F 10 8F 24 45 06 00    F2 0F 10 05 ?? ?? ?? ??    0F 5A C9";
+    const STEP_END_SIG: &str = "FF D0    88 87 FA 23 17 00    F3 0F 10 8F 24 45 06 00";
+    const LOOP_EXIT_SIG: &str = "45 33 ED    48 8B 8F 78 21 17 00    4C 8B 64 24 68";
+    const POST_SLOT_SIG: &str = "48 8B 87 60 21 17 00    48 85 C0    74 ??    48 63 8F 68 21 17 00    41 8B D7";
+    const MAP_LOAD_SIG: &str = "48 8B C4    44 89 40 18    55 53 56 57 41 54 41 55 41 56 41 57    \
+         48 8D A8 18 FD FF FF    48 81 EC A8 03 00 00";
+    const SAVE_STATE_SIG: &str = "83 B9 C4 71 2C 00 00    75 ??    83 3D ?? ?? ?? ?? 00    74 ??";
+
+    let tag = "fixed step";
+    let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
+    let (
+        Some(limiter),
+        Some(reset),
+        Some(input),
+        Some(touch),
+        Some(play_time),
+        Some(count),
+        Some(step),
+        Some(step_end),
+        Some(loop_exit),
+        Some(post_slot),
+        Some(map_load),
+        Some(save_state),
+    ) = (
+        site(LIMITER_SIG, 3),
+        site(RESET_SIG, 0x29),
+        site(INPUT_SIG, 0x18),
+        site(TOUCH_SIG, 0x11),
+        site(PLAY_TIME_SIG, 0),
+        site(COUNT_SIG, 0),
+        site(STEP_SIG, 0),
+        site(STEP_END_SIG, 2),
+        site(LOOP_EXIT_SIG, 3),
+        site(POST_SLOT_SIG, 7),
+        site(MAP_LOAD_SIG, 0),
+        site(SAVE_STATE_SIG, 9),
+    )
+    else {
+        return false;
+    };
+    // From the first producer call: +5 the PC system getter, +0xe the mouse.
+    // From the touch call: +0x26 the last-device update.
+    let producers = [input, input + 0xe, touch, touch + 0x26];
+    let call = |at: usize| rip_target(at, 1, 5);
+    let game = unsafe {
+        Game {
+            input_frame_update: std::mem::transmute::<usize, InputUpdateFn>(call(input)),
+            pc_system: std::mem::transmute::<usize, GetterFn>(call(input + 5)),
+            pc_mouse_update: std::mem::transmute::<usize, ObjectFn>(call(input + 0xe)),
+            touch_update: std::mem::transmute::<usize, TouchUpdateFn>(call(touch)),
+            detect_last_device: std::mem::transmute::<usize, ObjectFn>(call(touch + 0x26)),
+            reset_frame_flags: std::mem::transmute::<usize, ObjectFn>(call(reset)),
+            save_worker_state: rip_target(save_state, 2, 7),
+        }
+    };
+
+    move_calls(module, tag, &producers, play_time, move |ctx| at_play_time(ctx, &game))
+        && move_calls(module, tag, &[reset], reset, move |ctx| at_reset(ctx, &game))
+        && hook_at(module, tag, count, at_count)
+        && hook_at(module, tag, step, move |ctx| at_step(ctx, &game))
+        && hook_at(module, tag, step_end, at_step_end)
+        && hook_at(module, tag, loop_exit, at_loop_exit)
+        && hook_at(module, tag, post_slot, at_post_slot)
+        && hook_at(module, tag, map_load, |_| {
+            let mut s = state();
+            s.map_loaded = true;
+            s.stats.map_loads += 1;
+        })
+        && hook_at(module, tag, limiter, at_limiter)
+}
