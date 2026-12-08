@@ -1,4 +1,4 @@
-//! The graphics adapter.
+//! The graphics adapter and the display mode.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HRESULT, Interface};
 
-use crate::utils::{ModuleInfo, find_import, log, log_warn, read, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, find_import, log, log_error, log_warn, read, write_code};
 
 /// `D3D11CreateDevice`, with every pointer argument passed through untyped.
 type CreateDeviceFn = unsafe extern "system" fn(
@@ -131,5 +131,88 @@ pub fn prefer_high_performance_gpu(module: &ModuleInfo) -> bool {
     let _ = CREATE_DEVICE.set(unsafe { std::mem::transmute::<usize, CreateDeviceFn>(read::<usize>(slot)) });
     write_code(slot, &(create_device as CreateDeviceFn as usize).to_le_bytes());
     log(&format!("{tag} : Hooked import D3D11CreateDevice @ {}+{:x}", module.name, module.rva(slot)));
+    true
+}
+
+/// `FUN_1401b2d60(pc_system, mode, w, h, x, y, remember)`, the display-mode
+/// apply.
+type ApplyDisplayModeFn = unsafe extern "system" fn(usize, i32, i32, i32, i32, i32, u8);
+
+static APPLY_DISPLAY_MODE: OnceLock<ApplyDisplayModeFn> = OnceLock::new();
+
+/// The back-buffer render-target view, `[[R+0x1cf8]+8]` with R the renderer
+/// at PC-system +0x0.
+fn back_buffer_view(pc_system: usize) -> usize {
+    unsafe { read::<usize>(read::<usize>(read::<usize>(pc_system) + 0x1cf8) + 8) }
+}
+
+/// Applies the display mode; if a fullscreen mode leaves no back buffer,
+/// applies windowed mode at the same size instead.
+unsafe extern "system" fn apply_display_mode(pc_system: usize, mode: i32, w: i32, h: i32, x: i32, y: i32, remember: u8) {
+    let apply = APPLY_DISPLAY_MODE.get().unwrap();
+    unsafe { apply(pc_system, mode, w, h, x, y, remember) };
+    if mode == 0 || back_buffer_view(pc_system) != 0 {
+        return;
+    }
+    log_error(&format!("display (windowed fallback): window mode {mode} at {w}x{h} left no back buffer, switching to windowed"));
+    unsafe { apply(pc_system, 0, w, h, x, y, remember) };
+    if back_buffer_view(pc_system) == 0 {
+        log_error("display (windowed fallback): windowed mode left no back buffer either");
+    }
+}
+
+/// Falls back to windowed mode when switching to exclusive fullscreen or
+/// borderless leaves the swap chain without a back buffer, which would crash
+/// the next frame and, in exclusive mode, every later start.
+///
+/// # How it was found
+///
+/// Every swap-chain resize goes through the display-mode apply
+/// `FUN_1401b2d60` (startup, `WM_SIZE`, `WM_ACTIVATEAPP`,
+/// `WM_EXITSIZEMOVE`, the options menu) into `FUN_14002a820`. After
+/// `ResizeTarget` succeeds, that releases the back-buffer view and clears
+/// its pointer (0x14002aa04), then rebuilds it only if `ResizeBuffers`
+/// (0x14002aa53), `SetFullscreenState(mode == 1)` (0x14002aa70),
+/// `GetBuffer` and `CreateRenderTargetView` all succeed. It reports no
+/// failure, and the caller records the new mode at PC-system +0x44 anyway.
+/// The Present command then reads the view with no null check:
+///
+/// ```text
+/// MOV  RAX,[RBX+0x1cf8]
+/// ...
+/// MOV  RCX,[RAX+0x8]          ; back-buffer view, null after a failed resize
+/// MOV  RAX,[RCX]              ; access violation at 0x1400187df
+/// CALL [RAX+0x38]             ; GetResource
+/// ```
+///
+/// `SetFullscreenState(TRUE)` fails, for example, with
+/// `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` when the window is not in front at
+/// that moment. The game writes the recorded mode to settings.ini as
+/// `WindowMode` on `WM_CLOSE`, and `FUN_14002ade0` applies it at every start.
+///
+/// # Why it works
+///
+/// The detour runs the original, then reads the view. If a mode other than
+/// windowed left it null, which is the path that crashes at the next
+/// Present, it calls the original again with mode 0 and the same size and
+/// position. The windowed branch leaves exclusive mode first when that is
+/// the recorded mode (a resize at the client size with
+/// `SetFullscreenState(FALSE)`), sets the windowed style, resizes at the
+/// requested size and records mode 0, so the view is rebuilt and
+/// settings.ini saves windowed. A successful switch, and any windowed
+/// apply, runs unchanged. It applies at every aspect ratio, as the failure
+/// does not depend on it.
+pub fn fall_back_to_windowed(module: &ModuleInfo) -> bool {
+    const APPLY_DISPLAY_MODE_SIG: &str =
+        "40 55    53    57    41 55    41 56    41 57    48 8D 6C 24 ??    48 81 EC ?? ?? ?? ??    C6 41 60 01    8B FA";
+
+    let tag = "display (windowed fallback)";
+    let Some(entry) = find(module, &SignatureHook { tag, signature: APPLY_DISPLAY_MODE_SIG, offset: 0 }) else {
+        return false;
+    };
+    let Some(original) = detour_at(module, tag, entry, apply_display_mode as *const u8) else {
+        return false;
+    };
+    let _ = APPLY_DISPLAY_MODE.set(unsafe { std::mem::transmute::<usize, ApplyDisplayModeFn>(original) });
     true
 }

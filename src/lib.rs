@@ -80,6 +80,7 @@ fn main(this_module: HMODULE) {
         report("resolution (render size cap)", fixes::resolution::cap_render_size(&module));
         report("resolution (window position)", fixes::resolution::restore_window_position(&module));
         report("display (GPU)", fixes::display::prefer_high_performance_gpu(&module));
+        report("display (windowed fallback)", fixes::display::fall_back_to_windowed(&module));
         report("prompts", fixes::prompts::match_controller(&module));
         report("draw distance", fixes::visibility::extend_draw_distance(&module));
         report("draw distance (characters)", fixes::visibility::extend_character_range(&module));
