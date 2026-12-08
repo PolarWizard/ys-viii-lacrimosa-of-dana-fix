@@ -88,7 +88,8 @@ impl Skin {
     }
 }
 
-/// A tree's nodes in the order the game poses them, and its bone sets.
+/// A tree's nodes, depth first through the child lists, and its bone sets.
+/// The order only gives each matrix its place in `prev`.
 #[derive(Debug, Default, PartialEq)]
 struct Walk {
     nodes: Vec<usize>,
@@ -211,6 +212,11 @@ struct Registry {
     /// The steps run, counted at D.
     epoch: u32,
     actors: HashMap<usize, Actor>,
+    /// The map of the D before, kept for its memory.
+    spare: HashMap<usize, Actor>,
+    /// A's roots to blend, and the roots that only the move or turn limit holds.
+    picked: HashSet<usize>,
+    held: HashSet<usize>,
     /// The roots and the actors A wrote over, with the actors' own values.
     open: Vec<usize>,
     open_actors: Vec<(usize, usize, Mtx, [f32; 3])>,
@@ -245,13 +251,9 @@ fn too_far(prev: &Mtx, cur: &Mtx) -> bool {
 /// The actors in the game's object list: the entries whose vftable slot 13
 /// is `Actor_PerFrameFlagReset`.
 fn actor_list() -> Vec<usize> {
-    let (cglobal, key) = (CGLOBAL.load(Relaxed), ACTOR_RESET.load(Relaxed));
-    if cglobal == 0 {
-        return Vec::new();
-    }
+    let key = ACTOR_RESET.load(Relaxed);
     unsafe {
-        let cgame = read::<usize>(cglobal + CGAME);
-        let list = if cgame == 0 { 0 } else { read::<usize>(cgame + ACTOR_LIST) };
+        let list = read::<usize>(read::<usize>(CGLOBAL.load(Relaxed) + CGAME) + ACTOR_LIST);
         let count = if list == 0 { 0 } else { read::<i32>(ACTOR_COUNT.load(Relaxed)).clamp(0, MAX_ACTORS) };
         (0..count as usize)
             .map(|i| read::<usize>(list + i * 8))
@@ -319,7 +321,8 @@ impl Registry {
     /// `actors` are live actors.
     unsafe fn step(&mut self, actors: &[usize]) {
         self.epoch = self.epoch.wrapping_add(1);
-        let old = std::mem::take(&mut self.actors);
+        std::mem::swap(&mut self.actors, &mut self.spare);
+        self.actors.clear();
         for &actor in actors {
             let now = unsafe {
                 Actor {
@@ -329,7 +332,7 @@ impl Registry {
                     ground: read(actor + GROUND),
                 }
             };
-            if old.get(&actor).is_some_and(|was| was.root == now.root && was.parent != now.parent) {
+            if self.spare.get(&actor).is_some_and(|was| was.root == now.root && was.parent != now.parent) {
                 self.jump(now.root, "parent");
             }
             self.actors.insert(actor, now);
@@ -343,8 +346,9 @@ impl Registry {
     ///
     /// Every registered root is a live node, and `live` are live actors.
     unsafe fn blend(&mut self, alpha: f32, live: &[usize]) {
-        let Self { roots, scratch, stack, epoch, stats, actors, open, open_actors } = self;
-        let mut picked = HashSet::new();
+        let Self { roots, scratch, stack, epoch, stats, actors, picked, held, open, open_actors, .. } = self;
+        picked.clear();
+        held.clear();
         for (&root, r) in roots.iter_mut() {
             if r.posed != Some(*epoch) || !r.valid || r.jump || unsafe { read::<usize>(root + NODE_PARENT) } != 0 {
                 continue;
@@ -356,42 +360,54 @@ impl Registry {
             }
             let cur = unsafe { read::<Mtx>(root + WORLD) };
             if too_far(&r.prev[0], &cur) {
-                stats.held += 1;
+                held.insert(root);
                 continue;
             }
             stats.max_move = stats.max_move.max(distance(position(&r.prev[0]), position(&cur)));
             picked.insert(root);
         }
-        // An actor whose parent changed since D, and an attached actor whose
-        // parent is drawn as the step left it, are drawn that way too.
-        let mut dropped = Vec::new();
+        let attachment =
+            |actor: usize| unsafe { (read::<usize>(actor + MODEL), read::<[usize; 2]>(actor + ACTOR_PARENT)) };
+        // An actor whose parent changed since D is drawn as the step left it.
         for &actor in live {
-            let (root, parent) = unsafe { (read::<usize>(actor + MODEL), read::<[usize; 2]>(actor + ACTOR_PARENT)) };
-            if !picked.contains(&root) {
-                continue;
-            }
+            let (root, parent) = attachment(actor);
             if actors.get(&actor).is_some_and(|was| was.root == root && was.parent != parent) {
-                if let Some(r) = roots.get_mut(&root) {
-                    r.jump = true;
+                held.remove(&root);
+                if picked.remove(&root) {
+                    roots.get_mut(&root).unwrap().jump = true;
                     stats.snap("parent");
                 }
-                dropped.push(root);
-            } else if parent[0] != 0 && !actors.get(&parent[0]).is_some_and(|p| picked.contains(&p.root)) {
-                dropped.push(root);
             }
         }
-        for root in dropped {
-            picked.remove(&root);
+        // An attached actor's root is its parent's node: blended with the
+        // parent's root past the move and turn limit, and never without it.
+        // Repeated until nothing changes, for chains of attachments.
+        let mut again = true;
+        while again {
+            again = false;
+            for &actor in live {
+                let (root, parent) = attachment(actor);
+                if parent[0] == 0 {
+                    continue;
+                }
+                if !actors.get(&parent[0]).is_some_and(|p| picked.contains(&p.root)) {
+                    again |= picked.remove(&root);
+                } else if parent[1] != 0 && held.remove(&root) {
+                    picked.insert(root);
+                    again = true;
+                }
+            }
         }
+        stats.held += held.len() as u32;
 
         // Every root is saved before any is written: a matrix that two walks
         // reach is then saved as the step left it both times.
-        for root in &picked {
+        for root in picked.iter() {
             let r = roots.get_mut(root).unwrap();
             unsafe { r.walk.copy_to(&mut r.saved) };
         }
         stats.nodes = 0;
-        for &root in &picked {
+        for &root in picked.iter() {
             let r = roots.get_mut(&root).unwrap();
             for (i, at) in r.walk.matrices().enumerate() {
                 unsafe { write(at, mix(r.prev[i], r.saved[i], alpha)) };
@@ -471,7 +487,7 @@ impl Registry {
 
 /// `Model_UpdateWorldMatrices` (RCX = node).
 fn at_pose(root: usize) {
-    if !draw_side::on_main_thread() || unsafe { read::<usize>(root + NODE_PARENT) } != 0 {
+    if !ENABLED.load(Relaxed) || !draw_side::on_main_thread() || unsafe { read::<usize>(root + NODE_PARENT) } != 0 {
         return;
     }
     if IN_DRAW.load(Relaxed) {
@@ -494,7 +510,7 @@ fn at_free(node: usize) {
 
 /// `Node_ResetIkHistory_Recurse` (RCX = node).
 fn at_ik_reset(node: usize) {
-    if !IN_DRAW.load(Relaxed) {
+    if ENABLED.load(Relaxed) && !IN_DRAW.load(Relaxed) {
         with(|m| m.jump(node, "ik reset"));
     }
 }
@@ -592,12 +608,14 @@ impl Channel for Models {
 ///
 /// - Every pose goes through `Model_UpdateWorldMatrices` 0x140397da0 (RCX =
 ///   node): `Model_Update`, `Model_UpdateIntTime` for the `CSubAtari` parts,
-///   and the effects' model elements call it. It walks the children through
-///   `Node_UpdateWorldMatrix_Recurse` 0x140397250, which writes each node's
-///   world matrix at +0x40 (children `Node*[+0x134]` at +0x4b0, the parent
-///   at +0x4a8), and `Node_UpdateBonePalette` 0x1403934d0 fills the bone
-///   palettes. It re-enters itself on the same root (0x14039365d), and a
-///   `CSubAtari` root passes twice per step.
+///   and the effects' model elements call it. It recurses from the root
+///   through `Node_UpdateWorldMatrix_Recurse` 0x140397250, which writes each
+///   node's world matrix at +0x40 (children `Node*[+0x134]` at +0x4b0, the
+///   parent at +0x4a8). A root with the byte +0x11c set and a flat list at
+///   +0x4d0 (count +0x140) instead poses each listed node without recursing,
+///   then runs `Node_UpdateSpringBone` on each. `Node_UpdateBonePalette`
+///   0x1403934d0 fills the bone palettes and calls the funnel again on the
+///   same root (0x14039365d). A `CSubAtari` root passes twice per step.
 /// - A mesh node's bone set is at +0x448 while the byte +0x11e is 0. The
 ///   palette update needs the set's byte +0x70 to be 0 and its int16 count
 ///   +0x78 above 0 (0x14039354a, 0x140393554), and writes count matrices of
@@ -608,10 +626,19 @@ impl Channel for Models {
 /// - The draw copies what it reads as it records: `MeshSet_SetBoneMatrices`
 ///   0x14002b540 copies the palette (calls at 0x14037d86b, 0x14037e0af) and
 ///   `Mesh_RecordDraw` uploads the world matrix (0x14037da95, 0x14037e2a2).
-/// - `Model_Free` 0x140397fa0 (RCX = node) frees a node and recurses into
-///   its children, so every freed node passes its entry. None of its 39
-///   call sites is reached from the draw. `Node_RemoveChild` 0x14037c570
-///   calls it on the sub-tree it unlinks.
+/// - `Model_Free` 0x140397fa0 (RCX = node) releases a node's buffers and
+///   bone set, passes each child through `Model_Free` and then frees it, and
+///   resets the node in place (`Node_ctor`, the parent +0x4a8 kept). Its
+///   caller frees or reuses the node. Every node passes the entry before any
+///   of its memory is released. `Node_RemoveChild` 0x14037c570 calls it on
+///   the sub-tree it unlinks.
+/// - The draw reaches `Model_Free` through the co-op partner. The draw2
+///   slot `Game_Draw2DPass` calls `BtlIF_DrawHUD` (0x14028defb), whose
+///   `BtlIF_DrawSkillRing` calls `Player_HasSkillPoints` (0x1402adbc4).
+///   That calls `Coop_UpdatePartner` (0x14023d282), which with the partner
+///   byte 0x1406c15d4 set can spawn an effect, and the effect spawn frees
+///   models (`Efx_UpdateInstance` 0x1403d05c1, `Model_LoadIt3`
+///   0x14038bbfe).
 /// - `Node_ResetIkHistory_Recurse` 0x1403991a0 (RCX = node) follows a pose
 ///   that jumps: `ScrCmd_SetChrPos` (0x1404488a7, 0x1404488ea) and the party
 ///   model refresh (0x1400cac5a, 0x1400cac74). The menu character's draw
@@ -626,12 +653,14 @@ impl Channel for Models {
 ///   actor class (162 vftables) is `Actor_PerFrameFlagReset` 0x140250e60.
 /// - An actor's root node is +0x790. `Actor_ModelPass` 0x14024e160 builds it
 ///   from the world matrix +0x3d0, and for an attached actor from the
-///   parent actor +0x8b0 and its node +0x8b8, parent first. The draw reads
-///   the position +0x400 (`CCharMgr::Draw`, `Minimap_DrawHUD`) and with the
-///   ground point +0x5a0 places the blob shadow (`Actor_DrawBlobShadow`
-///   0x140241150: 0x1402411e8, 0x1402414dc). The HP gauge reads the world
-///   matrix of the node at +0x290, a node of the actor's own tree
-///   (0x1402b074d).
+///   parent actor +0x8b0 and its node +0x8b8, parent first. For an actor
+///   with both set, `Actor_BuildWorldMatrix` 0x14022c740 copies that node's
+///   world matrix +0x40 as the root's matrix and does not write +0x3d0.
+///   The draw reads the position +0x400 (`CCharMgr::Draw`,
+///   `Minimap_DrawHUD`) and with the ground point +0x5a0 places the blob
+///   shadow (`Actor_DrawBlobShadow` 0x140241150: 0x1402411e8, 0x1402414dc).
+///   The HP gauge reads the world matrix of the node at +0x290, a node of
+///   the actor's own tree (0x1402b074d).
 /// - The menu character (`Rsf_DrawModel` 0x1400bbaa0), the fishing catch and
 ///   the title scene pose their roots from the draw. A yes/no box runs the
 ///   draw and the update from inside a step, the play-time call or the post
@@ -644,11 +673,12 @@ impl Channel for Models {
 ///
 /// - Registry: the funnel's entry registers a node that has no parent, on
 ///   the main thread, while a step runs and bit 0x200 is clear. The first
-///   such call of a step walks the tree in pose order and copies every
-///   node's world matrix and every owned palette as prev: B restored them,
-///   so they are what the step before left. Later calls of the same step
-///   return. A palette that another node owns is blended through its owner,
-///   which the same walk holds.
+///   such call of a step walks the tree depth first through +0x4b0 and
+///   copies every node's world matrix and every owned palette as prev: B
+///   restored them, so they are what the step before left. Later calls of
+///   the same step return. A palette that another node owns is blended
+///   through its owner, which the same walk holds. A node that only a flat
+///   list holds is drawn as the step left it.
 /// - prev is a pose one step back only if the step before posed the root
 ///   too, no discontinuity came since, and the walk equals the one kept:
 ///   the same nodes in the same order, with the same bone set, palette,
@@ -663,9 +693,12 @@ impl Channel for Models {
 ///   then writes prev + (cur - prev) alpha over each matrix. B writes the
 ///   saved values back through the walk A compared.
 /// - Frees: `Model_Free`'s entry drops the node from the registry before
-///   the game frees it, under the lock that A and B hold, so A never walks
-///   a freed root. If a free or a map load finds the window open, it writes
-///   every saved value back first, and B then finds nothing to write.
+///   any of its memory is released, under the lock that A and B hold, so A
+///   never walks a freed root. A reset root registers again at its next pose
+///   as a new root. If a free or a map load finds the window open (the
+///   co-op partner's effect spawn), it writes every saved value back first.
+///   The rest of that draw shows the last step, and B finds nothing to
+///   write.
 /// - Discontinuities set a flag on the root. The next step's first pose
 ///   clears it but does not trust prev, so the root is blended again from
 ///   the step after: the pose may catch up with a moved actor only then.
@@ -681,9 +714,14 @@ impl Channel for Models {
 ///   3 units or less, which also keeps hidden actors parked far away out of
 ///   it. B writes them back to the actors still in the list. Only objects
 ///   that pass the slot-13 test are read or written.
-/// - Attached actors share the window's alpha with their parent. One whose
-///   parent's root is not blended is not blended either, so it stays on the
-///   parent's node.
+/// - An attached actor's root matrix equals its parent's node at both
+///   steps, so blending the two gives the same matrix. The root is blended
+///   whenever the parent's root is, even past the move or turn limit. One
+///   whose parent's root is not blended is not blended either, through
+///   every level of a chain, so it stays on the parent's node. Its +0x3d0 is
+///   not the node's motion and keeps the 3-unit limit.
+/// - With F9, F5 or F8 off, the registry is empty and every hook returns at
+///   once except `Model_Free`'s, which finds nothing to drop.
 /// - The HP gauge and anything else anchored to a node follow through the
 ///   node blend.
 /// - Inside the window the funnel registers nothing. B's restore takes the
@@ -726,7 +764,13 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Models> 
     ACTOR_RESET.store(actor_reset, Relaxed);
     ACTOR_COUNT.store(rip_target(actor_count + 10, 3, 7), Relaxed);
     *registry() = Some(Registry::default());
-    let party = |at| hook_at(module, tag, at, |_| with(|m| m.jump_all("party")));
+    let party = |at| {
+        hook_at(module, tag, at, |_| {
+            if ENABLED.load(Relaxed) {
+                with(|m| m.jump_all("party"));
+            }
+        })
+    };
     (party(switch_leader)
         && party(place)
         && party(reset_by_flags)
@@ -810,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_follows_the_pose_order() {
+    fn the_walk_lists_nodes_depth_first_then_owned_palettes() {
         let mut t = Tree(Vec::new());
         let (a, b, c) = (t.node(0.0, &[]), t.node(0.0, &[]), t.node(0.0, &[]));
         let mid = t.node(0.0, &[a, b]);
@@ -899,6 +943,47 @@ mod tests {
         m.roots.remove(&root);
         step(&mut m, root, 3.0);
         assert_eq!(drawn(&mut m, root, 0.5), 3.0);
+    }
+
+    #[test]
+    fn attached_actors_go_with_their_parent() {
+        let mut t = Tree(Vec::new());
+        let roots = [t.node(0.0, &[]), t.node(0.0, &[]), t.node(0.0, &[])];
+        let mut actor = |root: usize, parent: [usize; 2]| {
+            let actor = t.block(0x8c0);
+            unsafe {
+                write(actor + MODEL, root);
+                write(actor + ACTOR_PARENT, parent);
+            }
+            actor
+        };
+        let parent = actor(roots[0], [0, 0]);
+        let child = actor(roots[1], [parent, roots[0]]);
+        // The grandchild comes first, so one pass over the list is not enough.
+        let live = [actor(roots[2], [child, roots[1]]), child, parent];
+        let mut m = Registry::default();
+        let step = |m: &mut Registry, to: [f32; 3]| {
+            unsafe { m.step(&live) };
+            for (root, x) in roots.into_iter().zip(to) {
+                unsafe { m.pose(root, true) };
+                set_x(root + WORLD, x);
+            }
+        };
+        let drawn = |m: &mut Registry| {
+            unsafe { m.blend(0.5, &live) };
+            let seen = roots.map(|root| x(root + WORLD));
+            unsafe { m.restore(&live) };
+            seen
+        };
+        step(&mut m, [0.0; 3]);
+        step(&mut m, [0.0; 3]);
+        // The parent's node swings 10 units: the chain follows past the limit.
+        step(&mut m, [1.0, 10.0, 10.0]);
+        assert_eq!(drawn(&mut m), [0.5, 5.0, 5.0]);
+        // The parent is held, and the whole chain with it.
+        step(&mut m, [21.0, 11.0, 12.0]);
+        assert_eq!(drawn(&mut m), [21.0, 11.0, 12.0]);
+        assert_eq!(m.stats.held, 1);
     }
 
     #[test]

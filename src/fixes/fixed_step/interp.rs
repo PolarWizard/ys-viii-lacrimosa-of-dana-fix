@@ -31,7 +31,7 @@ trait Channel: Send {
     fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) -> Option<Cut>;
     /// B: writes back what A wrote over, if A wrote.
     fn close(&mut self, cglobal: usize);
-    /// Interpolation switched on: nothing kept from before is valid.
+    /// Interpolation switched on or off: nothing kept from before is valid.
     fn forget(&mut self);
 }
 

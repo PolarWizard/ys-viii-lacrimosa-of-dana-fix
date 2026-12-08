@@ -600,7 +600,8 @@ where
 /// holds the game window. Off at start; F8 switches it while the game window
 /// is in front. The camera, the models and the actors are drawn between the
 /// last two steps (`interp`), which F5 switches off and on while the step
-/// runs, and F9 the models and actors alone; effects move in 60 Hz steps.
+/// runs, and F9 the models and actors alone. Effects other than their model
+/// elements move in 60 Hz steps.
 /// The draw's own clocks and state changes follow the steps
 /// too (`draw_side`), which F7 switches off and on while the step runs. F6
 /// caps the frame rate at 60, 40 or 30 FPS, or not at all, with the step on
