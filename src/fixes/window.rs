@@ -91,6 +91,19 @@ unsafe extern "system" fn get_async_key_state(key: i32) -> i16 {
     unsafe { GET_ASYNC_KEY_STATE.get().unwrap()(key) }
 }
 
+/// Points the game's import slot for `USER32.dll!name` at `hook`, after
+/// storing the slot's current target in `next` for the hook to call.
+fn hook_key_import(module: &ModuleInfo, tag: &str, name: &str, hook: KeyStateFn, next: &OnceLock<KeyStateFn>) -> bool {
+    let Some(slot) = find_import(module, tag, "USER32.dll", name) else {
+        return false;
+    };
+    // The original must be in place before the slot sends calls to the hook.
+    let _ = next.set(unsafe { std::mem::transmute::<usize, KeyStateFn>(read::<usize>(slot)) });
+    write_code(slot, &(hook as usize).to_le_bytes());
+    log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
+    true
+}
+
 /// Ignores the keyboard, the pads and the mouse buttons while another
 /// application's window is in front, so typing or using a controller
 /// elsewhere does not play the game in the background.
@@ -158,21 +171,86 @@ pub fn ignore_input_unfocused(module: &ModuleInfo) -> bool {
         return false;
     };
     let _ = READ_PAD.set(unsafe { std::mem::transmute::<usize, ReadPadFn>(original) });
-    for (name, hook, original) in [
-        ("GetKeyState", get_key_state as KeyStateFn, &GET_KEY_STATE),
-        ("GetAsyncKeyState", get_async_key_state as KeyStateFn, &GET_ASYNC_KEY_STATE),
-    ] {
-        let Some(slot) = find_import(module, tag, "USER32.dll", name) else {
-            return false;
-        };
-        // The original must be in place before the slot sends calls to the hook.
-        let _ = original.set(unsafe { std::mem::transmute::<usize, KeyStateFn>(read::<usize>(slot)) });
-        write_code(slot, &(hook as usize).to_le_bytes());
-        log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
+    if !hook_key_import(module, tag, "GetKeyState", get_key_state, &GET_KEY_STATE)
+        || !hook_key_import(module, tag, "GetAsyncKeyState", get_async_key_state, &GET_ASYNC_KEY_STATE)
+    {
+        return false;
     }
     hook_at(module, tag, edges, |ctx| {
         if !game_in_front() {
             unsafe { std::ptr::write_bytes((ctx.rbx as usize + KEYS) as *mut u8, 0, 0x100) };
         }
     })
+}
+
+static ASYNC_KEY_STATE_NEXT: OnceLock<KeyStateFn> = OnceLock::new();
+
+/// Whether the game polls `key` only as a leftover debug key: F7
+/// (`VK_F7`), Right Ctrl (`VK_RCONTROL`) or `\` (`VK_OEM_5`).
+fn debug_key(key: i32) -> bool {
+    matches!(key, 0x76 | 0xA3 | 0xDC)
+}
+
+/// Reports the game's leftover debug keys up and passes every other key on.
+unsafe extern "system" fn get_async_key_state_no_debug(key: i32) -> i16 {
+    if debug_key(key) {
+        return 0;
+    }
+    unsafe { ASYNC_KEY_STATE_NEXT.get().unwrap()(key) }
+}
+
+/// Turns off three debug keys left in the game: F7 no longer replaces the
+/// scene with the raw HBAO+ buffer, `\` no longer fakes a touch pinch, and
+/// holding Right Ctrl no longer stops the recovery from a fall out of
+/// bounds.
+///
+/// # How it was found
+///
+/// A byte scan of `.text` for RIP-relative references to the
+/// `GetAsyncKeyState` import slot finds 7 calls, each with a constant key,
+/// plus one jump thunk that nothing calls:
+///
+/// ```text
+/// 0x140017895  F7         FUN_1400175e0, the HBAO+ pass: any bit set and
+///                         CMOVNZ at 0x1400178bd sets the output blend mode
+///                         to 0 (GFSDK_SSAO_OVERWRITE_RGB) instead of 1
+///                         (MULTIPLY_RGB), so the AO term replaces the scene
+/// 0x1401d3ad8  \          FUN_1401d37c0, the touch emulation: \ held starts
+/// 0x1401d3cfd  \          a two-finger pinch about the screen centre
+/// 0x1401d3d13  Shift      (pinch state 1); Shift reverses its direction
+/// 0x1402cfc05  Right Ctrl FUN_1402cf580, the fall recovery: held, the JNZ
+///                         at 0x1402cfc13 skips the void-out check
+/// 0x14030fc6c  Ctrl       FUN_14030f290, the warp map: resets the camera
+/// 0x14028a4c0  F10        FUN_140288610: in co-op, swaps player 2's pad slot
+/// ```
+///
+/// No key binding goes through `GetAsyncKeyState`: those 7 calls are all
+/// the game makes.
+///
+/// # Why it works
+///
+/// A second hook on the same import slot, in front of whatever the slot
+/// pointed to, returns 0 (up, and not pressed since the last call) for
+/// `VK_F7`, `VK_RCONTROL` and `VK_OEM_5`, and passes every other key on. The
+/// HBAO+ blend then stays multiply, the touch emulation never starts a pinch
+/// and ends one in progress (state 3), and the fall recovery runs as it does
+/// with the key up. Shift, Ctrl (`VK_CONTROL`, either Ctrl key) and F10 still
+/// read the keyboard. Only the game's own calls use its import slot, so this
+/// crate's own key reads and other modules are unaffected, and a key binding
+/// to any of the three keys keeps working. Nothing here depends on the
+/// aspect ratio.
+pub fn ignore_debug_keys(module: &ModuleInfo) -> bool {
+    hook_key_import(module, "window (debug keys)", "GetAsyncKeyState", get_async_key_state_no_debug, &ASYNC_KEY_STATE_NEXT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_key_blanks_only_the_three_debug_keys() {
+        // The keys of the game's 7 GetAsyncKeyState calls.
+        assert!([0x76, 0xA3, 0xDC].into_iter().all(debug_key));
+        assert!(![0x10, 0x11, 0x79].into_iter().any(debug_key));
+    }
 }
