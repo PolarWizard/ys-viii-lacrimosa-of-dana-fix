@@ -1,6 +1,8 @@
 //! A fixed 60 Hz simulation step under a free draw rate, behind a
 //! development key.
 
+mod draw_side;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F7, VK_F8};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::PCWSTR;
 
@@ -64,6 +66,9 @@ struct State {
     /// and every other site in that frame reads it.
     on: bool,
     key_down: bool,
+    /// Phase 1b, the draw-side changes; on whenever F8 turns `on` on.
+    draw_side: bool,
+    draw_side_key_down: bool,
     /// Steps owed, in 60 FPS frames.
     owed: f32,
     /// What the snapped frames measured beyond 1.0, short of a whole step.
@@ -102,6 +107,8 @@ struct Stats {
     after_loop: u32,
     resets_paid: u32,
     map_loads: u32,
+    /// Targeting-fade steps D ran for the actors the draws recorded.
+    ramps: u32,
 }
 
 impl State {
@@ -109,6 +116,8 @@ impl State {
         Self {
             on: false,
             key_down: false,
+            draw_side: false,
+            draw_side_key_down: false,
             owed: 0.0,
             drift: 0.0,
             paid: 0,
@@ -132,9 +141,10 @@ impl State {
         self.owed = 0.0;
         self.drift = 0.0;
         if self.on {
+            self.draw_side = true;
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
-            log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz", self.target));
+            log(&format!("fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7)", self.target));
         } else {
             log("fixed step: off (F8)");
         }
@@ -159,7 +169,8 @@ impl State {
         log(&format!(
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
-             {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz",
+             {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
+             draw side {}, {} actor ramp steps",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
             s.steps,
@@ -170,6 +181,8 @@ impl State {
             s.resets_paid,
             s.map_loads,
             self.target,
+            if self.draw_side { "on" } else { "off" },
+            s.ramps,
         ));
         self.stats = Stats::new(Some(Instant::now()));
         if game_in_front() {
@@ -191,6 +204,7 @@ impl Stats {
             after_loop: 0,
             resets_paid: 0,
             map_loads: 0,
+            ramps: 0,
         }
     }
 }
@@ -273,12 +287,20 @@ fn at_limiter(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if game_in_front() {
-        let down = unsafe { GetAsyncKeyState(i32::from(VK_F8.0)) } as u16 & 0x8000 != 0;
+        let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
+        let down = pressed(VK_F8);
         if down && !s.key_down {
             s.toggle();
         }
         s.key_down = down;
+        let down = pressed(VK_F7);
+        if down && !s.draw_side_key_down && s.on {
+            s.draw_side = !s.draw_side;
+            log(if s.draw_side { "fixed step: draw side on (F7)" } else { "fixed step: draw side off (F7)" });
+        }
+        s.draw_side_key_down = down;
     }
+    draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(s.steps_since_draw));
     let presents_at_f = s.presents_at_f.take();
     if !s.on {
         return;
@@ -362,7 +384,7 @@ fn at_count(ctx: &mut Context) {
 fn at_step(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
-    let (reset, poll) = {
+    let (reset, poll, draw_side) = {
         let mut s = state();
         let reset = std::mem::take(&mut s.reset_owed);
         if s.on {
@@ -373,8 +395,14 @@ fn at_step(ctx: &mut Context, game: &Game) {
             }
         }
         let poll = s.on && s.steps_since_draw == 0 && !game.save_dialog_open(cgame);
-        (reset, poll.then_some(0.5 * f32::from(s.paid)))
+        // A catch-up step: no draw since the step before, and the accumulator paid for it.
+        let catch_up = s.steps_since_draw > 0 && i64::from(s.steps_since_draw) < i64::from(s.paid);
+        (reset, poll.then_some(0.5 * f32::from(s.paid)), (s.on && s.draw_side).then_some(catch_up))
     };
+    if let Some(catch_up) = draw_side {
+        let ramps = draw_side::at_step(cglobal, catch_up);
+        state().stats.ramps += ramps;
+    }
     // Off, a debt exists only if the key went off before a step paid it.
     let gm = if reset { unsafe { read::<usize>(cgame + GAME_MAIN) } } else { 0 };
     if gm != 0 {
@@ -406,6 +434,7 @@ fn at_step_end(ctx: &mut Context) {
 
 /// F, the loop exit.
 fn at_loop_exit(ctx: &mut Context) {
+    draw_side::end_batch();
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if !s.on {
@@ -467,7 +496,9 @@ where
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
 /// frame, while frames are drawn at the refresh rate of the monitor that
 /// holds the game window. Off at start; F8 switches it while the game window
-/// is in front. Motion is not interpolated: it moves in 60 Hz steps.
+/// is in front. Motion is not interpolated: it moves in 60 Hz steps. The
+/// draw's own clocks and state changes follow the steps too (`draw_side`),
+/// which F7 switches off and on while the step runs.
 ///
 /// # How it was found
 ///
@@ -674,6 +705,7 @@ pub fn install(module: &ModuleInfo) -> bool {
             s.map_loaded = true;
             s.stats.map_loads += 1;
         })
+        && draw_side::install(module)
         && hook_at(module, tag, limiter, at_limiter)
 }
 
