@@ -62,12 +62,17 @@ pub(super) fn begin_frame(cglobal: usize, steps: Option<u32>) {
     STEPS.store(steps.map_or(-1, |k| k as i32), Relaxed);
 }
 
+/// Whether the caller runs on the main loop's thread.
+pub(super) fn on_main_thread() -> bool {
+    MAIN_THREAD.load(Relaxed) == unsafe { GetCurrentThreadId() }
+}
+
 /// K for a draw-side site; `None` where the draw keeps its own pacing: the
 /// draw side off, a thread other than the main loop's (the loading screen),
 /// or the frames of a yes/no box, which run their own 60 FPS steps.
 fn draw_steps() -> Option<u32> {
     let steps = STEPS.load(Relaxed);
-    if steps < 0 || unsafe { GetCurrentThreadId() } != MAIN_THREAD.load(Relaxed) {
+    if steps < 0 || !on_main_thread() {
         return None;
     }
     let cgame = unsafe { read::<usize>(CGLOBAL.load(Relaxed) + CGAME) };

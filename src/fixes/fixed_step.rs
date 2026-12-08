@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F5, VK_F6, VK_F7, VK_F8};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::PCWSTR;
 
@@ -75,6 +75,9 @@ struct State {
     /// Interpolation (`interp`); on whenever F8 turns `on` on.
     interp: bool,
     interp_key_down: bool,
+    /// The models' share of the interpolation; on whenever F8 turns `on` on.
+    models: bool,
+    models_key_down: bool,
     /// F6's frame cap, applied with the fixed step on or off.
     cap: Option<f64>,
     cap_key_down: bool,
@@ -129,6 +132,8 @@ impl State {
             draw_side_key_down: false,
             interp: false,
             interp_key_down: false,
+            models: false,
+            models_key_down: false,
             cap: None,
             cap_key_down: false,
             owed: 0.0,
@@ -156,12 +161,14 @@ impl State {
         if self.on {
             self.draw_side = true;
             self.interp = true;
+            self.models = true;
             // The frame before ran the game's own steps: one draw's worth for K.
             self.paid = 1;
             self.target = display_rate().unwrap_or(VANILLA_RATE);
             self.stats = Stats::new(Some(Instant::now()));
             log(&format!(
-                "fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7), interpolation on (F5)",
+                "fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, draw side on (F7), \
+                 interpolation on (F5), models on (F9)",
                 self.limit()
             ));
         } else {
@@ -212,7 +219,7 @@ impl State {
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
              {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
-             draw side {}, {} actor ramp steps, interpolation {}, {}",
+             draw side {}, {} actor ramp steps, interpolation {}, models {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
             s.steps,
@@ -226,6 +233,7 @@ impl State {
             if self.draw_side { "on" } else { "off" },
             s.ramps,
             if self.interp { "on" } else { "off" },
+            if self.models { "on" } else { "off" },
             interp::take_summary(),
         ));
         self.stats = Stats::new(Some(Instant::now()));
@@ -357,6 +365,12 @@ fn at_limiter(ctx: &mut Context) {
             log(if s.interp { "fixed step: interpolation on (F5)" } else { "fixed step: interpolation off (F5)" });
         }
         s.interp_key_down = down;
+        let down = pressed(VK_F9);
+        if down && !s.models_key_down && s.on {
+            s.models = !s.models;
+            log(if s.models { "fixed step: models on (F9)" } else { "fixed step: models off (F9)" });
+        }
+        s.models_key_down = down;
         let down = pressed(VK_F6);
         if down && !s.cap_key_down {
             s.cap = next_cap(s.cap);
@@ -370,7 +384,7 @@ fn at_limiter(ctx: &mut Context) {
     // K: the vanilla draws the last batch stands for, one per paid step.
     let k = s.steps_since_draw.min(s.paid as u32);
     draw_side::begin_frame(cglobal, (s.on && s.draw_side).then_some(k));
-    interp::begin_frame(s.on && s.interp, s.alpha());
+    interp::begin_frame(s.on && s.interp, s.models, s.alpha());
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
     if !s.on {
@@ -522,6 +536,7 @@ fn at_step_end(ctx: &mut Context) {
 /// F, the loop exit.
 fn at_loop_exit(ctx: &mut Context) {
     draw_side::end_batch();
+    interp::at_loop_exit();
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if !s.on {
@@ -583,9 +598,10 @@ where
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
 /// frame, while frames are drawn at the refresh rate of the monitor that
 /// holds the game window. Off at start; F8 switches it while the game window
-/// is in front. The camera is drawn between the last two steps (`interp`),
-/// which F5 switches off and on while the step runs; everything else moves
-/// in 60 Hz steps. The draw's own clocks and state changes follow the steps
+/// is in front. The camera, the models and the actors are drawn between the
+/// last two steps (`interp`), which F5 switches off and on while the step
+/// runs, and F9 the models and actors alone; effects move in 60 Hz steps.
+/// The draw's own clocks and state changes follow the steps
 /// too (`draw_side`), which F7 switches off and on while the step runs. F6
 /// caps the frame rate at 60, 40 or 30 FPS, or not at all, with the step on
 /// or off.
@@ -796,7 +812,7 @@ pub fn install(module: &ModuleInfo) -> bool {
             let mut s = state();
             s.map_loaded = true;
             s.stats.map_loads += 1;
-            interp::jump();
+            interp::map_load();
         })
         && draw_side::install(module)
         && interp::install(module)

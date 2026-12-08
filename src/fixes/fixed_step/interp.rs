@@ -2,6 +2,7 @@
 //! steps.
 
 mod camera;
+mod models;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -87,14 +88,16 @@ fn game_main(cglobal: usize) -> usize {
     unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) }
 }
 
-/// Called by the limiter hook before every frame.
-pub(super) fn begin_frame(active: bool, alpha: f32) {
+/// Called by the limiter hook before every frame: `active` with the fixed
+/// step and F5 both on, `models` with F9 on.
+pub(super) fn begin_frame(active: bool, models: bool, alpha: f32) {
     let mut w = window();
-    if active && !w.active {
+    if active != w.active {
         w.channels.iter_mut().for_each(|c| c.forget());
         w.jump = true;
         w.stats = Stats::NEW;
     }
+    models::enable(active && models);
     w.active = active;
     w.alpha = alpha;
 }
@@ -103,6 +106,17 @@ pub(super) fn begin_frame(active: bool, alpha: f32) {
 /// unless another step runs first.
 pub(super) fn jump() {
     window().jump = true;
+}
+
+/// `Map_Load`.
+pub(super) fn map_load() {
+    jump();
+    models::clear();
+}
+
+/// F, the loop exit.
+pub(super) fn at_loop_exit() {
+    models::end_steps();
 }
 
 /// D, while interpolation runs.
@@ -123,7 +137,8 @@ pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut window().stats);
     let what: Vec<String> = s.by_what.iter().map(|(what, n)| format!("{what} {n}")).collect();
     let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
-    format!("{} frames blended, {} snapped, {} camera cuts{what}", s.blended, s.snapped, s.cuts)
+    let models = models::take_summary();
+    format!("{} frames blended, {} snapped, {} camera cuts{what}, {models}", s.blended, s.snapped, s.cuts)
 }
 
 /// A, before the draw (RDI = CGlobal).
@@ -163,8 +178,8 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 /// Shows the state the draw reads between the last two fixed steps, at the
 /// point of the frame the accumulator has reached, instead of the last step
 /// alone. Runs while the fixed step runs; F5 switches it off and on, and
-/// every F8 switch-on turns it on. Its channel is the field camera
-/// (`camera`).
+/// every F8 switch-on turns it on. Its channels are the field camera
+/// (`camera`) and the models with their actors (`models`).
 ///
 /// # How it was found
 ///
@@ -217,11 +232,12 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 ///   one from P to C), Presents after the step loop (it moved from F to the
 ///   next limiter call), and interpolation switching on. Each of these ran
 ///   steps of a yes/no box or showed a loading screen between prev and cur.
-///   The next D clears it: prev is then taken after the jump. A channel adds
-///   its own (`camera`).
+///   The next D clears it: prev is then taken after the jump. Each channel
+///   adds its own.
 /// - Off, A returns at once, B finds nothing to write back, and D and E are
 ///   not called: the game behaves as with the fixed step alone. Switching
-///   on also starts the counts and the cut log lines afresh.
+///   on or off makes every channel forget what it kept, and starts the
+///   counts and the cut log lines afresh.
 pub(super) fn install(module: &ModuleInfo) -> bool {
     const DRAW_START_SIG: &str = "41 8D 56 17    48 8D 4F 10    E8 ?? ?? ?? ??    48 8B 87 18 21 17 00";
     const DRAW_END_SIG: &str = "41 8D 51 1E    E8 ?? ?? ?? ??    0F B6 87 FA 23 17 00";
@@ -234,7 +250,10 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
     let Some(camera) = camera::install(module, tag) else {
         return false;
     };
-    window().channels.push(Box::new(camera));
+    let Some(models) = models::install(module, tag) else {
+        return false;
+    };
+    window().channels.extend([Box::new(camera) as Box<dyn Channel>, Box::new(models)]);
     hook_at(module, tag, end, at_draw_end) && hook_at(module, tag, start, at_draw_start)
 }
 
