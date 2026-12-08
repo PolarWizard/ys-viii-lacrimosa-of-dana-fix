@@ -34,9 +34,9 @@ use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, inject_hook, log_
 /// save from the pause menu therefore keeps the entry index with no
 /// transition left to clear it. The map load `FUN_1402f0580` places the party
 /// at that entry of the loaded map instead of the saved position, and every
-/// loading trigger stays blocked. Only the title init `FUN_140291820` sets
-/// the entry back to -1. A script `Entry` command (`FUN_140456fc0`) replaces
-/// it with a transition of its own.
+/// loading trigger stays blocked. Outside a transition, only the title init
+/// `FUN_140291820` sets the entry back to -1. A script `Entry` command
+/// (`FUN_140456fc0`) replaces it with a transition of its own.
 ///
 /// # Why it works
 ///
