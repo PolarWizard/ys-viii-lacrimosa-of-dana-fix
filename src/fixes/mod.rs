@@ -46,6 +46,7 @@ pub mod display;
 pub mod events;
 pub mod diagnostics;
 pub mod fixed_step;
+pub mod heap;
 pub mod hud;
 pub mod loading;
 pub mod menus;

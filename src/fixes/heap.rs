@@ -1,0 +1,108 @@
+//! The engine's heap arena.
+
+use std::ffi::c_void;
+
+use windows::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read};
+
+/// Whether the `size` bytes at `block` are the untouched pages of a fresh
+/// private allocation: committed in one run, inside an allocation that starts
+/// less than a page before `block` (room for a heap header only), with a zero
+/// first and last qword.
+fn untouched_allocation(block: usize, size: usize) -> bool {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let queried = unsafe {
+        VirtualQuery(Some(block as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+    };
+    let header = block.wrapping_sub(info.AllocationBase as usize);
+    let committed_end = info.BaseAddress as usize + info.RegionSize;
+    queried != 0
+        && info.State == MEM_COMMIT
+        && info.Type == MEM_PRIVATE
+        && header < 0x1000
+        && size >= 8
+        && block.checked_add(size).is_some_and(|end| end <= committed_end)
+        && unsafe { read::<u64>(block) == 0 && read::<u64>(block + size - 8) == 0 }
+}
+
+/// Skips the startup fill that writes zeros over the whole 2.93 GiB heap
+/// arena, when the arena's pages are fresh and so read as zero already. The
+/// game then starts without touching all 3 GiB, and only the pages it uses
+/// become resident.
+///
+/// # How it was found
+///
+/// `WinMain` (`FUN_1401c8bb0`) first calls `FUN_1403c7f30`, which allocates
+/// the arena every engine allocation comes from and fills it with zeros:
+///
+/// ```text
+/// MOV  EBX,0xbba41800
+/// MOV  ECX,EBX
+/// CALL _malloc_base
+/// MOV  [DAT_1406f6a30],RAX
+/// TEST RAX,RAX
+/// JZ   skip
+/// MOV  R8D,EBX                ; size
+///                             <- hook
+/// XOR  EDX,EDX
+/// MOV  RCX,RAX
+/// CALL memset                 ; memset(arena, 0, 0xbba41800)
+/// ```
+///
+/// A block this large is far above the Windows heap's threshold for its own
+/// `VirtualAlloc` region, and the memory manager hands out fresh pages that
+/// read as zero on first touch. The `memset` writes every one of those pages,
+/// so the whole arena becomes resident although play uses less than a third
+/// of it.
+///
+/// # Why it works
+///
+/// At the hook RAX is the arena and R8 the fill size. `VirtualQuery` must show
+/// the arena committed and private, in an allocation that starts less than a
+/// page before it, which leaves room for the heap's own header and nothing
+/// else. A debug heap fills new blocks with a pattern, so a zero first and last
+/// qword is required too. Then R8 is set to 0 and the `memset` writes nothing;
+/// the arena reads as zero either way. Otherwise the fill runs as before. The
+/// hook fires once, before the title screen. It applies at every aspect ratio.
+pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
+    const ARENA_FILL_SIG: &str = "8B CB    E8 ?? ?? ?? ??    48 89 05 ?? ?? ?? ??    48 85 C0    74 ??    44 8B C3    \
+         33 D2    48 8B C8    E8";
+    const BEFORE_FILL: usize = 22;
+
+    let sig = SignatureHook { tag: "heap (arena fill)", signature: ARENA_FILL_SIG, offset: BEFORE_FILL };
+    inject_hook(true, module, &sig, |ctx| {
+        let (arena, size) = (ctx.rax as usize, ctx.r8 as usize);
+        if untouched_allocation(arena, size) {
+            ctx.r8 = 0;
+            log(&format!("heap (arena fill) : skipped, {} MB at {arena:#x} are fresh pages", size >> 20));
+        } else {
+            log(&format!("heap (arena fill) : kept, {} MB at {arena:#x} are not one fresh allocation", size >> 20));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    use super::*;
+
+    #[test]
+    fn untouched_allocation_accepts_only_fresh_zero_pages() {
+        const SIZE: usize = 1 << 20;
+        let base = unsafe { VirtualAlloc(None, SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert!(untouched_allocation(base, SIZE));
+        assert!(untouched_allocation(base + 0x40, SIZE - 0x40));
+        assert!(!untouched_allocation(base + 0x1000, SIZE - 0x1000));
+        assert!(!untouched_allocation(base, SIZE + 0x1000));
+        unsafe { (base as *mut u64).add(SIZE / 8 - 1).write(0xBAAD_F00D) };
+        assert!(!untouched_allocation(base, SIZE));
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }.unwrap();
+
+        let stack = [0u64; 4];
+        assert!(!untouched_allocation(stack.as_ptr() as usize, size_of_val(&stack)));
+        assert!(!untouched_allocation(0x10, 0x100));
+    }
+}
