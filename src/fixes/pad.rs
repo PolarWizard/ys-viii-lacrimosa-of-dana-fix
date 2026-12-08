@@ -2,8 +2,8 @@
 
 use crate::utils::{ModuleInfo, log, log_error, pattern_scan, read, write_code};
 
-/// Gives pad rumble the strength the game asks for, instead of a value that
-/// is right only at full strength.
+/// Gives pad rumble the strength the game asks for, instead of a scrambled
+/// value that is close only at full strength.
 ///
 /// # How it was found
 ///
@@ -31,17 +31,17 @@ use crate::utils::{ModuleInfo, log, log_error, pattern_scan, read, write_code};
 /// ...       store DX and CX back, CALL XInputSetState
 /// ```
 ///
-/// Truncated to 16 bits, `v * 0x101` is `(v + (v << 8)) mod 65536`. Only
-/// 65535 (full strength) survives: 0.1 (6553) comes out as 45721, about 70%,
-/// and 0.5 (32767) as 32511. `FUN_14040ab50` re-sends the stored words while
-/// the effect lasts.
+/// Truncated to 16 bits, `v * 0x101` is `(v + (v << 8)) mod 65536`. Full
+/// strength (65535) comes out as 65279, close to right, but 0.1 (6553) comes
+/// out as 45721, about 70%, and 0.5 (32767) as 32511. `FUN_14040ab50`
+/// re-sends the stored words while the effect lasts.
 ///
 /// # Why it works
 ///
 /// With the immediate 1, both multiplies keep their value, so the motors get
 /// `strength * 65535`, the 0..65535 range `XINPUT_VIBRATION` takes, and the
-/// re-sent words match. Full strength, the stop path (the separate
-/// `XInputSetState` with zero speeds at 0x14040a047) and the DirectInput
+/// re-sent words match. The stop path (the separate `XInputSetState` with
+/// zero speeds at 0x14040a047) and the DirectInput
 /// force-feedback effect, which `FUN_140030130` sets from the clamped
 /// floats, are unchanged. Nothing here depends on the aspect ratio.
 pub fn fix_rumble_strength(module: &ModuleInfo) -> bool {

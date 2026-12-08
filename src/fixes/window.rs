@@ -141,8 +141,8 @@ fn hook_key_import(module: &ModuleInfo, tag: &str, name: &str, hook: KeyStateFn,
 /// `FUN_1400ca070`, camera keys in `FUN_140203860`, menus, the Flash UI's
 /// key natives such as Esc in
 /// `FUN_1400e02c0`, the map, fishing, the save dialog) and
-/// `GetAsyncKeyState` from 7 (F10, Ctrl, Shift, the \ key), all through
-/// its import table.
+/// `GetAsyncKeyState` from 7 (F7, F10, Ctrl, Right Ctrl, Shift, the \ key),
+/// all through its import table.
 ///
 /// # Why it works
 ///
@@ -235,10 +235,10 @@ unsafe extern "system" fn get_async_key_state_no_debug(key: i32) -> i16 {
 /// HBAO+ blend then stays multiply, the touch emulation never starts a pinch
 /// and ends one in progress (state 3), and the fall recovery runs as it does
 /// with the key up. Shift, Ctrl (`VK_CONTROL`, either Ctrl key) and F10 still
-/// read the keyboard. Only the game's own calls use its import slot, so this
-/// crate's own key reads and other modules are unaffected, and a key binding
-/// to any of the three keys keeps working. Nothing here depends on the
-/// aspect ratio.
+/// read the keyboard. A key binding to any of the three keys keeps working,
+/// because no binding reads `GetAsyncKeyState`. Only the game's own calls use
+/// its import slot, so other modules in the process are unaffected. Nothing
+/// here depends on the aspect ratio.
 pub fn ignore_debug_keys(module: &ModuleInfo) -> bool {
     hook_key_import(module, "window (debug keys)", "GetAsyncKeyState", get_async_key_state_no_debug, &ASYNC_KEY_STATE_NEXT)
 }
