@@ -45,6 +45,7 @@ pub mod fixed_step;
 pub mod hud;
 pub mod loading;
 pub mod menus;
+pub mod pad;
 pub mod prompts;
 pub mod resolution;
 pub mod scene;

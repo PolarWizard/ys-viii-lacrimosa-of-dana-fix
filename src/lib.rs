@@ -86,6 +86,7 @@ fn main(this_module: HMODULE) {
         report("window (background input)", fixes::window::ignore_input_unfocused(&module));
         report("fixed step", fixes::fixed_step::install(&module));
         report("window (debug keys)", fixes::window::ignore_debug_keys(&module));
+        report("pad (rumble strength)", fixes::pad::fix_rumble_strength(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
