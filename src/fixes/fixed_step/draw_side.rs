@@ -88,6 +88,11 @@ fn draw_steps() -> Option<(u32, f32)> {
         .then(|| (steps as u32, f32::from_bits(SMOOTH_STEPS.load(Relaxed))))
 }
 
+/// Whether this drawn frame follows no step (K = 0) with the draw side on.
+pub(super) fn idle_frame() -> bool {
+    draw_steps().is_some_and(|(k, _)| k == 0)
+}
+
 fn clear_sights() {
     let clear = CLEAR_SIGHTS.load(Relaxed);
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(clear)(-1) };

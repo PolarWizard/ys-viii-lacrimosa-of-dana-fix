@@ -2,12 +2,14 @@
 //! key (F1) that cycles the fixes so each can be timed against the vanilla
 //! frame with the profiler.
 
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F1};
 
 use crate::fixes::window::game_in_front;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, write};
+use crate::fixes::fixed_step::idle_frame;
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, write};
 
 // The renderer R (CGame+0x28) and its pending render-target bind.
 const PENDING: usize = 0x64760; // i32, a target bind waits for the next command
@@ -23,9 +25,11 @@ const DEPTH_VIEW: usize = 0x20; // a depth buffer's view
 
 /// Shadow pass without a colour target.
 const SHADOW: u8 = 1;
+/// Minimap drawn only on frames that follow a step.
+const MINIMAP: u8 = 2;
 
 /// The states F1 steps through, in order and back to the first.
-const CYCLE: [u8; 2] = [SHADOW, 0];
+const CYCLE: [u8; 4] = [SHADOW | MINIMAP, SHADOW, MINIMAP, 0];
 
 /// Which fixes are on. Starts with all of them.
 static MODE: AtomicU8 = AtomicU8::new(CYCLE[0]);
@@ -39,8 +43,9 @@ fn next_mode(mode: u8) -> u8 {
     CYCLE[at % CYCLE.len()]
 }
 
-fn describe(mode: u8) -> &'static str {
-    if mode & SHADOW != 0 { "shadow depth-only on" } else { "shadow depth-only off (vanilla)" }
+fn describe(mode: u8) -> String {
+    let on = |bit| if mode & bit != 0 { "on" } else { "off" };
+    format!("shadow depth-only {}, minimap on step frames only {}", on(SHADOW), on(MINIMAP))
 }
 
 /// Called once per drawn frame from the main loop: F1, edge-triggered with the
@@ -108,7 +113,86 @@ fn install_shadow(module: &ModuleInfo) -> bool {
 }
 
 pub fn install(module: &ModuleInfo) -> bool {
-    install_shadow(module)
+    install_shadow(module) & install_minimap(module)
+}
+
+// GameMain, CGame and the minimap.
+const GM_CGAME: usize = 0x1e00;
+const MAP_MODE: usize = 0x2c7100; // CGame, i32: 1 = the full-screen map
+const MINIMAP_RECORD: usize = 0x2f2040; // CGame, the minimap's render-target record
+const RECORD_TEXTURE: usize = 0; // i32, the colour texture's id
+
+type MinimapFn = unsafe extern "C" fn(usize);
+static MINIMAP_PASS: OnceLock<MinimapFn> = OnceLock::new();
+/// The minimap target (record, texture id) the last executed pass drew into.
+static DRAWN: Mutex<(usize, i32)> = Mutex::new((0, 0));
+
+/// Skips the minimap pass on frames that follow no step, keeping the last
+/// image in its target.
+///
+/// # How it was found
+///
+/// `Game_Draw3DPass` (0x14028e4b0) calls `Pass_MinimapRender` (0x140285840,
+/// RCX = GameMain) every drawn frame. It binds the minimap record at
+/// CGame+0x2f2040, clears it, draws the map nodes, markers and fog into it
+/// and ends with a state counter at CGame+0x2f2048/+0x2f204a. The target is
+/// created once in `CGame_Init` and destroyed in the matching teardown; its
+/// only other users are `Minimap_DrawHUD` (0x1402b2a60), which reads its
+/// texture id and size to draw it in the HUD, and the layout readers of
+/// +0x2f2048, which read no pixels. Nothing else binds, clears or copies into
+/// it. With CGame+0x2c7100 = 1 (the full-screen map) the same pass draws
+/// straight to the back buffer instead.
+///
+/// ```text
+/// 0x140285840  MOV RAX,RSP            <- detoured; RCX = GameMain
+/// 0x140285843  MOV [RAX+8],RCX
+/// ```
+///
+/// # Why it works
+///
+/// With the fixed step on, nothing the pass draws changes between two drawn
+/// frames with no step in between, so skipping the pass leaves the target
+/// holding what it would redraw. The pass already returns early without
+/// drawing whenever the minimap is hidden, so the caller copes with a skipped
+/// pass. The pass runs whenever the fixed step is off, in the full-screen map,
+/// and when the target is not the one the last executed pass drew into
+/// (first frame, or a recreated target).
+fn install_minimap(module: &ModuleInfo) -> bool {
+    const PASS_SIG: &str = "48 8B C4  48 89 48 08  55  53  56  57  41 54  41 55  41 56  41 57  48 8D A8 18 FD FF FF           48 81 EC A8 03 00 00  48 C7 45 58 FE FF FF FF";
+
+    let pass = SignatureHook { tag: "gpu (minimap)", signature: PASS_SIG, offset: 0 };
+    let Some(at) = find(module, &pass) else { return false };
+    let Some(original) = detour_at(module, pass.tag, at, minimap_pass as *const u8) else {
+        return false;
+    };
+    if MINIMAP_PASS.set(unsafe { std::mem::transmute::<usize, MinimapFn>(original) }).is_err() {
+        log_error("gpu (minimap): installed twice");
+        return false;
+    }
+    true
+}
+
+/// Whether the pass can be skipped: `idle` is a frame after no step, `map` the
+/// full-screen map flag, `target` the minimap's (record, texture id) and
+/// `drawn` the target the last executed pass drew into.
+fn skip_minimap(mode: u8, idle: bool, map: i32, target: (usize, i32), drawn: (usize, i32)) -> bool {
+    mode & MINIMAP != 0 && idle && map != 1 && target.0 != 0 && target == drawn
+}
+
+unsafe extern "C" fn minimap_pass(game_main: usize) {
+    let cgame = unsafe { read::<usize>(game_main + GM_CGAME) };
+    let record = unsafe { read::<usize>(cgame + MINIMAP_RECORD) };
+    let target = (record, if record == 0 { 0 } else { unsafe { read::<i32>(record + RECORD_TEXTURE) } });
+    let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let map = unsafe { read::<i32>(cgame + MAP_MODE) };
+    if skip_minimap(MODE.load(Relaxed), idle_frame(), map, target, *drawn) {
+        return;
+    }
+    *drawn = target;
+    drop(drawn);
+    if let Some(original) = MINIMAP_PASS.get() {
+        unsafe { original(game_main) };
+    }
 }
 
 /// Zeroes the staged colour view of `renderer` when the staged bind is the
@@ -176,6 +260,17 @@ mod tests {
         fn run(&self) -> bool {
             drop_shadow_colour(self.renderer.as_ptr() as usize, self.cgame.as_ptr() as usize)
         }
+    }
+
+    #[test]
+    fn minimap_skips_only_idle_frames_of_a_drawn_target() {
+        let t = (0x1000, 7);
+        assert!(skip_minimap(MINIMAP, true, 0, t, t));
+        assert!(!skip_minimap(MINIMAP, false, 0, t, t));
+        assert!(!skip_minimap(MINIMAP, true, 1, t, t));
+        assert!(!skip_minimap(MINIMAP, true, 0, t, (0x1000, 8)));
+        assert!(!skip_minimap(MINIMAP, true, 0, (0, 0), (0, 0)));
+        assert!(!skip_minimap(SHADOW, true, 0, t, t));
     }
 
     #[test]

@@ -373,6 +373,12 @@ fn next_cap(cap: Option<f64>) -> Option<f64> {
     }
 }
 
+/// Whether the frame being drawn follows no step, so the game state is what
+/// the last drawn frame showed. False with the fixed step off.
+pub fn idle_frame() -> bool {
+    draw_side::idle_frame()
+}
+
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
 /// CGlobal): latches the keys, then owns the target.
 fn at_limiter(ctx: &mut Context) {
