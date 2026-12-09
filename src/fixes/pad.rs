@@ -1,7 +1,7 @@
 //! XInput controllers.
 
 use crate::fixes::window::game_in_front;
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, read, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, pattern_scan, pattern_scan_all, read, write_code};
 
 /// Gives pad rumble the strength the game asks for, instead of a scrambled
 /// value that is close only at full strength.
@@ -161,7 +161,7 @@ pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
 /// # How it was found
 ///
 /// `FUN_140288610` (`GameMain_Update`) reads the partner pad every update in
-/// co-op:
+/// co-op. With a partner slot set it reads that slot:
 ///
 /// ```text
 /// MOV  ECX,[R14+0x2e6230]            ; partner slot
@@ -172,27 +172,53 @@ pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
 /// TEST byte ptr [R14+0x2e6220],0x10  ; previous state
 /// ```
 ///
+/// Without one (slot -1) it polls all four slots into an array at
+/// `DAT_1406cb4c0` for a Start press, which makes that pad the partner:
+///
+/// ```text
+/// CALL XInputGetState                ; slot EDI, state R12+RBX
+/// TEST byte ptr [R12+RBX+0x4],0x10   ; join sig +0x5: Start    <- hook
+/// LEA  RAX,[IMAGE_DOS_HEADER]
+/// JZ   next
+/// TEST byte ptr [RAX+RBX+0x6cb484],0x10  ; previous state
+/// ```
+///
 /// The first player's pad goes through the pad merger, which stops reading
-/// while another window is in front; this read has no such gate, so the
-/// partner keeps playing from the background.
+/// while another window is in front; these reads have no such gate, so the
+/// partner keeps playing, and a Start press joins one, from the background.
 ///
 /// # Why it works
 ///
-/// Before the Start test, the hook clears the buttons, both triggers and the
-/// four sticks (CGame+0x2e6210..0x2e621b) when the foreground window is not
-/// this process's, so the partner reads as released and no press edge forms,
-/// Start included. R14 is the CGame object. Back in front, the next read
-/// fills them again. Nothing here depends on the aspect ratio.
+/// Before each Start test, a hook clears the buttons, both triggers and the
+/// four sticks of the state just read (CGame+0x2e6210..0x2e621b, or
+/// R12+RBX+0x4..0xf) when the foreground window is not this process's, so
+/// the pad reads as released and no press edge forms, Start included. R14 is
+/// the CGame object; R12 and RBX survive the call. Back in front, the next
+/// read fills them again. Nothing here depends on the aspect ratio.
 pub fn ignore_partner_unfocused(module: &ModuleInfo) -> bool {
     const PARTNER_READ_SIG: &str = "49 8D 96 0C 62 2E 00    E8 ?? ?? ?? ??    41 F6 86 10 62 2E 00 10    0F 84 ?? ?? ?? ??    41 F6 86 20 62 2E 00 10";
     const AFTER_READ: usize = 12;
+    const JOIN_READ_SIG: &str = "E8 ?? ?? ?? ??    41 F6 44 1C 04 10    48 8D 05 ?? ?? ?? ??    74 1C    F6 84 18 ?? ?? ?? ?? 10";
+    const AFTER_JOIN_READ: usize = 5;
     const GAMEPAD: usize = 0x2e6210;
+    const GAMEPAD_IN_STATE: usize = 4;
     const GAMEPAD_LEN: usize = 12;
 
-    let sig = SignatureHook { tag: "pad (partner background input)", signature: PARTNER_READ_SIG, offset: AFTER_READ };
-    inject_hook(true, module, &sig, |ctx| {
+    let tag = "pad (partner background input)";
+    let (Some(partner), Some(join)) = (
+        find(module, &SignatureHook { tag, signature: PARTNER_READ_SIG, offset: AFTER_READ }),
+        find(module, &SignatureHook { tag, signature: JOIN_READ_SIG, offset: AFTER_JOIN_READ }),
+    ) else {
+        return false;
+    };
+    hook_at(module, tag, partner, |ctx| {
         if !game_in_front() {
             unsafe { std::ptr::write_bytes((ctx.r14 as usize + GAMEPAD) as *mut u8, 0, GAMEPAD_LEN) };
+        }
+    }) && hook_at(module, tag, join, |ctx| {
+        if !game_in_front() {
+            let state = (ctx.r12 + ctx.rbx) as usize;
+            unsafe { std::ptr::write_bytes((state + GAMEPAD_IN_STATE) as *mut u8, 0, GAMEPAD_LEN) };
         }
     })
 }
