@@ -5,6 +5,7 @@ mod camera;
 mod effects;
 mod hud;
 mod models;
+mod weather;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -102,6 +103,7 @@ pub(super) fn begin_frame(active: bool, models: bool, effects: bool, hud: bool, 
     }
     models::enable(active && models);
     effects::enable(active && effects);
+    weather::enable(active && effects);
     hud::enable(active && hud);
     w.active = active;
     w.alpha = alpha;
@@ -143,7 +145,11 @@ pub(super) fn take_summary() -> String {
     let what: Vec<String> = s.by_what.iter().map(|(what, n)| format!("{what} {n}")).collect();
     let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
     let (models, effects, hud) = (models::take_summary(), effects::take_summary(), hud::take_summary());
-    format!("{} frames blended, {} snapped, {} camera cuts{what}, {models}, {effects}, {hud}", s.blended, s.snapped, s.cuts)
+    let weather = weather::take_summary();
+    format!(
+        "{} frames blended, {} snapped, {} camera cuts{what}, {models}, {effects}, {hud}, {weather}",
+        s.blended, s.snapped, s.cuts
+    )
 }
 
 /// A, before the draw (RDI = CGlobal).
@@ -263,11 +269,15 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
     let Some(hud) = hud::install(module, tag) else {
         return false;
     };
+    let Some(weather) = weather::install(module, tag) else {
+        return false;
+    };
     window().channels.extend([
         Box::new(camera) as Box<dyn Channel>,
         Box::new(models),
         Box::new(effects::channel()),
         Box::new(hud),
+        Box::new(weather),
     ]);
     hook_at(module, tag, end, at_draw_end) && hook_at(module, tag, start, at_draw_start)
 }
