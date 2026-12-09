@@ -9,7 +9,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, read, rip_target, write};
 // Particle fields.
 const KIND: usize = 0x00; // i32
 const AGE: usize = 0x04; // f32
-const CORNERS: usize = 0x48; // four vertices, 0x18 bytes each, x y z first
+const CORNERS: usize = 0x48 + 0xc; // x y z of the first of four vertices (u, v, colour, x y z)
 const CORNER_SIZE: usize = 0x18;
 
 /// A corner that moves further than this in one step is drawn as the step
@@ -201,7 +201,8 @@ impl Channel for Weather {
 ///   runs `WeatherParticle_Step` 0x140261ba0 on each (0x140267ea8). The step
 ///   adds the elapsed time to the age +0x04, moves the position +0x38, and
 ///   writes four world-space vertices at +0x48, +0x60, +0x78 and +0x90
-///   (`Vtx3D_Set` 0x1401cc290: x, y, z floats, then colour and UV).
+///   (`Vtx3D_Set` 0x1401cc290 stores u at +0x00, v at +0x04, the colour
+///   bytes at +0x08..+0x0b, and x, y, z at +0x0c, +0x10, +0x14).
 /// - `WeatherParticles_BuildVertices` 0x140268ac0 (0x14028ccaf, no
 ///   arguments) copies, per kind 0..4, the four vertices of each entry whose
 ///   kind +0x00 matches and whose age is under its life +0x08 into the
@@ -230,6 +231,12 @@ impl Channel for Weather {
 ///   step left it, as is any entry that D did not see. A corner that moves
 ///   more than 8 units (a teleport, a camera cut) leaves its particle
 ///   unblended.
+/// - The builder writes six vertices per live entry. Only the update
+///   spawns (0x140267c21), and after its spawns it grows `DAT_1406cae50` to
+///   six vertices per entry; the purge only removes, and
+///   `WeatherParticles_Reset` and `WeatherParticles_Set` empty the list. So
+///   the buffer holds what the builder writes at A and B, as at the step's
+///   own call.
 /// - Nothing frees, spawns or moves a particle inside the window: the list
 ///   changes only in the step, the purge and the script commands, so B
 ///   writes to the entries A wrote to.
