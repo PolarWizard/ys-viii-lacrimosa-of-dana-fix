@@ -12,7 +12,6 @@ use crate::fixes::fixed_step::idle_frame;
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, write};
 
 // The renderer R (CGame+0x28) and its pending render-target bind.
-const PENDING: usize = 0x64760; // i32, a target bind waits for the next command
 const TARGET_COUNT: usize = 0x647c0; // i32, render-target views in the pending bind
 const TARGET_VIEW: usize = 0x64770; // [ID3D11RenderTargetView*; 8]
 const TARGET_DEPTH: usize = 0x647b0; // ID3D11DepthStencilView*
@@ -77,10 +76,16 @@ pub fn poll_key() {
 /// `OMSetRenderTargets(count, R+0x64770, R+0x647b0)` before the next command
 /// that needs it; the clear then reads the bound views back with
 /// `OMGetRenderTargets` and clears each non-null colour view and the depth.
+/// The hook sits past the function's return when no bind is pending and past
+/// its lock, clear of the entry bytes the profiler detours:
 ///
 /// ```text
-/// 0x1400141d0  MOV [RSP+0x18],RBX     <- hook; RCX = R
-/// 0x1400141d5  PUSH RBP ...
+/// 0x140014211  CALL RecursiveLock_Enter
+/// 0x140014216  MOV RCX,[RBX+0x1cc8]   <- hook; RBX = R, a bind is pending
+/// 0x14001421d  LEA R8,[RBX+0x64770]
+/// 0x140014224  MOV R9,[RBX+0x647b0]
+/// 0x14001422b  MOV EDX,[RBX+0x647c0]
+/// 0x140014234  CALL [RAX+0x108]       ; OMSetRenderTargets
 /// ```
 ///
 /// # Why it works
@@ -94,8 +99,7 @@ pub fn poll_key() {
 /// The viewport comes from the record's size, not the view, so it is
 /// unchanged, and the record's own view is left intact for the next bind.
 fn install_shadow(module: &ModuleInfo) -> bool {
-    const BIND_SIG: &str = "48 89 5C 24 18  55  56  57  48 8B EC  48 81 EC 80 00 00 00  83 B9 60 47 06 00 00  49 8B F0  \
-         8B FA  48 8B D9  0F 84 ?? ?? ?? ??";
+    const BIND_SIG: &str = "48 8B 8B C8 1C 00 00  4C 8D 83 70 47 06 00  4C 8B 8B B0 47 06 00  8B 93 C0 47 06 00";
     const CREATE_SIG: &str = "48 89 5C 24 08  48 89 74 24 10  57  48 83 EC 60  48 8B 79 28  48 8B F1  E8 ?? ?? ?? ??  \
          48 8B C8  E8";
 
@@ -107,7 +111,7 @@ fn install_shadow(module: &ModuleInfo) -> bool {
     hook_at(module, create.tag, create_at, |ctx| CGAME.store(ctx.rcx as usize, Relaxed))
         && hook_at(module, bind.tag, bind_at, |ctx| {
             if MODE.load(Relaxed) & SHADOW != 0 {
-                drop_shadow_colour(ctx.rcx as usize, CGAME.load(Relaxed));
+                drop_shadow_colour(ctx.rbx as usize, CGAME.load(Relaxed));
             }
         })
 }
@@ -199,7 +203,7 @@ unsafe extern "C" fn minimap_pass(game_main: usize) {
 /// shadow record of `cgame`'s; returns whether it did.
 fn drop_shadow_colour(renderer: usize, cgame: usize) -> bool {
     unsafe {
-        if cgame == 0 || read::<i32>(renderer + PENDING) == 0 || read::<i32>(renderer + TARGET_COUNT) != 1 {
+        if cgame == 0 || read::<i32>(renderer + TARGET_COUNT) != 1 {
             return false;
         }
         let record = read::<usize>(cgame + SHADOW_RECORD);
@@ -250,7 +254,6 @@ mod tests {
             f.depth[DEPTH_VIEW / 8] = 0xBBBB;
             f.record[RECORD_DEPTH / 8] = f.depth.as_ptr() as u64;
             f.cgame[SHADOW_RECORD / 8] = f.record.as_ptr() as u64;
-            f.renderer[PENDING / 8] = 1;
             f.renderer[TARGET_COUNT / 8] = 1;
             f.renderer[TARGET_VIEW / 8] = 0xAAAA;
             f.renderer[TARGET_DEPTH / 8] = 0xBBBB;
@@ -291,9 +294,6 @@ mod tests {
         assert!(!f.run());
         let mut f = Fake::new();
         f.renderer[TARGET_COUNT / 8] = 2;
-        assert!(!f.run());
-        let mut f = Fake::new();
-        f.renderer[PENDING / 8] = 0;
         assert!(!f.run());
         let mut f = Fake::new();
         f.cgame[SHADOW_RECORD / 8] = 0;
