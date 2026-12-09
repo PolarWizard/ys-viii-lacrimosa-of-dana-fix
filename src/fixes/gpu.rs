@@ -128,7 +128,8 @@ const RECORD_TEXTURE: usize = 0; // i32, the colour texture's id
 
 type MinimapFn = unsafe extern "C" fn(usize);
 static MINIMAP_PASS: OnceLock<MinimapFn> = OnceLock::new();
-/// The minimap target (record, texture id) the last executed pass drew into.
+/// The minimap target (record, texture id) the last executed pass drew into,
+/// (0, 0) after a full-screen map pass.
 static DRAWN: Mutex<(usize, i32)> = Mutex::new((0, 0));
 
 /// Skips the minimap pass on frames that follow no step, keeping the last
@@ -154,13 +155,19 @@ static DRAWN: Mutex<(usize, i32)> = Mutex::new((0, 0));
 ///
 /// # Why it works
 ///
-/// With the fixed step on, nothing the pass draws changes between two drawn
-/// frames with no step in between, so skipping the pass leaves the target
-/// holding what it would redraw. The pass already returns early without
+/// With the fixed step on, the game state the pass draws changes only on a
+/// step; between steps only the interpolated camera moves, whose yaw and look
+/// target (camera+0x6e0) turn and centre the map. Skipping the pass on frames
+/// with no step leaves the target holding the image of the last step, so the
+/// minimap follows at the step rate. The pass already returns early without
 /// drawing whenever the minimap is hidden, so the caller copes with a skipped
-/// pass. The pass runs whenever the fixed step is off, in the full-screen map,
-/// and when the target is not the one the last executed pass drew into
-/// (first frame, or a recreated target).
+/// pass: outside the full-screen map the next call, `Post_Copy2FullScreen`
+/// (0x14027cf10), binds its own target and sets its own render states. The
+/// counter at CGame+0x2f2048 moves only in an executed pass, so a layout
+/// change settles over two steps instead of two frames. The pass runs
+/// whenever the fixed step is off, in the full-screen map, and when the target
+/// is not the one the last executed pass drew into (first frame, the frame
+/// after the full-screen map, or a recreated target).
 fn install_minimap(module: &ModuleInfo) -> bool {
     const PASS_SIG: &str = "48 8B C4  48 89 48 08  55  53  56  57  41 54  41 55  41 56  41 57  48 8D A8 18 FD FF FF           48 81 EC A8 03 00 00  48 C7 45 58 FE FF FF FF";
 
@@ -192,7 +199,8 @@ unsafe extern "C" fn minimap_pass(game_main: usize) {
     if skip_minimap(MODE.load(Relaxed), idle_frame(), map, target, *drawn) {
         return;
     }
-    *drawn = target;
+    // The full-screen map's pass draws to the back buffer, not the target.
+    *drawn = if map == 1 { (0, 0) } else { target };
     drop(drawn);
     if let Some(original) = MINIMAP_PASS.get() {
         unsafe { original(game_main) };
