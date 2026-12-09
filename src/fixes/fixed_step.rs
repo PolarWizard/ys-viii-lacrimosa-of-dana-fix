@@ -105,6 +105,11 @@ struct State {
     play_sum: f32,
     /// GameMain and its own +0x185740, put back after the play-time call.
     play_saved: Option<(usize, f32)>,
+    /// The save dialog's last P, its 60 FPS frames owed, and the count P
+    /// hands it this frame.
+    dialog_at: Option<Instant>,
+    dialog_owed: f32,
+    dialog_count: Option<i8>,
     target: f64,
     stats: Stats,
 }
@@ -154,6 +159,9 @@ impl State {
             reset_owed: false,
             play_sum: 0.0,
             play_saved: None,
+            dialog_at: None,
+            dialog_owed: 0.0,
+            dialog_count: None,
             target: VANILLA_RATE,
             stats: Stats::new(None),
         }
@@ -350,7 +358,7 @@ fn next_cap(cap: Option<f64>) -> Option<f64> {
 
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
 /// CGlobal): latches the keys, then owns the target.
-fn at_limiter(ctx: &mut Context, game: &Game) {
+fn at_limiter(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if game_in_front() {
@@ -400,8 +408,6 @@ fn at_limiter(ctx: &mut Context, game: &Game) {
     interp::begin_frame(s.on && s.interp, s.models, s.effects, s.hud, s.alpha());
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
-    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
-    let save_dialog = cgame != 0 && game.save_dialog_open(cgame);
     if !s.on {
         // The game's own target, or the one-shot override that replaces it.
         if let Some(cap) = s.cap.filter(|_| !movie) {
@@ -424,10 +430,10 @@ fn at_limiter(ctx: &mut Context, game: &Game) {
     }
     unsafe {
         write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
-        if movie {
-            s.stats.movie_frames += 1;
-        } else if !save_dialog {
+        if !movie {
             ctx.xmm1.f64()[0] = s.limit();
+        } else {
+            s.stats.movie_frames += 1;
         }
     }
 }
@@ -446,10 +452,35 @@ fn at_play_time(ctx: &mut Context, game: &Game) {
             s.play_saved = Some((gm, unsafe { read::<f32>(gm + STEP_FACTOR) }));
             unsafe { write(gm + STEP_FACTOR, sum) };
         }
-        !s.on || game.save_dialog_open(cgame)
+        s.dialog_count = None;
+        if s.on && game.save_dialog_open(cgame) {
+            // A longer gap is a newly opened dialog: it gets one frame.
+            let since = s.dialog_at.map(|at| at.elapsed().as_secs_f32()).filter(|&t| t < 0.25);
+            let (count, owed) = dialog_frames(s.dialog_owed, since);
+            s.dialog_at = Some(Instant::now());
+            s.dialog_owed = owed;
+            s.dialog_count = Some(count);
+        }
+        !s.on || s.dialog_count.is_some_and(|count| count > 0)
     };
     if poll {
         game.poll_input(cglobal, unsafe { read::<f32>(cglobal + HALF_FRAME_TIME) });
+    }
+}
+
+/// The 60 FPS frames due after `since` seconds (one if unknown), rounded so
+/// that a call every 1/60 s pays one each, at most `MAX_STEPS`, and what
+/// stays owed.
+fn dialog_frames(owed: f32, since: Option<f32>) -> (i8, f32) {
+    let owed = owed + since.map_or(1.0, |t| t * 60.0);
+    let count = (owed + 0.5).floor().clamp(0.0, MAX_STEPS);
+    (count as i8, (owed - count).clamp(-0.5, 0.5))
+}
+
+/// After P's load of the count byte: the save dialog's count in its place.
+fn at_save_tick(ctx: &mut Context) {
+    if let Some(count) = state().dialog_count {
+        ctx.rdx = count as u64;
     }
 }
 
@@ -667,9 +698,14 @@ where
 /// - `FUN_1401b6920` adds GameMain+0x185740 to the play time, the leader's
 ///   time and a countdown once per call, whatever the step count, and runs
 ///   the PC save dialog (`FUN_14040ac30`), which reads the input edges per
-///   Present. Its cursor repeat counts calls too: a held direction's counter
-///   (`DAT_1407057c4` for one, +1 at 0x14040b000) moves the cursor on 1 and
-///   then on every fifth count above 0x30 (0x14040b006). While the dialog works (`DAT_1406a1410 != 0` and
+///   Present. Its iteration count is twice its second argument, the count
+///   byte CGlobal+0x1723fc (`LEA ECX,[RDX+RDX]` 0x1401b6a8e, passed on
+///   through `FUN_140037760` and `FUN_14040fa00`), and the frame sets that
+///   byte (0x1401c601a, 1 outside fast-forward) before P. Each iteration
+///   counts a held direction's repeat (`DAT_1407057c4` for one: +1 at
+///   0x14040b000, a move on 1 and on every fifth count above 0x30 at
+///   0x14040b006) and an input lockout down (`DAT_140707254`). While the
+///   dialog works (`DAT_1406a1410 != 0` and
 ///   CGame+0x2c71c4 == 0, CGame = `[CGlobal+0x172178]`) the loop clears the
 ///   pad state before each step (0x1401c66ec..0x1401c671f).
 /// - The loop passes the update slot i == 0 as its third argument
@@ -698,10 +734,7 @@ where
 ///
 /// - Limiter: the target is the monitor's refresh rate, and the one-shot
 ///   override is cleared. While a movie plays the target stays 60: the movie
-///   branch runs no step and counts Presents. While the PC save dialog works
-///   the game's own target stays (60 in the menu or title that opens it): the
-///   dialog's cursor repeat counts Presents, and at the refresh rate a held
-///   direction would scroll its list that many times faster. F6's cap lowers the target, and
+///   branch runs no step and counts Presents. F6's cap lowers the target, and
 ///   with the step off the override too, so the limiter waits for the cap.
 /// - C: an accumulator in 60 FPS frames takes the measured R+0x64510. A value
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
@@ -721,8 +754,15 @@ where
 ///   step and the post slot read the same edges, as in vanilla fast-forward.
 ///   The event queue runs only on those, so a poll per step would hide every
 ///   press from it on a frame with 2 or more steps. While the save dialog
-///   works, P runs the producers in their own place instead: the dialog reads
-///   them once per Present, and the steps clear the pad anyway.
+///   works, P runs the producers in their own place instead, on the frames
+///   where the dialog iterates: it reads them then, and the steps clear the
+///   pad anyway.
+/// - Save dialog: P hands it the 60 FPS frames that wall time has run since
+///   the last P (rounded, at most 4) in place of the count byte, through EDX
+///   after the byte's load (+7 into P's signature). It then iterates twice per
+///   60 Hz frame at any draw rate, as at 60 FPS, so its repeat and lockout
+///   keep their speed. A frame with none only draws the dialog, and its
+///   input waits for the next one that iterates.
 /// - H turns the reset into a debt that D pays before the next step, so a
 ///   draw without a step before it still shows the characters. Inside a
 ///   yes/no box (bit 0x200) H resets at once, as the box's own frames need,
@@ -823,6 +863,8 @@ pub fn install(module: &ModuleInfo) -> bool {
     };
 
     move_calls(module, tag, &producers, play_time, move |ctx| at_play_time(ctx, &game))
+        // Past P's `MOVSX EDX` (7 bytes), at the `MOVZX R8D,R15B` before the call.
+        && hook_at(module, tag, play_time + 7, at_save_tick)
         && move_calls(module, tag, &[reset], reset, move |ctx| at_reset(ctx, &game))
         && hook_at(module, tag, count, at_count)
         && hook_at(module, tag, step, move |ctx| at_step(ctx, &game))
@@ -837,12 +879,40 @@ pub fn install(module: &ModuleInfo) -> bool {
         })
         && draw_side::install(module)
         && interp::install(module)
-        && hook_at(module, tag, limiter, move |ctx| at_limiter(ctx, &game))
+        && hook_at(module, tag, limiter, at_limiter)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{State, dialog_frames};
+
+    /// The save dialog's frames over `calls` calls `period` seconds apart.
+    fn dialog(period: f32, calls: u32) -> u32 {
+        let mut owed = 0.0;
+        let mut total = 0;
+        for _ in 0..calls {
+            let (count, rest) = dialog_frames(owed, Some(period));
+            owed = rest;
+            total += count as u32;
+        }
+        total
+    }
+
+    #[test]
+    fn dialog_keeps_60_frames_a_second() {
+        assert_eq!(dialog(1.0 / 60.0, 60), 60);
+        assert_eq!(dialog(1.0 / 240.0, 240), 60);
+        assert!((59..=61).contains(&dialog(1.0 / 144.0, 144)));
+        assert_eq!(dialog(1.0 / 30.0, 30), 60);
+        // Jitter around 60 FPS still pays one frame every call.
+        let mut owed = 0.0;
+        for i in 0..60 {
+            let (count, rest) = dialog_frames(owed, Some(if i % 2 == 0 { 0.015 } else { 0.0183 }));
+            owed = rest;
+            assert_eq!(count, 1);
+        }
+        assert_eq!(dialog_frames(0.0, None).0, 1);
+    }
 
     /// Steps paid over `frames` frames that each measure `frame`.
     fn steps(frame: f32, frames: u32) -> f32 {
