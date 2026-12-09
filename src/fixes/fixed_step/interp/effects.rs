@@ -411,11 +411,12 @@ impl State {
     unsafe fn give_heads(&mut self, entries: &[Entry], held: &[usize]) {
         for (index, entry) in entries.iter().enumerate() {
             unsafe {
+                // A free entry's definition is null or stale: read it only for a live instance.
+                let Some(cur) = Pose::read(*entry) else { continue };
                 let kind = read::<u8>(entry.def + DEF_TYPE);
-                if !(TRAIL_EDGE..=TRAIL_ATTACHED).contains(&kind) || read::<u8>(entry.def + DEF_FLAGS) & SCREEN != 0 {
+                if !(TRAIL_EDGE..=TRAIL_ATTACHED).contains(&kind) || cur.screen {
                     continue;
                 }
-                let Some(cur) = Pose::read(*entry) else { continue };
                 let slot = read::<i32>(entry.inst + LOCUS);
                 if !(0..LOCUS_SLOTS).contains(&slot)
                     || self.prev.get(index).copied().flatten().is_none_or(|p| p.handle != cur.handle)
@@ -900,6 +901,16 @@ mod tests {
         assert_eq!(x(entries[1]), [5.0; 3]);
         assert_eq!(x(entries[2]), [2.0; 3]);
         assert!(e.open.is_empty());
+    }
+
+    #[test]
+    fn a_never_spawned_entry_with_no_definition_is_skipped() {
+        let pool = Pool::new(1);
+        let entries = [Entry { def: 0, ..pool.entries()[0] }];
+        let mut e = State::NEW;
+        unsafe { e.step(&entries) };
+        assert_eq!(drawn(&mut e, &entries, 0.5).len(), 1);
+        assert!(e.heads.is_empty());
     }
 
     /// A ring of `cap` vertices with `pairs` samples from 0, sample k at x = k.
