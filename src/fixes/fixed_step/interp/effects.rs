@@ -6,15 +6,23 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::CGAME;
 use super::{Channel, Cut, lerp, mix, models};
-use crate::utils::{read, write};
+use crate::utils::{read, readable, write};
 
 // CGame fields.
-const ENTRIES: usize = 0x190 + 0x245d00; // the effect manager's entries, 0x20 bytes each
+const MANAGER: usize = 0x190;
+const ENTRIES: usize = MANAGER + 0x245d00; // the effect manager's entries, 0x20 bytes each
+/// The manager's table of trail rings: 256 block pointers.
+const LOCI: usize = 0x24dd00;
+const LOCUS_SLOTS: i32 = 256;
 const ENTRY_COUNT: usize = 0x400;
 const ENTRY_SIZE: usize = 0x20;
 const ENTRY_INSTANCE: usize = 0x18; // the definition is at +0x00
 
 // Definition fields.
+const DEF_TYPE: usize = 0x8; // u8
+const TRAIL_EDGE: u8 = 5; // types 5 and 6 are trails
+const TRAIL_ATTACHED: u8 = 6; // ends at the owners' matrices
+const DEF_SIZE_GATE: usize = 0x178; // i32, set when the keyed size widens an attached trail
 const DEF_FLAGS: usize = 0x24; // u8
 const SCREEN: u8 = 0x8; // placed in the 480x270 canvas, not in the world
 
@@ -30,6 +38,17 @@ const POSITION: usize = 0x1a0;
 const ATTACH: usize = 0x240; // two matrix pointers, the owner's
 const GROUP: usize = 0x28c; // i32, -1 in a free instance
 const HANDLE: usize = 0x290; // i32, new on every spawn
+const TIME: usize = 0x26c; // f32
+const TIME_BEFORE: usize = 0x288; // f32, the time before the last update
+const LOCUS: usize = 0x298; // i32, the ring's slot, -1 for none
+const MATRIX_ORIGIN: usize = 0x30; // the translation of a matrix an attach pointer names
+
+// A trail ring: a block whose cursors name vertex pairs, 0x18 bytes a vertex.
+const RING_CAP: usize = 0; // i32
+const RING_READ: usize = 4; // i32
+const RING_WRITE: usize = 8; // i32
+const RING_VERTICES: usize = 0x20; // pointer
+const VERTEX: usize = 0x18;
 
 /// A world element that moves further than this in one step is drawn as the
 /// step left it.
@@ -187,6 +206,94 @@ impl Pose {
     }
 }
 
+/// What A changed in one ring.
+struct Head {
+    /// The instance that owns the ring, with its handle.
+    index: usize,
+    handle: i32,
+    block: usize,
+    /// The pair of vertices A wrote over, with what it held.
+    first: usize,
+    saved: [u32; 12],
+    /// The write cursor before A and after.
+    write: i32,
+    moved: i32,
+}
+
+/// Where a trail's head goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    /// The newest pair moved so that its midpoint is here.
+    Place([f32; 3]),
+    /// These edges.
+    Edges([[f32; 3]; 2]),
+}
+
+impl Target {
+    fn edges(self, newest: [[f32; 3]; 2]) -> [[f32; 3]; 2] {
+        match self {
+            Self::Edges(edges) => edges,
+            Self::Place(at) => {
+                let by: [f32; 3] = std::array::from_fn(|i| at[i] - (newest[0][i] + newest[1][i]) * 0.5);
+                newest.map(|edge| std::array::from_fn(|i| edge[i] + by[i]))
+            }
+        }
+    }
+}
+
+/// What `give_head` changed: the pair, what it held, and the write cursor
+/// before and after.
+type Given = (usize, [u32; 12], i32, i32);
+
+/// Shows a head on a ring. `replace` moves its newest pair, which the last
+/// update took at the place the element is drawn at after the step, ahead
+/// of the blended place; otherwise a pair is added after the newest. `None`
+/// for an empty or full ring, or one that does not look like a ring.
+///
+/// # Safety
+///
+/// `block` is a trail ring of the effect manager.
+unsafe fn give_head(block: usize, replace: bool, target: Target) -> Option<Given> {
+    unsafe {
+        let cap = read::<i32>(block + RING_CAP);
+        let (start, write) = (read::<i32>(block + RING_READ), read::<i32>(block + RING_WRITE));
+        let vertices = read::<usize>(block + RING_VERTICES);
+        let sane = cap >= 4 && cap % 2 == 0 && (0..cap).contains(&start) && (0..cap).contains(&write) && write % 2 == 0;
+        if !sane || vertices == 0 || start == write {
+            return None;
+        }
+        let newest = (write - 2).rem_euclid(cap) as usize;
+        let moved = if replace { write } else { (write + 2) % cap };
+        if !replace && moved == start {
+            return None;
+        }
+        let first = if replace { newest } else { write as usize };
+        let at = |pair: usize| vertices + pair * VERTEX;
+        let old = read::<[u32; 12]>(at(first));
+        let mut head = read::<[u32; 12]>(at(newest));
+        let xyz = |v: &[u32; 12], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(v[k * 6 + 3 + i])) };
+        let edges = target.edges([xyz(&head, 0), xyz(&head, 1)]);
+        if edges.iter().flatten().any(|c| !c.is_finite()) {
+            return None;
+        }
+        for (k, edge) in edges.iter().enumerate() {
+            (0..3).for_each(|i| head[k * 6 + 3 + i] = edge[i].to_bits());
+        }
+        set_pair(at(first), head, block, moved);
+        Some((first, old, write, moved))
+    }
+}
+
+/// # Safety
+///
+/// `pair` is two vertices of the ring `block`.
+unsafe fn set_pair(pair: usize, vertices: [u32; 12], block: usize, cursor: i32) {
+    unsafe {
+        write(pair, vertices);
+        write(block + RING_WRITE, cursor);
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     /// The last draw's blended elements.
@@ -200,6 +307,8 @@ struct Stats {
     looked: u32,
     /// The largest move of a blended world element.
     max_move: f32,
+    /// Trail rings given a head at the blended place in the last draw.
+    trails: u32,
 }
 
 struct State {
@@ -211,6 +320,10 @@ struct State {
     open: Vec<(usize, Pose)>,
     /// The manager's entries, read again at every D, A and B.
     entries: Vec<Entry>,
+    /// The manager's table of trail rings.
+    loci: usize,
+    /// The rings A gave a head, to put back.
+    heads: Vec<Head>,
     stats: Stats,
 }
 
@@ -220,7 +333,9 @@ impl State {
         prev: Vec::new(),
         open: Vec::new(),
         entries: Vec::new(),
-        stats: Stats { blended: 0, new: 0, far: 0, owner: 0, looked: 0, max_move: 0.0 },
+        loci: 0,
+        heads: Vec::new(),
+        stats: Stats { blended: 0, new: 0, far: 0, owner: 0, looked: 0, max_move: 0.0, trails: 0 },
     };
 
     /// D: counts the step and takes every live instance's pose as `prev`.
@@ -284,6 +399,60 @@ impl State {
             self.open.push((index, cur));
             self.stats.blended += 1;
         }
+        unsafe { self.give_heads(entries, &held) };
+    }
+
+    /// Gives each trail ring of an element that A blended, or whose ends
+    /// follow owners that A left as they are, a head at the blended place.
+    ///
+    /// # Safety
+    ///
+    /// `entries` are entries of the effect manager.
+    unsafe fn give_heads(&mut self, entries: &[Entry], held: &[usize]) {
+        for (index, entry) in entries.iter().enumerate() {
+            unsafe {
+                let kind = read::<u8>(entry.def + DEF_TYPE);
+                if !(TRAIL_EDGE..=TRAIL_ATTACHED).contains(&kind) || read::<u8>(entry.def + DEF_FLAGS) & SCREEN != 0 {
+                    continue;
+                }
+                let Some(cur) = Pose::read(*entry) else { continue };
+                let slot = read::<i32>(entry.inst + LOCUS);
+                if !(0..LOCUS_SLOTS).contains(&slot)
+                    || self.prev.get(index).copied().flatten().is_none_or(|p| p.handle != cur.handle)
+                {
+                    continue;
+                }
+                let block = read::<usize>(self.loci + slot as usize * 8);
+                let attach = read::<[usize; 2]>(entry.inst + ATTACH);
+                let target = if kind == TRAIL_ATTACHED && attach != [0, 0] {
+                    let origin = |at: usize| match at {
+                        0 => Some(read::<[f32; 3]>(entry.inst + POSITION)),
+                        at => readable(at + MATRIX_ORIGIN, 12).then(|| read::<[f32; 3]>(at + MATRIX_ORIGIN)),
+                    };
+                    let (Some(a), Some(b)) = (origin(attach[0]), origin(attach[1])) else { continue };
+                    // A widened trail has ends that only the update knows.
+                    if read::<i32>(entry.def + DEF_SIZE_GATE) != 0 || attach.iter().any(|at| held.contains(at)) {
+                        continue;
+                    }
+                    Target::Edges([a, b])
+                } else if self.open.iter().any(|&(i, _)| i == index) {
+                    Target::Place(cur.position)
+                } else {
+                    continue;
+                };
+                // The last update pushed a sample, at the place it left the
+                // element in, whenever the time passed a whole number.
+                let (time, before) = (read::<f32>(entry.inst + TIME), read::<f32>(entry.inst + TIME_BEFORE));
+                let replace = time >= 1.0 && before.floor() < time.floor();
+                if block == 0 {
+                    continue;
+                }
+                if let Some((first, saved, write, moved)) = give_head(block, replace, target) {
+                    self.heads.push(Head { index, handle: cur.handle, block, first, saved, write, moved });
+                    self.stats.trails += 1;
+                }
+            }
+        }
     }
 
     /// B: writes back what A wrote over, to each instance that still has
@@ -293,6 +462,19 @@ impl State {
     ///
     /// `entries` are the entries of the effect manager that A saw.
     unsafe fn restore(&mut self, entries: &[Entry]) {
+        for head in self.heads.drain(..) {
+            let inst = entries[head.index].inst;
+            let slot = unsafe { read::<i32>(inst + LOCUS) };
+            // Only a ring that is still where A saw it and untouched since.
+            if unsafe { read::<i32>(inst + HANDLE) } == head.handle
+                && (0..LOCUS_SLOTS).contains(&slot)
+                && unsafe { read::<usize>(self.loci + slot as usize * 8) } == head.block
+                && unsafe { read::<i32>(head.block + RING_WRITE) } == head.moved
+            {
+                let vertices = unsafe { read::<usize>(head.block + RING_VERTICES) };
+                unsafe { set_pair(vertices + head.first * VERTEX, head.saved, head.block, head.write) };
+            }
+        }
         for (index, cur) in self.open.drain(..) {
             let inst = entries[index].inst;
             if unsafe { read::<i32>(inst + HANDLE) } == cur.handle {
@@ -305,7 +487,9 @@ impl State {
     fn with_entries(&mut self, cglobal: usize, f: impl FnOnce(&mut Self, &[Entry])) {
         let mut entries = std::mem::take(&mut self.entries);
         entries.clear();
-        let first = unsafe { read::<usize>(cglobal + CGAME) } + ENTRIES;
+        let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+        self.loci = cgame + MANAGER + LOCI;
+        let first = cgame + ENTRIES;
         entries.extend((0..ENTRY_COUNT).map(|i| unsafe {
             let at = first + i * ENTRY_SIZE;
             Entry { def: read(at), inst: read(at + ENTRY_INSTANCE) }
@@ -334,8 +518,9 @@ pub(super) fn take_summary() -> String {
     let snaps = s.new + s.far + s.owner;
     let what = if snaps == 0 { String::new() } else { format!(" (new {}, far {}, owner {})", s.new, s.far, s.owner) };
     format!(
-        "{} effects blended in the last draw ({} with a keyed look), {snaps} effect snaps{what}, largest effect move {:.3}",
-        s.blended, s.looked, s.max_move
+        "{} effects blended in the last draw ({} with a keyed look), {snaps} effect snaps{what}, \
+         largest effect move {:.3}, {} trail heads",
+        s.blended, s.looked, s.max_move, s.trails
     )
 }
 
@@ -383,7 +568,8 @@ impl Channel for Effects {
 /// UV scroll and rectangle, and glow. Sprites, meshes, projectiles and hit
 /// sparks then move, spin, fade and scroll at the display rate. F4 switches it
 /// off and on while interpolation runs, and every F8 switch-on turns it on.
-/// Trail ribbons and gravity drop keep the last step's values.
+/// The newest segment of a trail ribbon follows the blended place; the older
+/// ones stay as sampled. Gravity drop keeps the last step's values.
 ///
 /// # How it was found
 ///
@@ -458,7 +644,20 @@ impl Channel for Effects {
 /// - A trail (definition types 5 and 6) is drawn by `Locus_DrawRibbon`
 ///   0x1403d5110 from its ring of world-space samples alone. The update
 ///   pushes one sample each time the instance time passes a whole number,
-///   at the element's position after that update.
+///   at the element's position after that update. A sample is two vertices
+///   of 0x18 bytes (u, v, colour bytes, x, y, z) in a ring block whose
+///   capacity is at +0x00, read cursor +0x04, write cursor +0x08 and vertex
+///   array +0x20 (`Locus_AllocSlot` 0x1403d4940, `Locus_PushPoint`
+///   0x1403cf260). The ring's slot is the instance's +0x298, into the 256
+///   pointers at manager +0x24dd00. `Locus_DrawRibbon` draws the vertices
+///   from the read cursor up to the write cursor, wrapping at the capacity.
+///   A type-5 sample is centred on the position (`Efx_ComputeLocusEndpoints`
+///   0x1403cf880). A type-6 sample is the translations of the two attach
+///   matrices, or the position for a null one (0x1403d2c10..0x1403d2d8f);
+///   with the keyed size's gate at definition +0x178 set, the ends are
+///   pushed outward, and a type 6 with both pointers null is built as a
+///   type 5. The update tests `floor(+0x288) < floor(+0x26c)` with the time
+///   at least 1.0 to push (0x1403d2b6b..0x1403d2b96).
 /// - `Efx_StopByDefId` 0x1403e0e30 and `EfxMgr_UnloadFile` 0x1403dd4f0
 ///   update instances outside the update walk: monster, fishing and party
 ///   code, `Map_Load` and the script commands, all outside the draw window.
@@ -522,9 +721,20 @@ impl Channel for Effects {
 ///   is placed and sized by the draw from +0x1a0 and +0x110, which this
 ///   channel blends, while its nodes carry rotation alone. Either way its
 ///   model moves once.
-/// - Trails are not blended. The newest sample of a ring lies at the
-///   element's place after the last step, ahead of the blended place, so a
-///   ribbon leads its element by up to one step of motion.
+/// - Trails: the draw reads only the ring, whose newest sample lies at the
+///   element's place after the last step when that step pushed one (the time
+///   passed a whole number), and further back otherwise. A shows the head at
+///   the blended place: in the first case it moves the newest pair there, in
+///   the second it adds a pair after it by moving the write cursor by two,
+///   and B writes the vertices and the cursor back, so the step sees its own
+///   ring. A type-5 ring, and a type-6 ring with null attach pointers, gets
+///   the newest pair translated so its centre is the blended position, for
+///   elements that A blended. A type-6 ring with attach matrices gets those
+///   matrices' translations as they stand in the window, which the model
+///   channel has blended, unless its owner is held or the size gate widens
+///   the ends. An empty or full ring, a ring whose cursors look wrong, or a
+///   non-finite edge is left alone. B restores only a ring that is still in
+///   the same slot of the same instance with the cursor A left.
 /// - Discontinuities: a snapped draw of the window, `Party_SwitchLeader`,
 ///   `Party_PlaceBehindLeader`, `Actors_ResetByFlags` and
 ///   `Node_ResetIkHistory_Recurse` outside the window each hold every
@@ -690,6 +900,66 @@ mod tests {
         assert_eq!(x(entries[1]), [5.0; 3]);
         assert_eq!(x(entries[2]), [2.0; 3]);
         assert!(e.open.is_empty());
+    }
+
+    /// A ring of `cap` vertices with `pairs` samples from 0, sample k at x = k.
+    fn ring(cap: usize, start: i32, pairs: &[f32]) -> (Vec<u32>, Vec<u32>) {
+        let vertices = vec![0u32; cap * 6];
+        let mut block = vec![0u32; 12];
+        block[0] = cap as u32;
+        block[1] = start as u32;
+        let mut ring = (block, vertices);
+        for (k, &x) in pairs.iter().enumerate() {
+            let at = (start as usize + k * 2) % cap;
+            for v in 0..2 {
+                ring.1[(at + v) * 6 + 3] = x.to_bits();
+            }
+        }
+        ring.0[2] = ((start as usize + pairs.len() * 2) % cap) as u32;
+        ring.0[8] = ring.1.as_ptr() as usize as u32;
+        ring.0[9] = (ring.1.as_ptr() as usize >> 32) as u32;
+        ring
+    }
+
+    fn xs(vertices: &[u32]) -> Vec<f32> {
+        (0..vertices.len() / 6).map(|v| f32::from_bits(vertices[v * 6 + 3])).collect()
+    }
+
+    #[test]
+    fn a_head_is_added_or_replaces_the_newest_pair_and_is_restored() {
+        let to = Target::Edges([[9.0, 0.0, 0.0]; 2]);
+        let (block, vertices) = ring(8, 0, &[1.0, 2.0]);
+        let at = block.as_ptr() as usize;
+        let before = xs(&vertices);
+        let given = unsafe { give_head(at, false, to) }.unwrap();
+        assert_eq!((given.0, given.2, given.3), (4, 4, 6));
+        assert_eq!(xs(&vertices)[..8], [1.0, 1.0, 2.0, 2.0, 9.0, 9.0, 0.0, 0.0][..8]);
+        unsafe { set_pair(vertices.as_ptr() as usize + given.0 * VERTEX, given.1, at, given.2) };
+        assert_eq!((xs(&vertices), block[2]), (before.clone(), 4));
+        let given = unsafe { give_head(at, true, to) }.unwrap();
+        assert_eq!((given.0, given.3), (2, 4));
+        assert_eq!(xs(&vertices)[..6], [1.0, 1.0, 9.0, 9.0, 0.0, 0.0][..6]);
+        unsafe { set_pair(vertices.as_ptr() as usize + given.0 * VERTEX, given.1, at, given.2) };
+        assert_eq!(xs(&vertices), before);
+    }
+
+    #[test]
+    fn a_head_wraps_and_skips_an_empty_or_full_ring() {
+        let to = Target::Place([5.0, 0.0, 0.0]);
+        // Samples at 4, 6, then 0 after the wrap: the write cursor is 2.
+        let (block, vertices) = ring(8, 4, &[1.0, 2.0, 3.0]);
+        let at = block.as_ptr() as usize;
+        assert_eq!(block[2], 2);
+        let given = unsafe { give_head(at, true, to) }.unwrap();
+        // The newest pair is at 0 and moves its centre to x = 5.
+        assert_eq!((given.0, xs(&vertices)[0]), (0, 5.0));
+        // One pair free: appending would meet the read cursor.
+        let (block, _vertices) = ring(8, 0, &[1.0, 2.0, 3.0]);
+        assert!(unsafe { give_head(block.as_ptr() as usize, false, to) }.is_none());
+        let (block, _vertices) = ring(8, 0, &[]);
+        assert!(unsafe { give_head(block.as_ptr() as usize, true, to) }.is_none());
+        let (block, _vertices) = ring(8, 0, &[f32::NAN]);
+        assert!(unsafe { give_head(block.as_ptr() as usize, false, to) }.is_none());
     }
 
     #[test]
