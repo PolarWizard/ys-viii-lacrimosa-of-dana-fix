@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::CGAME;
-use super::{Channel, Cut, mix, models};
+use super::{Channel, Cut, lerp, mix, models};
 use crate::utils::{read, write};
 
 // CGame fields.
@@ -21,6 +21,11 @@ const SCREEN: u8 = 0x8; // placed in the 480x270 canvas, not in the world
 // Instance fields.
 const ORIGIN: usize = 0x30; // the translation row of the final matrix +0x000
 const SIZE: usize = 0x110; // the keyed size, 4 floats
+const SPIN: usize = 0x100; // the sprite's rotation in degrees, not wrapped
+const COLOUR: usize = 0x120; // multiplier and add, 8 floats
+const UV: usize = 0x180; // scroll and rectangle, 8 floats
+const GLOW: usize = 0x268;
+const ROWS: [usize; 3] = [0x00, 0x10, 0x20]; // the rotation rows of the final matrix, 3 floats each
 const POSITION: usize = 0x1a0;
 const ATTACH: usize = 0x240; // two matrix pointers, the owner's
 const GROUP: usize = 0x28c; // i32, -1 in a free instance
@@ -32,6 +37,14 @@ const MAX_MOVE: f32 = 8.0;
 /// The steps a discontinuity holds every element for: the one it came in
 /// and the next, in which the elements catch up with what moved.
 const HOLD_STEPS: u8 = 2;
+
+/// A look group that changes more than this in one step in any component is
+/// drawn as the step left it: a flipbook cell, a restarted key or a wrapped
+/// angle, not a scroll or a turn. The rotation limit is on matrix elements
+/// (about 20 degrees), the spin limit in degrees.
+const MAX_UV: f32 = 0.1;
+const MAX_AXES: f32 = 0.35;
+const MAX_SPIN: f32 = 90.0;
 
 /// F4's value, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -54,6 +67,63 @@ struct Entry {
     inst: usize,
 }
 
+/// The keyed look of an instance: what its draw reads besides the place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    spin: f32,
+    colour: [f32; 8],
+    uv: [f32; 8],
+    glow: f32,
+    axes: [[f32; 3]; 3],
+}
+
+/// The blend, or `to` when any component moved more than `max` (or is NaN).
+fn mix_near<const N: usize>(from: [f32; N], to: [f32; N], t: f32, max: f32) -> [f32; N] {
+    if (0..N).all(|i| (to[i] - from[i]).abs() <= max) { mix(from, to, t) } else { to }
+}
+
+impl Look {
+    /// # Safety
+    ///
+    /// `inst` is an instance of the effect manager.
+    unsafe fn read(inst: usize) -> Self {
+        unsafe {
+            Self {
+                spin: read(inst + SPIN),
+                colour: read(inst + COLOUR),
+                uv: read(inst + UV),
+                glow: read(inst + GLOW),
+                axes: ROWS.map(|row| read(inst + row)),
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `inst` is an instance of the effect manager.
+    unsafe fn write(&self, inst: usize) {
+        unsafe {
+            write(inst + SPIN, self.spin);
+            write(inst + COLOUR, self.colour);
+            write(inst + UV, self.uv);
+            write(inst + GLOW, self.glow);
+            ROWS.iter().zip(self.axes).for_each(|(&row, axis)| write(inst + row, axis));
+        }
+    }
+
+    fn mix(&self, to: &Self, t: f32) -> Self {
+        let flat = |axes: [[f32; 3]; 3]| -> [f32; 9] { std::array::from_fn(|i| axes[i / 3][i % 3]) };
+        let a = mix_near(flat(self.axes), flat(to.axes), t, MAX_AXES);
+        Self {
+            spin: mix_near([self.spin], [to.spin], t, MAX_SPIN)[0],
+            colour: mix(self.colour, to.colour, t),
+            uv: mix_near(self.uv, to.uv, t, MAX_UV),
+            glow: lerp(self.glow, to.glow, t),
+            axes: std::array::from_fn(|i| std::array::from_fn(|j| a[i * 3 + j])),
+        }
+    }
+}
+
 /// What the channel blends of one instance, with the handle that names it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pose {
@@ -63,6 +133,7 @@ struct Pose {
     origin: [f32; 3],
     position: [f32; 3],
     size: [f32; 4],
+    look: Look,
 }
 
 impl Pose {
@@ -81,6 +152,7 @@ impl Pose {
                 origin: read(inst + ORIGIN),
                 position: read(inst + POSITION),
                 size: read(inst + SIZE),
+                look: Look::read(inst),
             })
         }
     }
@@ -93,6 +165,7 @@ impl Pose {
             write(inst + ORIGIN, self.origin);
             write(inst + POSITION, self.position);
             write(inst + SIZE, self.size);
+            self.look.write(inst);
         }
     }
 
@@ -103,6 +176,7 @@ impl Pose {
             origin: mix(self.origin, to.origin, t),
             position: mix(self.position, to.position, t),
             size: mix(self.size, to.size, t),
+            look: self.look.mix(&to.look, t),
         }
     }
 
@@ -122,6 +196,8 @@ struct Stats {
     new: u32,
     far: u32,
     owner: u32,
+    /// The last draw's blended elements whose look changed.
+    looked: u32,
     /// The largest move of a blended world element.
     max_move: f32,
 }
@@ -144,7 +220,7 @@ impl State {
         prev: Vec::new(),
         open: Vec::new(),
         entries: Vec::new(),
-        stats: Stats { blended: 0, new: 0, far: 0, owner: 0, max_move: 0.0 },
+        stats: Stats { blended: 0, new: 0, far: 0, owner: 0, looked: 0, max_move: 0.0 },
     };
 
     /// D: counts the step and takes every live instance's pose as `prev`.
@@ -167,6 +243,7 @@ impl State {
     /// `entries` are entries of the effect manager.
     unsafe fn blend(&mut self, entries: &[Entry], alpha: f32, keep_held: impl FnOnce(&mut Vec<usize>)) {
         self.stats.blended = 0;
+        self.stats.looked = 0;
         if self.hold > 0 {
             return;
         }
@@ -201,7 +278,9 @@ impl State {
                 }
                 self.stats.max_move = self.stats.max_move.max(moved);
             }
-            unsafe { prev.mix(&cur, alpha).write(entry.inst) };
+            let blend = prev.mix(&cur, alpha);
+            unsafe { blend.write(entry.inst) };
+            self.stats.looked += (blend.look != cur.look) as u32;
             self.open.push((index, cur));
             self.stats.blended += 1;
         }
@@ -255,8 +334,8 @@ pub(super) fn take_summary() -> String {
     let snaps = s.new + s.far + s.owner;
     let what = if snaps == 0 { String::new() } else { format!(" (new {}, far {}, owner {})", s.new, s.far, s.owner) };
     format!(
-        "{} effects blended in the last draw, {snaps} effect snaps{what}, largest effect move {:.3}",
-        s.blended, s.max_move
+        "{} effects blended in the last draw ({} with a keyed look), {snaps} effect snaps{what}, largest effect move {:.3}",
+        s.blended, s.looked, s.max_move
     )
 }
 
@@ -299,11 +378,12 @@ impl Channel for Effects {
 }
 
 /// Blends every effect element between the last two steps inside the draw
-/// window: the translation of its final matrix, its position, and its keyed
-/// size. Sprites, meshes, projectiles and hit sparks then move at the
-/// display rate. F4 switches it off and on while interpolation runs, and
-/// every F8 switch-on turns it on. Trail ribbons and an element's rotation,
-/// colour and gravity drop keep the last step's values.
+/// window: the translation and the rotation of its final matrix, its position,
+/// its keyed size, and its keyed look: sprite spin, colour multiplier and add,
+/// UV scroll and rectangle, and glow. Sprites, meshes, projectiles and hit
+/// sparks then move, spin, fade and scroll at the display rate. F4 switches it
+/// off and on while interpolation runs, and every F8 switch-on turns it on.
+/// Trail ribbons and gravity drop keep the last step's values.
 ///
 /// # How it was found
 ///
@@ -363,6 +443,18 @@ impl Channel for Effects {
 ///   0x1403d5cc3). Its update poses the nodes from the rotation of +0x000
 ///   alone (`Mtx44_RotationOnly` at 0x1403d28c1, `Model_Update` at
 ///   0x1403d291f).
+/// - The same update evaluates the look from the instance time alone, each
+///   as a `KeyAnime_Eval` of its key track or a fixed default: the sprite
+///   rotation +0x100 (0x1403d1b97, then +0x208 times 57.29578 is added for a
+///   definition whose byte +0x08 is 1, 0x1403d1c07), the colour multiplier
+///   +0x120..+0x12c (0x1403d1c51) and add +0x130..+0x13c (0x1403d1d45), the UV
+///   rectangle +0x190..+0x19c (0x1403d1e1d) and scroll +0x180/+0x184
+///   (0x1403d1fa9), and the glow +0x268 (0x1403d201c). Each write replaces
+///   the field, so none accumulates. The spin accumulators +0x200..+0x218
+///   grow without a wrap. The matrix +0x000 is built from those rotations,
+///   the scale and the owner's matrix by `Mat44_Mul` calls whose order
+///   `g_EfxAltRotationOrder` picks. `libEfxDraw_DrawLayer` reads the look and
+///   the matrix.
 /// - A trail (definition types 5 and 6) is drawn by `Locus_DrawRibbon`
 ///   0x1403d5110 from its ring of world-space samples alone. The update
 ///   pushes one sample each time the instance time passes a whole number,
@@ -398,8 +490,19 @@ impl Channel for Effects {
 ///   +0x294, +0x29c and the spawn payload +0x2d8..+0x347 for trail edges,
 ///   homing, hits and the free test. The channel writes none of them, and
 ///   B's restore leaves the step the values it wrote in the three fields.
-/// - Rotation and scale of the matrix +0x000 stay those of the last step:
-///   only the translation row is written.
+/// - The look fields are pure functions of the instance time, so their
+///   blend is the value at the time between the two steps. A also writes
+///   the 3x3 of +0x000 element-wise, which keeps a rotation of a few degrees
+///   per step orthonormal to within 1 part in 1000 and also blends scale and
+///   an owner's turn. A group is left as the step had it when any component
+///   moves more than a limit in the step: 0.1 for the UV group (a flipbook
+///   cell or a restarted key), 0.35 for a matrix element (about 20 degrees,
+///   where the element-wise blend would shrink the axes), 90 for the spin
+///   angle. The spin is an unwrapped degree sum, so it is blended without a
+///   wrap; a jump past the limit shows the new angle. Colour and glow have no
+///   limit. A rebuild of the rotation from the blended angles is not done:
+///   the order, the owner and the billboard variants make the matrix more than
+///   a function of the spin angles. B writes every field back from cur.
 /// - Owners: an element follows its owner's matrix at every update, so it
 ///   stays on the owner only if both are drawn at the same point between
 ///   the steps. A asks the model channel which of the two pointers of each
@@ -587,6 +690,24 @@ mod tests {
         assert_eq!(x(entries[1]), [5.0; 3]);
         assert_eq!(x(entries[2]), [2.0; 3]);
         assert!(e.open.is_empty());
+    }
+
+    #[test]
+    fn the_look_blends_unless_a_group_jumps() {
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let a = Look { spin: 10.0, colour: [0.0; 8], uv: [0.0; 8], glow: 0.0, axes: id };
+        let mut b = Look { spin: 20.0, colour: [1.0; 8], uv: [0.05; 8], glow: 1.0, axes: id };
+        b.axes[0] = [0.9, 0.3, 0.0];
+        let m = a.mix(&b, 0.5);
+        assert_eq!((m.spin, m.colour[3], m.uv[7], m.glow), (15.0, 0.5, 0.025, 0.5));
+        assert_eq!(m.axes[0], [0.95, 0.15, 0.0]);
+        // A flipbook cell, a wrapped angle and a quarter turn are not blended.
+        b.uv[0] = 0.25;
+        b.spin = 350.0;
+        b.axes[1] = [-1.0, 0.0, 0.0];
+        let m = a.mix(&b, 0.5);
+        assert_eq!((m.uv, m.spin, m.axes), (b.uv, 350.0, b.axes));
+        assert_eq!(m.colour[0], 0.5);
     }
 
     #[test]
