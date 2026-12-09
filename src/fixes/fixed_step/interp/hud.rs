@@ -1,7 +1,7 @@
 //! The HUD channel: what the step projects, places or times for the draw
 //! besides the camera, the models and the effects. The skill and EXP
 //! popups, the billboard matrix, the debris, the damage numbers, the map
-//! clock, the speech bubble tails and the Flash menu tweens.
+//! clock, the speech bubble tails, the Flash menu tweens and the 2D orbs.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -64,6 +64,16 @@ const DEBRIS_AGE: usize = 0x210;
 /// left it.
 const MAX_MOVE: f32 = 3.0;
 
+// Orb fields; the screen position is x at +0x00 and y at +0x04.
+const ORB_KIND: usize = 0x10; // i32, -1 in a dead orb
+const ORB_SIZE: usize = 0x14;
+const ORB_ALPHA: usize = 0x18;
+const ORB_AGE: usize = 0x24;
+const MAX_ORBS: i32 = 0x3ff;
+/// An orb that moves further than this (virtual pixels) in one step is
+/// drawn as the step left it; the fastest travel about 60.
+const ORB_MAX_MOVE: f32 = 200.0;
+
 // Flash fields.
 const VM_ACTION: usize = 0xd860; // the running action, in the VM context
 const ACTION_TIME: usize = 0xcc;
@@ -79,6 +89,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// `g_CStrPopupList` and its count.
 static POPUP_LIST: AtomicUsize = AtomicUsize::new(0);
 static POPUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// `g_HudOrbList` and `g_HudOrbCount`.
+static ORB_LIST: AtomicUsize = AtomicUsize::new(0);
+static ORB_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PROJECT: OnceLock<ProjectFn> = OnceLock::new();
 
 /// The Flash hooks take it alone. A and B take it while they hold the
@@ -161,6 +174,54 @@ impl Tail {
     /// Whether `self` is the tail `prev` of the same bubble, eased on.
     fn follows(&self, prev: &Self) -> bool {
         TAILED.contains(&self.kind) && self.owner != 0 && *self == Self { x: self.x, ..*prev } && self.x != prev.x
+    }
+}
+
+/// An SP or EXP orb or hit spark of `g_HudOrbList`: what the draw reads of
+/// it, and the type and age that name it.
+#[derive(Clone, Copy)]
+struct Orb {
+    object: usize,
+    kind: i32,
+    age: f32,
+    /// x, y, size, alpha.
+    shown: [f32; 4],
+}
+
+impl Orb {
+    const AT: [usize; 4] = [0, 4, ORB_SIZE, ORB_ALPHA];
+
+    /// # Safety
+    ///
+    /// `object` is an entry of the orb list.
+    unsafe fn read(object: usize) -> Self {
+        unsafe {
+            Self {
+                object,
+                kind: read(object + ORB_KIND),
+                age: read(object + ORB_AGE),
+                shown: Self::AT.map(|at| read(object + at)),
+            }
+        }
+    }
+
+    /// Whether `self` is the orb `prev` one step on, moved within the
+    /// limit. Written so that a NaN is not blended.
+    fn follows(&self, prev: &Self) -> bool {
+        self.object == prev.object
+            && self.kind != -1
+            && self.kind == prev.kind
+            && self.age > prev.age
+            && (0..2).map(|i| (self.shown[i] - prev.shown[i]).powi(2)).sum::<f32>() <= ORB_MAX_MOVE * ORB_MAX_MOVE
+    }
+}
+
+/// The orbs of the list.
+fn orbs() -> Vec<usize> {
+    unsafe {
+        let list = read::<usize>(ORB_LIST.load(Relaxed));
+        let count = if list == 0 { 0 } else { read::<i32>(ORB_COUNT.load(Relaxed)).clamp(0, MAX_ORBS) };
+        (0..count as usize).map(|i| read::<usize>(list + i * 8)).filter(|&orb| orb != 0).collect()
     }
 }
 
@@ -312,6 +373,7 @@ struct Prev {
     numbers: Vec<Number>,
     tails: Vec<Tail>,
     debris: Vec<Debris>,
+    orbs: Vec<Orb>,
     clock: f32,
 }
 
@@ -323,6 +385,7 @@ struct Stats {
     debris: usize,
     numbers: usize,
     tweens: usize,
+    orbs: usize,
 }
 
 struct State {
@@ -335,6 +398,7 @@ struct State {
     open_floats: Vec<(usize, f32)>,
     open_popups: Vec<(usize, [f32; 4])>,
     open_debris: Vec<Debris>,
+    open_orbs: Vec<Orb>,
     tweens: Option<Tweens>,
     stats: Stats,
 }
@@ -347,8 +411,9 @@ impl State {
         open_floats: Vec::new(),
         open_popups: Vec::new(),
         open_debris: Vec::new(),
+        open_orbs: Vec::new(),
         tweens: None,
-        stats: Stats { popups: 0, tails: 0, debris: 0, numbers: 0, tweens: 0 },
+        stats: Stats { popups: 0, tails: 0, debris: 0, numbers: 0, tweens: 0, orbs: 0 },
     };
 
     fn tweens(&mut self) -> &mut Tweens {
@@ -381,11 +446,13 @@ impl State {
         prev.numbers.clear();
         prev.tails.clear();
         prev.debris.clear();
+        prev.orbs.clear();
         unsafe {
             prev.popups.extend(popups.iter().map(|&popup| (popup, read(popup + POPUP_UPDATES))));
             prev.numbers.extend((0..NUMBER_COUNT).map(|i| Number::read(gm + NUMBERS + i * NUMBER_SIZE)));
             prev.tails.extend((0..WINDOW_COUNT).map(|i| Tail::read(gm + WINDOWS + i * WINDOW_SIZE)));
             prev.debris.extend(objects.iter().filter_map(|&object| Debris::read(object)));
+            prev.orbs.extend(orbs().into_iter().map(|orb| Orb::read(orb)));
             prev.clock = read(gm + CLOCK);
         }
         self.prev = Some(prev);
@@ -479,13 +546,24 @@ impl State {
             }
         }
         self.stats.debris = self.open_debris.len();
+        for orb in orbs() {
+            let cur = unsafe { Orb::read(orb) };
+            if let Some(was) = prev.orbs.iter().find(|was| was.object == orb).filter(|was| cur.follows(was)) {
+                for (j, at) in Orb::AT.into_iter().enumerate() {
+                    unsafe { write(orb + at, lerp(was.shown[j], cur.shown[j], alpha)) };
+                }
+                self.open_orbs.push(cur);
+            }
+        }
+        self.stats.orbs = self.open_orbs.len();
         let tweens = self.tweens();
         unsafe { tweens.blend(alpha) };
         self.stats.tweens = tweens.open.len();
     }
 
     /// B: writes back what A wrote over, to GameMain if it is still `gm`,
-    /// and to the popups and debris still in their lists.
+    /// to the popups and debris still in their lists, and to the orbs (the
+    /// draw frees none).
     ///
     /// # Safety
     ///
@@ -493,6 +571,11 @@ impl State {
     /// sorted.
     unsafe fn restore(&mut self, gm: usize, popups: &[usize], objects: &[usize]) {
         unsafe { self.tweens().restore() };
+        for cur in self.open_orbs.drain(..) {
+            for (j, at) in Orb::AT.into_iter().enumerate() {
+                unsafe { write(cur.object + at, cur.shown[j]) };
+            }
+        }
         for cur in self.open_debris.drain(..) {
             if objects.binary_search(&cur.object).is_ok() && unsafe { read::<usize>(cur.object) } == cur.vftable {
                 unsafe {
@@ -517,6 +600,7 @@ impl State {
     fn forget(&mut self) {
         self.prev = None;
         self.hold = false;
+        self.open_orbs.clear();
         self.tweens().clear();
         self.stats = Stats::default();
     }
@@ -543,8 +627,8 @@ pub(super) fn enable(on: bool) {
 pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut hud().stats);
     format!(
-        "hud {} popups, {} tails, {} debris, {} numbers, {} tweens",
-        s.popups, s.tails, s.debris, s.numbers, s.tweens
+        "hud {} popups, {} tails, {} debris, {} numbers, {} tweens, {} orbs",
+        s.popups, s.tails, s.debris, s.numbers, s.tweens, s.orbs
     )
 }
 
@@ -569,7 +653,7 @@ impl Channel for Hud {
 
     fn close(&mut self, cglobal: usize) {
         let mut h = hud();
-        if !(h.open_floats.is_empty() && h.open_popups.is_empty() && h.open_debris.is_empty())
+        if !(h.open_floats.is_empty() && h.open_popups.is_empty() && h.open_debris.is_empty() && h.open_orbs.is_empty())
             || h.tweens.as_ref().is_some_and(|t| !t.open.is_empty())
         {
             // The lists only for what A wrote: the billboard matrix opens every field frame.
@@ -588,7 +672,8 @@ impl Channel for Hud {
 /// Shows at the display rate what the step projects, places or times for
 /// the draw: the skill and EXP popups follow their actor, item sprites and
 /// ripples face the drawn camera, debris, damage numbers, speech bubble
-/// tails and Flash menu tweens move between the last two steps, and water
+/// tails, Flash menu tweens and the SP and EXP orbs move between the last
+/// two steps, and water
 /// and swaying plants run on a blended map clock. F3 switches it off and on
 /// while interpolation runs, and every F8 switch-on turns it on.
 ///
@@ -712,6 +797,21 @@ impl Channel for Hud {
 ///   0x1400b8000 composed at the last draw. For a node mid-tween that is a
 ///   blended place, up to one step behind the step's, so a sliding panel's
 ///   mouse hover area trails it by that much.
+/// - Orbs: `BtlParticles_Update` 0x140260b50 (`GameMain_Update` 0x14028ce57)
+///   walks `g_HudOrbList` 0x1406cae98, an array of `g_HudOrbCount`
+///   0x1406caea0 pointers to 0x28-byte orbs, and adds velocity (+0x08,
+///   +0x0c) times the step to the position (+0x00, +0x04), the step to the
+///   age +0x24, and scales the size +0x14 and fades the alpha +0x18.
+///   `BtlParticles_Draw` 0x140263850 builds an axis-aligned quad per orb
+///   with a type (+0x10) other than -1 from x, y, size and alpha only
+///   (0x140263a00..); it reads both globals at 0x1402638b9 and 0x1402638c4,
+///   which the signature finds. No code is hooked for this.
+/// - Orbs, why it works: D keeps each orb's four floats, type and age. A
+///   blends an orb that has the same address and type, a later age, and
+///   moved at most 200 pixels since D. A new orb, a recycled address (the
+///   age goes down), a dead one (type -1) and a jump are drawn as the step
+///   left them. B writes the step's four floats back; nothing in the draw
+///   frees an orb.
 /// - A snapped draw of the window holds every blend until the next D and
 ///   drops the kept Flash slots. The popups and the billboard matrix are
 ///   still rebuilt, from the camera and actors as that draw shows them.
@@ -728,7 +828,13 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Hud> {
          48 89 7C 24 38    48 8D 72 D0    33 FF    4C 89 74 24 40    39 7E 20    76 ??    0F 1F 44 00 00    \
          48 8B CB    E8 ?? ?? ?? ??    48 81 C3 28 02 00 00";
 
+    // `BtlParticles_Draw` 0x140263850, 0x1402638b9: MOV RBX,[g_HudOrbList] ... MOVSXD RDI,[g_HudOrbCount].
+    const ORB_DRAW_SIG: &str = "48 8B 1D ?? ?? ?? ??    48 89 5D E0    48 63 3D ?? ?? ?? ??    45 33 F6    44 89 74 24 20";
+
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
+    let orb_draw = site(ORB_DRAW_SIG, 0)?;
+    ORB_LIST.store(rip_target(orb_draw, 3, 7), Relaxed);
+    ORB_COUNT.store(rip_target(orb_draw + 0x0b, 3, 7), Relaxed);
     let (Some(popup_update), Some(project), Some(track_store), Some(array_free)) =
         (site(POPUP_UPDATE_SIG, 0), site(PROJECT_SIG, 0), site(TRACK_STORE_SIG, 0x18), site(ARRAY_FREE_SIG, 9))
     else {
@@ -750,6 +856,18 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Hud> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_orb_follows_only_itself_one_step_on() {
+        let was = Orb { object: 1, kind: 0, age: 2.0, shown: [100.0, 100.0, 1.0, 1.0] };
+        let on = Orb { age: 3.0, shown: [130.0, 100.0, 0.9, 1.0], ..was };
+        assert!(on.follows(&was));
+        assert!(!Orb { age: 0.5, ..on }.follows(&was));
+        assert!(!Orb { kind: -1, ..on }.follows(&was));
+        assert!(!Orb { object: 2, ..on }.follows(&was));
+        assert!(!Orb { shown: [900.0, 100.0, 1.0, 1.0], ..on }.follows(&was));
+        assert!(!Orb { shown: [f32::NAN, 100.0, 1.0, 1.0], ..on }.follows(&was));
+    }
 
     #[test]
     fn the_basis_is_the_views_rotation_transposed() {
