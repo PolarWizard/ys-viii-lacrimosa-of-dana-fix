@@ -98,6 +98,7 @@ fn main(this_module: HMODULE) {
         report("pad (trigger threshold)", fixes::pad::apply_trigger_threshold(&module));
         report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));
         report("ai (flee heading)", fixes::ai::flee_straight_away(&module));
+        report("combat (Earth Orb curses)", fixes::combat::orb_blocks_curses(&module));
         report("events (pending map entry)", fixes::events::reset_entry_on_load(&module));
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));
         report("diagnostics (engine log)", fixes::diagnostics::log_engine_messages(&module));

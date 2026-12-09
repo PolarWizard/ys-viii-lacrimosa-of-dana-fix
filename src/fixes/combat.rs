@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read};
+use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read, write};
 
 /// Searches that found a slot only because of the reset, for the log.
 static SLOTS_FOUND: AtomicU32 = AtomicU32::new(0);
@@ -100,9 +100,81 @@ pub fn evict_oldest_rehit(module: &ModuleInfo) -> bool {
     })
 }
 
+/// Zeroes the negative resists among the six ailment bytes of `resists`
+/// (roster+0x116..0x11b) when the seventh, the "all ailments" resist
+/// (roster+0x11c), is 100 or more.
+fn cancel_curses(resists: &mut [i8; 7]) {
+    if resists[6] >= 100 {
+        resists[..6].iter_mut().for_each(|r| *r = (*r).max(0));
+    }
+}
+
+/// Lets the Earth Orb stop the Savage Wristband's permanent poison, as it
+/// stops every other status ailment.
+///
+/// # How it was found
+///
+/// The Savage Wristband's curse is a poison resist of -1. The roster record
+/// (`[actor+0x37b8]`) holds the equipment totals as signed bytes: one resist
+/// per ailment at +0x116..0x11b and the "all ailments" resist at +0x11c
+/// (the Earth Orb's 100). `FUN_1402217c0` (`Actor_UpdateAilments`) starts its
+/// per-update ailment pass by reading the poison resist:
+///
+/// ```text
+/// MOV   RSI,[RDI+0x37b8]
+/// ...                              ; memset of a 0x70-byte local
+/// MOVZX EAX,byte ptr [RSI+0x116]   ; sig start, 0x1402219ad   <- hook
+/// ...
+/// TEST  AL,AL / JZ none / JNS positive
+///                                  ; negative: permanent poison, +0x11c unread
+/// ```
+///
+/// A negative value runs the permanent-poison branch without consulting
+/// +0x11c. The hit path, `FUN_14021a620`, adds the two: -1 + 100 = 99, so
+/// poison still builds up and then stays. A Snake Amulet cancels the curse
+/// because it adds to the poison resist itself.
+///
+/// # Why it works
+///
+/// The hook runs before that read, every update, and sets every negative one
+/// of the six ailment bytes to 0 while +0x11c is 100 or more. The poison
+/// branch is then skipped and a hit adds 0 + 100, so the Orb blocks poison as
+/// it blocks the other ailments. The totals are rebuilt from the equipment,
+/// so a loaded save is covered at once and taking the Orb off brings the
+/// curse back at the next rebuild. The hook only changes bytes the game
+/// reads in the same function. Nothing here depends on the aspect ratio or
+/// the frame rate.
+pub fn orb_blocks_curses(module: &ModuleInfo) -> bool {
+    const POISON_RESIST_SIG: &str = "0F B6 86 16 01 00 00    F3 0F 10 3D ?? ?? ?? ??    C7 45 F0 00 00 80 3F";
+    const RESISTS: usize = 0x116;
+
+    let sig = SignatureHook { tag: "combat (Earth Orb curses)", signature: POISON_RESIST_SIG, offset: 0 };
+    inject_hook(true, module, &sig, |ctx| {
+        let at = ctx.rsi as usize + RESISTS;
+        unsafe {
+            let before = read::<[i8; 7]>(at);
+            let mut resists = before;
+            cancel_curses(&mut resists);
+            if resists != before {
+                write(at, resists);
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_orb_cancels_every_curse_and_keeps_every_bonus() {
+        let mut r = [-1, 20, -5, 0, 3, -128, 100];
+        cancel_curses(&mut r);
+        assert_eq!(r, [0, 20, 0, 0, 3, 0, 100]);
+        let mut r = [-1, 20, -5, 0, 3, -128, 99];
+        cancel_curses(&mut r);
+        assert_eq!(r, [-1, 20, -5, 0, 3, -128, 99]);
+    }
 
     #[test]
     fn a_carried_minimum_misses_a_full_table_of_larger_timers() {
