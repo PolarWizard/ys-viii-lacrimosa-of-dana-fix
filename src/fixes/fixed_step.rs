@@ -112,6 +112,8 @@ struct State {
     dialog_count: Option<i8>,
     /// The blend weight the last frame drew with.
     drawn_alpha: f32,
+    /// The last C, and R+0x24 there.
+    at_c: Option<(Instant, u32)>,
     target: f64,
     stats: Stats,
 }
@@ -131,6 +133,9 @@ struct Stats {
     map_loads: u32,
     /// Targeting-fade steps D ran for the actors the draws recorded.
     ramps: u32,
+    /// R+0x64510 and the wall time the accumulator took, in 60 FPS frames.
+    game_time: f32,
+    wall_time: f32,
 }
 
 impl State {
@@ -165,6 +170,7 @@ impl State {
             dialog_owed: 0.0,
             dialog_count: None,
             drawn_alpha: 0.0,
+            at_c: None,
             target: VANILLA_RATE,
             stats: Stats::new(None),
         }
@@ -236,6 +242,7 @@ impl State {
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
              {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
+             frame times {:.1} measured by the game and {:.1} taken, \
              {} actor ramp steps, interpolation {}, models {}, effects {}, hud {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
@@ -247,6 +254,8 @@ impl State {
             s.resets_paid,
             s.map_loads,
             self.limit(),
+            s.game_time,
+            s.wall_time,
             s.ramps,
             if self.interp { "on" } else { "off" },
             if self.models { "on" } else { "off" },
@@ -275,6 +284,8 @@ impl Stats {
             resets_paid: 0,
             map_loads: 0,
             ramps: 0,
+            game_time: 0.0,
+            wall_time: 0.0,
         }
     }
 }
@@ -502,11 +513,22 @@ fn at_count(ctx: &mut Context) {
         unsafe { write(gm + STEP_FACTOR, value) };
     }
     let map_loaded = std::mem::take(&mut s.map_loaded);
+    let now = Instant::now();
+    let presents = unsafe { read::<u32>(cglobal + PRESENT_COUNT) };
+    let since = s.at_c.replace((now, presents));
     if !s.on {
         return;
     }
     let measured = unsafe { (read::<f32>(cglobal + FRAME_TIME), read::<f32>(cglobal + HALF_FRAME_TIME)) };
     s.measured = measured;
+    // The wall time since the last C, unless other Presents ran since: then
+    // the time since the last of them.
+    let frame = match since {
+        Some((at, count)) if presents.wrapping_sub(count) <= 1 => (now - at).as_secs_f32() * 60.0,
+        _ => measured.0,
+    };
+    s.stats.game_time += measured.0;
+    s.stats.wall_time += frame;
     if map_loaded {
         s.owed = 0.0;
         s.drift = 0.0;
@@ -515,7 +537,7 @@ fn at_count(ctx: &mut Context) {
         s.stats.prelude += 1;
         interp::jump();
     }
-    let steps = s.plan(measured.0);
+    let steps = s.plan(frame);
     let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
     // The game's count is above 1 only in fast-forward (x8 or x16 of 1).
     (s.count, s.paid) = match (vanilla > 1, steps > 0) {
@@ -744,7 +766,13 @@ where
 ///   override is cleared. While a movie plays the target stays 60: the movie
 ///   branch runs no step and counts Presents. F6's cap lowers the target, and
 ///   with the step off the override too, so the limiter waits for the cap.
-/// - C: an accumulator in 60 FPS frames takes the measured R+0x64510. A value
+/// - C: an accumulator in 60 FPS frames takes the wall time since the last
+///   C, read from the performance counter as the game reads it, when no
+///   Present but the frame's own ran since. Then it is exact: the frame
+///   times add up to the time played, whichever frame the game's stamp
+///   falls in. After other Presents (a yes/no box's frames, a load) it takes
+///   R+0x64510, the time since the last of them, as the game's update does,
+///   so the time those frames ran is not owed again. A value
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
 ///   waits until it adds up to a whole step, so a 60 Hz display runs one step
 ///   per frame and a steady rate near 60 still keeps real time. Whole frames
