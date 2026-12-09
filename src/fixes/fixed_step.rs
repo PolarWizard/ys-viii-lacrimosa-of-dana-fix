@@ -350,7 +350,7 @@ fn next_cap(cap: Option<f64>) -> Option<f64> {
 
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
 /// CGlobal): latches the keys, then owns the target.
-fn at_limiter(ctx: &mut Context) {
+fn at_limiter(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if game_in_front() {
@@ -400,6 +400,8 @@ fn at_limiter(ctx: &mut Context) {
     interp::begin_frame(s.on && s.interp, s.models, s.effects, s.hud, s.alpha());
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
+    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+    let save_dialog = cgame != 0 && game.save_dialog_open(cgame);
     if !s.on {
         // The game's own target, or the one-shot override that replaces it.
         if let Some(cap) = s.cap.filter(|_| !movie) {
@@ -422,10 +424,10 @@ fn at_limiter(ctx: &mut Context) {
     }
     unsafe {
         write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
-        if !movie {
-            ctx.xmm1.f64()[0] = s.limit();
-        } else {
+        if movie {
             s.stats.movie_frames += 1;
+        } else if !save_dialog {
+            ctx.xmm1.f64()[0] = s.limit();
         }
     }
 }
@@ -665,7 +667,9 @@ where
 /// - `FUN_1401b6920` adds GameMain+0x185740 to the play time, the leader's
 ///   time and a countdown once per call, whatever the step count, and runs
 ///   the PC save dialog (`FUN_14040ac30`), which reads the input edges per
-///   Present. While the dialog works (`DAT_1406a1410 != 0` and
+///   Present. Its cursor repeat counts calls too: a held direction's counter
+///   (`DAT_1407057c4` for one, +1 at 0x14040b000) moves the cursor on 1 and
+///   then on every fifth count above 0x30 (0x14040b006). While the dialog works (`DAT_1406a1410 != 0` and
 ///   CGame+0x2c71c4 == 0, CGame = `[CGlobal+0x172178]`) the loop clears the
 ///   pad state before each step (0x1401c66ec..0x1401c671f).
 /// - The loop passes the update slot i == 0 as its third argument
@@ -694,7 +698,10 @@ where
 ///
 /// - Limiter: the target is the monitor's refresh rate, and the one-shot
 ///   override is cleared. While a movie plays the target stays 60: the movie
-///   branch runs no step and counts Presents. F6's cap lowers the target, and
+///   branch runs no step and counts Presents. While the PC save dialog works
+///   the game's own target stays (60 in the menu or title that opens it): the
+///   dialog's cursor repeat counts Presents, and at the refresh rate a held
+///   direction would scroll its list that many times faster. F6's cap lowers the target, and
 ///   with the step off the override too, so the limiter waits for the cap.
 /// - C: an accumulator in 60 FPS frames takes the measured R+0x64510. A value
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
@@ -830,7 +837,7 @@ pub fn install(module: &ModuleInfo) -> bool {
         })
         && draw_side::install(module)
         && interp::install(module)
-        && hook_at(module, tag, limiter, at_limiter)
+        && hook_at(module, tag, limiter, move |ctx| at_limiter(ctx, &game))
 }
 
 #[cfg(test)]
