@@ -1,5 +1,5 @@
-//! A fixed 60 Hz simulation step under a free draw rate, behind a
-//! development key.
+//! A fixed 60 Hz simulation step under a free draw rate, on by default,
+//! with development keys to switch it and its parts.
 
 mod draw_side;
 mod interp;
@@ -68,6 +68,8 @@ struct State {
     /// The key's latched value. The limiter hook sets it before each frame,
     /// and every other site in that frame reads it.
     on: bool,
+    /// Whether the first limiter call has switched the step on.
+    started: bool,
     key_down: bool,
     /// Interpolation (`interp`); on whenever F8 turns `on` on.
     interp: bool,
@@ -142,6 +144,7 @@ impl State {
     const fn new() -> Self {
         Self {
             on: false,
+            started: false,
             key_down: false,
             interp: false,
             interp_key_down: false,
@@ -375,6 +378,10 @@ fn next_cap(cap: Option<f64>) -> Option<f64> {
 fn at_limiter(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let mut s = state();
+    if !s.started {
+        s.started = true;
+        s.toggle();
+    }
     if game_in_front() {
         let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
         let down = pressed(VK_F8);
@@ -669,8 +676,8 @@ where
 
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
 /// frame, while frames are drawn at the refresh rate of the monitor that
-/// holds the game window. Off at start; F8 switches it while the game window
-/// is in front. The camera, the models and the actors are drawn between the
+/// holds the game window. On from the first frame; F8 switches it off and on
+/// while the game window is in front. The camera, the models and the actors are drawn between the
 /// last two steps (`interp`), which F5 switches off and on while the step
 /// runs, F9 the models and actors alone, F4 the effects alone, and F3 the
 /// popups, the billboard matrix, debris, damage numbers, bubble tails, the
