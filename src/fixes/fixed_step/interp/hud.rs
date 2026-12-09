@@ -673,9 +673,9 @@ impl Channel for Hud {
 /// the draw: the skill and EXP popups follow their actor, item sprites and
 /// ripples face the drawn camera, debris, damage numbers, speech bubble
 /// tails, Flash menu tweens and the SP and EXP orbs move between the last
-/// two steps, and water
-/// and swaying plants run on a blended map clock. F3 switches it off and on
-/// while interpolation runs, and every F8 switch-on turns it on.
+/// two steps, and water and swaying plants run on a blended map clock. F3
+/// switches it off and on while interpolation runs, and every F8 switch-on
+/// turns it on.
 ///
 /// # How it was found
 ///
@@ -738,8 +738,22 @@ impl Channel for Hud {
 ///   bytes below the array. `RsfObjectArray_Free` 0x1400b13c0 (RDX = array)
 ///   is the only function that releases one (0x1400b1420). Its callers run
 ///   in the step, the post slot and `Map_Load`.
+/// - Orbs: `BtlParticles_Update` 0x140260b50 (`GameMain_Update` 0x14028ce57)
+///   walks `g_HudOrbList` 0x1406cae98, an array of `g_HudOrbCount`
+///   0x1406caea0 pointers to 0x28-byte orbs, and adds velocity (+0x08,
+///   +0x0c) times the step to the position (+0x00, +0x04), the step to the
+///   age +0x24, and scales the size +0x14 and fades the alpha +0x18.
+///   `BtlParticles_Draw` 0x140263850 builds an axis-aligned quad per orb
+///   with a type (+0x10) other than -1 from x, y, size and alpha only
+///   (0x140263a00..); it reads both globals at 0x1402638b9 and 0x1402638c4,
+///   which the signature finds. No code is hooked for this. Besides the
+///   spawns in the step, orbs leave the list only in
+///   `HudOrbList_PurgeFinished` 0x1402622c0 and the deferred executor
+///   `Deferred_Dispatch` 0x140275180, both run by `DeferredRelease_Tick`
+///   0x1401c16d0 from `CGlobal_RunFrame` after B (0x1401c6aa2) and from the
+///   post slot.
 ///
-/// All four signatures match once in `.text`. No branch lands inside the
+/// All five signatures match once in `.text`. No branch lands inside the
 /// bytes that the two hooks replace: the two `MOVSS` stores, 12 bytes at
 /// 0x14009ee13, and `PUSH RBX; SUB RSP,0x20` at 0x1400b13c9, after the null
 /// test of RDX. `RsfActionArray_Free` 0x1400b1290 starts with the same
@@ -797,21 +811,11 @@ impl Channel for Hud {
 ///   0x1400b8000 composed at the last draw. For a node mid-tween that is a
 ///   blended place, up to one step behind the step's, so a sliding panel's
 ///   mouse hover area trails it by that much.
-/// - Orbs: `BtlParticles_Update` 0x140260b50 (`GameMain_Update` 0x14028ce57)
-///   walks `g_HudOrbList` 0x1406cae98, an array of `g_HudOrbCount`
-///   0x1406caea0 pointers to 0x28-byte orbs, and adds velocity (+0x08,
-///   +0x0c) times the step to the position (+0x00, +0x04), the step to the
-///   age +0x24, and scales the size +0x14 and fades the alpha +0x18.
-///   `BtlParticles_Draw` 0x140263850 builds an axis-aligned quad per orb
-///   with a type (+0x10) other than -1 from x, y, size and alpha only
-///   (0x140263a00..); it reads both globals at 0x1402638b9 and 0x1402638c4,
-///   which the signature finds. No code is hooked for this.
-/// - Orbs, why it works: D keeps each orb's four floats, type and age. A
-///   blends an orb that has the same address and type, a later age, and
-///   moved at most 200 pixels since D. A new orb, a recycled address (the
-///   age goes down), a dead one (type -1) and a jump are drawn as the step
-///   left them. B writes the step's four floats back; nothing in the draw
-///   frees an orb.
+/// - Orbs: D keeps each orb's four floats, type and age. A blends an orb
+///   that has the same address and type, a later age, and moved at most
+///   200 pixels since D. A new orb, a recycled address (the age goes down),
+///   a dead one (type -1) and a jump are drawn as the step left them. B
+///   writes the step's four floats back; nothing in the window frees an orb.
 /// - A snapped draw of the window holds every blend until the next D and
 ///   drops the kept Flash slots. The popups and the billboard matrix are
 ///   still rebuilt, from the camera and actors as that draw shows them.
