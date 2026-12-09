@@ -116,10 +116,10 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
 /// # How it was found
 ///
 /// With a partner pad connected, the stick getters `FUN_1401d48c0`,
-/// `FUN_1401d49c0` (left X, Y) and `FUN_1401d4ad0`, `FUN_1401d4c10`,
-/// `FUN_1401d5f40`, `FUN_1401d6040` (right X, Y) add the partner's raw stick
-/// from the XINPUT_STATE at CGame+0x2e620c. Each takes its magnitude, removes
-/// a dead zone and divides by a constant:
+/// `FUN_1401d49c0` (left X, Y), `FUN_1401d4ad0`, `FUN_1401d4c10` (left X, Y
+/// with the d-pad) and `FUN_1401d5f40`, `FUN_1401d6040` (right X, Y) read the
+/// partner's raw stick from the XINPUT_STATE at CGame+0x2e620c. Each takes
+/// its magnitude, removes a dead zone and divides by a constant:
 ///
 /// ```text
 /// MOVSX R8D,word ptr [RCX+0x2e6214]  ; sThumbLX (+0x2e6216 LY, +0x2e6218 RX, +0x2e621a RY)
@@ -128,13 +128,14 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
 /// MOV   EAX,0x13e22cbd               ; x / 206.6 (or its negation)
 /// ```
 ///
-/// The dead zone is 0x3200 = 12800, and the scale tops out at 96.
-/// The six getters are the only code with this `LEA`.
+/// The dead zone is 0x3200 = 12800, and the scale tops out at 96, where the
+/// first player's values are rescaled past their dead zone to 127. The six
+/// getters are the only code with this `LEA`.
 ///
 /// # Why it works
 ///
 /// The dead zone immediate becomes -7849, so a deflection past 24% moves the
-/// partner as it does the first player, and a full deflection reaches 120.
+/// partner, and a full deflection reaches 120.
 /// Only the 32-bit immediate changes, so every instruction keeps its length.
 /// Nothing here depends on the aspect ratio.
 pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
