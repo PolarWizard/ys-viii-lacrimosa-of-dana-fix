@@ -1,5 +1,5 @@
-//! The effect channel: the place and the drawn size of every effect element
-//! and projectile.
+//! The effect channel: the place, the drawn size and the keyed look of every
+//! effect element and projectile.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -469,12 +469,12 @@ impl Channel for Effects {
 /// # Why it works
 ///
 /// - D reads the instance of each of the 0x400 entries and copies handle,
-///   translation, position and size of every live one as prev. A reads them
-///   again as cur. An entry is blended when both hold the same handle, the
-///   values differ, its owner is not held, and neither the translation nor
-///   the position of a world element moved more than 8 units. A writes
-///   prev + (cur - prev) alpha over the three fields and keeps cur. B writes
-///   cur back.
+///   translation, position, size and look of every live one as prev. A
+///   reads them again as cur. An entry is blended when both hold the same
+///   handle, the values differ, its owner is not held, and neither the
+///   translation nor the position of a world element moved more than 8
+///   units. A writes prev + (cur - prev) alpha over those fields and keeps
+///   cur. B writes cur back.
 /// - New elements: a spawn inside the step, in the post slot, in a forced
 ///   update or in the draw gives a handle that prev does not hold for that
 ///   entry, so the element is drawn as the spawn or the step left it. It is
@@ -489,7 +489,7 @@ impl Channel for Effects {
 /// - The step reads +0x1b0, +0x288, the hit volume +0x25c..+0x264, +0x27c,
 ///   +0x294, +0x29c and the spawn payload +0x2d8..+0x347 for trail edges,
 ///   homing, hits and the free test. The channel writes none of them, and
-///   B's restore leaves the step the values it wrote in the three fields.
+///   B's restore leaves the step the values it wrote in the blended fields.
 /// - The look fields are pure functions of the instance time, so their
 ///   blend is the value at the time between the two steps. A also writes
 ///   the 3x3 of +0x000 element-wise, which keeps a rotation of a few degrees
