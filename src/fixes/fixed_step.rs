@@ -376,6 +376,7 @@ fn next_cap(cap: Option<f64>) -> Option<f64> {
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
 /// CGlobal): latches the keys, then owns the target.
 fn at_limiter(ctx: &mut Context) {
+    super::gpu::poll_key();
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if !s.started {
