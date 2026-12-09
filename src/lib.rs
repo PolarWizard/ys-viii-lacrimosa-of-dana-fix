@@ -96,6 +96,8 @@ fn main(this_module: HMODULE) {
         report("window (debug keys)", fixes::window::ignore_debug_keys(&module));
         report("pad (rumble strength)", fixes::pad::fix_rumble_strength(&module));
         report("pad (trigger threshold)", fixes::pad::apply_trigger_threshold(&module));
+        report("pad (partner dead zone)", fixes::pad::match_partner_dead_zone(&module));
+        report("pad (partner background input)", fixes::pad::ignore_partner_unfocused(&module));
         report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));
         report("ai (flee heading)", fixes::ai::flee_straight_away(&module));
         report("combat (Earth Orb curses)", fixes::combat::orb_blocks_curses(&module));

@@ -1,6 +1,7 @@
 //! XInput controllers.
 
-use crate::utils::{ModuleInfo, log, log_error, pattern_scan, read, write_code};
+use crate::fixes::window::game_in_front;
+use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, read, write_code};
 
 /// Gives pad rumble the strength the game asks for, instead of a scrambled
 /// value that is close only at full strength.
@@ -106,4 +107,91 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
     }
     log(&format!("pad (trigger threshold): threshold 30 @ {}+{:x}", module.name, module.rva(hit)));
     true
+}
+
+/// Gives the second co-op player's sticks the XInput default dead zone, 7849
+/// of 32768 (24%), instead of 12800 (39%) that left them at three quarters of
+/// the first player's speed.
+///
+/// # How it was found
+///
+/// With a partner pad connected, the stick getters `FUN_1401d48c0`,
+/// `FUN_1401d49c0` (left X, Y) and `FUN_1401d4ad0`, `FUN_1401d4c10`,
+/// `FUN_1401d5f40`, `FUN_1401d6040` (right X, Y) add the partner's raw stick
+/// from the XINPUT_STATE at CGame+0x2e620c. Each takes its magnitude, removes
+/// a dead zone and divides by a constant:
+///
+/// ```text
+/// MOVSX R8D,word ptr [RCX+0x2e6214]  ; sThumbLX (+0x2e6216 LY, +0x2e6218 RX, +0x2e621a RY)
+/// MOV   EAX,R8D / CDQ / XOR EAX,EDX / SUB EAX,EDX   ; |x|
+/// LEA   ECX,[RAX-0x3200]             ; sig start      <- LEA ECX,[RAX-0x1EA9]
+/// MOV   EAX,0x13e22cbd               ; x / 206.6 (or its negation)
+/// ```
+///
+/// The dead zone is 0x3200 = 12800, and the scale tops out at 96.
+/// The six getters are the only code with this `LEA`.
+///
+/// # Why it works
+///
+/// The dead zone immediate becomes -7849, so a deflection past 24% moves the
+/// partner as it does the first player, and a full deflection reaches 120.
+/// Only the 32-bit immediate changes, so every instruction keeps its length.
+/// Nothing here depends on the aspect ratio.
+pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
+    const DEAD_ZONE_SIG: &str = "8D 88 00 CE FF FF";
+    const XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE: i32 = 7849;
+    const GETTERS: usize = 6;
+
+    let sites = pattern_scan_all(module.address, DEAD_ZONE_SIG);
+    if sites.len() != GETTERS {
+        log_error(&format!("pad (partner dead zone): found {} sites, expected {GETTERS}", sites.len()));
+        return false;
+    }
+    for &site in &sites {
+        write_code(site + 2, &(-XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE).to_le_bytes());
+    }
+    log(&format!("pad (partner dead zone): {GETTERS} sticks set to 7849 @ {}+{:x}", module.name, module.rva(sites[0])));
+    true
+}
+
+/// Ignores the second co-op player's pad while another application's window
+/// is in front.
+///
+/// # How it was found
+///
+/// `FUN_140288610` (`GameMain_Update`) reads the partner pad every update in
+/// co-op:
+///
+/// ```text
+/// MOV  ECX,[R14+0x2e6230]            ; partner slot
+/// LEA  RDX,[R14+0x2e620c]            ; XINPUT_STATE
+/// CALL XInputGetState
+/// TEST byte ptr [R14+0x2e6210],0x10  ; sig +0xc: buttons, Start   <- hook
+/// JZ   done
+/// TEST byte ptr [R14+0x2e6220],0x10  ; previous state
+/// ```
+///
+/// The first player's pad goes through the pad merger, which stops reading
+/// while another window is in front; this read has no such gate, so the
+/// partner keeps playing from the background.
+///
+/// # Why it works
+///
+/// Before the Start test, the hook clears the buttons, both triggers and the
+/// four sticks (CGame+0x2e6210..0x2e621b) when the foreground window is not
+/// this process's, so the partner reads as released and no press edge forms,
+/// Start included. R14 is the CGame object. Back in front, the next read
+/// fills them again. Nothing here depends on the aspect ratio.
+pub fn ignore_partner_unfocused(module: &ModuleInfo) -> bool {
+    const PARTNER_READ_SIG: &str = "49 8D 96 0C 62 2E 00    E8 ?? ?? ?? ??    41 F6 86 10 62 2E 00 10    0F 84 ?? ?? ?? ??    41 F6 86 20 62 2E 00 10";
+    const AFTER_READ: usize = 12;
+    const GAMEPAD: usize = 0x2e6210;
+    const GAMEPAD_LEN: usize = 12;
+
+    let sig = SignatureHook { tag: "pad (partner background input)", signature: PARTNER_READ_SIG, offset: AFTER_READ };
+    inject_hook(true, module, &sig, |ctx| {
+        if !game_in_front() {
+            unsafe { std::ptr::write_bytes((ctx.r14 as usize + GAMEPAD) as *mut u8, 0, GAMEPAD_LEN) };
+        }
+    })
 }
