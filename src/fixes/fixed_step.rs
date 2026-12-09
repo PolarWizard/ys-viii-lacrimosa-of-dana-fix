@@ -22,7 +22,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_targ
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
 const RENDERER: usize = 0x10;
 const INPUT_MODE: usize = 0x30; // R+0x20, the touch update's second argument
-const PRESENT_COUNT: usize = 0x34; // R+0x24, u32, +1 per Present
+const PRESENT_COUNT: usize = 0x34; // R+0x24, u32, +1 per Present; moves 3 or more between two Cs
 const PRESENT_STAMP: usize = 0x64518; // R+0x64508, f64 ms of the last Present
 const FRAME_TIME: usize = 0x64520; // R+0x64510, f32, time since the last Present in 60 FPS frames
 const HALF_FRAME_TIME: usize = 0x64524; // R+0x64514
@@ -112,8 +112,8 @@ struct State {
     dialog_count: Option<i8>,
     /// The blend weight the last frame drew with.
     drawn_alpha: f32,
-    /// The last C, and R+0x24 there.
-    at_c: Option<(Instant, u32)>,
+    /// The last C.
+    at_c: Option<Instant>,
     target: f64,
     stats: Stats,
 }
@@ -136,8 +136,6 @@ struct Stats {
     /// R+0x64510 and the wall time the accumulator took, in 60 FPS frames.
     game_time: f32,
     wall_time: f32,
-    /// Frames by how far R+0x24 moved since the last C: 0, 1, 2, more.
-    presents: [u32; 4],
 }
 
 impl State {
@@ -240,13 +238,11 @@ impl State {
     fn summarise(&mut self) {
         let s = &self.stats;
         let [s0, s1, s2, s3, s4, more] = s.per_frame;
-        let [p0, p1, p2, p3] = s.presents;
         log(&format!(
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
              {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
              frame times {:.1} measured by the game and {:.1} taken, \
-             Presents per frame 0:{p0} 1:{p1} 2:{p2} more:{p3}, \
              {} actor ramp steps, interpolation {}, models {}, effects {}, hud {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
@@ -290,7 +286,6 @@ impl Stats {
             ramps: 0,
             game_time: 0.0,
             wall_time: 0.0,
-            presents: [0; 4],
         }
     }
 }
@@ -519,23 +514,15 @@ fn at_count(ctx: &mut Context) {
     }
     let map_loaded = std::mem::take(&mut s.map_loaded);
     let now = Instant::now();
-    let presents = unsafe { read::<u32>(cglobal + PRESENT_COUNT) };
-    let since = s.at_c.replace((now, presents));
+    let since = s.at_c.replace(now);
     if !s.on {
         return;
     }
     let measured = unsafe { (read::<f32>(cglobal + FRAME_TIME), read::<f32>(cglobal + HALF_FRAME_TIME)) };
     s.measured = measured;
-    // The wall time since the last C; after a pause with other Presents in
-    // it, the time since the last of them.
-    let (frame, moved) = match since {
-        Some((at, count)) => {
-            let (wall, moved) = ((now - at).as_secs_f32() * 60.0, presents.wrapping_sub(count));
-            (if moved > 1 && wall > MAX_STEPS { measured.0 } else { wall }, moved)
-        }
-        None => (measured.0, 1),
-    };
-    s.stats.presents[(moved as usize).min(3)] += 1;
+    // The wall time since the last C; after a pause, the time since the last Present.
+    let frame = since.map(|at| (now - at).as_secs_f32() * 60.0).filter(|&wall| wall <= MAX_STEPS);
+    let frame = frame.unwrap_or(measured.0);
     s.stats.game_time += measured.0;
     s.stats.wall_time += frame;
     if map_loaded {
@@ -779,10 +766,11 @@ where
 ///   C, read from the performance counter as the game reads it, so the
 ///   frame times add up to the time played. R+0x64510 read once per frame
 ///   does not: on the title and in menus at 240 FPS it adds up to about 6%
-///   more (316 to 321 per 5 s, against 300 in the field). A gap longer than
-///   4 steps with other Presents in it (a yes/no box's frames, a load, a
-///   movie) takes R+0x64510 instead, the time since the last of them, as the
-///   game's update does, so the time those frames ran is not owed again. A value
+///   more (308 to 321 per 5 s, against 300 in the field and from the wall
+///   clock). A gap longer than 4 steps (a yes/no box's frames, a load, a
+///   movie, a hitch) takes R+0x64510 instead, the time since the last
+///   Present clamped to 100 ms, as the game's update does, so the time a
+///   box's own frames ran is not owed again. A value
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
 ///   waits until it adds up to a whole step, so a 60 Hz display runs one step
 ///   per frame and a steady rate near 60 still keeps real time. Whole frames
