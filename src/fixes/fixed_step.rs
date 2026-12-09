@@ -136,6 +136,8 @@ struct Stats {
     /// R+0x64510 and the wall time the accumulator took, in 60 FPS frames.
     game_time: f32,
     wall_time: f32,
+    /// Frames by how far R+0x24 moved since the last C: 0, 1, 2, more.
+    presents: [u32; 4],
 }
 
 impl State {
@@ -238,11 +240,13 @@ impl State {
     fn summarise(&mut self) {
         let s = &self.stats;
         let [s0, s1, s2, s3, s4, more] = s.per_frame;
+        let [p0, p1, p2, p3] = s.presents;
         log(&format!(
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
              {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
              frame times {:.1} measured by the game and {:.1} taken, \
+             Presents per frame 0:{p0} 1:{p1} 2:{p2} more:{p3}, \
              {} actor ramp steps, interpolation {}, models {}, effects {}, hud {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             s.frames,
@@ -286,6 +290,7 @@ impl Stats {
             ramps: 0,
             game_time: 0.0,
             wall_time: 0.0,
+            presents: [0; 4],
         }
     }
 }
@@ -521,12 +526,16 @@ fn at_count(ctx: &mut Context) {
     }
     let measured = unsafe { (read::<f32>(cglobal + FRAME_TIME), read::<f32>(cglobal + HALF_FRAME_TIME)) };
     s.measured = measured;
-    // The wall time since the last C, unless other Presents ran since: then
-    // the time since the last of them.
-    let frame = match since {
-        Some((at, count)) if presents.wrapping_sub(count) <= 1 => (now - at).as_secs_f32() * 60.0,
-        _ => measured.0,
+    // The wall time since the last C; after a pause with other Presents in
+    // it, the time since the last of them.
+    let (frame, moved) = match since {
+        Some((at, count)) => {
+            let (wall, moved) = ((now - at).as_secs_f32() * 60.0, presents.wrapping_sub(count));
+            (if moved > 1 && wall > MAX_STEPS { measured.0 } else { wall }, moved)
+        }
+        None => (measured.0, 1),
     };
+    s.stats.presents[(moved as usize).min(3)] += 1;
     s.stats.game_time += measured.0;
     s.stats.wall_time += frame;
     if map_loaded {
@@ -767,12 +776,13 @@ where
 ///   branch runs no step and counts Presents. F6's cap lowers the target, and
 ///   with the step off the override too, so the limiter waits for the cap.
 /// - C: an accumulator in 60 FPS frames takes the wall time since the last
-///   C, read from the performance counter as the game reads it, when no
-///   Present but the frame's own ran since. Then it is exact: the frame
-///   times add up to the time played, whichever frame the game's stamp
-///   falls in. After other Presents (a yes/no box's frames, a load) it takes
-///   R+0x64510, the time since the last of them, as the game's update does,
-///   so the time those frames ran is not owed again. A value
+///   C, read from the performance counter as the game reads it, so the
+///   frame times add up to the time played. R+0x64510 read once per frame
+///   does not: on the title and in menus at 240 FPS it adds up to about 6%
+///   more (316 to 321 per 5 s, against 300 in the field). A gap longer than
+///   4 steps with other Presents in it (a yes/no box's frames, a load, a
+///   movie) takes R+0x64510 instead, the time since the last of them, as the
+///   game's update does, so the time those frames ran is not owed again. A value
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
 ///   waits until it adds up to a whole step, so a 60 Hz display runs one step
 ///   per frame and a steady rate near 60 still keeps real time. Whole frames
