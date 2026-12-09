@@ -59,5 +59,6 @@ pub mod resolution;
 pub mod scene;
 pub mod settings;
 pub mod shadows;
+pub mod swap_chain;
 pub mod visibility;
 pub mod window;
