@@ -8,7 +8,7 @@ use grapnel::Context;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use super::{CGAME, GAME_MAIN, STEP_COUNT, STOP_FLAGS, STOPFLAG_YESNO};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write};
 
 // Actor fields.
 const TARGET_ALPHA: usize = 0x5dc; // f32, the targeting fade
@@ -38,13 +38,19 @@ const MENCAP_ALPHA: usize = 0x38;
 
 /// K, the steps the accumulator paid for in the last batch, while the draw
 /// side runs; -1 otherwise. The limiter hook sets it before each frame, with
-/// the two values below.
+/// the three values below.
 static STEPS: AtomicI32 = AtomicI32::new(-1);
+/// The smooth sites' K, as `f32` bits: K plus the change in the blend weight
+/// while the blend is on, else K.
+static SMOOTH_STEPS: AtomicU32 = AtomicU32::new(0);
 static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// The game's count byte, kept while the draw-alpha call reads K there.
 static GAME_COUNT: AtomicI8 = AtomicI8::new(0);
+
+/// `FUN_14026a100`, which clears the lock-on sights' shown flag +0x1c.
+static CLEAR_SIGHTS: AtomicUsize = AtomicUsize::new(0);
 
 /// The actors the last draw would have ramped, each with its target. D
 /// replays them once per paid step and F clears them.
@@ -54,12 +60,13 @@ fn ramps() -> MutexGuard<'static, Vec<(usize, f32)>> {
     RAMPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Called by the limiter hook before every frame: `steps` is `None` while
-/// the fixed step is off.
-pub(super) fn begin_frame(cglobal: usize, steps: Option<u32>) {
+/// Called by the limiter hook before every frame: `steps` is K and the
+/// smooth sites' K, or `None` while the fixed step is off.
+pub(super) fn begin_frame(cglobal: usize, steps: Option<(u32, f32)>) {
     CGLOBAL.store(cglobal, Relaxed);
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
-    STEPS.store(steps.map_or(-1, |k| k as i32), Relaxed);
+    STEPS.store(steps.map_or(-1, |(k, _)| k as i32), Relaxed);
+    SMOOTH_STEPS.store(steps.map_or(0.0, |(_, k)| k).to_bits(), Relaxed);
 }
 
 /// Whether the caller runs on the main loop's thread.
@@ -67,16 +74,31 @@ pub(super) fn on_main_thread() -> bool {
     MAIN_THREAD.load(Relaxed) == unsafe { GetCurrentThreadId() }
 }
 
-/// K for a draw-side site; `None` where the draw keeps its own pacing: the
-/// fixed step off, a thread other than the main loop's (the loading screen),
-/// or the frames of a yes/no box, which run their own 60 FPS steps.
-fn draw_steps() -> Option<u32> {
+/// K and the smooth sites' K for a draw-side site; `None` where the draw
+/// keeps its own pacing: the fixed step off, a thread other than the main
+/// loop's (the loading screen), or the frames of a yes/no box, which run
+/// their own 60 FPS steps.
+fn draw_steps() -> Option<(u32, f32)> {
     let steps = STEPS.load(Relaxed);
     if steps < 0 || !on_main_thread() {
         return None;
     }
     let cgame = unsafe { read::<usize>(CGLOBAL.load(Relaxed) + CGAME) };
-    (unsafe { read::<u32>(cgame + STOP_FLAGS) } & STOPFLAG_YESNO == 0).then_some(steps as u32)
+    (unsafe { read::<u32>(cgame + STOP_FLAGS) } & STOPFLAG_YESNO == 0)
+        .then(|| (steps as u32, f32::from_bits(SMOOTH_STEPS.load(Relaxed))))
+}
+
+fn clear_sights() {
+    let clear = CLEAR_SIGHTS.load(Relaxed);
+    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(clear)(-1) };
+}
+
+/// At the draw's NOPed clear of the sights: the clear, where the draw keeps
+/// its own pacing.
+fn at_sights_drawn(_: &mut Context) {
+    if draw_steps().is_none() {
+        clear_sights();
+    }
 }
 
 /// One step of the targeting fade, as the main pass leaves it: toward
@@ -112,10 +134,14 @@ fn at_ramp(ctx: &mut Context) {
     ctx.xmm6.f32()[0] = unsafe { read::<f32>(actor + TARGET_ALPHA) };
 }
 
-/// D, on a step the accumulator paid for while the draw side runs: one ramp
-/// step for each recorded actor, and on a catch-up step the HUD's ailment
-/// hand-off. Returns the ramp steps run.
+/// D, on a step the accumulator paid for while the draw side runs: the
+/// sights' clear on the first step after a draw, one ramp step for each
+/// recorded actor, and on a catch-up step the HUD's ailment hand-off.
+/// Returns the ramp steps run.
 pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
+    if !catch_up {
+        clear_sights();
+    }
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
     let gm = unsafe { read::<usize>(cgame + GAME_MAIN) };
     if gm == 0 {
@@ -202,12 +228,32 @@ fn is_sub_part(actor: usize) -> bool {
 
 // The clock sites: K is never 1 here, the draw's own advance.
 
-fn scale_xmm0(ctx: &mut Context, k: u32) {
-    ctx.xmm0.f32()[0] *= k as f32;
+/// How a clock site advances: by the integer K, or by the smooth sites' K.
+#[derive(Clone, Copy)]
+enum Advance {
+    Count(fn(&mut Context, u32)),
+    Smooth(fn(&mut Context, f32)),
 }
 
-fn scale_xmm1(ctx: &mut Context, k: u32) {
-    ctx.xmm1.f32()[0] *= k as f32;
+/// `draw` applied `k` times, a last fraction of a time as that share of its
+/// change: a whole `k` gives the bits of `k` draws.
+fn repeat(mut v: f32, mut k: f32, draw: impl Fn(f32) -> f32) -> f32 {
+    while k >= 1.0 {
+        v = draw(v);
+        k -= 1.0;
+    }
+    if k > 0.0 {
+        v += k * (draw(v) - v);
+    }
+    v
+}
+
+fn scale_xmm0(ctx: &mut Context, k: f32) {
+    ctx.xmm0.f32()[0] *= k;
+}
+
+fn scale_xmm1(ctx: &mut Context, k: f32) {
+    ctx.xmm1.f32()[0] *= k;
 }
 
 /// EAX = old - 1, of a count that stops at 0.
@@ -251,61 +297,48 @@ fn restore_count(_: &mut Context, _: u32) {
 }
 
 /// Before `Math_LerpLinear(a = XMM0, b = XMM1, t = XMM2)`, which returns
-/// (b - a) t + a: K - 1 lerps here, the last one in the call.
-fn hud_fade(ctx: &mut Context, k: u32) {
+/// (b - a) t + a: K - 1 lerps here and the last one in the call, or below 1
+/// the call's t times K.
+fn hud_fade(ctx: &mut Context, k: f32) {
     let (b, t) = (ctx.xmm1.f32()[0], ctx.xmm2.f32()[0]);
-    if k == 0 {
-        ctx.xmm2.f32()[0] = 0.0;
+    if k < 1.0 {
+        ctx.xmm2.f32()[0] = t * k;
         return;
     }
     let a = &mut ctx.xmm0.f32()[0];
-    for _ in 1..k {
-        *a = (b - *a) * t + *a;
-    }
+    *a = repeat(*a, k - 1.0, |a| (b - a) * t + a);
 }
 
 /// XMM0 = old + 0.01 (old below 0.05) or old + 0.1; the cap at 1 follows.
-fn minimap_rise(ctx: &mut Context, k: u32) {
-    let mut alpha = unsafe { read::<f32>(ctx.rax as usize + MINIMAP_ALPHA) };
-    for _ in 0..k {
-        alpha += if alpha < 0.05 { 0.01 } else { 0.1 };
-    }
-    ctx.xmm0.f32()[0] = alpha;
+fn minimap_rise(ctx: &mut Context, k: f32) {
+    let alpha = unsafe { read::<f32>(ctx.rax as usize + MINIMAP_ALPHA) };
+    ctx.xmm0.f32()[0] = repeat(alpha, k, |a| a + if a < 0.05 { 0.01 } else { 0.1 });
 }
 
 /// XMM1 = old - 0.1; the floor at 0 follows.
-fn minimap_fall(ctx: &mut Context, k: u32) {
-    let mut alpha = unsafe { read::<f32>(ctx.rax as usize + MINIMAP_ALPHA) };
-    for _ in 0..k {
-        alpha -= 0.1;
-    }
-    ctx.xmm1.f32()[0] = alpha;
+fn minimap_fall(ctx: &mut Context, k: f32) {
+    let alpha = unsafe { read::<f32>(ctx.rax as usize + MINIMAP_ALPHA) };
+    ctx.xmm1.f32()[0] = repeat(alpha, k, |a| a - 0.1);
 }
 
 /// XMM0 = old - 0.1 if old > 0, else 0; nothing clamps after it.
-fn minimap_hide(ctx: &mut Context, k: u32) {
-    let mut alpha = unsafe { read::<f32>(ctx.rax as usize + MINIMAP_ALPHA) };
-    for _ in 0..k {
-        alpha = if alpha > 0.0 { alpha - 0.1 } else { 0.0 };
-    }
-    ctx.xmm0.f32()[0] = alpha;
+fn minimap_hide(ctx: &mut Context, k: f32) {
+    let alpha = unsafe { read::<f32>(ctx.rax as usize + MINIMAP_ALPHA) };
+    ctx.xmm0.f32()[0] = repeat(alpha, k, |a| if a > 0.0 { a - 0.1 } else { 0.0 });
 }
 
 /// XMM0 = 0.96 old + XMM2, old = popup+0xf4 (RAX = popup).
-fn popup_glide(ctx: &mut Context, k: u32) {
+fn popup_glide(ctx: &mut Context, k: f32) {
     let c = ctx.xmm2.f32()[0];
-    let mut y = unsafe { read::<f32>(ctx.rax as usize + POPUP_Y) };
-    for _ in 0..k {
-        y = y * 0.96 + c;
-    }
-    ctx.xmm0.f32()[0] = y;
+    let y = unsafe { read::<f32>(ctx.rax as usize + POPUP_Y) };
+    ctx.xmm0.f32()[0] = repeat(y, k, |y| y * 0.96 + c);
 }
 
 /// XMM0 = old ± 2.5, old = menu+0x38 (RCX = menu); XMM1 is that value
 /// clamped to 0..12.
-fn mencap_fade(ctx: &mut Context, k: u32) {
+fn mencap_fade(ctx: &mut Context, k: f32) {
     let old = unsafe { read::<f32>(ctx.rcx as usize + MENCAP_ALPHA) };
-    let alpha = (old + k as f32 * (ctx.xmm0.f32()[0] - old)).min(12.0);
+    let alpha = (old + k * (ctx.xmm0.f32()[0] - old)).min(12.0);
     ctx.xmm1.f32()[0] = if alpha > 0.0 { alpha } else { 0.0 };
 }
 
@@ -382,6 +415,11 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 ///     0x140346ffc; 0x140347005 stores it);
 ///   - the "mencap" overlay alpha menu+0x38, ± 2.5 per draw, clamped to
 ///     0..12 (XMM1, 0x1400e6d32).
+/// - `FUN_14028d8e0` draws the lock-on sights (`FUN_140269200`, call
+///   0x14028db06), only the entries whose +0x1c is set, and then clears
+///   +0x1c on all of them (`FUN_14026a100(-1)`, call 0x14028db10). The step
+///   `FUN_140288610` sets it on the sights it finds (`FUN_14026a240`, store
+///   0x14026a4dd; `FUN_140269120`, store 0x1402691a4). Nothing else reads it.
 ///
 /// Every signature below matches once in `.text`, and no branch lands
 /// inside the bytes a hook replaces.
@@ -395,16 +433,25 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 ///   a step advances nothing, and a catch-up frame advances 2 to 4. A
 ///   fast-forward frame pays for one step, and the extra step that closing a
 ///   menu requests (0x1400e6a31, 0x1402892f1) pays for none: vanilla at 60
-///   FPS draws once for each of those batches. K = 1 leaves the draw's own
-///   code alone. Off the main thread (the loading screen draws from its own)
-///   and inside a yes/no box's frames (bit 0x200 of CGame+0x2ebbb0), which
-///   run their own steps at 60, every site keeps vanilla behaviour.
+///   FPS draws once for each of those batches. K = 1, or a smooth K of
+///   exactly 1, leaves the draw's own code alone. Off the main thread (the
+///   loading screen draws from its own) and inside a yes/no box's frames
+///   (bit 0x200 of CGame+0x2ebbb0), which run their own steps at 60, every
+///   site keeps vanilla behaviour.
+/// - Smooth K: while the blend runs, the picture a frame draws sits between
+///   the last two steps by the blend weight, so it moves by K plus the
+///   change in that weight since the frame before: a quarter of a step per
+///   frame at 240 FPS, which adds up to K over a batch. The scaled clocks,
+///   the lerp, the minimap alpha, the popup glide and the mencap alpha take
+///   that value and so move on every drawn frame; without the blend they
+///   take K. The counts, the zone fade and the count byte take K.
 /// - Clocks: a scaled advance (dt, the glows, the pause fade, the menu
-///   character) is multiplied by K. A count moves by K and stops where the
-///   draw stops it. The lerp runs K - 1 times before the call and the call
-///   runs the last, or gets t = 0 for K = 0. The minimap alpha and the popup
-///   glide repeat the draw's own rule K times from the stored value, so the
-///   result has the same bits as K draws. The count byte gets K before the
+///   character) is multiplied by its K. A count moves by K and stops where
+///   the draw stops it. The lerp runs K - 1 times before the call and the
+///   call runs the last, or below 1 gets t times K. The minimap alpha and the
+///   popup glide repeat the draw's own rule K times from the stored value, so
+///   a whole K gives the bits of K draws; a fraction left over adds that
+///   share of one more draw's change. The count byte gets K before the
 ///   alpha call, and the game's count goes back at the next instruction,
 ///   0x140240c20. The call changes neither K nor the stop flags, so both
 ///   hooks pass the same gate. The play-time call and C read the game's own
@@ -422,62 +469,74 @@ fn mencap_fade(ctx: &mut Context, k: u32) {
 ///   that vanilla would have run between them is missing. It tests the
 ///   gates above with the draw's comparisons; at 60 FPS it never runs. The
 ///   yes/no box's frames, which draw without D, keep the draw's move.
+/// - Sights: the draw's clear is NOPed and runs at D on the first paid step
+///   after a draw, before the step sets the flags again, so every draw until
+///   then shows the sights the last batch found. A batch of 2 or more steps
+///   keeps the flags of all of them, as vanilla's fast-forward does with no
+///   draw between its steps. At 60 FPS the clear runs between the same draw
+///   and step as in vanilla. Where the draw keeps its own pacing, the hook
+///   in the clear's place runs it.
 pub(super) fn install(module: &ModuleInfo) -> bool {
     const RAMP_SIG: &str = "44 39 AA 48 DD 01 00    74 ??    F3 0F 11 74 24 ??    E9 ?? ?? ?? ??    \
          F3 0F 10 8F DC 05 00 00";
     const DRAW_ALPHA_SIG: &str = "48 8B 07    48 8B CF    FF 90 70 02 00 00    F3 0F 11 87 6C 07 00 00";
-    type Clock = (&'static str, usize, fn(&mut Context, u32));
+    // The sights' draw and clear in `FUN_14028d8e0`; +0xf is the clear's call.
+    const SIGHTS_SIG: &str = "B9 FF FF FF FF    E8 ?? ?? ?? ??    B9 FF FF FF FF    E8 ?? ?? ?? ??    48 8B 4E 28";
+    type Clock = (&'static str, usize, Advance);
+    use Advance::{Count, Smooth};
     let clocks: [Clock; 21] = [
-        ("48 8D 9F C0 39 00 00    0F 28 CE    48 8B CB    E8 ?? ?? ?? ??    48 8B 4B 50", 0xd, scale_xmm1),
-        ("F3 0F 10 81 3C 57 18 00    48 8B F9    F3 0F 58 81 FC A8 19 00", 0xb, scale_xmm0),
-        ("8B 81 7C 57 18 00    85 C0    7E ??    FF C8    89 81 7C 57 18 00", 0xc, count_down),
-        (DRAW_ALPHA_SIG, 0x6, draw_alpha_count),
-        (DRAW_ALPHA_SIG, 0xc, restore_count),
-        ("3B C8    74 ??    66 FF 82 4A 20 2F 00", 0x4, minimap_debounce),
-        ("0F B6 82 0E 01 00 00    84 C0    0F 84 ?? ?? ?? ??    FE C8    88 82 0E 01 00 00", 0x11, zone_fade_out),
-        ("0F B6 82 0E 01 00 00    3C 1E    73 ??    FE C0    88 82 0E 01 00 00", 0xd, zone_fade_in),
+        ("48 8D 9F C0 39 00 00    0F 28 CE    48 8B CB    E8 ?? ?? ?? ??    48 8B 4B 50", 0xd, Smooth(scale_xmm1)),
+        ("F3 0F 10 81 3C 57 18 00    48 8B F9    F3 0F 58 81 FC A8 19 00", 0xb, Smooth(scale_xmm0)),
+        ("8B 81 7C 57 18 00    85 C0    7E ??    FF C8    89 81 7C 57 18 00", 0xc, Count(count_down)),
+        (DRAW_ALPHA_SIG, 0x6, Count(draw_alpha_count)),
+        (DRAW_ALPHA_SIG, 0xc, Count(restore_count)),
+        ("3B C8    74 ??    66 FF 82 4A 20 2F 00", 0x4, Count(minimap_debounce)),
+        ("0F B6 82 0E 01 00 00    84 C0    0F 84 ?? ?? ?? ??    FE C8    88 82 0E 01 00 00", 0x11, Count(zone_fade_out)),
+        ("0F B6 82 0E 01 00 00    3C 1E    73 ??    FE C0    88 82 0E 01 00 00", 0xd, Count(zone_fade_in)),
         (
             "F3 0F 10 8B B0 86 00 00    F3 0F 10 83 E0 00 00 00    F3 0F 59 05 ?? ?? ?? ??    F3 0F 5C C8    0F 2F D9",
             0x18,
-            scale_xmm0,
+            Smooth(scale_xmm0),
         ),
         (
             "F3 0F 10 8B CC B0 00 00    F3 0F 10 83 E0 00 00 00    F3 0F 59 05 ?? ?? ?? ??    F3 0F 5C C8    0F 2F D9",
             0x18,
-            scale_xmm0,
+            Smooth(scale_xmm0),
         ),
         (
             "F3 0F 10 8B D0 B0 00 00    F3 0F 10 83 E0 00 00 00    F3 0F 59 05 ?? ?? ?? ??    F3 0F 5C C8    0F 2F D9",
             0x18,
-            scale_xmm0,
+            Smooth(scale_xmm0),
         ),
-        ("48 8B 9D ?? ?? ?? ??    48 8B 43 30    F3 0F 10 87 E0 00 00 00    F3 0F 58 80 A8 7C 00 00", 0x13, scale_xmm0),
-        ("89 81 A8 7C 00 00    48 8B 43 30    F3 0F 10 87 E0 00 00 00    F3 0F 58 80 A8 7C 00 00", 0x12, scale_xmm0),
-        ("41 3B C0    7D ??    FF C0    89 82 B0 7C 00 00", 0x7, count_up),
-        ("85 C0    7E ??    FF C8    89 82 B0 7C 00 00", 0x6, count_down),
-        ("F3 0F 10 81 B4 57 18 00    E8 ?? ?? ?? ??", 0x8, hud_fade),
-        ("F3 0F 58 C1    F3 0F 11 80 C8 57 18 00", 0x4, minimap_rise),
-        ("F3 41 0F 5C C8    F3 0F 11 88 C8 57 18 00", 0x5, minimap_fall),
-        ("F3 0F 5C 05 ?? ?? ?? ??    EB ??    0F 57 C0    F3 0F 11 80 C8 57 18 00", 0xd, minimap_hide),
-        ("F3 0F 59 C6    F3 0F 10 35 ?? ?? ?? ??    F3 0F 58 C2    F3 0F 11 45 ??", 0x10, popup_glide),
-        ("F3 0F 5D C8    0F 2F CE    77 ??    0F 57 C9    F3 0F 11 49 38", 0xc, mencap_fade),
+        ("48 8B 9D ?? ?? ?? ??    48 8B 43 30    F3 0F 10 87 E0 00 00 00    F3 0F 58 80 A8 7C 00 00", 0x13, Smooth(scale_xmm0)),
+        ("89 81 A8 7C 00 00    48 8B 43 30    F3 0F 10 87 E0 00 00 00    F3 0F 58 80 A8 7C 00 00", 0x12, Smooth(scale_xmm0)),
+        ("41 3B C0    7D ??    FF C0    89 82 B0 7C 00 00", 0x7, Count(count_up)),
+        ("85 C0    7E ??    FF C8    89 82 B0 7C 00 00", 0x6, Count(count_down)),
+        ("F3 0F 10 81 B4 57 18 00    E8 ?? ?? ?? ??", 0x8, Smooth(hud_fade)),
+        ("F3 0F 58 C1    F3 0F 11 80 C8 57 18 00", 0x4, Smooth(minimap_rise)),
+        ("F3 41 0F 5C C8    F3 0F 11 88 C8 57 18 00", 0x5, Smooth(minimap_fall)),
+        ("F3 0F 5C 05 ?? ?? ?? ??    EB ??    0F 57 C0    F3 0F 11 80 C8 57 18 00", 0xd, Smooth(minimap_hide)),
+        ("F3 0F 59 C6    F3 0F 10 35 ?? ?? ?? ??    F3 0F 58 C2    F3 0F 11 45 ??", 0x10, Smooth(popup_glide)),
+        ("F3 0F 5D C8    0F 2F CE    77 ??    0F 57 C9    F3 0F 11 49 38", 0xc, Smooth(mencap_fade)),
     ];
 
     let tag = "fixed step (draw side)";
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
-    let Some(ramp) = site(RAMP_SIG, 0x14) else {
+    let (Some(ramp), Some(sights)) = (site(RAMP_SIG, 0x14), site(SIGHTS_SIG, 0xf)) else {
         return false;
     };
+    CLEAR_SIGHTS.store(rip_target(sights, 1, 5), Relaxed);
     let Some(sites) = clocks.iter().map(|&(signature, offset, _)| site(signature, offset)).collect::<Option<Vec<_>>>()
     else {
         return false;
     };
     hook_at(module, tag, ramp, at_ramp)
+        && super::move_calls(module, tag, &[sights], sights, at_sights_drawn)
         && sites.into_iter().zip(clocks).all(|(at, (_, _, advance))| {
-            hook_at(module, tag, at, move |ctx| {
-                if let Some(k) = draw_steps().filter(|&k| k != 1) {
-                    advance(ctx, k);
-                }
+            hook_at(module, tag, at, move |ctx| match (advance, draw_steps()) {
+                (Count(advance), Some((k, _))) if k != 1 => advance(ctx, k),
+                (Smooth(advance), Some((_, k))) if k != 1.0 => advance(ctx, k),
+                _ => {}
             })
         })
 }
@@ -527,10 +586,23 @@ mod tests {
         let lerp = |a: f32| (1.0 - a) * 0.2 + a;
         let mut ctx: Context = unsafe { std::mem::zeroed() };
         (ctx.xmm0.f32()[0], ctx.xmm1.f32()[0], ctx.xmm2.f32()[0]) = (0.0, 1.0, 0.2);
-        hud_fade(&mut ctx, 3);
+        hud_fade(&mut ctx, 3.0);
         // The call runs the third.
         assert_eq!(lerp(ctx.xmm0.f32()[0]), lerp(lerp(lerp(0.0))));
-        hud_fade(&mut ctx, 0);
+        hud_fade(&mut ctx, 0.25);
+        assert_eq!(ctx.xmm2.f32()[0], 0.05);
+        hud_fade(&mut ctx, 0.0);
         assert_eq!(ctx.xmm2.f32()[0], 0.0);
+    }
+
+    #[test]
+    fn repeat_takes_a_share_of_the_last_draw() {
+        let glide = |y: f32| y * 0.96 + 2.0;
+        assert_eq!(repeat(10.0, 2.0, glide), glide(glide(10.0)));
+        assert_eq!(repeat(10.0, 0.0, glide), 10.0);
+        assert!((repeat(1.0, 0.5, |a| a - 0.1) - 0.95).abs() < 1e-6);
+        // Four quarter draws come within 2% of one draw's move (1.6 here).
+        let quarters = (0..4).fold(10.0, |y, _| repeat(y, 0.25, glide));
+        assert!((quarters - glide(10.0)).abs() < 0.032);
     }
 }

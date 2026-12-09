@@ -110,6 +110,8 @@ struct State {
     dialog_at: Option<Instant>,
     dialog_owed: f32,
     dialog_count: Option<i8>,
+    /// The blend weight the last frame drew with.
+    drawn_alpha: f32,
     target: f64,
     stats: Stats,
 }
@@ -162,6 +164,7 @@ impl State {
             dialog_at: None,
             dialog_owed: 0.0,
             dialog_count: None,
+            drawn_alpha: 0.0,
             target: VANILLA_RATE,
             stats: Stats::new(None),
         }
@@ -404,8 +407,13 @@ fn at_limiter(ctx: &mut Context) {
     }
     // K: the vanilla draws the last batch stands for, one per paid step.
     let k = s.steps_since_draw.min(s.paid as u32);
-    draw_side::begin_frame(cglobal, s.on.then_some(k));
-    interp::begin_frame(s.on && s.interp, s.models, s.effects, s.hud, s.alpha());
+    // With the blend on, the steps the drawn picture moves by: K plus the
+    // change in the blend weight.
+    let alpha = s.alpha();
+    let smooth = if s.interp { (k as f32 + alpha - s.drawn_alpha).max(0.0) } else { k as f32 };
+    s.drawn_alpha = alpha;
+    draw_side::begin_frame(cglobal, s.on.then_some((k, smooth)));
+    interp::begin_frame(s.on && s.interp, s.models, s.effects, s.hud, alpha);
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
     if !s.on {
