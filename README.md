@@ -13,6 +13,19 @@
 - Renders the shadow map at 16384x16384 for sharper shadows
 - Removes the round blob shadow under characters
 - Keeps the game running and audible when its window loses focus
+- Ignores the keyboard, pads and mouse buttons while another window is in front
+- Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS
+- Blends the camera, characters, effects, weather, sword trails and the HUD between steps for smooth motion up to the display's refresh rate
+- Draws the shadow map depth-only and the minimap only when the game updates, for higher frame rates in busy areas
+- Reads the sun's occlusion queries a frame late instead of stalling every frame
+- Uses a flip-model swap chain; with VSync off and no G-SYNC or FreeSync display this allows tearing
+- Turns off the leftover debug keys F7, \ and Right Ctrl
+- Sends controller rumble at the strength the game asks for, and ignores a light trigger touch
+- Saves options with every system save, so changes survive a crash
+- Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
+- Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
+- Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch and an event queue overflow
+- Logs the engine's warnings and writes fuller crash dumps
 - Shows Xbox or PlayStation button prompts to match the connected controller
 - Fixes the world map being squeezed horizontally
 - Fixes the journal's page turn showing the page squashed and repeated
