@@ -77,7 +77,18 @@ pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
             ctx.r8 = 0;
             log(&format!("heap (arena fill) : skipped, {} MB at {arena:#x} are fresh pages", size >> 20));
         } else {
-            log(&format!("heap (arena fill) : kept, {} MB at {arena:#x} are not one fresh allocation", size >> 20));
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            unsafe { VirtualQuery(Some(arena as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            log(&format!(
+                "heap (arena fill) : kept, {} MB at {arena:#x} are not one fresh allocation (allocation {:#x}, \
+                 state {:#x}, type {:#x}, committed to {:#x}, first qword {:#x})",
+                size >> 20,
+                info.AllocationBase as usize,
+                info.State.0,
+                info.Type.0,
+                info.BaseAddress as usize + info.RegionSize,
+                unsafe { read::<u64>(arena) }
+            ));
         }
     })
 }
