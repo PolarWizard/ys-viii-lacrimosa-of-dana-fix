@@ -8,10 +8,38 @@
 //! copy and the title backdrop. With `[hud] enable = false`,
 //! [`crate::fixes::hud::fill_fit_rect`] replaces 3, and [`fix_shared_3d_aspect`]
 //! covers the title and full-screen map cameras.
-//! [`capture_full_screen`] widens the crossfade and loading-screen captures.
+//! [`capture_full_screen`] widens the crossfade, loading-screen and full-screen
+//! map captures, and [`fix_full_map`] draws the map's backdrop across the
+//! screen.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_INSERT};
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target, write_code};
+use crate::fixes::window::game_in_front;
+use crate::utils::{
+    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target,
+    write_code,
+};
+
+/// Whether the full-screen map shows the live scene and its backdrop across
+/// the screen: set once its hooks are in; Insert turns it off to compare with
+/// the map boxed to 16:9.
+static WIDE_MAP: AtomicBool = AtomicBool::new(false);
+static WIDE_MAP_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Called once per drawn frame from the main loop: Insert, edge-triggered with
+/// the game window in front, switches the wide map on or off. The capture is
+/// taken when the map opens, so reopen the map after switching.
+pub fn poll_key() {
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_INSERT.0)) } as u16 & 0x8000 != 0;
+    if down && !WIDE_MAP_KEY_DOWN.swap(down, Relaxed) && game_in_front() {
+        let on = !WIDE_MAP.fetch_xor(true, Relaxed);
+        log(&format!("scene: wide full-screen map {} (Insert)", if on { "on" } else { "off" }));
+    }
+    WIDE_MAP_KEY_DOWN.store(down, Relaxed);
+}
 
 /// The title backdrop's projection setup in `FUN_14035b470`: the aspect load
 /// `MOVSS XMM2,[rip+disp32]` 14 bytes in, then the FOV load and the call to
@@ -158,10 +186,11 @@ pub fn fix_shared_3d_aspect(module: &ModuleInfo, aspect: f32) -> bool {
 /// [`crate::fixes::hud::fix_hud_viewport`] restores the fit rect for the 2D
 /// pass.
 ///
-/// Skipped while the full-screen map is open (game object +0x2c7100 == 1). Its
-/// terrain is drawn right after the composite with the composite's viewport,
-/// while its icons are laid out for 16:9 in the 2D pass, so both stay in the
-/// fit rect.
+/// While the full-screen map is open (game object +0x2c7100 == 1) the
+/// composite is still full-width, so the live scene shows at the sides; the
+/// map's terrain, drawn right after with the composite's viewport, is put back
+/// in the fit rect by [`fix_full_map`], where its icons are laid out in the 2D
+/// pass.
 pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const SCENE_BIND_SIG: &str =
         "44 88 6C 24 20    48 8B CF    E8 ?? ?? ?? ??    45 33 C9    44 89 6C 24 20    41 8D 55 07";
@@ -171,7 +200,7 @@ pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
     inject_hook(true, module, &sig, move |ctx| {
         let game_object = unsafe { *((ctx.r14 as usize + 0x1e00) as *const usize) };
         let full_map_open = unsafe { *((game_object + 0x2c7100) as *const i32) } == 1;
-        if !full_map_open {
+        if !full_map_open || WIDE_MAP.load(Relaxed) {
             commands::record_viewport(ctx.rdi as usize, 0, 0, w, h);
         }
     })
@@ -215,7 +244,8 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
     })
 }
 
-/// Makes the crossfade and loading-screen captures sample the whole screen.
+/// Makes the crossfade, loading-screen and full-screen map captures sample the
+/// whole screen.
 ///
 /// # How it was found
 ///
@@ -223,8 +253,11 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 /// the internal render size and upload it as a texture: the crossfade into
 /// `capbuf` at R+0x64950 (`FUN_1400168c0`, recorded in `FUN_14002f060`), the
 /// loading screen into its own buffer at R+0x648e0 (`FUN_140026b50`, freed and
-/// zeroed by `FUN_140026920` when the load ends). `FUN_140016d00` replays the
-/// readback: it copies the screen texture to a staging texture and
+/// zeroed by `FUN_140026920` when the load ends). The full-screen map's
+/// backdrop is the texture "mencap", read back from the menu capture buffer at
+/// R+0x172180 (`FUN_140279c40`, when the map opens; the renderer R is
+/// CGlobal+0x10). `FUN_140016d00` replays the readback: it copies the screen
+/// texture to a staging texture and
 /// point-samples the fit rect into the destination's width x height (request
 /// +0x10/+0x14):
 ///
@@ -242,22 +275,27 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 ///
 /// With the render size unclamped those buffers are as wide as the screen, so
 /// a fit-rect readback fills them with the 16:9 region stretched. Sampling
-/// `(0, 0, w, h)` for these two destinations captures the whole screen 1:1,
-/// which [`crate::fixes::cutscenes::widen_crossfade`] and
-/// [`crate::fixes::loading::widen_loading_screen`] draw back full-screen. The
-/// same readback serves menu backgrounds and save thumbnails, which keep the
-/// fit rect.
+/// `(0, 0, w, h)` for these destinations captures the whole screen 1:1,
+/// which [`crate::fixes::cutscenes::widen_crossfade`],
+/// [`crate::fixes::loading::widen_loading_screen`] and [`fix_full_map`] draw
+/// back full-screen. The menu capture buffer also serves menu backgrounds and
+/// save thumbnails, which keep the fit rect: only a readback made while the map
+/// flag (CGame+0x2c7100, CGame = `[R+0x172168]`) is set is widened.
 pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const READBACK_CROP_SIG: &str = "8B 58 24    8B 68 28    44 8B 70 1C    44 8B 78 20";
     const AFTER_CROP: usize = 14;
     const CROSSFADE_BUFFER: usize = 0x64950;
     const LOADING_BUFFER: usize = 0x648e0;
+    const MENU_BUFFER: usize = 0x172180;
+    const CGAME: usize = 0x172168;
 
     let sig = SignatureHook { tag: "screen_captures", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
     inject_hook(true, module, &sig, move |ctx| {
         let destination = unsafe { *(ctx.rdi as *const usize) };
         let buffer = |offset: usize| unsafe { *((ctx.r13 as usize + offset) as *const usize) };
-        if destination == buffer(CROSSFADE_BUFFER) || destination == buffer(LOADING_BUFFER) {
+        let map_open = || unsafe { *((buffer(CGAME) + 0x2c7100) as *const i32) } == 1;
+        let map_backdrop = destination == buffer(MENU_BUFFER) && WIDE_MAP.load(Relaxed) && map_open();
+        if destination == buffer(CROSSFADE_BUFFER) || destination == buffer(LOADING_BUFFER) || map_backdrop {
             ctx.rbx = 0;
             ctx.rbp = 0;
             ctx.r14 = w as u64;
@@ -325,4 +363,71 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
         commands::record_viewport(renderer(ctx.rdi), x, y, rw, rh);
     });
     aspect_set && widened && boxed
+}
+
+/// Draws the full-screen map's backdrop across the whole screen while its
+/// terrain, fog and icons stay in the fit rect.
+///
+/// # How it was found
+///
+/// With the map open, `Game_Draw3DPass` composites the scene and then runs
+/// `Pass_MinimapRender` (0x140285840), which draws straight to the back buffer
+/// in the composite's viewport. Its first commands are two full-canvas quads
+/// (0, 0, 1920, 1080): the tint (the white texture, coloured by the dungeon
+/// clear colour) and the frozen "mencap" capture. Next come the terrain draws,
+/// whose projection is built for 16:9. The fog in `Minimap_DrawHUD` (0x1402b2a60)
+/// samples "mencap" in its `mmask` shader through a screen-to-texture rect
+/// built from the fit rect, `PcSystem` +0x24/+0x28 (x, y) and +0x1c/+0x20
+/// (w, h):
+///
+/// ```text
+/// CALL Draw2D_TexQuad          ; mencap backdrop (0x140285c94)
+///                              <- hook: fit-rect viewport
+/// MOV  [RSP+0x20],EDI          ; render states, then the terrain
+/// ...
+/// MOVD XMM3,[RAX+0x24]         ; fit x
+/// CMOVG EDX,[RAX+0x1c]         ; fit w
+/// MOVD XMM4,[RAX+0x28]         ; fit y
+/// MOV  EAX,[RAX+0x20]          ; fit h
+/// CMOVG ECX,EAX
+///                              <- hook: whole screen (0x1402b34bc)
+/// XOR  R8D,R8D
+/// MOVD XMM1,EDX
+/// ```
+///
+/// # Why it works
+///
+/// [`fix_scene_viewport`] leaves the composite full-width, so the quads before
+/// the hook span the screen, and [`capture_full_screen`] makes the capture a
+/// whole-screen image that maps back 1:1. The viewport recorded after the
+/// backdrop puts the terrain back in the fit rect it is projected for, and
+/// the following 2D pass sets the fit rect itself. The fog shader computes its
+/// texture coordinate as `(pixel - origin) / size`; with the whole screen as
+/// origin and size it reads the capture at the pixel's own position.
+pub fn fix_full_map(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const BACKDROP_SIG: &str =
+        "41 8B D4    48 8B 8D 00 03 00 00    E8 ?? ?? ?? ??    89 7C 24 20    45 33 C9    41 8D 51 07    45 8D 41 01";
+    const AFTER_BACKDROP: usize = 15;
+    const FOG_RECT_SIG: &str =
+        "39 78 1C    66 0F 6E 58 24    0F 4F 50 1C    66 0F 6E 60 28    8B 40 20    3B C7    0F 5B DB    0F 4F C8    45 33 C0";
+    const AFTER_RECT: usize = 28;
+
+    let backdrop = SignatureHook { tag: "full_map (terrain viewport)", signature: BACKDROP_SIG, offset: AFTER_BACKDROP };
+    let fog = SignatureHook { tag: "full_map (fog rect)", signature: FOG_RECT_SIG, offset: AFTER_RECT };
+    let (Some(after_backdrop), Some(after_rect)) = (find(module, &backdrop), find(module, &fog)) else {
+        return false;
+    };
+    let (x, y, rw, rh) = region;
+    let installed = hook_at(module, backdrop.tag, after_backdrop, move |ctx| {
+        commands::record_viewport(ctx.r13 as usize, x, y, rw, rh);
+    }) && hook_at(module, fog.tag, after_rect, move |ctx| {
+        if WIDE_MAP.load(Relaxed) {
+            ctx.xmm3.f32()[0] = 0.0;
+            ctx.xmm4.f32()[0] = 0.0;
+            ctx.rdx = w as u64;
+            ctx.rcx = h as u64;
+        }
+    });
+    WIDE_MAP.store(installed, Relaxed);
+    installed
 }

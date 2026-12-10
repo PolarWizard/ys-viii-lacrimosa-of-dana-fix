@@ -141,6 +141,7 @@ fn main(this_module: HMODULE) {
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
         report("scene (screen captures)", fixes::scene::capture_full_screen(&module, w, h));
+        report("scene (full-screen map)", fixes::scene::fix_full_map(&module, w, h, region));
         report("cutscenes (crossfade)", fixes::cutscenes::widen_crossfade(&module, w, h, region));
         report("cutscenes (fades)", fixes::cutscenes::stretch_fades(&module, w, h, region));
         report("cutscenes (pause screen)", fixes::cutscenes::stretch_pause_screen(&module, w, h, region));
