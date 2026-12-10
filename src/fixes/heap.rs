@@ -8,8 +8,8 @@ use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read};
 
 /// Whether the `size` bytes at `block` are the untouched pages of a fresh
 /// private allocation: committed in one run, inside an allocation that starts
-/// less than a page before `block` (room for a heap header only), with a zero
-/// first and last qword.
+/// less than 64 KiB before `block` (the heap's random start offset and its
+/// header), with a zero first and last qword.
 fn untouched_allocation(block: usize, size: usize) -> bool {
     let mut info = MEMORY_BASIC_INFORMATION::default();
     let queried = unsafe {
@@ -20,7 +20,7 @@ fn untouched_allocation(block: usize, size: usize) -> bool {
     queried != 0
         && info.State == MEM_COMMIT
         && info.Type == MEM_PRIVATE
-        && header < 0x1000
+        && header < 0x10000
         && size >= 8
         && block.checked_add(size).is_some_and(|end| end <= committed_end)
         && unsafe { read::<u64>(block) == 0 && read::<u64>(block + size - 8) == 0 }
@@ -59,11 +59,13 @@ fn untouched_allocation(block: usize, size: usize) -> bool {
 /// # Why it works
 ///
 /// At the hook RAX is the arena and R8 the fill size. `VirtualQuery` must show
-/// the arena committed and private, in an allocation that starts less than a
-/// page before it, which leaves room for the heap's own header and nothing
-/// else. A debug heap fills new blocks with a pattern, so a zero first and last
-/// qword is required too. Then R8 is set to 0 and the `memset` writes nothing;
-/// the arena reads as zero either way. Otherwise the fill runs as before. The
+/// the arena committed and private, in an allocation that starts less than
+/// 64 KiB before it. The heap gives a block this large its own `VirtualAlloc`
+/// region and starts it at a random page offset inside the first 64 KiB, after
+/// a 0x40-byte header: the game's arena starts 0x4040 bytes in. Nothing else
+/// fits in that space. A debug heap fills new blocks with a pattern, so a zero
+/// first and last qword is required too. Then R8 is set to 0 and the `memset`
+/// writes nothing; the arena reads as zero either way. Otherwise the fill runs as before. The
 /// hook fires once, before the title screen. It applies at every aspect ratio.
 pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
     const ARENA_FILL_SIG: &str = "8B CB    E8 ?? ?? ?? ??    48 89 05 ?? ?? ?? ??    48 85 C0    74 ??    44 8B C3    \
@@ -106,7 +108,8 @@ mod tests {
         assert_ne!(base, 0);
         assert!(untouched_allocation(base, SIZE));
         assert!(untouched_allocation(base + 0x40, SIZE - 0x40));
-        assert!(!untouched_allocation(base + 0x1000, SIZE - 0x1000));
+        assert!(untouched_allocation(base + 0x4040, SIZE - 0x4040));
+        assert!(!untouched_allocation(base + 0x10000, SIZE - 0x10000));
         assert!(!untouched_allocation(base, SIZE + 0x1000));
         unsafe { (base as *mut u64).add(SIZE / 8 - 1).write(0xBAAD_F00D) };
         assert!(!untouched_allocation(base, SIZE));
