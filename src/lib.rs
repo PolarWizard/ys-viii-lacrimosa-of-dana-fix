@@ -102,6 +102,7 @@ fn main(this_module: HMODULE) {
         report("heap (arena fill)", fixes::heap::skip_arena_zero_fill(&module));
         report("profile", fixes::profile::install(&module));
         report("gpu (shadow depth only, minimap)", fixes::gpu::install(&module));
+        report("occlusion (late queries)", fixes::occlusion::read_late(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
