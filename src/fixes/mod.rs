@@ -34,8 +34,10 @@
 //!
 //! The fixes widen the 3D and leave the 2D in the fit rect: [`resolution`]
 //! forces the configured output size, [`scene`] removes the three 16:9 locks,
-//! and [`hud`] restores the fit-rect viewport for the 2D pass (or, with
-//! `[hud] enable = false`, makes the fit rect span the whole screen).
+//! and [`hud`] restores the fit-rect viewport for the 2D pass, opening it to
+//! the whole screen only around the world-anchored gauges, damage numbers and
+//! sights (or, with `[hud] enable = false`, makes the fit rect span the whole
+//! screen).
 //! [`cutscenes`] draws the full-canvas cutscene effects across the whole
 //! screen. [`commands`] records the viewport commands they rely on.
 

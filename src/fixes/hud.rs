@@ -1,9 +1,36 @@
 //! Keeping the 2D pass in the fit rect, placing world-anchored UI over what it
-//! belongs to, and the one 2D element whose geometry depends on the camera
-//! aspect: the full-screen map's fog of war.
+//! belongs to, also in the side areas, and the one 2D element whose geometry
+//! depends on the camera aspect: the full-screen map's fog of war.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_END};
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log_error, pattern_scan, rip_target};
+use crate::fixes::window::game_in_front;
+use crate::utils::{
+    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, read, rip_target, write,
+};
+
+/// The renderer R, noted at every 2D pass entry by [`fix_hud_viewport`].
+static RENDERER: AtomicUsize = AtomicUsize::new(0);
+/// Whether [`show_world_ui_in_side_areas`] is on: on until End switches it.
+static SIDE_AREAS: AtomicBool = AtomicBool::new(true);
+static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// The world-UI draw in progress, one of the scopes below.
+static SCOPE: AtomicU8 = AtomicU8::new(NO_SCOPE);
+/// R+0x644e8 as the open scope found it.
+static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
+
+const NO_SCOPE: u8 = 0;
+/// Projected inside the scope, onto a canvas that starts at the screen's left edge.
+const PROJECTED_INSIDE: u8 = 1;
+/// Projected before the draw, onto the canvas of the fit rect.
+const PROJECTED_BEFORE: u8 = 2;
+
+/// R+0x644e8, f32: canvas units per back-buffer pixel, the x divisor of the
+/// 2D converters.
+const CANVAS_SCALE: usize = 0x644e8;
 
 /// Restores the fit-rect viewport for the in-game 2D pass.
 ///
@@ -41,6 +68,7 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
     let sig = SignatureHook { tag: "hud_viewport", signature: HUD_PASS_SIG, offset: 0 };
     inject_hook(true, module, &sig, move |ctx| {
         let renderer = unsafe { *((ctx.rcx as usize + 0x28) as *const usize) };
+        RENDERER.store(renderer, Relaxed);
         commands::record_viewport(renderer, x, y, w, h);
     })
 }
@@ -84,7 +112,9 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
 /// (n + 1) / 2 * W`. Sizes built around the anchor stay in canvas units. The
 /// rect pointer in R8 is swapped for one owned here, so callers' rects (some
 /// constants) are never written. Anchors outside the fit rect are clamped to
-/// it (bubbles) or clipped by its viewport (gauges, numbers).
+/// it (message-window bubbles) or clipped by its viewport, except in the draws
+/// that [`show_world_ui_in_side_areas`] opens to the whole screen: there the
+/// rect is `{0, 0, 1920 + 2s, 1080}`, the canvas of that full-screen viewport.
 pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bool {
     const GAME_MAIN_STORE_SIG: &str = "48 89 05 ?? ?? ?? ??    0F 57 C9    48 8B 80 F8 1B 25 00    48 89 05 ?? ?? ?? ??";
     const GAME_MAIN_STORE: usize = 17;
@@ -97,10 +127,11 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     };
     let game_main = rip_target(hit + GAME_MAIN_STORE, 3, 7);
 
-    let (x, _, fit_w, _) = region;
-    let side = x as f32 * 1920.0 / fit_w as f32;
+    let side = side_canvas(region);
     let wide_rect: &'static [f32; 4] = Box::leak(Box::new([-side, 0.0, 1920.0 + side, 1080.0]));
     let wide_rect = wide_rect.as_ptr() as u64;
+    let screen_rect: &'static [f32; 4] = Box::leak(Box::new([0.0, 0.0, 1920.0 + 2.0 * side, 1080.0]));
+    let screen_rect = screen_rect.as_ptr() as u64;
 
     let sig = SignatureHook { tag: "world_anchored_ui", signature: PROJECT_SIG, offset: 0 };
     inject_hook(true, module, &sig, move |ctx| {
@@ -109,9 +140,207 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
         let canvas = rect[0] == 0.0 && rect[1] == 0.0 && (rect[2] - 1920.0).abs() < 0.5 && (rect[3] - 1080.0).abs() < 0.5;
         let field_camera = unsafe { *(game_main as *const usize) } + FIELD_CAMERA;
         if canvas && ctx.r9 as usize == field_camera {
-            ctx.r8 = wide_rect;
+            ctx.r8 = if SCOPE.load(Relaxed) == PROJECTED_INSIDE { screen_rect } else { wide_rect };
         }
     })
+}
+
+/// The width `s` of one side area in canvas units: the fit-rect x, scaled
+/// like the fit rect maps the canvas.
+fn side_canvas(region: (i32, i32, i32, i32)) -> f32 {
+    let (x, _, fit_w, _) = region;
+    x as f32 * 1920.0 / fit_w as f32
+}
+
+/// Called once per drawn frame from the main loop: End, edge-triggered with
+/// the game window in front, switches [`show_world_ui_in_side_areas`] off and
+/// on.
+pub fn poll_key() {
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_END.0)) } as u16 & 0x8000 != 0;
+    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
+        let on = !SIDE_AREAS.fetch_xor(true, Relaxed);
+        log(&format!("hud: world UI in the side areas {} (End)", if on { "on" } else { "off" }));
+    }
+    KEY_DOWN.store(down, Relaxed);
+}
+
+/// What a world-UI scope switches: the output size, the fit rect, and the
+/// canvas width that spans the output, `1920 + 2s`.
+#[derive(Clone, Copy)]
+struct SideAreas {
+    screen: (i32, i32),
+    region: (i32, i32, i32, i32),
+    span: f32,
+}
+
+impl SideAreas {
+    /// Opens `scope`: a full-screen viewport, and R+0x644e8 scaled so that
+    /// the textured and colour converters map `span` canvas units onto it.
+    fn open(self, scope: u8) {
+        if !SIDE_AREAS.load(Relaxed) {
+            return;
+        }
+        let renderer = RENDERER.load(Relaxed);
+        let (w, h) = self.screen;
+        commands::record_viewport(renderer, 0, 0, w, h);
+        let scale = unsafe { read::<f32>(renderer + CANVAS_SCALE) };
+        SAVED_SCALE.store(scale.to_bits(), Relaxed);
+        unsafe { write(renderer + CANVAS_SCALE, scale * self.span / 1920.0) };
+        SCOPE.store(scope, Relaxed);
+    }
+
+    /// Closes the open scope, if any: the fit rect and R+0x644e8 come back.
+    fn close(self) {
+        if SCOPE.swap(NO_SCOPE, Relaxed) == NO_SCOPE {
+            return;
+        }
+        let renderer = RENDERER.load(Relaxed);
+        let (x, y, w, h) = self.region;
+        commands::record_viewport(renderer, x, y, w, h);
+        unsafe { write(renderer + CANVAS_SCALE, f32::from_bits(SAVED_SCALE.load(Relaxed))) };
+    }
+}
+
+/// The x centre `FUN_1401da820` takes in `scope`, whose canvas is `span`
+/// units wide, or `None` outside a scope.
+fn quad_centre(scope: u8, span: f32) -> Option<f32> {
+    match scope {
+        NO_SCOPE => None,
+        PROJECTED_INSIDE => Some(span / 2.0),
+        _ => Some(960.0),
+    }
+}
+
+/// Draws the overhead HP gauges, part and rock gauges, overhead ailment
+/// icons and timers, damage numbers and lock-on sights of characters in the
+/// side areas too, while the rest of the 2D pass stays in the fit rect. On
+/// until End switches it off and on, with the game window in front.
+///
+/// # How it was found
+///
+/// [`fix_world_anchored_ui`] puts these anchors at their true screen x, so
+/// for a character in a side area they fall outside the fit rect, and the
+/// fit-rect viewport clips them. They come from three draws in DRAW_GAME2D
+/// (`FUN_14028d8e0`), each with its own bounds:
+///
+/// - The world block of `FUN_1402affd0`, the per-actor status draw (enemies,
+///   parts, objects, the leader's event gauge), from the gate on its 5th
+///   argument to the HUD block that only the leader's call runs. Every exit
+///   from the block jumps to the HUD block's first instruction, and the rock
+///   gauges (`FUN_1404a8df0`) are drawn from inside it. It projects through
+///   `FUN_1401ccbc0`, draws bars and rings with `FUN_1401d9b50` (ending in
+///   `FUN_14001ad60`), and icons with `FUN_1401da820`:
+///
+///   ```text
+///   JZ    hud_block                 ; 5th argument 0: no world block
+///   MOVZX EAX,byte [RSP+0x80]
+///   TEST  EAX,EAX
+///   JZ    hud_block
+///   MOV   RAX,[RSP+0x4b8]           <- hook: open (0x1402b069e)
+///   ...
+///   CALL  FUN_1402afcc0             ; the HP bar, last draw of the block
+///   hud_block:
+///   MOVZX EAX,byte [RSP+0x4d0]      <- hook: close (0x1402b18c1)
+///   ```
+///
+/// - The damage numbers, `FUN_14026b6b0`, the first call of the battle HUD
+///   root `FUN_1402af0e0`. They are projected once, in the step
+///   (`FUN_14026ae50`), so they hold canvas positions of the fit rect, and
+///   they draw only through `FUN_1401da820`:
+///
+///   ```text
+///   ADD   RCX,0x2a40                <- hook: open (0x1402af106)
+///   CALL  FUN_14026b6b0
+///   MOVSS XMM0,[RBP+0x1857ac]       <- hook: close (0x1402af112)
+///   ```
+///
+/// - The lock-on sights, `FUN_140269200`, which project through
+///   `FUN_1401ccbc0` and draw through `FUN_1401d94e0` (ending in
+///   `FUN_140019cb0`):
+///
+///   ```text
+///   MOV   ECX,-1                    <- hook: open (0x14028db01)
+///   CALL  FUN_140269200
+///   MOV   ECX,-1                    <- hook: close (0x14028db0b)
+///   CALL  FUN_14026a100             ; clears the sights
+///   ```
+///
+/// The textured and colour converters (`FUN_140019cb0`, `FUN_14001ad60`)
+/// compute `x * (1 / R[+0x644e8]) / (R[+0x64498] / 2) - 1`, reading R+0x644e8
+/// at each call. `FUN_1401da820` instead loads fixed constants:
+///
+/// ```text
+/// MOVSS XMM2,[960.0]
+/// MOVAPS XMM4,XMM2                  ; x centre
+/// ...
+/// MOVSS XMM7,[1/960]                ; x scale, also kept at [RSP+0x60]
+/// MOVSS [RSP+0x60],XMM7
+/// ...
+/// MOV   RAX,[RDI+0xb7ca8]           <- hook (0x1401daa35)
+/// CMP   dword [RAX+0x644c8],0x4     ; render target bound: own constants
+/// ```
+///
+/// and maps each corner to `(x - XMM4) * scale`, through XMM7 or the stack
+/// copy.
+///
+/// # Why it works
+///
+/// Inside each scope the viewport is the whole screen. Its canvas is `span =
+/// 1920 + 2s` units wide, starting at the left edge, so a canvas unit keeps
+/// its size in pixels. Scaling R+0x644e8 by `span / 1920` makes the two
+/// converters map x to `2x / span - 1`; the converters' `- 1` pins canvas 0 to
+/// the viewport's left edge, so anchors projected inside the scope use the
+/// rect `{0, 0, span, 1080}` (see [`fix_world_anchored_ui`]). For
+/// `FUN_1401da820` the hook sets the scale to `2 / span` and the centre to
+/// `span / 2` for those anchors, or to 960 for the damage numbers, whose fit-
+/// rect canvas `x = 960 + n (960 + s)` then maps to NDC `n` as well. Closing
+/// records the fit rect again and restores R+0x644e8, both read only by the
+/// draws that follow. Each close hook goes in before its open hook, and the
+/// converter hook before both, so a partial install never leaves a scope open.
+pub fn show_world_ui_in_side_areas(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const QUAD_SIG: &str = "F3 0F 10 3D ?? ?? ?? ??    F3 0F 11 7C 24 60    F3 44 0F 10 25 ?? ?? ?? ??    \
+         F3 44 0F 11 A5 E8 00 00 00    48 8B 87 A8 7C 0B 00    83 B8 C8 44 06 00 04";
+    const QUAD_HOOK: usize = 32;
+    const QUAD_SCALE: usize = 0x60;
+    const WORLD_OPEN_SIG: &str = "0F 84 ?? ?? ?? ??    0F B6 84 24 80 00 00 00    85 C0    0F 84 ?? ?? ?? ??    \
+         48 8B 84 24 B8 04 00 00    48 8B 00";
+    const WORLD_OPEN: usize = 22;
+    const WORLD_CLOSE_SIG: &str = "E8 ?? ?? ?? ??    0F B6 84 24 D0 04 00 00    85 C0    74 24    \
+         48 8B 84 24 B0 04 00 00    48 8B 80 00 1E 00 00";
+    const WORLD_CLOSE: usize = 5;
+    const NUMBERS_SIG: &str = "48 81 C1 40 2A 00 00    E8 ?? ?? ?? ??    F3 0F 10 85 AC 57 18 00";
+    const NUMBERS_CLOSE: usize = 12;
+    const SIGHTS_SIG: &str = "41 0F 28 CD    B9 FF FF FF FF    E8 ?? ?? ?? ??    B9 FF FF FF FF";
+    const SIGHTS_OPEN: usize = 4;
+    const SIGHTS_CLOSE: usize = 14;
+
+    let tag = "side_areas";
+    let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
+    let (Some(quad), Some(world_open), Some(world_close), Some(numbers), Some(sights)) = (
+        site(QUAD_SIG, QUAD_HOOK),
+        site(WORLD_OPEN_SIG, WORLD_OPEN),
+        site(WORLD_CLOSE_SIG, WORLD_CLOSE),
+        site(NUMBERS_SIG, 0),
+        site(SIGHTS_SIG, 0),
+    ) else {
+        return false;
+    };
+
+    let span = 1920.0 + 2.0 * side_canvas(region);
+    let areas = SideAreas { screen: (w, h), region, span };
+    let scope = |open: usize, close: usize, kind: u8| {
+        hook_at(module, tag, close, move |_| areas.close()) && hook_at(module, tag, open, move |_| areas.open(kind))
+    };
+    hook_at(module, tag, quad, move |ctx| {
+        let Some(centre) = quad_centre(SCOPE.load(Relaxed), span) else {
+            return;
+        };
+        ctx.xmm4.f32()[0] = centre;
+        ctx.xmm7.f32()[0] = 2.0 / span;
+        unsafe { write(ctx.rsp as usize + QUAD_SCALE, 2.0 / span) };
+    }) && scope(world_open, world_close, PROJECTED_INSIDE)
+        && scope(numbers, numbers + NUMBERS_CLOSE, PROJECTED_BEFORE)
+        && scope(sights + SIGHTS_OPEN, sights + SIGHTS_CLOSE, PROJECTED_INSIDE)
 }
 
 /// Makes the fit rect span the whole screen (`[hud] enable = false`): 3D and
@@ -194,4 +423,33 @@ pub fn fix_map_fog_extent(module: &ModuleInfo) -> bool {
     inject_hook(true, module, &sig, move |ctx| {
         ctx.xmm6.f32()[0] = 16.0 / 9.0;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `FUN_1401cfed0`'s x: NDC `n` onto the rect's left and right.
+    fn project(n: f32, left: f32, right: f32) -> f32 {
+        (n + 1.0) * (right - left) / 2.0 + left
+    }
+
+    #[test]
+    fn scoped_draws_put_anchors_at_their_screen_x() {
+        for (w, h) in [(7680, 2160), (5120, 1440), (3440, 1440), (2560, 1080)] {
+            let region = crate::hud_region(w, h);
+            let side = side_canvas(region);
+            let span = 1920.0 + 2.0 * side;
+            let quad = |scope, x: f32| (x - quad_centre(scope, span).unwrap()) * 2.0 / span;
+            for n in [-1.0, -0.6, 0.0, 0.3, 1.0] {
+                let inside = project(n, 0.0, span);
+                // The textured and colour converters, R+0x644e8 = 1920 / w scaled by span / 1920.
+                let scale = 1920.0 / w as f32 * span / 1920.0;
+                assert!((inside / scale / (w >> 1) as f32 - 1.0 - n).abs() < 1e-4);
+                assert!((quad(PROJECTED_INSIDE, inside) - n).abs() < 1e-4);
+                assert!((quad(PROJECTED_BEFORE, project(n, -side, 1920.0 + side)) - n).abs() < 1e-4);
+            }
+        }
+        assert_eq!(quad_centre(NO_SCOPE, 3840.0), None);
+    }
 }

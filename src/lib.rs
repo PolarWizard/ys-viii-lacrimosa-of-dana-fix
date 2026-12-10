@@ -130,8 +130,13 @@ fn main(this_module: HMODULE) {
         report("scene (viewport)", fixes::scene::fix_scene_viewport(&module, w, h));
         report("scene (screen copy)", fixes::scene::fix_screen_copy_uv(&module, w, h));
         report("scene (title)", fixes::scene::fix_title_scene(&module, aspect, w, h, region));
-        report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region));
-        report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region));
+        let hud_viewport = fixes::hud::fix_hud_viewport(&module, region);
+        report("hud (viewport)", hud_viewport);
+        let world_ui = fixes::hud::fix_world_anchored_ui(&module, region);
+        report("hud (world-anchored UI)", world_ui);
+        if hud_viewport && world_ui {
+            report("hud (side areas)", fixes::hud::show_world_ui_in_side_areas(&module, w, h, region));
+        }
         report("menus (world map aspect)", fixes::menus::fix_world_map_aspect(&module));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
