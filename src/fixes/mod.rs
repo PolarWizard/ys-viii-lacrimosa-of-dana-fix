@@ -39,6 +39,7 @@
 //! [`cutscenes`] draws the full-canvas cutscene effects across the whole
 //! screen. [`commands`] records the viewport commands they rely on.
 
+pub mod characters;
 pub mod combat;
 pub mod commands;
 pub mod cutscenes;

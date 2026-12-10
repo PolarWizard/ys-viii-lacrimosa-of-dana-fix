@@ -383,6 +383,7 @@ pub fn idle_frame() -> bool {
 /// CGlobal): latches the keys, then owns the target.
 fn at_limiter(ctx: &mut Context) {
     super::gpu::poll_key();
+    super::characters::poll_key();
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if !s.started {
