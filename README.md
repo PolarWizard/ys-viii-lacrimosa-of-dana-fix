@@ -9,8 +9,6 @@
 - Places speech bubbles, damage numbers and enemy gauges over their characters
 - Draws fades, dims, loading screens, the subtitle band and the camera-cut crossfade across the whole screen
 - Renders at the resolution set in the config
-- Draws foliage, placed objects and characters 16 times farther away
-- Renders the shadow map at 16384x16384 for sharper shadows
 - Removes the round blob shadow under characters
 - Keeps the game running and audible when its window loses focus
 - Ignores the keyboard, pads and mouse buttons while another window is in front

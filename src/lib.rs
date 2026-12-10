@@ -82,9 +82,6 @@ fn main(this_module: HMODULE) {
         report("display (GPU)", fixes::display::prefer_high_performance_gpu(&module));
         report("display (windowed fallback)", fixes::display::fall_back_to_windowed(&module));
         report("prompts", fixes::prompts::match_controller(&module));
-        report("draw distance", fixes::visibility::extend_draw_distance(&module));
-        report("draw distance (characters)", fixes::visibility::extend_character_range(&module));
-        report("shadows (resolution)", fixes::shadows::max_shadow_resolution(&module));
         report("shadows (blobs)", fixes::shadows::remove_blob_shadows(&module));
         report("window (background pause)", fixes::window::keep_running_unfocused(&module));
         report("window (background input)", fixes::window::ignore_input_unfocused(&module));
