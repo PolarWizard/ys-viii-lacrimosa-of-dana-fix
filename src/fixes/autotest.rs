@@ -1,12 +1,12 @@
 //! Test-only remote control, built with the `autotest` cargo feature and
 //! never shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a
-//! virtual pad and keys and take screenshots, one command
+//! virtual pad and keys, the ray-traced modes and screenshots, one command
 //! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
 //! after. The game cannot write anything under its save folders.
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
-//! `pos <x> <y>
+//! `aoshow 0|1`, `pos <x> <y>
 //! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
@@ -353,6 +353,7 @@ fn execute(line: &str, shots: &Path) {
                 _ => log_error("autotest: grass mode|filter|push|recv <value>"),
             }
         }
+        "aoshow" => super::rt::view::SHOW_OCCLUSION.store(arg(0, 1) != 0, Relaxed),
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;

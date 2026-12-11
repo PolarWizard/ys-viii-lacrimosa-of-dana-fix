@@ -3,10 +3,12 @@
 
 // Ambient occlusion by ray tracing, at a lower resolution than the depth
 // buffer. Each pixel's point is rebuilt in view space from the depth buffer,
-// and four short rays leave it over its surface's hemisphere. The pixels of
-// each 4x4 block take different directions, 64 in all, which the filter
-// pass averages over the block and, as the camera moves, over frames. The
-// directions stay put, so a still view gives the same occlusion every frame. A point the
+// and four short rays leave it over its surface's hemisphere, a quarter turn
+// apart and each in its own band of elevation, so every pixel looks all
+// round. The pixels of each 4x4 block turn theirs by different sixteenths of
+// a quarter, 64 directions in all, which the filter pass averages over the
+// block and, as the camera moves, over frames. The directions stay put, so a
+// still view gives the same occlusion every frame. A point the
 // traced scene does not hold, such as on a character or grass, gets none.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
@@ -85,10 +87,11 @@ void main() {
     uint cell = uint(h.x & 3) + 4u * uint(h.y & 3);
     float open = 0.0;
     for (uint i = 0u; i < RAYS; i++) {
-        // Point k of a 64-point Hammersley set, cosine-weighted over the hemisphere.
-        uint k = i * 16u + cell;
-        float u1 = (float(k) + 0.5) / 64.0;
-        float u2 = float(bitfieldReverse(k)) * (1.0 / 4294967296.0);
+        // Ray i in quarter i, turned by the cell's sixteenth of a quarter
+        // (bit-reversed, so neighbouring cells differ most), in elevation
+        // band (i + row) of four; cosine-weighted over the hemisphere.
+        float u1 = (16.0 * float((i + cell / 4u) & 3u) + float(cell) + 0.5) / 64.0;
+        float u2 = (16.0 * float(i) + float(bitfieldReverse(cell) >> 28) + 0.5) / 64.0;
         float s = sqrt(u1);
         float phi = 6.2831853 * u2;
         vec3 dir = t * (s * cos(phi)) + b * (s * sin(phi)) + n * sqrt(1.0 - u1);

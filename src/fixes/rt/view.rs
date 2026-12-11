@@ -50,6 +50,8 @@ static VIEW: AtomicBool = AtomicBool::new(false);
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// Shows the occlusion alone, in grey, for the test harness.
+pub static SHOW_OCCLUSION: AtomicBool = AtomicBool::new(false);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -109,6 +111,8 @@ fn poll_keys() {
     let keys = [(VK_PRIOR, &VIEW, "debug view (Page Up)"), (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)")];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
+        #[cfg(feature = "autotest")]
+        let down = down || crate::fixes::autotest::key_down(i32::from(key.0));
         if down && !was_down.load(Relaxed) && game_in_front() {
             let on = !state.fetch_xor(true, Relaxed);
             DRAWS.with(|d| d.borrow_mut().clear());
@@ -994,7 +998,9 @@ impl Tracer {
                     }
                     _ => None,
                 };
-                (*strength, *max_depth, reproject)
+                // A negative strength shows the occlusion alone.
+                let sign = if SHOW_OCCLUSION.load(Relaxed) { -1.0 } else { 1.0 };
+                (sign * *strength, *max_depth, reproject)
             }
         };
         let params = Params {

@@ -2,7 +2,7 @@
 
 mod gpu;
 mod selftest;
-mod view;
+pub mod view;
 mod vulkan;
 
 pub use view::around_hbao;

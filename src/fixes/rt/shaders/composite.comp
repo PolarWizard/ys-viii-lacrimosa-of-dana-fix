@@ -33,8 +33,10 @@ void main() {
     vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
     vec4 v = inverse(proj) * vec4(ndc, z, 1.0);
     float viewZ = abs(v.z / v.w);
+    // A negative strength shows the occlusion alone, in grey.
+    bool alone = strength < 0.0;
     if (z <= 0.0 || z >= 1.0 || viewZ > maxDepth) {
-        imageStore(result, px, c);
+        imageStore(result, px, alone ? vec4(1.0) : c);
         return;
     }
 
@@ -55,6 +57,6 @@ void main() {
         }
     }
     float open = sum / weight;
-    float ao = pow(clamp(1.0 - (1.0 - open) * strength, 0.0, 1.0), 1.5);
-    imageStore(result, px, vec4(c.rgb * ao, c.a));
+    float ao = pow(clamp(1.0 - (1.0 - open) * abs(strength), 0.0, 1.0), 1.5);
+    imageStore(result, px, alone ? vec4(vec3(ao), 1.0) : vec4(c.rgb * ao, c.a));
 }
