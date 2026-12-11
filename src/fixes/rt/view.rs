@@ -1,5 +1,5 @@
-//! Ray traces the triangles the game draws, from its own camera, into a
-//! debug view toggled with Page Up.
+//! Ray traces the triangles the game draws: a debug view of them (Page Up),
+//! and ambient occlusion in place of HBAO+'s (Page Down).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -12,10 +12,10 @@ use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    ID3D11Buffer, ID3D11DeviceContext1, ID3D11Texture2D,
+    ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NEXT, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
@@ -23,7 +23,12 @@ use super::{INTEROP, Interop};
 use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
-const SHADER: &[u8] = include_bytes!("shaders/view.spv");
+const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
+const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
+
+/// HBAO+'s radius as `Cmd14_HBAO` sets it, in view-space units (one meter
+/// per unit): how far an occluder darkens a point.
+const AO_RADIUS: f32 = 2.0;
 
 /// `IDXGIVkInteropBuffer` and `IDXGIVkInteropSurface`: DXVK's Vulkan handles
 /// behind a D3D11 buffer or texture.
@@ -38,9 +43,11 @@ const MAX_INSTANCES: u32 = 16384;
 const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
 
 static VIEW: AtomicBool = AtomicBool::new(false);
-/// Whether the draw and constant hooks are in, so the view can run.
+/// Ray-traced ambient occlusion in place of HBAO+, switched with Page Down.
+static AO: AtomicBool = AtomicBool::new(false);
+/// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
@@ -95,20 +102,28 @@ unsafe fn release(this: *mut c_void) {
     unsafe { method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 2)(this) };
 }
 
-fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_PRIOR.0)) } as u16 & 0x8000 != 0;
-    if down && !KEY_DOWN.load(Relaxed) && game_in_front() {
-        let on = !VIEW.fetch_xor(true, Relaxed);
-        DRAWS.with(|d| d.borrow_mut().clear());
-        log(&format!("rt: debug view {} (Page Up)", if on { "on" } else { "off" }));
+fn poll_keys() {
+    let keys = [(VK_PRIOR, &VIEW, "debug view (Page Up)"), (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)")];
+    for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
+        let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
+        if down && !was_down.load(Relaxed) && game_in_front() {
+            let on = !state.fetch_xor(true, Relaxed);
+            DRAWS.with(|d| d.borrow_mut().clear());
+            log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
+        }
+        was_down.store(down, Relaxed);
     }
-    KEY_DOWN.store(down, Relaxed);
+}
+
+/// Whether a ray-traced pass is on, so the draws are captured.
+fn tracing() -> bool {
+    VIEW.load(Relaxed) || AO.load(Relaxed)
 }
 
 /// Copies the matrices a vertex shader's cb0 starts with while the game
 /// records them: by the time the draw runs, that constant buffer is unmapped.
 unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
-    if !VIEW.load(Relaxed) || ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
+    if !tracing() || ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
         return;
     }
     unsafe {
@@ -184,37 +199,68 @@ unsafe fn capture(r: usize, entry: usize) {
     }
 }
 
-/// Runs `pass`, the game's HBAO pass for command `entry`, then, with the view
-/// on, ray traces the frame's model draws over the scene colour. The
-/// profiler's detour of `Cmd14_HBAO` calls this around the original.
+/// What a traced frame draws.
+enum Pass {
+    /// The debug view, over the scene colour.
+    View,
+    /// Ambient occlusion from the `depth` texture, multiplied into the target
+    /// in place of HBAO+'s, with HBAO+'s `strength` and `max_depth`.
+    Occlusion { depth: ID3D11Texture2D, strength: f32, max_depth: f32 },
+}
+
+/// HBAO+'s inputs in its command's payload: the depth texture, and the
+/// target it multiplies its occlusion into.
+unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
+    let (depth, target) = unsafe { (read::<usize>(payload) as *mut c_void, read::<usize>(payload + 0x10) as *mut c_void) };
+    let depth = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&depth) }?;
+    let target = unsafe { ID3D11RenderTargetView::from_raw_borrowed(&target) }?;
+    let depth = unsafe { depth.GetResource() }.ok()?.cast().ok()?;
+    let target = unsafe { target.GetResource() }.ok()?.cast().ok()?;
+    let (strength, max_depth) = unsafe { (read::<f32>(payload + 0x98), read::<f32>(payload + 0x9c)) };
+    // HBAO+ only cuts occlusion off by depth below 1000.
+    let max_depth = if max_depth < 1000.0 { max_depth } else { f32::INFINITY };
+    Some((target, Pass::Occlusion { depth, strength, max_depth }))
+}
+
+/// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
+/// with the debug view on, the frame's model draws are traced over the scene
+/// colour after it; with ray-traced occlusion on, that occlusion replaces it.
+/// The profiler's detour of `Cmd14_HBAO` calls this around the original.
 pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
-    poll_key();
-    let target = SCENE.with(|s| s.borrow_mut().take()).filter(|_| VIEW.load(Relaxed));
-    let projection = target.as_ref().map(|_| unsafe { read::<[f32; 16]>(read::<usize>(entry + 8) + 0x18) });
-    let result = pass();
-    if let Some(target) = target {
-        let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
-        let projection = projection.unwrap();
-        TRACER.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let traced = (|| {
-                let interop = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
-                if slot.is_none() {
-                    *slot = Some(Tracer::new(interop)?);
-                }
-                slot.as_mut().unwrap().frame(interop, &draws, &projection, &target)
-            })();
-            if let Err(e) = traced {
-                log_error(&format!("rt: debug view off: {e}"));
-                VIEW.store(false, Relaxed);
-                // shortcut: drops the tracer without freeing its Vulkan objects, a one-off leak after an error.
-                *slot = None;
+    poll_keys();
+    let payload = unsafe { read::<usize>(entry + 8) };
+    let scene = SCENE.with(|s| s.borrow_mut().take());
+    let work = if VIEW.load(Relaxed) {
+        scene.map(|target| (target, Pass::View))
+    } else if AO.load(Relaxed) {
+        unsafe { occlusion(payload) }
+    } else {
+        None
+    };
+    let Some((target, work)) = work else { return pass() };
+    let projection = unsafe { read::<[f32; 16]>(payload + 0x18) };
+    let result = if matches!(work, Pass::View) { pass() } else { 0 };
+    let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    TRACER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let traced = (|| {
+            let interop = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
+            if slot.is_none() {
+                *slot = Some(Tracer::new(interop)?);
             }
-        });
-    }
+            slot.as_mut().unwrap().frame(interop, &draws, &projection, &target, &work)
+        })();
+        if let Err(e) = traced {
+            log_error(&format!("rt: ray tracing off: {e}"));
+            VIEW.store(false, Relaxed);
+            AO.store(false, Relaxed);
+            // shortcut: drops the tracer without freeing its Vulkan objects, a one-off leak after an error.
+            *slot = None;
+        }
+    });
     result
 }
 
@@ -267,6 +313,7 @@ struct Surface {
     image: vk::Image,
     layout: vk::ImageLayout,
     usage: vk::ImageUsageFlags,
+    format: vk::Format,
 }
 
 impl Surface {
@@ -274,13 +321,30 @@ impl Surface {
         let mut this = std::ptr::null_mut();
         unsafe { texture.query(&INTEROP_SURFACE, &mut this) }.ok().map_err(|e| format!("no DXVK surface: {e}"))?;
         type Info = unsafe extern "system" fn(*mut c_void, *mut vk::Image, *mut vk::ImageLayout, *mut vk::ImageCreateInfo) -> HRESULT;
-        let mut surface = Surface { this: this as usize, image: vk::Image::null(), layout: vk::ImageLayout::UNDEFINED, usage: vk::ImageUsageFlags::empty() };
+        let mut surface = Surface {
+            this: this as usize,
+            image: vk::Image::null(),
+            layout: vk::ImageLayout::UNDEFINED,
+            usage: vk::ImageUsageFlags::empty(),
+            format: vk::Format::UNDEFINED,
+        };
         let mut info = vk::ImageCreateInfo::default();
         unsafe { method::<Info>(this, 4)(this, &mut surface.image, &mut surface.layout, &mut info) }
             .ok()
             .map_err(|e| format!("GetVulkanImageInfo: {e}"))?;
         surface.usage = info.usage;
+        surface.format = info.format;
         Ok(surface)
+    }
+
+    /// The image's aspects, for layout changes.
+    fn aspects(&self) -> vk::ImageAspectFlags {
+        use vk::Format as F;
+        match self.format {
+            F::D16_UNORM | F::X8_D24_UNORM_PACK32 | F::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
+            F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            _ => vk::ImageAspectFlags::COLOR,
+        }
     }
 }
 
@@ -290,8 +354,8 @@ impl Drop for Surface {
     }
 }
 
-/// The debug view's image: a D3D11 texture the compute shader writes through
-/// DXVK's Vulkan image.
+/// The traced image: a D3D11 texture the compute shaders write through DXVK's
+/// Vulkan image.
 struct Output {
     _texture: ID3D11Texture2D,
     surface: Surface,
@@ -318,12 +382,27 @@ struct Tracer {
     instances: Buffer,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    /// The debug view's and the occlusion's.
+    pipelines: [vk::Pipeline; 2],
+    sampler: vk::Sampler,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
+    frames: u32,
     temp: Vec<Buffer>,
+    /// The frame's views of D3D11 images, which can be freed after it.
+    views: Vec<vk::ImageView>,
     output: Option<Output>,
+}
+
+/// The shaders' push constants; the debug view's take only the projection.
+#[repr(C)]
+struct Params {
+    projection: [f32; 16],
+    frame: u32,
+    radius: f32,
+    strength: f32,
+    max_depth: f32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -369,8 +448,16 @@ impl Tracer {
         }
         .map_err(err("create top level"))?;
 
-        // The compute pipeline: binding 0 the scene, binding 1 the image.
+        // The compute pipelines: binding 0 the scene, 1 the image written, and
+        // for the occlusion 2 the depth and 3 the colour it darkens.
         let stage = vk::ShaderStageFlags::COMPUTE;
+        let sampled = |binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(stage)
+        };
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -382,30 +469,37 @@ impl Tracer {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(stage),
+            sampled(2),
+            sampled(3),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("descriptor set layout"))?;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
         let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
             .map_err(err("descriptor set"))?[0];
-        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: 128 }];
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("pipeline layout"))?;
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(SHADER)).map_err(|e| format!("shader: {e}"))?;
-        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-        let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-        let pipeline = unsafe {
-            d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
-        }
-        .map_err(|(_, e)| format!("compute pipeline: {e:?}"))?[0];
-        unsafe { d.destroy_shader_module(module, None) };
+        let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
+            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
+            let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
+            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+            let pipeline = unsafe {
+                d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
+            };
+            unsafe { d.destroy_shader_module(module, None) };
+            Ok(pipeline.map_err(|(_, e)| format!("compute pipeline: {e:?}"))?[0])
+        };
+        let pipelines = [pipeline(VIEW_SHADER)?, pipeline(AO_SHADER)?];
+        let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("sampler"))?;
 
         let command_pool = unsafe {
             d.create_command_pool(
@@ -432,27 +526,49 @@ impl Tracer {
             instances,
             set,
             layout,
-            pipeline,
+            pipelines,
+            sampler,
             cmd,
             fence,
             in_flight: false,
+            frames: 0,
             temp: Vec::new(),
+            views: Vec::new(),
             output: None,
         })
     }
 
-    /// Waits for the last frame's work, then frees its build inputs.
+    /// Waits for the last frame's work, then frees its build inputs and views.
     fn wait(&mut self) -> Res<()> {
-        if !self.in_flight {
-            return Ok(());
+        if self.in_flight {
+            unsafe { self.device.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("wait"))?;
+            unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
+            self.in_flight = false;
         }
-        unsafe { self.device.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("wait"))?;
-        unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
         for b in self.temp.drain(..) {
             unsafe { b.destroy(&self.device) };
         }
-        self.in_flight = false;
+        for v in self.views.drain(..) {
+            unsafe { self.device.destroy_image_view(v, None) };
+        }
         Ok(())
+    }
+
+    /// A view of one aspect of `surface`'s image for this frame.
+    fn view_of(&mut self, surface: &Surface, aspect: vk::ImageAspectFlags) -> Res<vk::ImageView> {
+        let view = unsafe {
+            self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(surface.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(surface.format)
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)),
+                None,
+            )
+        }
+        .map_err(err("image view"))?;
+        self.views.push(view);
+        Ok(view)
     }
 
     /// Room for a bottom level of `size` bytes: its buffer and offset.
@@ -511,24 +627,49 @@ impl Tracer {
         Ok(self.output.insert(Output { _texture: texture, surface, view, width, height }))
     }
 
-    /// Builds the frame's scene from `draws` and traces it over `target`.
-    fn frame(&mut self, vk_: &Interop, draws: &[Draw], projection: &[f32; 16], target: &ID3D11Texture2D) -> Res<()> {
+    /// Builds the frame's scene from `draws` and traces `work` into `target`.
+    fn frame(&mut self, vk_: &Interop, draws: &[Draw], projection: &[f32; 16], target: &ID3D11Texture2D, work: &Pass) -> Res<()> {
         self.wait()?;
         log_projection_match(draws, projection);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
-            return Err(format!("the scene target has {} samples; the view needs one", desc.SampleDesc.Count));
+            return Err(format!("the target has {} samples; ray tracing needs one", desc.SampleDesc.Count));
         }
         let dest = unsafe { Surface::of(target) }?;
         if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
-            return Err("the scene target's image cannot be copied into".into());
+            return Err("the target's image cannot be copied into".into());
         }
+        // The occlusion reads the depth buffer and the colour it darkens.
+        let depth = match work {
+            Pass::View => None,
+            Pass::Occlusion { depth: texture, .. } => {
+                let depth = unsafe { Surface::of(texture) }?;
+                if !(dest.usage & depth.usage).contains(vk::ImageUsageFlags::SAMPLED) {
+                    return Err("the target or depth image cannot be sampled".into());
+                }
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    let mut size = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { texture.GetDesc(&mut size) };
+                    log(&format!(
+                        "rt: occlusion into a {}x{} target (Vulkan format {}), depth {}x{} (format {})",
+                        desc.Width,
+                        desc.Height,
+                        dest.format.as_raw(),
+                        size.Width,
+                        size.Height,
+                        depth.format.as_raw()
+                    ));
+                }
+                Some(depth)
+            }
+        };
         let (width, height) = (desc.Width, desc.Height);
         let (view, surface, out_image, layout) = {
             let o = self.ensure_output(target, width, height)?;
             if !o.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
-                return Err("the view's image cannot be copied from".into());
+                return Err("the traced image cannot be copied from".into());
             }
             (o.view, o.surface.this, o.surface.image, o.surface.layout)
         };
@@ -659,8 +800,16 @@ impl Tracer {
 
         let tlases = [self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
-        let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
-        let writes = [
+        let general = vk::ImageLayout::GENERAL;
+        let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }];
+        let mut sampled = Vec::new();
+        if let Some(depth) = &depth {
+            for (surface, aspect) in [(depth, vk::ImageAspectFlags::DEPTH), (&dest, vk::ImageAspectFlags::COLOR)] {
+                let image_view = self.view_of(surface, aspect)?;
+                sampled.push([vk::DescriptorImageInfo { sampler: self.sampler, image_view, image_layout: general }]);
+            }
+        }
+        let mut writes = vec![
             vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
                 .dst_binding(0)
@@ -669,6 +818,15 @@ impl Tracer {
                 .push_next(&mut scene),
             vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
         ];
+        for (binding, info) in (2..).zip(&sampled) {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info),
+            );
+        }
         unsafe { d.update_descriptor_sets(&writes, &[]) };
 
         // Record: copy, build the new bottom levels, build the top level, trace.
@@ -716,40 +874,48 @@ impl Tracer {
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
-        // The shader takes a view and a projection; rays start at the eye.
-        let identity: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
-        let camera = [identity, *projection];
-        let camera: &[u8] = unsafe { std::slice::from_raw_parts(camera.as_ptr() as *const u8, 128) };
+        self.frames = self.frames.wrapping_add(1);
+        let (pipeline, strength, max_depth) = match work {
+            Pass::View => (self.pipelines[0], 0.0, 0.0),
+            Pass::Occlusion { strength, max_depth, .. } => (self.pipelines[1], *strength, *max_depth),
+        };
+        let params = Params { projection: *projection, frame: self.frames, radius: AO_RADIUS, strength, max_depth };
+        let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         unsafe {
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
-            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, camera);
+            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
-        // A blit, unlike a copy, converts to the scene's format (BGRX).
+        // A blit, unlike a copy, converts to the target's format.
         barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
-        let to_scene = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-        unsafe { d.cmd_blit_image(cmd, out_image, vk::ImageLayout::GENERAL, dest.image, to_scene, &[blit], vk::Filter::NEAREST) };
+        unsafe { d.cmd_blit_image(cmd, out_image, general, dest.image, general, &[blit], vk::Filter::NEAREST) };
         barrier(Stage::TRANSFER, Stage::ALL_COMMANDS);
         unsafe { d.end_command_buffer(cmd) }.map_err(err("end"))?;
 
         // DXVK submits its pending work (and the images' moves to the layouts
         // used here) first, so ours runs after it on the same queue; its later
         // work, the moves back included, runs after ours.
-        let general = vk::ImageLayout::GENERAL;
+        let colour = vk::ImageAspectFlags::COLOR;
         if layout != general {
-            vk_.transition(surface, layout, general);
+            vk_.transition(surface, colour, layout, general);
         }
-        vk_.transition(dest.this, dest.layout, to_scene);
+        vk_.transition(dest.this, colour, dest.layout, general);
+        if let Some(depth) = &depth {
+            vk_.transition(depth.this, depth.aspects(), depth.layout, general);
+        }
         vk_.flush();
         let cmds = [cmd];
         let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
-        vk_.transition(dest.this, to_scene, dest.layout);
+        if let Some(depth) = &depth {
+            vk_.transition(depth.this, depth.aspects(), general, depth.layout);
+        }
+        vk_.transition(dest.this, colour, general, dest.layout);
         if layout != general {
-            vk_.transition(surface, general, layout);
+            vk_.transition(surface, colour, general, layout);
         }
         submitted.map_err(err("submit"))?;
         self.in_flight = true;
@@ -762,8 +928,9 @@ impl Tracer {
     }
 }
 
-/// Captures the model draws of each frame and, while Page Up's debug view
-/// is on, ray traces them from the game's camera in place of the scene.
+/// Captures the model draws of each frame and, while a ray-traced pass is on,
+/// ray traces them: Page Up's debug view in place of the scene, or Page
+/// Down's ambient occlusion in place of HBAO+'s.
 ///
 /// # How it was found
 ///
@@ -787,7 +954,12 @@ impl Tracer {
 /// [`around_hbao`]. Its payload holds the frame's projection at +0x18
 /// (row-major), which it copies into HBAO+'s depth input; `Post_HbaoPlus`
 /// (0x140282720) records it from the scene's +0x1e18, and gives HBAO+ an
-/// identity world-to-view matrix (+0x58), as the normals are in view space. The main pass draws into an MRT whose target 0
+/// identity world-to-view matrix (+0x58), as the normals are in view space.
+/// The payload also holds the depth texture's view (+0), and the target
+/// (+0x10) HBAO+ multiplies its occlusion into (F7 makes it overwrite); its
+/// occlusion scale (+0x98) and the view depth past which it has none (+0x9c,
+/// used below 1000). `Cmd14_HBAO` sets a radius of 2.0, at one meter per
+/// view-space unit, and a power of 1.5. The main pass draws into an MRT whose target 0
 /// is the scene colour (R8G8B8A8) and target 1 the normals; by the HBAO
 /// command a linear-depth pass has bound other targets, and other passes
 /// before it bind one target of other sizes, so the scene colour is target 0
@@ -807,8 +979,13 @@ impl Tracer {
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
-/// converting it to the scene's BGRX format, so the late
-/// effects, post-processing and HUD still draw on top.
+/// converting it to the scene's format, so the late effects,
+/// post-processing and HUD still draw on top. The occlusion runs instead of
+/// HBAO+: it rebuilds each pixel's view-space point from the depth buffer and
+/// the same projection, takes its normal from the neighbouring depths, and
+/// casts four short cosine-weighted rays; the target's colour times the open
+/// share, with HBAO+'s scale and power, is blitted back over the target, so
+/// the passes after it see it as they saw HBAO+'s.
 pub fn capture_scene(module: &ModuleInfo) -> bool {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \
@@ -833,7 +1010,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
     let next = rip_target(record + 0x42, 3, 7);
     let hooked = hook_at(module, "rt (constant record)", record, move |ctx| unsafe { record_constants(ctx, mapped, next) })
         && hook_at(module, "rt (draw)", draw, |ctx| {
-            if VIEW.load(Relaxed) {
+            if tracing() {
                 unsafe { capture(ctx.rcx as usize, ctx.rdx as usize) };
             }
         });

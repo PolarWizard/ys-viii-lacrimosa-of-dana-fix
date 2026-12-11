@@ -68,8 +68,8 @@ impl Interop {
 
     /// Records, in DXVK's D3D11 work, a layout change of the image behind an
     /// `IDXGIVkInteropSurface`.
-    pub fn transition(&self, surface: usize, from: vk::ImageLayout, to: vk::ImageLayout) {
-        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+    pub fn transition(&self, surface: usize, aspect: vk::ImageAspectFlags, from: vk::ImageLayout, to: vk::ImageLayout) {
+        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
         unsafe { (self.vtbl().transition_surface_layout)(self.this as *mut c_void, surface as *mut c_void, &range, from, to) };
     }
 }
