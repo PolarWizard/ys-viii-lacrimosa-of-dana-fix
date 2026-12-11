@@ -47,6 +47,7 @@ void main() {
     float zd = texelFetch(traced, clamp(h + ivec2(0, 1), ivec2(0), size - 1), 0).g;
     vec2 slope = vec2(abs(zr - c.g) < abs(c.g - zl) ? zr - c.g : c.g - zl, abs(zd - c.g) < abs(c.g - zu) ? zd - c.g : c.g - zu);
     float sum = 0.0;
+    float squares = 0.0;
     float weight = 0.0;
     for (int y = -2; y < 2; y++) {
         for (int x = -2; x < 2; x++) {
@@ -58,10 +59,14 @@ void main() {
                 w = max(w, 0.001);
             }
             sum += o.r * w;
+            squares += o.r * o.r * w;
             weight += w;
         }
     }
     float open = sum / weight;
+    // History further from the block's average than its samples spread is
+    // stale: something moved in or out, or it smeared across an edge.
+    float spread = sqrt(max(squares / weight - open * open, 0.0)) + 0.02;
     float frames = 1.0;
     if (history != 0u) {
         ivec2 dsize = textureSize(depth, 0);
@@ -92,7 +97,7 @@ void main() {
         }
         if (kept.z > 0.01) {
             frames = min(kept.y / kept.z + 1.0, FRAMES);
-            open = mix(kept.x / kept.z, open, 1.0 / frames);
+            open = mix(clamp(kept.x / kept.z, open - spread, open + spread), open, 1.0 / frames);
         }
     }
     imageStore(accumulated, h, vec4(open, c.g, frames, 0.0));
