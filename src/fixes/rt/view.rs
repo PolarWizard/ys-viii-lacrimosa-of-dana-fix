@@ -65,6 +65,8 @@ static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
 
 thread_local! {
     static TRACER: RefCell<Option<Tracer>> = const { RefCell::new(None) };
+    /// Render target 0 of the frame's first captured draw: the scene colour.
+    static SCENE: RefCell<Option<ID3D11Texture2D>> = const { RefCell::new(None) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -142,6 +144,12 @@ unsafe fn capture(r: usize, entry: usize) {
         }
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
+        if SCENE.with(|s| s.borrow().is_none()) {
+            let mut views = [None];
+            context.OMGetRenderTargets(Some(&mut views), None);
+            let target = views[0].take().and_then(|v| v.GetResource().ok()).and_then(|r| r.cast().ok());
+            SCENE.with(|s| *s.borrow_mut() = target);
+        }
         let (mut buffer, mut first) = (None, 0u32);
         context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
         let Some(buffer) = buffer else { return };
@@ -150,25 +158,15 @@ unsafe fn capture(r: usize, entry: usize) {
     }
 }
 
-/// The texture behind render target 0, the scene colour while the HBAO
-/// pass starts.
-unsafe fn scene_target(r: usize) -> Option<ID3D11Texture2D> {
-    let raw = unsafe { read::<usize>(r + 0x1cd8) } as *mut c_void;
-    let context = unsafe { ID3D11DeviceContext1::from_raw_borrowed(&raw) }?;
-    let mut views = [None];
-    unsafe { context.OMGetRenderTargets(Some(&mut views), None) };
-    unsafe { views[0].take()?.GetResource() }.ok()?.cast().ok()
-}
-
-/// Runs `pass`, the game's HBAO pass on renderer `r`, then, with the view
-/// on, ray traces the frame's model draws over the scene colour. The
-/// profiler's detour of `Cmd14_HBAO` calls this around the original.
-pub fn around_hbao(r: usize, pass: impl FnOnce() -> usize) -> usize {
+/// Runs `pass`, the game's HBAO pass, then, with the view on, ray traces the
+/// frame's model draws over the scene colour. The profiler's detour of
+/// `Cmd14_HBAO` calls this around the original.
+pub fn around_hbao(pass: impl FnOnce() -> usize) -> usize {
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
     poll_key();
-    let target = if VIEW.load(Relaxed) { unsafe { scene_target(r) } } else { None };
+    let target = SCENE.with(|s| s.borrow_mut().take()).filter(|_| VIEW.load(Relaxed));
     let result = pass();
     if let Some(target) = target {
         let draws = std::mem::take(&mut *lock(&DRAWS));
@@ -468,6 +466,7 @@ impl Tracer {
             )
         }
         .map_err(err("image view"))?;
+        log(&format!("rt: tracing {width}x{height} into the scene colour"));
         Ok(self.output.insert(Output { _texture: texture, surface, view, width, height }))
     }
 
@@ -742,7 +741,10 @@ impl Tracer {
 /// The instance stream (`R+0x648f0`) is set for instanced foliage. Command 14
 /// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; the
 /// profiler already detours it, so the view runs from that detour through
-/// [`around_hbao`]. All of it was checked against RenderDoc captures: the
+/// [`around_hbao`]. The main pass draws into an MRT whose target 0 is the
+/// scene colour (R8G8B8A8); by the HBAO command a linear-depth pass has
+/// bound other targets, so the scene colour is taken at the first captured
+/// draw. All of it was checked against RenderDoc captures: the
 /// matrices applied to the vertex buffers reproduce the vertex shaders' clip
 /// positions.
 ///
