@@ -159,13 +159,12 @@ unsafe fn capture(r: usize, entry: usize) {
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
         let mut views = [None, None];
         context.OMGetRenderTargets(Some(&mut views), None);
-        if let [Some(colour), Some(_)] = &views {
-            let changed = SCENE_VIEW.get() != colour.as_raw() as usize;
-            if changed || SCENE.with(|s| s.borrow().is_none()) {
-                SCENE_VIEW.set(colour.as_raw() as usize);
-                let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
-                SCENE.with(|s| *s.borrow_mut() = target);
-            }
+        // Only the main pass binds two targets, the scene colour and normals.
+        let [Some(colour), Some(_)] = &views else { return };
+        if SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none()) {
+            SCENE_VIEW.set(colour.as_raw() as usize);
+            let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
+            SCENE.with(|s| *s.borrow_mut() = target);
         }
         let (mut buffer, mut first) = (None, 0u32);
         context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
@@ -194,11 +193,11 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     }
     poll_key();
     let target = SCENE.with(|s| s.borrow_mut().take()).filter(|_| VIEW.load(Relaxed));
-    let camera = target.as_ref().map(|_| unsafe { hbao_camera(entry) });
+    let projection = target.as_ref().map(|_| unsafe { read::<[f32; 16]>(read::<usize>(entry + 8) + 0x18) });
     let result = pass();
     if let Some(target) = target {
         let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
-        let camera = camera.unwrap();
+        let projection = projection.unwrap();
         TRACER.with(|slot| {
             let mut slot = slot.borrow_mut();
             let traced = (|| {
@@ -206,7 +205,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
                 if slot.is_none() {
                     *slot = Some(Tracer::new(interop)?);
                 }
-                slot.as_mut().unwrap().frame(interop, &draws, &camera, &target)
+                slot.as_mut().unwrap().frame(interop, &draws, &projection, &target)
             })();
             if let Err(e) = traced {
                 log_error(&format!("rt: debug view off: {e}"));
@@ -230,24 +229,19 @@ unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
     got.is_ok().then_some((handle, offset))
 }
 
-/// The view and projection matrices HBAO command `entry` was recorded with,
-/// in the order the view shader takes them.
-unsafe fn hbao_camera(entry: usize) -> [f32; 32] {
-    let payload = unsafe { read::<usize>(entry + 8) };
-    let [view, projection] = unsafe { [read::<[f32; 16]>(payload + 0x58), read::<[f32; 16]>(payload + 0x18)] };
-    std::array::from_fn(|i| if i < 16 { view[i] } else { projection[i - 16] })
-}
-
-/// Logs once how far the draws' own view and projection are from `camera`.
-fn log_camera_match(draws: &[Draw], camera: &[f32; 32]) {
+/// Logs once how many draws were projected with `projection`.
+fn log_projection_match(draws: &[Draw], projection: &[f32; 16]) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if draws.is_empty() || LOGGED.swap(true, Relaxed) {
         return;
     }
-    let distance = |d: &Draw| d.matrices[16..].iter().zip(camera).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-    let same = draws.iter().filter(|d| distance(d) == 0.0).count();
-    let closest = draws.iter().map(distance).fold(f32::INFINITY, f32::min);
-    log(&format!("rt: {same} of {} draws have the HBAO pass's camera (closest differs by {closest})", draws.len()));
+    let same = draws.iter().filter(|d| d.matrices[32..] == projection[..]).count();
+    log(&format!("rt: {same} of {} draws have the HBAO pass's projection", draws.len()));
+}
+
+/// `a * b` for 4x4 row-major matrices.
+fn multiply(a: &[f32], b: &[f32]) -> [f32; 16] {
+    std::array::from_fn(|i| (0..4).map(|k| a[i / 4 * 4 + k] * b[k * 4 + i % 4]).sum())
 }
 
 struct Mesh {
@@ -518,9 +512,9 @@ impl Tracer {
     }
 
     /// Builds the frame's scene from `draws` and traces it over `target`.
-    fn frame(&mut self, vk_: &Interop, draws: &[Draw], camera: &[f32; 32], target: &ID3D11Texture2D) -> Res<()> {
+    fn frame(&mut self, vk_: &Interop, draws: &[Draw], projection: &[f32; 16], target: &ID3D11Texture2D) -> Res<()> {
         self.wait()?;
-        log_camera_match(draws, camera);
+        log_projection_match(draws, projection);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
@@ -638,9 +632,10 @@ impl Tracer {
             self.meshes.insert(f.key, Mesh { index, address: f.address });
         }
 
-        // One instance per draw, placed by its world matrix. The game's
-        // matrices are row-vector (translation in row 3); Vulkan's 3x4 acts
-        // on column vectors, so it is the transpose without its last row.
+        // One instance per draw, placed in view space by its own world and
+        // view matrices, where the GPU drew it. The game's matrices are
+        // row-vector (translation in row 3); Vulkan's 3x4 acts on column
+        // vectors, so it is the transpose without its last row.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
         for draw in draws {
@@ -648,7 +643,7 @@ impl Tracer {
             if count == MAX_INSTANCES {
                 break;
             }
-            let w = &draw.matrices;
+            let w = multiply(&draw.matrices[..16], &draw.matrices[16..32]);
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, 0xff),
@@ -721,6 +716,9 @@ impl Tracer {
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
+        // The shader takes a view and a projection; rays start at the eye.
+        let identity: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
+        let camera = [identity, *projection];
         let camera: &[u8] = unsafe { std::slice::from_raw_parts(camera.as_ptr() as *const u8, 128) };
         unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
@@ -786,16 +784,17 @@ impl Tracer {
 /// The instance stream (`R+0x648f0`) is set for instanced foliage. Command 14
 /// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; the
 /// profiler already detours it, so the view runs from that detour through
-/// [`around_hbao`]. Its payload holds the frame's projection (+0x18) and
-/// world-to-view (+0x58) matrices, row-major, which it copies into HBAO+'s
-/// depth and normal inputs. The main pass draws into an MRT whose target 0
+/// [`around_hbao`]. Its payload holds the frame's projection at +0x18
+/// (row-major), which it copies into HBAO+'s depth input; `Post_HbaoPlus`
+/// (0x140282720) records it from the scene's +0x1e18, and gives HBAO+ an
+/// identity world-to-view matrix (+0x58), as the normals are in view space. The main pass draws into an MRT whose target 0
 /// is the scene colour (R8G8B8A8) and target 1 the normals; by the HBAO
 /// command a linear-depth pass has bound other targets, and other passes
 /// before it bind one target of other sizes, so the scene colour is target 0
 /// of captured draws that bind two. All of it was checked against RenderDoc captures: the
 /// matrices applied to the vertex buffers reproduce the vertex shaders' clip
-/// positions. HBAO+'s camera is the one recorded with the frame's depth;
-/// within one frame the draws' cb0 copies hold two cameras.
+/// positions. Within one frame the draws' cb0 copies hold more than one
+/// view matrix, so no single one of them is the frame's camera.
 ///
 /// # Why it works
 ///
@@ -803,9 +802,10 @@ impl Tracer {
 /// first constant, and found again at draw time through the context's bound
 /// cb0. Each mesh is built once into a bottom-level acceleration structure
 /// from copies of DXVK's buffers, so DXVK's own buffers are never changed;
-/// each frame's top level places one instance per draw. Skinned, instanced,
+/// each frame's top level places one instance per draw in view space, by that
+/// draw's own world and view matrices, so each mesh lies where it was drawn. Skinned, instanced,
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
-/// one ray per pixel with HBAO+'s camera into a texture of the scene
+/// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's BGRX format, so the late
 /// effects, post-processing and HUD still draw on top.
@@ -839,4 +839,20 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
         });
     CAPTURING.store(hooked, Relaxed);
     hooked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::multiply;
+
+    #[test]
+    fn world_then_view() {
+        // Row-vector: translate by (1, 2, 3), then rotate 90 degrees about z and translate by (10, 0, 0).
+        let world = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 1., 2., 3., 1.];
+        let view = [0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1., 0., 10., 0., 0., 1.];
+        let m = multiply(&world, &view);
+        // The origin goes to (1, 2, 3), then to (-2 + 10, 1, 3).
+        assert_eq!(&m[12..], &[8., 1., 3., 1.]);
+        assert_eq!(&m[..12], &view[..12]);
+    }
 }
