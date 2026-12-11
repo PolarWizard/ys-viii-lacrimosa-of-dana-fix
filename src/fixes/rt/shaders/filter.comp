@@ -3,8 +3,9 @@
 // Averages the traced occlusion over each 4x4 block, whose pixels took
 // different directions, among the pixels at the same depth, then blends it
 // into the previous frames' average at the same point: the point is moved
-// into the previous frame's view, and its average there is kept if its depth
-// matches. Points the traced scene does not hold stay open.
+// into the previous frame's view, and its average there, blended from the
+// four nearest pixels at its depth, is kept. Points the traced scene does
+// not hold stay open.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 5) uniform sampler2D traced;
@@ -19,13 +20,12 @@ layout(push_constant) uniform Params {
     float radius;
     float strength;
     float maxDepth;
-    uint frame;
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
 };
 
 // Frames past which the average stops weighting the newest less.
-const float FRAMES = 16.0;
+const float FRAMES = 32.0;
 
 void main() {
     ivec2 size = imageSize(accumulated);
@@ -60,13 +60,27 @@ void main() {
         vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
         vec4 then = reproject * vec4(ndc, texelFetch(depth, dp, 0).r, 1.0);
         vec2 uv = then.xy / then.w * vec2(0.5, -0.5) + 0.5;
-        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
-            vec4 old = texelFetch(previous, ivec2(uv * vec2(size)), 0);
-            // The previous clip w is the point's view depth then.
-            if (old.b > 0.0 && abs(old.g - abs(then.w)) < 0.03 * old.g + 0.05) {
-                frames = min(old.b + 1.0, FRAMES);
-                open = mix(old.r, open, 1.0 / frames);
+        vec2 at = uv * vec2(size) - 0.5;
+        ivec2 base = ivec2(floor(at));
+        vec2 f = at - vec2(base);
+        vec3 kept = vec3(0.0);
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                ivec2 q = base + ivec2(x, y);
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+                    continue;
+                }
+                vec4 old = texelFetch(previous, q, 0);
+                // The previous clip w is the point's view depth then.
+                if (old.b > 0.0 && abs(old.g - abs(then.w)) < 0.03 * old.g + 0.05) {
+                    float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
+                    kept += vec3(old.r, old.b, 1.0) * w;
+                }
             }
+        }
+        if (kept.z > 0.01) {
+            frames = min(kept.y / kept.z + 1.0, FRAMES);
+            open = mix(kept.x / kept.z, open, 1.0 / frames);
         }
     }
     imageStore(accumulated, h, vec4(open, c.g, frames, 0.0));

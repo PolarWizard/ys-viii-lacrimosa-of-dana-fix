@@ -16,7 +16,6 @@ layout(push_constant) uniform Params {
     float radius;
     float strength;
     float maxDepth;
-    uint frame;
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
 };

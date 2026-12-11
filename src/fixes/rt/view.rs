@@ -484,7 +484,6 @@ struct Params {
     radius: f32,
     strength: f32,
     max_depth: f32,
-    frame: u32,
     history: u32,
 }
 
@@ -1004,7 +1003,6 @@ impl Tracer {
             radius: AO_RADIUS,
             strength,
             max_depth,
-            frame,
             history: u32::from(reproject.is_some()),
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
@@ -1123,10 +1121,10 @@ impl Tracer {
 /// the depth buffer and the same projection, checks with a ray from the eye
 /// that the traced scene holds it, takes its normal from the neighbouring
 /// depths, and casts four short rays that stop at their first hit, each 4x4
-/// block of pixels covering 64 directions, turned each frame. A filter pass
-/// averages each block over the pixels at its depth and blends that into the
-/// last frame's average at the same point, found through both frames' view
-/// and projection matrices; at full resolution the target's colour times the
+/// block of pixels covering 64 directions. A filter pass averages each block
+/// over the pixels at its depth and blends that into the last frame's
+/// average at the same point, found through both frames' view and projection
+/// matrices and read from the four nearest pixels at its depth; at full resolution the target's colour times the
 /// open share, with HBAO+'s scale and power, is blitted back over the target,
 /// so the passes after it see it as they saw HBAO+'s. Draws that write no
 /// depth, such as water, and two-sided ones, such as leaf cards, are left out
