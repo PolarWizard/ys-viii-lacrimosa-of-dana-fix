@@ -6,10 +6,11 @@
 ## Fixes
 - Removes the pillarboxing on screens wider than 16:9: the 3D fills the screen (Hor+)
 - Constrains the HUD, menus and dialogue to a centered 16:9 region
-- Places speech bubbles, damage numbers and enemy gauges over their characters
-- Draws fades, dims, loading screens, the subtitle band and the camera-cut crossfade across the whole screen
+- Places speech bubbles, damage numbers and enemy gauges over their characters, and shows enemy gauges, damage numbers and lock-on sights over characters in the side areas too
+- Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade and the scene behind the full-screen map across the whole screen
 - Renders at the resolution set in the config
 - Removes the round blob shadow under characters
+- Keeps characters, enemies and party members drawn when the camera comes near them
 - Keeps the game running and audible when its window loses focus
 - Ignores the keyboard, pads and mouse buttons while another window is in front
 - Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS
