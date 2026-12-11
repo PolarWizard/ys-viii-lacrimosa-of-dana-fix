@@ -228,6 +228,25 @@ unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
     got.is_ok().then_some((handle, offset))
 }
 
+/// The view and projection matrices most of `draws` were recorded with. The
+/// list also holds the previous frame's late draws, and while the camera
+/// moves their matrices differ from this frame's. Logs the first time the
+/// draws disagree.
+fn shared_camera(draws: &[Draw]) -> Option<[f32; 32]> {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let mut counts: HashMap<[u32; 32], usize> = HashMap::new();
+    for draw in draws {
+        *counts.entry(std::array::from_fn(|i| draw.matrices[16 + i].to_bits())).or_default() += 1;
+    }
+    let (bits, _) = counts.iter().max_by_key(|(_, n)| **n)?;
+    if counts.len() > 1 && !LOGGED.swap(true, Relaxed) {
+        let mut sizes: Vec<_> = counts.values().copied().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        log(&format!("rt: {} draws use {} cameras ({sizes:?} draws each); the view uses the most common", draws.len(), counts.len()));
+    }
+    Some(bits.map(f32::from_bits))
+}
+
 struct Mesh {
     index: u32,
     address: vk::DeviceAddress,
@@ -498,7 +517,7 @@ impl Tracer {
     /// Builds the frame's scene from `draws` and traces it over `target`.
     fn frame(&mut self, vk_: &Interop, draws: &[Draw], target: &ID3D11Texture2D) -> Res<()> {
         self.wait()?;
-        let Some(camera) = draws.last().map(|d| d.matrices) else { return Ok(()) };
+        let Some(camera) = shared_camera(draws) else { return Ok(()) };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
@@ -699,7 +718,7 @@ impl Tracer {
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
-        let camera: &[u8] = unsafe { std::slice::from_raw_parts(camera[16..].as_ptr() as *const u8, 128) };
+        let camera: &[u8] = unsafe { std::slice::from_raw_parts(camera.as_ptr() as *const u8, 128) };
         unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
