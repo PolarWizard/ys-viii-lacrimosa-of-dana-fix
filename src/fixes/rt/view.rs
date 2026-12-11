@@ -1,9 +1,10 @@
 //! Ray traces the triangles the game draws, from its own camera, into a
 //! debug view toggled with Page Up.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -49,24 +50,36 @@ type Matrices = [f32; 48];
 /// first constant).
 static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
 
+/// A model draw, holding its buffers so the game cannot free them before the
+/// view reads them.
 struct Draw {
-    vb: usize,
-    ib: usize,
+    vb: ID3D11Buffer,
+    ib: ID3D11Buffer,
     indices: u32,
     stride: u32,
     matrices: Matrices,
 }
 
-/// The model draws since the last HBAO pass.
-static DRAWS: Mutex<Vec<Draw>> = Mutex::new(Vec::new());
+impl Draw {
+    fn key(&self) -> (usize, usize, u32) {
+        (self.vb.as_raw() as usize, self.ib.as_raw() as usize, self.indices)
+    }
+}
 
 /// Per entry of the game's shader table: 0 not seen yet, 1 shown, 2 skipped.
 static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
 
+// The draws, the scene target and the tracer belong to the render thread,
+// which records and runs the commands. They are never dropped: at exit the
+// D3D11 objects they hold may outlive DXVK's device.
 thread_local! {
-    static TRACER: RefCell<Option<Tracer>> = const { RefCell::new(None) };
-    /// Render target 0 of the frame's first captured draw: the scene colour.
-    static SCENE: RefCell<Option<ID3D11Texture2D>> = const { RefCell::new(None) };
+    /// The model draws since the last HBAO pass.
+    static DRAWS: ManuallyDrop<RefCell<Vec<Draw>>> = const { ManuallyDrop::new(RefCell::new(Vec::new())) };
+    /// The scene colour: render target 0 of the last captured draw that bound
+    /// the main pass's two targets, and that target's view.
+    static SCENE: ManuallyDrop<RefCell<Option<ID3D11Texture2D>>> = const { ManuallyDrop::new(RefCell::new(None)) };
+    static SCENE_VIEW: Cell<usize> = const { Cell::new(0) };
+    static TRACER: ManuallyDrop<RefCell<Option<Tracer>>> = const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,7 +99,7 @@ fn poll_key() {
     let down = unsafe { GetAsyncKeyState(i32::from(VK_PRIOR.0)) } as u16 & 0x8000 != 0;
     if down && !KEY_DOWN.load(Relaxed) && game_in_front() {
         let on = !VIEW.fetch_xor(true, Relaxed);
-        lock(&DRAWS).clear();
+        DRAWS.with(|d| d.borrow_mut().clear());
         log(&format!("rt: debug view {} (Page Up)", if on { "on" } else { "off" }));
     }
     KEY_DOWN.store(down, Relaxed);
@@ -144,17 +157,31 @@ unsafe fn capture(r: usize, entry: usize) {
         }
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
-        if SCENE.with(|s| s.borrow().is_none()) {
-            let mut views = [None];
-            context.OMGetRenderTargets(Some(&mut views), None);
-            let target = views[0].take().and_then(|v| v.GetResource().ok()).and_then(|r| r.cast().ok());
-            SCENE.with(|s| *s.borrow_mut() = target);
+        let mut views = [None, None];
+        context.OMGetRenderTargets(Some(&mut views), None);
+        if let [Some(colour), Some(_)] = &views {
+            let changed = SCENE_VIEW.get() != colour.as_raw() as usize;
+            if changed || SCENE.with(|s| s.borrow().is_none()) {
+                SCENE_VIEW.set(colour.as_raw() as usize);
+                let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
+                SCENE.with(|s| *s.borrow_mut() = target);
+            }
         }
         let (mut buffer, mut first) = (None, 0u32);
         context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
         let Some(buffer) = buffer else { return };
         let Some(matrices) = lock(&CONSTANTS).get(&(buffer.as_raw() as usize, first)).copied() else { return };
-        lock(&DRAWS).push(Draw { vb, ib, indices, stride, matrices });
+        let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
+        let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices };
+        DRAWS.with(|d| {
+            let mut draws = d.borrow_mut();
+            // Without HBAO passes (menus) nothing takes the draws.
+            if draws.len() >= MAX_INSTANCES as usize {
+                draws.clear();
+            }
+            draws.push(draw);
+        });
     }
 }
 
@@ -169,7 +196,7 @@ pub fn around_hbao(pass: impl FnOnce() -> usize) -> usize {
     let target = SCENE.with(|s| s.borrow_mut().take()).filter(|_| VIEW.load(Relaxed));
     let result = pass();
     if let Some(target) = target {
-        let draws = std::mem::take(&mut *lock(&DRAWS));
+        let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
         TRACER.with(|slot| {
             let mut slot = slot.borrow_mut();
             let traced = (|| {
@@ -191,9 +218,7 @@ pub fn around_hbao(pass: impl FnOnce() -> usize) -> usize {
 }
 
 /// DXVK's Vulkan buffer and offset behind a D3D11 buffer.
-unsafe fn vulkan_buffer(buffer: usize) -> Option<(vk::Buffer, u64)> {
-    let raw = buffer as *mut c_void;
-    let buffer = unsafe { ID3D11Buffer::from_raw_borrowed(&raw) }?;
+unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
     let mut interop = std::ptr::null_mut();
     unsafe { buffer.query(&INTEROP_BUFFER, &mut interop) }.ok().ok()?;
     type Info = unsafe extern "system" fn(*mut c_void, *mut vk::DeviceAddress, *mut vk::Buffer, *mut vk::DeviceSize, *mut vk::BufferCreateInfo) -> HRESULT;
@@ -500,17 +525,15 @@ impl Tracer {
         let mut fresh: Vec<Fresh> = Vec::new();
         let mut input_size = 0u64;
         for draw in draws {
-            let key = (draw.vb, draw.ib, draw.indices);
+            let key = draw.key();
             if self.meshes.contains_key(&key) || fresh.iter().any(|f| f.key == key) {
                 continue;
             }
-            let (Some((vb, vb_offset)), Some((ib, ib_offset))) = (unsafe { vulkan_buffer(draw.vb) }, unsafe { vulkan_buffer(draw.ib) }) else {
+            let (Some((vb, vb_offset)), Some((ib, ib_offset))) = (unsafe { vulkan_buffer(&draw.vb) }, unsafe { vulkan_buffer(&draw.ib) }) else {
                 continue;
             };
             let mut buffer_desc = D3D11_BUFFER_DESC::default();
-            let raw = draw.vb as *mut c_void;
-            let Some(d3d_vb) = (unsafe { ID3D11Buffer::from_raw_borrowed(&raw) }) else { continue };
-            unsafe { d3d_vb.GetDesc(&mut buffer_desc) };
+            unsafe { draw.vb.GetDesc(&mut buffer_desc) };
             let vb_size = u64::from(buffer_desc.ByteWidth);
             let ib_size = u64::from(draw.indices) * 4;
             let vb_at = input_size;
@@ -599,7 +622,7 @@ impl Tracer {
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
         for draw in draws {
-            let Some(mesh) = self.meshes.get(&(draw.vb, draw.ib, draw.indices)) else { continue };
+            let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
             if count == MAX_INSTANCES {
                 break;
             }
