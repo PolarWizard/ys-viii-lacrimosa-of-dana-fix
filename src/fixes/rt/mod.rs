@@ -5,6 +5,8 @@ mod selftest;
 mod view;
 mod vulkan;
 
+pub use view::around_hbao;
+
 use std::ffi::c_void;
 use std::sync::OnceLock;
 

@@ -898,14 +898,18 @@ unsafe extern "system" fn pending_bind(a: usize, b: usize, c: usize, d: usize) -
     unsafe { original(PENDING_BIND_FN)(a, b, c, d) }
 }
 
+/// Also where the ray-traced debug view draws, after HBAO+ (`a` is the
+/// renderer).
 unsafe extern "system" fn hbao(a: usize, b: usize, c: usize, d: usize) -> usize {
-    if !ON.load(Relaxed) {
-        return unsafe { original(HBAO_FN)(a, b, c, d) };
-    }
-    with(|p| p.mark((HBAO_LABEL, HBAO)));
-    let result = unsafe { original(HBAO_FN)(a, b, c, d) };
-    with(|p| p.mark(p.tag));
-    result
+    super::rt::around_hbao(a, || {
+        if !ON.load(Relaxed) {
+            return unsafe { original(HBAO_FN)(a, b, c, d) };
+        }
+        with(|p| p.mark((HBAO_LABEL, HBAO)));
+        let result = unsafe { original(HBAO_FN)(a, b, c, d) };
+        with(|p| p.mark(p.tag));
+        result
+    })
 }
 
 unsafe extern "system" fn flush(a: usize, b: usize, c: usize, d: usize) -> usize {

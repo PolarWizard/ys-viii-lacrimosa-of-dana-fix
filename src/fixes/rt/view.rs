@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use ash::vk;
 use grapnel::Context;
@@ -22,7 +22,7 @@ use windows::core::{GUID, HRESULT, Interface};
 use super::gpu::{Buffer, Res, err};
 use super::{INTEROP, Interop};
 use crate::fixes::window::game_in_front;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
 const SHADER: &[u8] = include_bytes!("shaders/view.spv");
 
@@ -39,6 +39,8 @@ const MAX_INSTANCES: u32 = 16384;
 const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
 
 static VIEW: AtomicBool = AtomicBool::new(false);
+/// Whether the draw and constant hooks are in, so the view can run.
+static CAPTURING: AtomicBool = AtomicBool::new(false);
 static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -62,9 +64,6 @@ static DRAWS: Mutex<Vec<Draw>> = Mutex::new(Vec::new());
 
 /// Per entry of the game's shader table: 0 not seen yet, 1 shown, 2 skipped.
 static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
-
-type PassFn = unsafe extern "system" fn(usize, usize) -> usize;
-static HBAO: OnceLock<PassFn> = OnceLock::new();
 
 thread_local! {
     static TRACER: RefCell<Option<Tracer>> = const { RefCell::new(None) };
@@ -163,12 +162,16 @@ unsafe fn scene_target(r: usize) -> Option<ID3D11Texture2D> {
     unsafe { views[0].take()?.GetResource() }.ok()?.cast().ok()
 }
 
-/// The HBAO pass, then, with the view on, the frame's model draws ray traced
-/// over the scene colour.
-unsafe extern "system" fn hbao(r: usize, entry: usize) -> usize {
+/// Runs `pass`, the game's HBAO pass on renderer `r`, then, with the view
+/// on, ray traces the frame's model draws over the scene colour. The
+/// profiler's detour of `Cmd14_HBAO` calls this around the original.
+pub fn around_hbao(r: usize, pass: impl FnOnce() -> usize) -> usize {
+    if !CAPTURING.load(Relaxed) {
+        return pass();
+    }
     poll_key();
     let target = if VIEW.load(Relaxed) { unsafe { scene_target(r) } } else { None };
-    let result = unsafe { HBAO.get().unwrap()(r, entry) };
+    let result = pass();
     if let Some(target) = target {
         let draws = std::mem::take(&mut *lock(&DRAWS));
         TRACER.with(|slot| {
@@ -713,9 +716,11 @@ impl Tracer {
 /// before the commands run. The bound vertex shader is entry `R+0x1ec8` of
 /// the shader table `**(R+0x4098)` (0x48 bytes per entry, file name first).
 /// The instance stream (`R+0x648f0`) is set for instanced foliage. Command 14
-/// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn. All of
-/// it was checked against RenderDoc captures: the matrices applied to the
-/// vertex buffers reproduce the vertex shaders' clip positions.
+/// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; the
+/// profiler already detours it, so the view runs from that detour through
+/// [`around_hbao`]. All of it was checked against RenderDoc captures: the
+/// matrices applied to the vertex buffers reproduce the vertex shaders' clip
+/// positions.
 ///
 /// # Why it works
 ///
@@ -737,28 +742,25 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
          48 8B 05 ?? ?? ?? ??";
     const DRAW_SIG: &str = "48 89 5C 24 18    48 89 74 24 20    57    48 83 EC 60    48 8B 72 08    48 8B D9    0F B6 4E 04    \
          85 C9    74 26    83 E9 01    74 1A    83 E9 03    74 0E";
-    const HBAO_SIG: &str = "48 89 5C 24 08    48 89 7C 24 10    55    48 8D AC 24 F0 FE FF FF    48 81 EC 10 02 00 00    \
-         48 8B 5A 08    33 FF    48 39 3D ?? ?? ?? ??    75 72";
     fn sig(tag: &'static str, signature: &'static str) -> SignatureHook {
         SignatureHook { tag, signature, offset: 0 }
     }
-    let (Some(record), Some(alloc), Some(draw), Some(pass)) = (
+    let (Some(record), Some(alloc), Some(draw)) = (
         find(module, &sig("rt (constant record)", RECORD_CB_SIG)),
         find(module, &sig("rt (constant allocation)", ALLOC_CB_SIG)),
         find(module, &sig("rt (draw)", DRAW_SIG)),
-        find(module, &sig("rt (HBAO pass)", HBAO_SIG)),
     ) else {
         return false;
     };
     // MOV RAX,[g_CurCBMapped] at +0x3b; MOV RAX,[g_CBForNextRecord] at +0x42.
     let mapped = rip_target(alloc + 0x3b, 3, 7);
     let next = rip_target(record + 0x42, 3, 7);
-    let Some(original) = detour_at(module, "rt (HBAO pass)", pass, hbao as *const u8) else { return false };
-    let _ = HBAO.set(unsafe { std::mem::transmute::<usize, PassFn>(original) });
-    hook_at(module, "rt (constant record)", record, move |ctx| unsafe { record_constants(ctx, mapped, next) })
+    let hooked = hook_at(module, "rt (constant record)", record, move |ctx| unsafe { record_constants(ctx, mapped, next) })
         && hook_at(module, "rt (draw)", draw, |ctx| {
             if VIEW.load(Relaxed) {
                 unsafe { capture(ctx.rcx as usize, ctx.rdx as usize) };
             }
-        })
+        });
+    CAPTURING.store(hooked, Relaxed);
+    hooked
 }
