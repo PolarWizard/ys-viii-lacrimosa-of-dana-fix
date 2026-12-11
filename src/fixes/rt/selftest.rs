@@ -3,22 +3,11 @@
 use ash::vk;
 
 use super::Interop;
+use super::gpu::{Buffer, Res, err};
 
 const SHADER: &[u8] = include_bytes!("shaders/selftest.spv");
 
-type Res<T> = Result<T, String>;
-
-fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
-    move |e| format!("{what}: {e:?}")
-}
-
-/// A host-visible buffer with a device address, and what to free.
-struct Buffer {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    address: vk::DeviceAddress,
-}
-
+/// The self-test's buffers, freed when it ends.
 struct Gpu {
     device: ash::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -26,42 +15,19 @@ struct Gpu {
 }
 
 impl Gpu {
+    /// A host-visible buffer holding `data`, by its index in `buffers`.
     fn buffer(&mut self, size: u64, usage: vk::BufferUsageFlags, data: &[u8]) -> Res<usize> {
-        let d = &self.device;
-        let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }
-            .map_err(err("create buffer"))?;
-        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
-        let Some(index) = (0..types.len()).find(|&i| req.memory_type_bits & (1 << i) != 0 && types[i].property_flags.contains(want))
-        else {
-            unsafe { d.destroy_buffer(buffer, None) };
-            return Err("no host-visible memory type".into());
-        };
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index as u32).push_next(&mut flags);
-        let memory = unsafe { d.allocate_memory(&alloc, None) }.map_err(err("allocate memory"))?;
-        self.buffers.push(Buffer { buffer, memory, address: 0 });
-        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(err("bind memory"))?;
-        if !data.is_empty() {
-            let ptr = unsafe { d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }.map_err(err("map"))?;
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
-            unsafe { d.unmap_memory(memory) };
-        }
-        let last = self.buffers.len() - 1;
-        self.buffers[last].address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        Ok(last)
+        let buffer = Buffer::new(&self.device, &self.memory, size, usage, true)?;
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.mapped as *mut u8, data.len()) };
+        self.buffers.push(buffer);
+        Ok(self.buffers.len() - 1)
     }
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
         for b in &self.buffers {
-            unsafe {
-                self.device.destroy_buffer(b.buffer, None);
-                self.device.free_memory(b.memory, None);
-            }
+            unsafe { b.destroy(&self.device) };
         }
     }
 }
@@ -238,10 +204,7 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
     let waited = submitted.and_then(|_| unsafe { d.wait_for_fences(&[fence], true, 2_000_000_000) });
     let mut t = [0f32; 4];
     if waited.is_ok() {
-        let memory = gpu.buffers[results].memory;
-        let ptr = unsafe { d.map_memory(memory, 0, 16, vk::MemoryMapFlags::empty()) }.map_err(err("map results"))?;
-        unsafe { std::ptr::copy_nonoverlapping(ptr as *const f32, t.as_mut_ptr(), 4) };
-        unsafe { d.unmap_memory(memory) };
+        unsafe { std::ptr::copy_nonoverlapping(gpu.buffers[results].mapped as *const f32, t.as_mut_ptr(), 4) };
     }
 
     unsafe {

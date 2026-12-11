@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+
+// One ray per pixel from the game's camera into the captured scene. A hit is
+// shaded by its triangle's facing and a colour per mesh; a miss is dark blue.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+
+// The game's view and projection matrices as it stores them: row-vector
+// matrices, which GLSL's column-major mat4 reads as their transposes, so
+// clip = proj * view * world here.
+layout(push_constant) uniform Camera {
+    mat4 view;
+    mat4 proj;
+};
+
+void main() {
+    ivec2 size = imageSize(target);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, size))) {
+        return;
+    }
+    vec2 ndc = (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);
+    vec4 ahead = inverse(proj * view) * vec4(ndc, 0.5, 1.0);
+    vec3 eye = inverse(view)[3].xyz;
+    vec3 dir = normalize(ahead.xyz / ahead.w - eye);
+
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xFF, eye, 0.0, dir, 1.0e7);
+    while (rayQueryProceedEXT(q)) {}
+
+    vec3 color = vec3(0.10, 0.12, 0.20);
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        vec3 p[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, p);
+        vec3 n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * cross(p[1] - p[0], p[2] - p[0]));
+        if (dot(n, dir) > 0.0) {
+            n = -n;
+        }
+        uint h = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) * 2654435761u;
+        vec3 tint = 0.55 + 0.45 * vec3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0;
+        // Z is up in the game's world.
+        color = tint * (0.3 + 0.7 * max(dot(n, normalize(vec3(0.4, 0.3, 0.85))), 0.0));
+    }
+    imageStore(target, px, vec4(color, 1.0));
+}

@@ -1,6 +1,8 @@
 //! Ray tracing on DXVK's Vulkan device, when the game runs on DXVK.
 
+mod gpu;
 mod selftest;
+mod view;
 mod vulkan;
 
 use std::ffi::c_void;
@@ -11,7 +13,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{GUID, w};
 
-use crate::utils::{log, log_error};
+use crate::utils::{ModuleInfo, log, log_error};
 
 /// `IDXGIVkInteropDevice`: DXVK's interface for running Vulkan work on the
 /// device behind a D3D11 device.
@@ -25,8 +27,8 @@ struct InteropVtbl {
     release: unsafe extern "system" fn(*mut c_void) -> u32,
     get_vulkan_handles: unsafe extern "system" fn(*mut c_void, *mut vk::Instance, *mut vk::PhysicalDevice, *mut vk::Device),
     get_submission_queue: unsafe extern "system" fn(*mut c_void, *mut vk::Queue, *mut u32),
-    transition_surface_layout: usize,
-    flush_rendering_commands: usize,
+    transition_surface_layout: unsafe extern "system" fn(*mut c_void, *mut c_void, *const vk::ImageSubresourceRange, vk::ImageLayout, vk::ImageLayout),
+    flush_rendering_commands: unsafe extern "system" fn(*mut c_void),
     lock_submission_queue: unsafe extern "system" fn(*mut c_void),
     release_submission_queue: unsafe extern "system" fn(*mut c_void),
 }
@@ -54,6 +56,19 @@ impl Interop {
         let result = f();
         unsafe { (self.vtbl().release_submission_queue)(this) };
         result
+    }
+
+    /// Submits DXVK's recorded D3D11 work, so Vulkan work submitted after it
+    /// runs after it.
+    pub fn flush(&self) {
+        unsafe { (self.vtbl().flush_rendering_commands)(self.this as *mut c_void) };
+    }
+
+    /// Records, in DXVK's D3D11 work, a layout change of the image behind an
+    /// `IDXGIVkInteropSurface`.
+    pub fn transition(&self, surface: usize, from: vk::ImageLayout, to: vk::ImageLayout) {
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        unsafe { (self.vtbl().transition_surface_layout)(self.this as *mut c_void, surface as *mut c_void, &range, from, to) };
     }
 }
 
@@ -118,7 +133,11 @@ pub fn after_device_creation(device: *mut c_void) {
     log(&format!("rt: DXVK device {:#x}, queue family {}", interop.device.as_raw(), interop.queue_family));
     let interop = INTEROP.get_or_init(|| interop);
     match selftest::run(vulkan::get_instance_proc_addr(), interop) {
-        Ok(t) => log(&format!("rt: self-test {} (hit distances {t:?}, expected [1, 1, -1, -1])", if t == [1.0, 1.0, -1.0, -1.0] { "passed" } else { "FAILED" })),
-        Err(e) => log_error(&format!("rt: self-test failed: {e}")),
+        Ok(t) if t == [1.0, 1.0, -1.0, -1.0] => log(&format!("rt: self-test passed (hit distances {t:?})")),
+        Ok(t) => return log_error(&format!("rt: self-test FAILED (hit distances {t:?}, expected [1, 1, -1, -1])")),
+        Err(e) => return log_error(&format!("rt: self-test failed: {e}")),
+    }
+    if let Ok(exe) = unsafe { GetModuleHandleW(None) } {
+        view::capture_scene(&ModuleInfo::new(exe));
     }
 }

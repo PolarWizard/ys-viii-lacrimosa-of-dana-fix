@@ -1,0 +1,79 @@
+//! Vulkan buffers for the ray-tracing work, each with its own memory.
+
+use ash::vk;
+
+pub type Res<T> = Result<T, String>;
+
+pub fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
+    move |e| format!("{what}: {e:?}")
+}
+
+/// A buffer with a device address. `mapped` is its host address when it is
+/// host-visible, else 0.
+pub struct Buffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub address: vk::DeviceAddress,
+    pub mapped: usize,
+}
+
+impl Buffer {
+    /// A buffer of `size` bytes in host-visible, coherent memory (mapped) when
+    /// `host`, else in device-local memory.
+    pub fn new(
+        d: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        host: bool,
+    ) -> Res<Self> {
+        let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let buffer = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }
+            .map_err(err("create buffer"))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let want = if host {
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        let types = &memory.memory_types[..memory.memory_type_count as usize];
+        let Some(index) = (0..types.len()).find(|&i| req.memory_type_bits & (1 << i) != 0 && types[i].property_flags.contains(want))
+        else {
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(format!("no memory type with flags {:#x}", want.as_raw()));
+        };
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index as u32).push_next(&mut flags);
+        let memory = match unsafe { d.allocate_memory(&alloc, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(format!("allocate {size} bytes: {e:?}"));
+            }
+        };
+        let mut this = Buffer { buffer, memory, address: 0, mapped: 0 };
+        let ready = (|| {
+            unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(err("bind memory"))?;
+            if host {
+                this.mapped = unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(err("map"))? as usize;
+            }
+            this.address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+            Ok(())
+        })();
+        match ready {
+            Ok(()) => Ok(this),
+            Err(e) => {
+                unsafe { this.destroy(d) };
+                Err(e)
+            }
+        }
+    }
+
+    /// Frees the buffer and its memory; the GPU must be done with them.
+    pub unsafe fn destroy(&self, d: &ash::Device) {
+        unsafe {
+            d.destroy_buffer(self.buffer, None);
+            d.free_memory(self.memory, None);
+        }
+    }
+}

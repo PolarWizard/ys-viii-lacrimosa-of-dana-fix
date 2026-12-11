@@ -10,8 +10,12 @@ use windows::core::{PCSTR, w};
 
 use crate::utils::{ModuleInfo, detour_at, log, log_error, log_warn};
 
-const EXTENSIONS: [&CStr; 3] =
-    [ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME, ash::khr::deferred_host_operations::NAME];
+const EXTENSIONS: [&CStr; 4] = [
+    ash::khr::acceleration_structure::NAME,
+    ash::khr::ray_query::NAME,
+    ash::khr::deferred_host_operations::NAME,
+    ash::khr::ray_tracing_position_fetch::NAME,
+];
 
 static CREATE_DEVICE: OnceLock<vk::PFN_vkCreateDevice> = OnceLock::new();
 static ENUMERATE_EXTENSIONS: OnceLock<vk::PFN_vkEnumerateDeviceExtensionProperties> = OnceLock::new();
@@ -90,8 +94,10 @@ unsafe extern "system" fn create_device(
             names.push(want.as_ptr());
         }
     }
+    let mut position_fetch = vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default().ray_tracing_position_fetch(true);
+    position_fetch.p_next = base.p_next as *mut c_void;
     let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
-    ray_query.p_next = base.p_next as *mut c_void;
+    ray_query.p_next = &mut position_fetch as *mut _ as *mut c_void;
     let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
     acceleration.p_next = &mut ray_query as *mut _ as *mut c_void;
     let mut extended = *base;
@@ -128,9 +134,10 @@ fn export<T>(module: windows::Win32::Foundation::HMODULE, name: &CStr) -> Option
 /// # Why it works
 ///
 /// The device is created with `VK_KHR_acceleration_structure`,
-/// `VK_KHR_ray_query` and `VK_KHR_deferred_host_operations` added and their
-/// features chained in front of DXVK's, which DXVK does not use and so never
-/// notices. DXVK's own buffers are left as they are. If the GPU lacks an
+/// `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and
+/// `VK_KHR_ray_tracing_position_fetch` (a hit's triangle read back from the
+/// acceleration structure) added and their features chained in front of
+/// DXVK's, which DXVK does not use and so never notices. DXVK's own buffers are left as they are. If the GPU lacks an
 /// extension, or the device fails with them, it is created as DXVK asked.
 pub fn install() {
     let Ok(vulkan) = (unsafe { LoadLibraryW(w!("vulkan-1.dll")) }) else {
