@@ -1,0 +1,124 @@
+//! Ray tracing on DXVK's Vulkan device, when the game runs on DXVK.
+
+mod selftest;
+mod vulkan;
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use ash::vk::{self, Handle};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::core::{GUID, w};
+
+use crate::utils::{log, log_error};
+
+/// `IDXGIVkInteropDevice`: DXVK's interface for running Vulkan work on the
+/// device behind a D3D11 device.
+const INTEROP_DEVICE: GUID = GUID::from_u128(0xe2ef5fa5_dc21_4af7_90c4_f67ef6a09323);
+
+/// The methods of `IDXGIVkInteropDevice` after `IUnknown`, in vtable order.
+#[repr(C)]
+struct InteropVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_vulkan_handles: unsafe extern "system" fn(*mut c_void, *mut vk::Instance, *mut vk::PhysicalDevice, *mut vk::Device),
+    get_submission_queue: unsafe extern "system" fn(*mut c_void, *mut vk::Queue, *mut u32),
+    transition_surface_layout: usize,
+    flush_rendering_commands: usize,
+    lock_submission_queue: unsafe extern "system" fn(*mut c_void),
+    release_submission_queue: unsafe extern "system" fn(*mut c_void),
+}
+
+/// DXVK's device as Vulkan handles, with its interop interface for queue
+/// access.
+pub struct Interop {
+    this: usize,
+    pub instance: vk::Instance,
+    pub physical_device: vk::PhysicalDevice,
+    pub device: vk::Device,
+    pub queue: vk::Queue,
+    pub queue_family: u32,
+}
+
+impl Interop {
+    fn vtbl(&self) -> &InteropVtbl {
+        unsafe { &**(self.this as *const *const InteropVtbl) }
+    }
+
+    /// Runs `f` with DXVK's submission queue to itself.
+    pub fn with_queue<T>(&self, f: impl FnOnce() -> T) -> T {
+        let this = self.this as *mut c_void;
+        unsafe { (self.vtbl().lock_submission_queue)(this) };
+        let result = f();
+        unsafe { (self.vtbl().release_submission_queue)(this) };
+        result
+    }
+}
+
+static INTEROP: OnceLock<Interop> = OnceLock::new();
+
+/// Whether the d3d11.dll in use is not the system's, so a wrapper such as
+/// DXVK is in place.
+fn d3d11_is_wrapped() -> bool {
+    let Ok(d3d11) = (unsafe { GetModuleHandleW(w!("d3d11.dll")) }) else { return false };
+    let mut path = [0u16; 520];
+    let len = unsafe { GetModuleFileNameW(Some(d3d11), &mut path) } as usize;
+    let mut system = [0u16; 260];
+    let system_len = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
+    let path = String::from_utf16_lossy(&path[..len]).to_lowercase();
+    let system = String::from_utf16_lossy(&system[..system_len]).to_lowercase();
+    !path.starts_with(&system)
+}
+
+/// Called by the device-creation hook before the game's D3D11 device is
+/// created: with a d3d11.dll other than the system's, installs the Vulkan
+/// hooks that add ray tracing to the device DXVK is about to create.
+pub fn before_device_creation() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        if d3d11_is_wrapped() {
+            vulkan::install();
+        }
+    });
+}
+
+/// Called by the device-creation hook with the new D3D11 device: when DXVK's
+/// device has ray tracing, takes its Vulkan handles and runs the self-test.
+pub fn after_device_creation(device: *mut c_void) {
+    if device.is_null() || !vulkan::ray_tracing_enabled() || INTEROP.get().is_some() {
+        return;
+    }
+    let mut this: *mut c_void = std::ptr::null_mut();
+    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(**(device as *const *const usize)) };
+    if unsafe { query(device, &INTEROP_DEVICE, &mut this) } < 0 || this.is_null() {
+        log_error("rt: the D3D11 device has no DXVK interop interface");
+        return;
+    }
+    let vtbl = unsafe { &**(this as *const *const InteropVtbl) };
+    let mut interop = Interop {
+        this: this as usize,
+        instance: vk::Instance::null(),
+        physical_device: vk::PhysicalDevice::null(),
+        device: vk::Device::null(),
+        queue: vk::Queue::null(),
+        queue_family: 0,
+    };
+    unsafe {
+        (vtbl.get_vulkan_handles)(this, &mut interop.instance, &mut interop.physical_device, &mut interop.device);
+        (vtbl.get_submission_queue)(this, &mut interop.queue, &mut interop.queue_family);
+    }
+    if interop.device.as_raw() != vulkan::ray_tracing_device() {
+        log_error("rt: DXVK's device is not the one created with ray tracing");
+        unsafe { (vtbl.release)(this) };
+        return;
+    }
+    log(&format!("rt: DXVK device {:#x}, queue family {}", interop.device.as_raw(), interop.queue_family));
+    let interop = INTEROP.get_or_init(|| interop);
+    match selftest::run(vulkan::get_instance_proc_addr(), interop) {
+        Ok(t) => log(&format!("rt: self-test {} (hit distances {t:?}, expected [1, 1, -1, -1])", if t == [1.0, 1.0, -1.0, -1.0] { "passed" } else { "FAILED" })),
+        Err(e) => log_error(&format!("rt: self-test failed: {e}")),
+    }
+}

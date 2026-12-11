@@ -48,10 +48,35 @@ fn high_performance_adapter() -> Result<(IDXGIAdapter1, String), String> {
     Ok((adapter, name))
 }
 
+/// Creates the device as [`create_device_on_preferred`] does, with the ray
+/// tracing hooks around it.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_device(
+    adapter: *mut c_void,
+    driver_type: i32,
+    software: *mut c_void,
+    flags: u32,
+    levels: *const c_void,
+    num_levels: u32,
+    sdk: u32,
+    device: *mut c_void,
+    level: *mut c_void,
+    context: *mut c_void,
+) -> HRESULT {
+    super::rt::before_device_creation();
+    let hr = unsafe {
+        create_device_on_preferred(adapter, driver_type, software, flags, levels, num_levels, sdk, device, level, context)
+    };
+    if hr.is_ok() && !device.is_null() {
+        super::rt::after_device_creation(unsafe { *(device as *const *mut c_void) });
+    }
+    hr
+}
+
 /// Creates the device on the high-performance adapter when the caller names
 /// none, else, or if that fails, makes the call unchanged.
 #[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn create_device(
+unsafe fn create_device_on_preferred(
     adapter: *mut c_void,
     driver_type: i32,
     software: *mut c_void,

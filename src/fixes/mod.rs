@@ -66,6 +66,7 @@ pub mod profile;
 pub mod prompts;
 pub mod quickboot;
 pub mod resolution;
+pub mod rt;
 pub mod scene;
 pub mod settings;
 pub mod shadows;
