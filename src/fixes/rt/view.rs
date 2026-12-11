@@ -510,6 +510,7 @@ struct Params {
     max_depth: f32,
     history: u32,
     show: u32,
+    frame: u32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -1032,6 +1033,7 @@ impl Tracer {
             max_depth,
             history: u32::from(reproject.is_some()),
             show: SHOW_OCCLUSION.load(Relaxed),
+            frame,
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {
@@ -1154,7 +1156,7 @@ impl Tracer {
 /// as nearer the scene holds back faces and near-clipped parts the depth buffer
 /// never got), takes its normal from the neighbouring depths, and casts four
 /// short rays weighted by their nearest hit's distance, each 4x4 block of
-/// pixels covering 64 directions. A filter pass averages each block
+/// pixels covering 64 directions, which turn each frame. A filter pass averages each block
 /// over the pixels at its depth and blends that into the last frame's
 /// average at the same point, found through both frames' view and projection
 /// matrices and read from the four nearest pixels at its depth; at full resolution the target's colour times the
