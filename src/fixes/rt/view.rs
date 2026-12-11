@@ -50,8 +50,9 @@ static VIEW: AtomicBool = AtomicBool::new(false);
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-/// Shows the occlusion alone, in grey, for the test harness.
-pub static SHOW_OCCLUSION: AtomicBool = AtomicBool::new(false);
+/// For the test harness: 1 shows the occlusion alone, in grey, and 2 how
+/// many frames it averages.
+pub static SHOW_OCCLUSION: AtomicU32 = AtomicU32::new(0);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -489,6 +490,7 @@ struct Params {
     strength: f32,
     max_depth: f32,
     history: u32,
+    show: u32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -998,9 +1000,7 @@ impl Tracer {
                     }
                     _ => None,
                 };
-                // A negative strength shows the occlusion alone.
-                let sign = if SHOW_OCCLUSION.load(Relaxed) { -1.0 } else { 1.0 };
-                (sign * *strength, *max_depth, reproject)
+                (*strength, *max_depth, reproject)
             }
         };
         let params = Params {
@@ -1010,6 +1010,7 @@ impl Tracer {
             strength,
             max_depth,
             history: u32::from(reproject.is_some()),
+            show: SHOW_OCCLUSION.load(Relaxed),
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {

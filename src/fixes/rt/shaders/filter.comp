@@ -80,10 +80,11 @@ void main() {
                     continue;
                 }
                 vec4 old = texelFetch(previous, q, 0);
-                // The previous clip w is the point's view depth then.
+                // The point went in at w = 1, so the previous clip w is
+                // its view depth then over its view depth now.
                 // Within a pixel's worth of the surface's slope, as the point
                 // falls between the previous frame's pixels.
-                if (old.b > 0.0 && abs(old.g - abs(then.w)) < 0.03 * old.g + 0.05 + abs(slope.x) + abs(slope.y)) {
+                if (old.b > 0.0 && abs(old.g - abs(then.w) * c.g) < 0.03 * old.g + 0.05 + abs(slope.x) + abs(slope.y)) {
                     float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
                     kept += vec3(old.r, old.b, 1.0) * w;
                 }

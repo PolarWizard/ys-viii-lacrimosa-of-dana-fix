@@ -6,7 +6,7 @@
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
-//! `aoshow 0|1`, `pos <x> <y>
+//! `aoshow 0|1|2` (scene, occlusion alone, frames averaged), `pos <x> <y>
 //! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
@@ -353,7 +353,7 @@ fn execute(line: &str, shots: &Path) {
                 _ => log_error("autotest: grass mode|filter|push|recv <value>"),
             }
         }
-        "aoshow" => super::rt::view::SHOW_OCCLUSION.store(arg(0, 1) != 0, Relaxed),
+        "aoshow" => super::rt::view::SHOW_OCCLUSION.store(arg(0, 1) as u32, Relaxed),
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;
