@@ -2,12 +2,17 @@
 
 // Ambient occlusion at full resolution: the accumulated occlusion of the
 // nearest lower-resolution pixels at the pixel's depth darkens the target's
-// colour, with HBAO+'s scale and power.
+// colour from before HBAO+, with HBAO+'s scale and power, where the traced
+// scene holds the point; where it does not, such as on characters and
+// leaves, the target keeps HBAO+'s, blended by the share of the neighbours
+// the scene holds.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, rgba8) uniform writeonly image2D result;
 layout(binding = 2) uniform sampler2D depth;
+// The target's colour with HBAO+'s occlusion, and from before it.
 layout(binding = 3) uniform sampler2D colour;
 layout(binding = 8) uniform sampler2D accumulated;
+layout(binding = 9) uniform sampler2D before;
 
 layout(push_constant) uniform Params {
     mat4 proj;
@@ -19,7 +24,7 @@ layout(push_constant) uniform Params {
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
     // 1 shows the occlusion alone, 2 how many frames it averages, 3 the points
-    // the traced scene holds; for the test harness.
+    // the traced scene holds, 4 HBAO+'s occlusion alone; for the test harness.
     uint show;
 };
 
@@ -46,26 +51,40 @@ void main() {
     // The occlusion's pixel q holds the depth buffer's pixel 2q.
     vec2 at = vec2(px) * vec2(dsize) / vec2(size) * 0.5;
     ivec2 base = ivec2(floor(at));
+    // The four nearest occlusion pixels at this pixel's depth; of those, the
+    // ones the traced scene holds give the traced occlusion, and their share
+    // of the weight how much of it replaces HBAO+'s.
     float sum = 0.0;
+    float held = 0.0;
     float weight = 0.0;
     for (int y = 0; y < 2; y++) {
         for (int x = 0; x < 2; x++) {
             ivec2 q = base + ivec2(x, y);
             vec4 o = texelFetch(accumulated, clamp(q, ivec2(0), osize - 1), 0);
             vec2 near = 1.0 - abs(at - vec2(q));
-            // A neighbour at another depth is on another surface.
-            float w = near.x * near.y * (max(0.0, 1.0 - abs(o.g - viewZ) / (0.05 * viewZ + 0.05)) + 0.0001);
-            sum += o.r * w;
+            float w = near.x * near.y * max(0.0, 1.0 - abs(o.g - viewZ) / (0.05 * viewZ + 0.05));
+            float h = o.b > 0.0 ? w : 0.0;
+            sum += o.r * h;
+            held += h;
             weight += w;
         }
     }
-    float open = sum / weight;
-    float ao = pow(clamp(1.0 - (1.0 - open) * strength, 0.0, 1.0), 1.5);
-    if (show >= 2u) {
+    // A pixel no neighbour matches in depth, such as on a thin branch, keeps HBAO+'s.
+    float share = held / max(weight, 1e-4) * clamp(weight / 0.05, 0.0, 1.0);
+    float open = held > 0.0 ? sum / held : 1.0;
+    float traced = pow(clamp(1.0 - (1.0 - open) * strength, 0.0, 1.0), 1.5);
+    vec3 plain = texelFetch(before, px, 0).rgb;
+    vec3 lit = mix(c.rgb, plain * traced, share);
+    // For the harness's views, occlusion as the share of the colour left.
+    float bright = max(dot(plain, vec3(1.0)), 1e-3);
+    float ao = dot(lit, vec3(1.0)) / bright;
+    if (show == 2u || show == 3u) {
         // 2: the frames averaged at the nearest pixel, black for one, white
         // for all; 3: white where the traced scene holds the point.
         vec4 o = texelFetch(accumulated, clamp(ivec2(at + 0.5), ivec2(0), osize - 1), 0);
         ao = show == 2u ? o.b / 32.0 : float(o.b > 0.0);
+    } else if (show == 4u) {
+        ao = dot(c.rgb, vec3(1.0)) / bright;
     }
-    imageStore(result, px, alone ? vec4(vec3(ao), 1.0) : vec4(c.rgb * ao, c.a));
+    imageStore(result, px, alone ? vec4(vec3(ao), 1.0) : vec4(lit, c.a));
 }

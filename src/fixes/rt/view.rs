@@ -51,7 +51,8 @@ static AO: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
-/// frames it averages, and 3 the points the traced scene holds.
+/// frames it averages, 3 the points the traced scene holds, and 4 HBAO+'s
+/// occlusion alone.
 pub static SHOW_OCCLUSION: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last HBAO command's raw max view depth (f32
 /// bits) and the last traced frame's instance count.
@@ -281,7 +282,11 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     };
     let Some((target, work)) = work else { return pass() };
     let projection = unsafe { read::<[f32; 16]>(payload + 0x18) };
-    let result = if matches!(work, Pass::View) { pass() } else { 0 };
+    let mut pass = Some(pass);
+    let mut result = 0;
+    if matches!(work, Pass::View) {
+        result = pass.take().map_or(0, |pass| pass());
+    }
     let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     // Draws after the last HBAO pass, in the late passes, were recorded with
     // the camera of the frame before; only the frame's own camera's are kept.
@@ -299,7 +304,14 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             if slot.is_none() {
                 *slot = Some(Tracer::new(interop)?);
             }
-            slot.as_mut().unwrap().frame(interop, frame, &draws, &projection, &target, &work)
+            let tracer = slot.as_mut().unwrap();
+            // HBAO+ still darkens the target, for the points the traced scene
+            // does not hold; the colour before it is kept for those it does.
+            if let (Pass::Occlusion { .. }, Some(hbao)) = (&work, pass.take()) {
+                tracer.save_colour(interop, &target)?;
+                result = hbao();
+            }
+            tracer.frame(interop, frame, &draws, &projection, &target, &work)
         })();
         if let Err(e) = traced {
             log_error(&format!("rt: ray tracing off: {e}"));
@@ -457,11 +469,13 @@ struct Image {
     view: vk::ImageView,
 }
 
-/// The traced images: the colour written over the target, and at half its
-/// resolution the occlusion traced and its running average, one per frame
-/// parity, as each frame reads the last one's.
+/// The traced images: the colour written over the target, the target's
+/// colour before HBAO+, and at half its resolution the occlusion traced and
+/// its running average, one per frame parity, as each frame reads the last
+/// one's.
 struct Output {
     colour: Image,
+    before: Image,
     traced: Image,
     history: [Image; 2],
     width: u32,
@@ -490,6 +504,9 @@ struct Tracer {
     pipelines: [vk::Pipeline; 4],
     sampler: vk::Sampler,
     cmd: vk::CommandBuffer,
+    /// Copies the target's colour before HBAO+; done once `fence` is, as it
+    /// is submitted ahead of `cmd` on the same queue.
+    before_cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
     temp: Vec<Buffer>,
@@ -562,7 +579,8 @@ impl Tracer {
 
         // The compute pipelines: binding 0 the scene, 1 the image written, and
         // for the occlusion 2 the depth, 3 the colour it darkens, 4 and 5 the
-        // occlusion traced, 6 the last frame's average and 7 and 8 this one's.
+        // occlusion traced, 6 the last frame's average, 7 and 8 this one's,
+        // and 9 the colour before HBAO+.
         let stage = vk::ShaderStageFlags::COMPUTE;
         let sampled = |binding| {
             vk::DescriptorSetLayoutBinding::default()
@@ -596,13 +614,14 @@ impl Tracer {
             sampled(6),
             storage(7),
             sampled(8),
+            sampled(9),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("descriptor set layout"))?;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 3 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 5 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 6 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
@@ -635,10 +654,12 @@ impl Tracer {
             )
         }
         .map_err(err("command pool"))?;
-        let cmd = unsafe {
-            d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(1))
+        let [cmd, before_cmd] = unsafe {
+            d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(2))
         }
-        .map_err(err("command buffer"))?[0];
+        .map_err(err("command buffer"))?[..] else {
+            return Err("two command buffers asked, other count given".into());
+        };
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
         Ok(Tracer {
             device,
@@ -654,6 +675,7 @@ impl Tracer {
             pipelines,
             sampler,
             cmd,
+            before_cmd,
             fence,
             in_flight: false,
             temp: Vec::new(),
@@ -720,7 +742,7 @@ impl Tracer {
         }
         if let Some(old) = self.output.take() {
             let [first, second] = old.history;
-            for image in [old.colour, old.traced, first, second] {
+            for image in [old.colour, old.before, old.traced, first, second] {
                 unsafe { self.device.destroy_image_view(image.view, None) };
             }
         }
@@ -755,10 +777,53 @@ impl Tracer {
             Ok(Image { _texture: texture, surface, view })
         };
         let colour = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
+        let before = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
         let half = || image(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
         let (traced, history) = (half()?, [half()?, half()?]);
         log(&format!("rt: tracing {width}x{height} into the scene colour"));
-        Ok(self.output.insert(Output { colour, traced, history, width, height }))
+        Ok(self.output.insert(Output { colour, before, traced, history, width, height }))
+    }
+
+    /// Copies `target`'s colour before HBAO+ darkens it, in a submission of
+    /// its own ahead of HBAO+'s work.
+    fn save_colour(&mut self, vk_: &Interop, target: &ID3D11Texture2D) -> Res<()> {
+        self.wait()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { target.GetDesc(&mut desc) };
+        let dest = unsafe { Surface::of(target) }?;
+        let (before, before_layout, image) = {
+            let o = self.ensure_output(target, desc.Width, desc.Height)?;
+            (o.before.surface.this, o.before.surface.layout, o.before.surface.image)
+        };
+        let (d, cmd, general) = (&self.device, self.before_cmd, vk::ImageLayout::GENERAL);
+        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let region = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width: desc.Width, height: desc.Height, depth: 1 }, ..Default::default() };
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(err("begin"))?;
+            d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+            d.cmd_copy_image(cmd, dest.image, general, image, general, &[region]);
+            d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+            d.end_command_buffer(cmd).map_err(err("end"))?;
+        }
+        let colour = vk::ImageAspectFlags::COLOR;
+        vk_.transition(dest.this, colour, dest.layout, general);
+        if before_layout != general {
+            vk_.transition(before, colour, before_layout, general);
+        }
+        vk_.flush();
+        let cmds = [cmd];
+        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null()) });
+        if before_layout != general {
+            vk_.transition(before, colour, general, before_layout);
+        }
+        vk_.transition(dest.this, colour, general, dest.layout);
+        submitted.map_err(err("submit"))
     }
 
     /// Builds the frame's scene from `draws` and traces `work` into `target`.
@@ -801,13 +866,14 @@ impl Tracer {
         };
         let (width, height) = (desc.Width, desc.Height);
         let parity = (frame & 1) as usize;
-        let (view, out_image, traced, last, accumulated, ours) = {
+        let (view, out_image, before, traced, last, accumulated, ours) = {
             let o = self.ensure_output(target, width, height)?;
             if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 return Err("the traced image cannot be copied from".into());
             }
-            let ours: Vec<_> = [&o.colour, &o.traced, &o.history[0], &o.history[1]].iter().map(|i| (i.surface.this, i.surface.layout)).collect();
-            (o.colour.view, o.colour.surface.image, o.traced.view, o.history[parity ^ 1].view, o.history[parity].view, ours)
+            let ours: Vec<_> =
+                [&o.colour, &o.before, &o.traced, &o.history[0], &o.history[1]].iter().map(|i| (i.surface.this, i.surface.layout)).collect();
+            (o.colour.view, o.colour.surface.image, o.before.view, o.traced.view, o.history[parity ^ 1].view, o.history[parity].view, ours)
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
@@ -947,8 +1013,17 @@ impl Tracer {
             let colour_view = self.view_of(&dest, vk::ImageAspectFlags::COLOR)?;
             use vk::DescriptorType as T;
             let read = T::COMBINED_IMAGE_SAMPLER;
-            // Bindings 2 to 8, in order.
-            for (ty, image_view) in [(read, depth_view), (read, colour_view), (T::STORAGE_IMAGE, traced), (read, traced), (read, last), (T::STORAGE_IMAGE, accumulated), (read, accumulated)] {
+            // Bindings 2 to 9, in order.
+            for (ty, image_view) in [
+                (read, depth_view),
+                (read, colour_view),
+                (T::STORAGE_IMAGE, traced),
+                (read, traced),
+                (read, last),
+                (T::STORAGE_IMAGE, accumulated),
+                (read, accumulated),
+                (read, before),
+            ] {
                 sampled.push((ty, [vk::DescriptorImageInfo { sampler: self.sampler, image_view, image_layout: general }]));
             }
         }
@@ -1149,21 +1224,26 @@ impl Tracer {
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
-/// post-processing and HUD still draw on top. The occlusion runs instead of
-/// HBAO+: at half resolution it rebuilds each pixel's view-space point from
-/// the depth buffer and the same projection, checks that the traced scene has a
-/// surface there (searching only the stretch of the eye's ray around the point,
-/// as nearer the scene holds back faces and near-clipped parts the depth buffer
-/// never got), takes its normal from the neighbouring depths, and casts four
-/// short rays weighted by their nearest hit's distance, each 4x4 block of
-/// pixels covering 64 directions, which turn each frame. A filter pass averages each block
-/// over the pixels at its depth and blends that into the last frame's
-/// average at the same point, found through both frames' view and projection
-/// matrices and read from the four nearest pixels at its depth; at full resolution the target's colour times the
-/// open share, with HBAO+'s scale and power, is blitted back over the target,
-/// so the passes after it see it as they saw HBAO+'s. Draws that write no
-/// depth, such as water, and two-sided ones, such as leaf cards, are left out
-/// of the scene, and points it does not hold get no occlusion.
+/// post-processing and HUD still draw on top. With the occlusion on, a Vulkan
+/// submission of its own first copies the target's colour, and HBAO+ then
+/// darkens the target as usual. At half resolution the occlusion rebuilds
+/// each pixel's view-space point from the depth buffer and the same
+/// projection, checks that the traced scene has a surface there (searching
+/// only the stretch of the eye's ray around the point, as nearer the scene
+/// holds back faces and near-clipped parts the depth buffer never got), takes
+/// its normal from the neighbouring depths, and casts four short rays weighted
+/// by their nearest hit's distance, each 4x4 block of pixels covering 64
+/// directions, which turn each frame. A filter pass averages each block over
+/// the pixels at its depth and blends that into the last frame's average at
+/// the same point, found through both frames' view and projection matrices
+/// and read from the four nearest pixels at its depth. At full resolution the
+/// copied colour times the open share, with HBAO+'s scale and power, is mixed
+/// with the colour HBAO+ darkened by the share of the four nearest points at
+/// the pixel's depth that the traced scene holds, and blitted back over the
+/// target, so the passes after it see it as they saw HBAO+'s. Draws that
+/// write no depth, such as water, and two-sided ones, such as leaf cards, are
+/// left out of the scene, so points on them, as on characters and grass, keep
+/// HBAO+'s occlusion.
 pub fn capture_scene(module: &ModuleInfo) -> bool {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \

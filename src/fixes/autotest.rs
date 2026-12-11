@@ -6,7 +6,8 @@
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
-//! `aoshow 0|1|2|3` (scene, occlusion alone, frames averaged, points held), `pos <x> <y>
+//! `aoshow 0|1|2|3|4` (scene, occlusion alone, frames averaged, points held,
+//! HBAO+ alone), `pos <x> <y>
 //! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
