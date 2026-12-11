@@ -13,9 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     ID3D11Buffer, ID3D11DeviceContext1, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -223,13 +221,42 @@ struct Fresh {
     scratch_at: u64,
 }
 
+/// DXVK's Vulkan image behind a D3D11 texture, through its
+/// `IDXGIVkInteropSurface`, released when dropped.
+struct Surface {
+    this: usize,
+    image: vk::Image,
+    layout: vk::ImageLayout,
+    usage: vk::ImageUsageFlags,
+}
+
+impl Surface {
+    unsafe fn of(texture: &ID3D11Texture2D) -> Res<Self> {
+        let mut this = std::ptr::null_mut();
+        unsafe { texture.query(&INTEROP_SURFACE, &mut this) }.ok().map_err(|e| format!("no DXVK surface: {e}"))?;
+        type Info = unsafe extern "system" fn(*mut c_void, *mut vk::Image, *mut vk::ImageLayout, *mut vk::ImageCreateInfo) -> HRESULT;
+        let mut surface = Surface { this: this as usize, image: vk::Image::null(), layout: vk::ImageLayout::UNDEFINED, usage: vk::ImageUsageFlags::empty() };
+        let mut info = vk::ImageCreateInfo::default();
+        unsafe { method::<Info>(this, 4)(this, &mut surface.image, &mut surface.layout, &mut info) }
+            .ok()
+            .map_err(|e| format!("GetVulkanImageInfo: {e}"))?;
+        surface.usage = info.usage;
+        Ok(surface)
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe { release(self.this as *mut c_void) };
+    }
+}
+
 /// The debug view's image: a D3D11 texture the compute shader writes through
 /// DXVK's Vulkan image.
 struct Output {
-    texture: ID3D11Texture2D,
-    surface: usize,
+    _texture: ID3D11Texture2D,
+    surface: Surface,
     view: vk::ImageView,
-    layout: vk::ImageLayout,
     width: u32,
     height: u32,
 }
@@ -412,10 +439,7 @@ impl Tracer {
             return Ok(self.output.as_ref().unwrap());
         }
         if let Some(old) = self.output.take() {
-            unsafe {
-                self.device.destroy_image_view(old.view, None);
-                release(old.surface as *mut c_void);
-            }
+            unsafe { self.device.destroy_image_view(old.view, None) };
         }
         let device = unsafe { target.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
         let desc = D3D11_TEXTURE2D_DESC {
@@ -432,32 +456,19 @@ impl Tracer {
         let mut texture = None;
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
         let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
-        let mut surface = std::ptr::null_mut();
-        unsafe { texture.query(&INTEROP_SURFACE, &mut surface) }.ok().map_err(|e| format!("no DXVK surface: {e}"))?;
-        type Info = unsafe extern "system" fn(*mut c_void, *mut vk::Image, *mut vk::ImageLayout, *mut vk::ImageCreateInfo) -> HRESULT;
-        let (mut image, mut layout, mut info) = (vk::Image::null(), vk::ImageLayout::UNDEFINED, vk::ImageCreateInfo::default());
-        if let Err(e) = unsafe { method::<Info>(surface, 4)(surface, &mut image, &mut layout, &mut info) }.ok() {
-            unsafe { release(surface) };
-            return Err(format!("GetVulkanImageInfo: {e}"));
-        }
+        let surface = unsafe { Surface::of(&texture) }?;
         let view = unsafe {
             self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
-                    .image(image)
+                    .image(surface.image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(vk::Format::R8G8B8A8_UNORM)
                     .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
                 None,
             )
-        };
-        let view = match view {
-            Ok(view) => view,
-            Err(e) => {
-                unsafe { release(surface) };
-                return Err(format!("image view: {e:?}"));
-            }
-        };
-        Ok(self.output.insert(Output { texture, surface: surface as usize, view, layout, width, height }))
+        }
+        .map_err(err("image view"))?;
+        Ok(self.output.insert(Output { _texture: texture, surface, view, width, height }))
     }
 
     /// Builds the frame's scene from `draws` and traces it over `target`.
@@ -466,14 +477,20 @@ impl Tracer {
         let Some(camera) = draws.last().map(|d| d.matrices) else { return Ok(()) };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
-        let rgba8 = [DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB];
-        if !rgba8.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
-            return Err(format!("the scene target is format {} with {} samples; the view needs single-sampled RGBA8", desc.Format.0, desc.SampleDesc.Count));
+        if desc.SampleDesc.Count != 1 {
+            return Err(format!("the scene target has {} samples; the view needs one", desc.SampleDesc.Count));
+        }
+        let dest = unsafe { Surface::of(target) }?;
+        if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+            return Err("the scene target's image cannot be copied into".into());
         }
         let (width, height) = (desc.Width, desc.Height);
-        let (view, surface, layout) = {
+        let (view, surface, out_image, layout) = {
             let o = self.ensure_output(target, width, height)?;
-            (o.view, o.surface, o.layout)
+            if !o.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                return Err("the view's image cannot be copied from".into());
+            }
+            (o.view, o.surface.this, o.surface.image, o.surface.layout)
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
@@ -667,19 +684,28 @@ impl Tracer {
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, camera);
             d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
-        barrier(Stage::COMPUTE_SHADER, Stage::ALL_COMMANDS);
+        // A blit, unlike a copy, converts to the scene's format (BGRX).
+        barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
+        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
+        let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
+        let to_scene = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        unsafe { d.cmd_blit_image(cmd, out_image, vk::ImageLayout::GENERAL, dest.image, to_scene, &[blit], vk::Filter::NEAREST) };
+        barrier(Stage::TRANSFER, Stage::ALL_COMMANDS);
         unsafe { d.end_command_buffer(cmd) }.map_err(err("end"))?;
 
-        // DXVK submits its pending work (and the image's move to the general
-        // layout) first, so ours runs after it on the same queue; its later
-        // work, the copy into the scene included, runs after ours.
+        // DXVK submits its pending work (and the images' moves to the layouts
+        // used here) first, so ours runs after it on the same queue; its later
+        // work, the moves back included, runs after ours.
         let general = vk::ImageLayout::GENERAL;
         if layout != general {
             vk_.transition(surface, layout, general);
         }
+        vk_.transition(dest.this, dest.layout, to_scene);
         vk_.flush();
         let cmds = [cmd];
         let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        vk_.transition(dest.this, to_scene, dest.layout);
         if layout != general {
             vk_.transition(surface, general, layout);
         }
@@ -690,8 +716,6 @@ impl Tracer {
         if !fresh.is_empty() {
             log(&format!("rt: built {} meshes ({} in the scene), {count} instances", fresh.len(), self.meshes.len()));
         }
-        let context = unsafe { target.GetDevice().and_then(|device| device.GetImmediateContext()) }.map_err(|e| format!("context: {e}"))?;
-        unsafe { context.CopyResource(target, &self.output.as_ref().unwrap().texture) };
         Ok(())
     }
 }
@@ -731,7 +755,8 @@ impl Tracer {
 /// each frame's top level places one instance per draw. Skinned, instanced,
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel with the main pass's camera into a texture of the scene
-/// colour's size, which is then copied over the scene colour, so the late
+/// colour's size, which a Vulkan blit then writes over the scene colour,
+/// converting it to the scene's BGRX format, so the late
 /// effects, post-processing and HUD still draw on top.
 pub fn capture_scene(module: &ModuleInfo) -> bool {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
