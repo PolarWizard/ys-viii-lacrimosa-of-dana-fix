@@ -67,6 +67,9 @@ fn main(this_module: HMODULE) {
         let module = ModuleInfo::new(handle);
         log_open(this_module, &module);
 
+        #[cfg(feature = "autotest")]
+        report("autotest", fixes::autotest::install(&module));
+
         let config = config::load(this_module);
         if !config.super_enable {
             log("main: super_enable is false in the config, mod not applied");

@@ -7,6 +7,10 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Test-only remote control (src/fixes/autotest.rs); never in a release.
+autotest = []
+
 [dependencies]
 grapnel = "0.1.2"
 memchr = "2.8.3"

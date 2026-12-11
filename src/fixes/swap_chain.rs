@@ -137,6 +137,8 @@ unsafe extern "system" fn present(chain: *mut c_void, sync: u32, flags: DXGI_PRE
     } else {
         flags
     };
+    #[cfg(feature = "autotest")]
+    super::autotest::present(chain);
     let original = *PRESENT.get().expect("swap chain: Present detour called before its install finished");
     unsafe { original(chain, sync, flags) }
 }

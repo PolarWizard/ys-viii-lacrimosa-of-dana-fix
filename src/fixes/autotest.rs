@@ -1,0 +1,409 @@
+//! Test-only remote control, built with the `autotest` cargo feature and
+//! never shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a
+//! virtual pad and keys and take screenshots, one command
+//! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
+//! after. The game cannot write anything under its save folders.
+//!
+//! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
+//! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
+//! `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
+//! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::core::Interface;
+
+use crate::utils::{ModuleInfo, find_import, log, log_error, read, write_code};
+
+/// `XINPUT_STATE`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Pad {
+    packet: u32,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    sticks: [i16; 4],
+}
+
+static PAD: Mutex<Pad> = Mutex::new(Pad { packet: 0, buttons: 0, left_trigger: 0, right_trigger: 0, sticks: [0; 4] });
+static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+static ORIGINALS: OnceLock<[usize; 8]> = OnceLock::new();
+
+/// A pending screenshot burst, filled one frame per `Present`.
+struct Burst {
+    prefix: PathBuf,
+    frames: usize,
+    region: Option<[u32; 4]>,
+    staged: Vec<ID3D11Texture2D>,
+}
+
+static BURST: Mutex<Option<Burst>> = Mutex::new(None);
+static WRITTEN: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Whether the virtual keyboard holds `key` down.
+pub fn key_down(key: i32) -> bool {
+    KEYS.get(key as usize).is_some_and(|k| k.load(Relaxed))
+}
+
+fn original<T>(i: usize) -> T {
+    unsafe { std::mem::transmute_copy(&ORIGINALS.get().unwrap()[i]) }
+}
+
+unsafe extern "system" fn xinput_get_state(index: u32, state: *mut Pad) -> u32 {
+    if index == 0 {
+        unsafe { *state = *PAD.lock().unwrap() };
+        return 0;
+    }
+    unsafe { original::<unsafe extern "system" fn(u32, *mut Pad) -> u32>(0)(index, state) }
+}
+
+fn wide(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let len = (0..32768).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+fn narrow(p: *const u8) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char) }.to_string_lossy().into_owned()
+}
+
+fn is_save(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("savedata") || path.contains("savefile")
+}
+
+fn refuse(op: &str, path: &str) {
+    log(&format!("autotest: refused {op} {path}"));
+    unsafe { SetLastError(WIN32_ERROR(5)) };
+}
+
+/// Any access but reading, or any disposition but opening an existing file.
+fn writes(access: u32, disposition: u32) -> bool {
+    const READ_ONLY: u32 = 0x8000_0000 | 0x1 | 0x8 | 0x80 | 0x2_0000 | 0x10_0000;
+    access & !READ_ONLY != 0 || disposition != 3
+}
+
+type CreateFileW = unsafe extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, isize) -> isize;
+type CreateFileA = unsafe extern "system" fn(*const u8, u32, u32, *const c_void, u32, u32, isize) -> isize;
+
+unsafe extern "system" fn create_file_w(
+    p: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize,
+) -> isize {
+    let path = wide(p);
+    if is_save(&path) && writes(access, disposition) {
+        refuse("CreateFileW", &path);
+        return -1;
+    }
+    unsafe { original::<CreateFileW>(1)(p, access, share, sa, disposition, flags, template) }
+}
+
+unsafe extern "system" fn create_file_a(
+    p: *const u8, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize,
+) -> isize {
+    let path = narrow(p);
+    if is_save(&path) && writes(access, disposition) {
+        refuse("CreateFileA", &path);
+        return -1;
+    }
+    unsafe { original::<CreateFileA>(2)(p, access, share, sa, disposition, flags, template) }
+}
+
+unsafe extern "system" fn move_file_ex_w(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    if is_save(&wide(from)) || is_save(&wide(to)) {
+        refuse("MoveFileExW", &format!("{} -> {}", wide(from), wide(to)));
+        return 0;
+    }
+    unsafe { original::<unsafe extern "system" fn(*const u16, *const u16, u32) -> i32>(3)(from, to, flags) }
+}
+
+unsafe extern "system" fn copy_file_w(from: *const u16, to: *const u16, fail: i32) -> i32 {
+    if is_save(&wide(to)) {
+        refuse("CopyFileW", &wide(to));
+        return 0;
+    }
+    unsafe { original::<unsafe extern "system" fn(*const u16, *const u16, i32) -> i32>(4)(from, to, fail) }
+}
+
+unsafe extern "system" fn delete_file_w(p: *const u16) -> i32 {
+    if is_save(&wide(p)) {
+        refuse("DeleteFileW", &wide(p));
+        return 0;
+    }
+    unsafe { original::<unsafe extern "system" fn(*const u16) -> i32>(5)(p) }
+}
+
+unsafe extern "system" fn remove_directory_w(p: *const u16) -> i32 {
+    if is_save(&wide(p)) {
+        refuse("RemoveDirectoryW", &wide(p));
+        return 0;
+    }
+    unsafe { original::<unsafe extern "system" fn(*const u16) -> i32>(6)(p) }
+}
+
+unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) -> i32 {
+    if is_save(&wide(p)) {
+        refuse("SetFileAttributesW", &wide(p));
+        return 0;
+    }
+    unsafe { original::<unsafe extern "system" fn(*const u16, u32) -> i32>(7)(p, attributes) }
+}
+
+/// Puts the virtual pad and the save guard in the game's import table and
+/// starts reading commands from `%TEMP%\ys8-autotest\autotest.in`, emptied
+/// first; screenshots go beside it. Fails, leaving nothing hooked, unless
+/// every guarded import is found.
+pub fn install(module: &ModuleInfo) -> bool {
+    let tag = "autotest";
+    let hooks: [(&str, &str, usize); 8] = [
+        ("XINPUT9_1_0.dll", "XInputGetState", xinput_get_state as *const () as usize),
+        ("KERNEL32.dll", "CreateFileW", create_file_w as *const () as usize),
+        ("KERNEL32.dll", "CreateFileA", create_file_a as *const () as usize),
+        ("KERNEL32.dll", "MoveFileExW", move_file_ex_w as *const () as usize),
+        ("KERNEL32.dll", "CopyFileW", copy_file_w as *const () as usize),
+        ("KERNEL32.dll", "DeleteFileW", delete_file_w as *const () as usize),
+        ("KERNEL32.dll", "RemoveDirectoryW", remove_directory_w as *const () as usize),
+        ("KERNEL32.dll", "SetFileAttributesW", set_file_attributes_w as *const () as usize),
+    ];
+    let mut slots = [0; 8];
+    for (slot, (dll, name, _)) in slots.iter_mut().zip(hooks) {
+        let Some(at) = find_import(module, tag, dll, name) else { return false };
+        *slot = at;
+    }
+    let _ = ORIGINALS.set(slots.map(|slot| unsafe { read::<usize>(slot) }));
+    for (slot, (_, name, hook)) in slots.into_iter().zip(hooks) {
+        write_code(slot, &hook.to_le_bytes());
+        log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
+    }
+    let dir = std::env::temp_dir().join("ys8-autotest");
+    let _ = std::fs::create_dir_all(&dir);
+    let commands = dir.join("autotest.in");
+    if let Err(e) = std::fs::write(&commands, "") {
+        log_error(&format!("autotest: cannot empty {}: {e}", commands.display()));
+        return false;
+    }
+    std::thread::spawn(move || run(&commands, &dir));
+    true
+}
+
+fn number(s: Option<&str>, default: i64) -> i64 {
+    let Some(s) = s else { return default };
+    let parsed = match s.strip_prefix("0x") {
+        Some(hex) => i64::from_str_radix(hex, 16),
+        None => s.parse(),
+    };
+    parsed.unwrap_or(default)
+}
+
+fn set_pad(change: impl FnOnce(&mut Pad)) {
+    let mut pad = PAD.lock().unwrap();
+    change(&mut pad);
+    pad.packet = pad.packet.wrapping_add(1);
+}
+
+fn sleep(ms: i64) {
+    std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
+}
+
+fn run(commands: &Path, shots: &Path) {
+    let mut done = 0;
+    loop {
+        sleep(30);
+        let Ok(text) = std::fs::read_to_string(commands) else { continue };
+        // Only lines ended by a newline are complete.
+        let lines: Vec<&str> = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).map(str::trim).collect();
+        done = done.min(lines.len());
+        for line in &lines[done..] {
+            done += 1;
+            log(&format!("autotest: #{done} {line}"));
+            execute(line, shots);
+            log(&format!("autotest: #{done} done"));
+        }
+    }
+}
+
+fn execute(line: &str, shots: &Path) {
+    let mut words = line.split_whitespace();
+    let command = words.next().unwrap_or("");
+    let args: Vec<&str> = words.collect();
+    let arg = |i: usize, default: i64| number(args.get(i).copied(), default);
+    match command {
+        "press" => {
+            set_pad(|p| p.buttons = arg(0, 0) as u16);
+            sleep(arg(1, 120));
+            set_pad(|p| p.buttons = 0);
+            sleep(120);
+        }
+        "hold" => set_pad(|p| p.buttons = arg(0, 0) as u16),
+        "stick" => set_pad(|p| p.sticks = [0, 1, 2, 3].map(|i| arg(i, 0).clamp(-32768, 32767) as i16)),
+        "key" => {
+            let key = (arg(0, 0) as usize).min(255);
+            KEYS[key].store(true, Relaxed);
+            sleep(arg(1, 120));
+            KEYS[key].store(false, Relaxed);
+            sleep(120);
+        }
+        "wait" => sleep(arg(0, 0)),
+        "shot" => {
+            let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
+            let frames = arg(1, 1).clamp(1, 64) as usize;
+            let prefix = shots.join(args.first().copied().unwrap_or("shot"));
+            *BURST.lock().unwrap() = Some(Burst { prefix, frames, region, staged: Vec::new() });
+            // A burst is written once its last frame is copied.
+            for _ in 0..1000 {
+                sleep(20);
+                if BURST.lock().unwrap().is_none() {
+                    break;
+                }
+            }
+            for (path, bytes) in WRITTEN.lock().unwrap().drain(..) {
+                if let Err(e) = std::fs::write(&path, bytes) {
+                    log_error(&format!("autotest: cannot write {}: {e}", path.display()));
+                }
+            }
+        }
+        "log" => {}
+        "quit" => unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        },
+        _ => log_error(&format!("autotest: unknown command {line}")),
+    }
+}
+
+/// Before `IDXGISwapChain::Present`: copies the back buffer for a pending
+/// burst, and once it has every frame, maps them into bitmaps.
+pub fn present(chain: *mut c_void) {
+    let mut burst = BURST.lock().unwrap();
+    let Some(b) = burst.as_mut() else { return };
+    let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&chain) }) else { return };
+    let result: windows::core::Result<()> = (|| unsafe {
+        let buffer: ID3D11Texture2D = chain.GetBuffer(0)?;
+        let device = buffer.GetDevice()?;
+        let context = device.GetImmediateContext()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        buffer.GetDesc(&mut desc);
+        let [x, y, w, h] = b.region.unwrap_or([0, 0, desc.Width, desc.Height]);
+        let (w, h) = (w.min(desc.Width.saturating_sub(x)), h.min(desc.Height.saturating_sub(y)));
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+        let staging = staging.unwrap();
+        let region = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &buffer, 0, Some(&region));
+        b.staged.push(staging);
+        if b.staged.len() < b.frames {
+            return Ok(());
+        }
+        let mut written = WRITTEN.lock().unwrap();
+        for (i, staged) in b.staged.iter().enumerate() {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(staged, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let rows = std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * h) as usize);
+            let bitmap = bmp(rows, mapped.RowPitch as usize, w as usize, h as usize, desc.Format);
+            context.Unmap(staged, 0);
+            let name = format!("{}_{i:02}.bmp", b.prefix.display());
+            match bitmap {
+                Some(bitmap) => written.push((PathBuf::from(name), bitmap)),
+                None => log_error(&format!("autotest: back buffer format {:?} not supported", desc.Format)),
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log_error(&format!("autotest: screenshot failed: {e}"));
+        *burst = None;
+    } else if burst.as_ref().is_some_and(|b| b.staged.len() >= b.frames) {
+        *burst = None;
+    }
+}
+
+/// A top-down 32-bit BMP of `w` x `h` pixels in `format`, from rows `pitch`
+/// bytes apart.
+fn bmp(rows: &[u8], pitch: usize, w: usize, h: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> Option<Vec<u8>> {
+    let size = 54 + w * h * 4;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for y in 0..h {
+        let row = &rows[y * pitch..y * pitch + w * 4];
+        for px in row.as_chunks::<4>().0 {
+            let bgra = match format {
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => [px[2], px[1], px[0], 255],
+                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8X8_UNORM => {
+                    [px[0], px[1], px[2], 255]
+                }
+                DXGI_FORMAT_R10G10B10A2_UNORM => {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let c = |shift: u32| ((v >> shift & 0x3ff) >> 2) as u8;
+                    [c(20), c(10), c(0), 255]
+                }
+                _ => return None,
+            };
+            out.extend_from_slice(&bgra);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_save_writes_are_refused() {
+        assert!(is_save(r"C:\Games\Ys VIII\savedata\steamsave\data0255\SAVEDATA.DAT"));
+        assert!(is_save("savedata/steamsave/data0001/savedata.dat"));
+        assert!(!is_save("settings.ini"));
+        // GENERIC_READ, OPEN_EXISTING
+        assert!(!writes(0x8000_0000, 3));
+        // GENERIC_WRITE, CREATE_ALWAYS; GENERIC_READ, OPEN_ALWAYS; DELETE
+        assert!(writes(0x4000_0000, 2));
+        assert!(writes(0x8000_0000, 4));
+        assert!(writes(0x1_0000, 3));
+    }
+
+    #[test]
+    fn bitmap_swaps_red_and_blue() {
+        let bitmap = bmp(&[1, 2, 3, 4, 9, 9, 9, 9], 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        assert_eq!(bitmap.len(), 58);
+        assert_eq!(&bitmap[54..], &[3, 2, 1, 255]);
+    }
+}

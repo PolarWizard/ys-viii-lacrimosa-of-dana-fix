@@ -51,6 +51,9 @@ pub fn keep_running_unfocused(module: &ModuleInfo) -> bool {
 
 /// Whether the foreground window belongs to this process.
 pub fn game_in_front() -> bool {
+    if cfg!(feature = "autotest") {
+        return true;
+    }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     pid == unsafe { GetCurrentProcessId() }
@@ -77,6 +80,10 @@ static GET_ASYNC_KEY_STATE: OnceLock<KeyStateFn> = OnceLock::new();
 
 /// Reports every key and mouse button up while another application is in front.
 unsafe extern "system" fn get_key_state(key: i32) -> i16 {
+    #[cfg(feature = "autotest")]
+    if super::autotest::key_down(key) {
+        return i16::MIN;
+    }
     if !game_in_front() {
         return 0;
     }
@@ -85,6 +92,10 @@ unsafe extern "system" fn get_key_state(key: i32) -> i16 {
 
 /// Reports every key and mouse button up while another application is in front.
 unsafe extern "system" fn get_async_key_state(key: i32) -> i16 {
+    #[cfg(feature = "autotest")]
+    if super::autotest::key_down(key) {
+        return i16::MIN;
+    }
     if !game_in_front() {
         return 0;
     }
