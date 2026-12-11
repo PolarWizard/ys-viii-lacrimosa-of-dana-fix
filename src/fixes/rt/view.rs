@@ -185,18 +185,20 @@ unsafe fn capture(r: usize, entry: usize) {
     }
 }
 
-/// Runs `pass`, the game's HBAO pass, then, with the view on, ray traces the
-/// frame's model draws over the scene colour. The profiler's detour of
-/// `Cmd14_HBAO` calls this around the original.
-pub fn around_hbao(pass: impl FnOnce() -> usize) -> usize {
+/// Runs `pass`, the game's HBAO pass for command `entry`, then, with the view
+/// on, ray traces the frame's model draws over the scene colour. The
+/// profiler's detour of `Cmd14_HBAO` calls this around the original.
+pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
     poll_key();
     let target = SCENE.with(|s| s.borrow_mut().take()).filter(|_| VIEW.load(Relaxed));
+    let camera = target.as_ref().map(|_| unsafe { hbao_camera(entry) });
     let result = pass();
     if let Some(target) = target {
         let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        let camera = camera.unwrap();
         TRACER.with(|slot| {
             let mut slot = slot.borrow_mut();
             let traced = (|| {
@@ -204,7 +206,7 @@ pub fn around_hbao(pass: impl FnOnce() -> usize) -> usize {
                 if slot.is_none() {
                     *slot = Some(Tracer::new(interop)?);
                 }
-                slot.as_mut().unwrap().frame(interop, &draws, &target)
+                slot.as_mut().unwrap().frame(interop, &draws, &camera, &target)
             })();
             if let Err(e) = traced {
                 log_error(&format!("rt: debug view off: {e}"));
@@ -228,23 +230,24 @@ unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
     got.is_ok().then_some((handle, offset))
 }
 
-/// The view and projection matrices most of `draws` were recorded with. The
-/// list also holds the previous frame's late draws, and while the camera
-/// moves their matrices differ from this frame's. Logs the first time the
-/// draws disagree.
-fn shared_camera(draws: &[Draw]) -> Option<[f32; 32]> {
+/// The view and projection matrices HBAO command `entry` was recorded with,
+/// in the order the view shader takes them.
+unsafe fn hbao_camera(entry: usize) -> [f32; 32] {
+    let payload = unsafe { read::<usize>(entry + 8) };
+    let [view, projection] = unsafe { [read::<[f32; 16]>(payload + 0x58), read::<[f32; 16]>(payload + 0x18)] };
+    std::array::from_fn(|i| if i < 16 { view[i] } else { projection[i - 16] })
+}
+
+/// Logs once how far the draws' own view and projection are from `camera`.
+fn log_camera_match(draws: &[Draw], camera: &[f32; 32]) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
-    let mut counts: HashMap<[u32; 32], usize> = HashMap::new();
-    for draw in draws {
-        *counts.entry(std::array::from_fn(|i| draw.matrices[16 + i].to_bits())).or_default() += 1;
+    if draws.is_empty() || LOGGED.swap(true, Relaxed) {
+        return;
     }
-    let (bits, _) = counts.iter().max_by_key(|(_, n)| **n)?;
-    if counts.len() > 1 && !LOGGED.swap(true, Relaxed) {
-        let mut sizes: Vec<_> = counts.values().copied().collect();
-        sizes.sort_unstable_by(|a, b| b.cmp(a));
-        log(&format!("rt: {} draws use {} cameras ({sizes:?} draws each); the view uses the most common", draws.len(), counts.len()));
-    }
-    Some(bits.map(f32::from_bits))
+    let distance = |d: &Draw| d.matrices[16..].iter().zip(camera).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let same = draws.iter().filter(|d| distance(d) == 0.0).count();
+    let closest = draws.iter().map(distance).fold(f32::INFINITY, f32::min);
+    log(&format!("rt: {same} of {} draws have the HBAO pass's camera (closest differs by {closest})", draws.len()));
 }
 
 struct Mesh {
@@ -515,9 +518,9 @@ impl Tracer {
     }
 
     /// Builds the frame's scene from `draws` and traces it over `target`.
-    fn frame(&mut self, vk_: &Interop, draws: &[Draw], target: &ID3D11Texture2D) -> Res<()> {
+    fn frame(&mut self, vk_: &Interop, draws: &[Draw], camera: &[f32; 32], target: &ID3D11Texture2D) -> Res<()> {
         self.wait()?;
-        let Some(camera) = shared_camera(draws) else { return Ok(()) };
+        log_camera_match(draws, camera);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
@@ -783,12 +786,16 @@ impl Tracer {
 /// The instance stream (`R+0x648f0`) is set for instanced foliage. Command 14
 /// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; the
 /// profiler already detours it, so the view runs from that detour through
-/// [`around_hbao`]. The main pass draws into an MRT whose target 0 is the
-/// scene colour (R8G8B8A8); by the HBAO command a linear-depth pass has
-/// bound other targets, so the scene colour is taken at the first captured
-/// draw. All of it was checked against RenderDoc captures: the
+/// [`around_hbao`]. Its payload holds the frame's projection (+0x18) and
+/// world-to-view (+0x58) matrices, row-major, which it copies into HBAO+'s
+/// depth and normal inputs. The main pass draws into an MRT whose target 0
+/// is the scene colour (R8G8B8A8) and target 1 the normals; by the HBAO
+/// command a linear-depth pass has bound other targets, and other passes
+/// before it bind one target of other sizes, so the scene colour is target 0
+/// of captured draws that bind two. All of it was checked against RenderDoc captures: the
 /// matrices applied to the vertex buffers reproduce the vertex shaders' clip
-/// positions.
+/// positions. HBAO+'s camera is the one recorded with the frame's depth;
+/// within one frame the draws' cb0 copies hold two cameras.
 ///
 /// # Why it works
 ///
@@ -798,7 +805,7 @@ impl Tracer {
 /// from copies of DXVK's buffers, so DXVK's own buffers are never changed;
 /// each frame's top level places one instance per draw. Skinned, instanced,
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
-/// one ray per pixel with the main pass's camera into a texture of the scene
+/// one ray per pixel with HBAO+'s camera into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's BGRX format, so the late
 /// effects, post-processing and HUD still draw on top.
