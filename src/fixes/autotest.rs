@@ -6,12 +6,14 @@
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
-//! `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
+//! `pos <x> <y>
+//! <z>` (moves Adol within the map), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
+//! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -25,10 +27,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
-use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
+use windows::core::{s, w};
 use windows::core::Interface;
 
-use crate::utils::{ModuleInfo, find_import, log, log_error, read, write_code};
+use crate::utils::{ModuleInfo, find_import, log, log_error, read, write, write_code};
 
 /// `XINPUT_STATE`.
 #[repr(C)]
@@ -43,6 +47,48 @@ struct Pad {
 
 static PAD: Mutex<Pad> = Mutex::new(Pad { packet: 0, buttons: 0, left_trigger: 0, right_trigger: 0, sticks: [0; 4] });
 static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// The field camera's yaw goal turn per frame, in degrees, as `f32` bits.
+static PAN: AtomicU32 = AtomicU32::new(0);
+static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
+static MOVE_TO: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+/// `[CGlobal+0x172178]` is CGame; its scene state at +0x251bf0 is 0x20 in
+/// gameplay, and GameMain is at +0x251bf8. The field camera is
+/// GameMain+0x1e18; `Camera_UpdateManualFollow` eases its yaw toward the goal
+/// at +0xb7c (degrees). Adol is the actor at CGame+0x2e61f8, placed at +0x400.
+const CGAME: usize = 0x172178;
+const SCENE_STATE: usize = 0x251bf0;
+const GAME_MAIN: usize = 0x251bf8;
+const YAW_GOAL: usize = 0x1e18 + 0xb7c;
+const LEADER: usize = 0x2e61f8;
+
+/// CGame and GameMain while in gameplay.
+fn in_game(cglobal: usize) -> Option<(usize, usize)> {
+    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+    if cgame == 0 || unsafe { read::<i32>(cgame + SCENE_STATE) } != 0x20 {
+        return None;
+    }
+    let game_main = unsafe { read::<usize>(cgame + GAME_MAIN) };
+    (game_main != 0).then_some((cgame, game_main))
+}
+
+/// On the main thread before every frame: turns the camera by the pan.
+pub fn frame(cglobal: usize) {
+    CGLOBAL.store(cglobal, Relaxed);
+    if let Some(at) = MOVE_TO.lock().unwrap().take()
+        && let Some((cgame, _)) = in_game(cglobal)
+    {
+        let leader = unsafe { read::<usize>(cgame + LEADER) };
+        if leader != 0 {
+            unsafe { write(leader + 0x400, at) };
+        }
+    }
+    let pan = f32::from_bits(PAN.load(Relaxed));
+    if pan != 0.0 && let Some((_, game_main)) = in_game(cglobal) {
+        let goal = game_main + YAW_GOAL;
+        unsafe { write(goal, read::<f32>(goal) + pan) };
+    }
+}
 static ORIGINALS: OnceLock<[usize; 8]> = OnceLock::new();
 
 /// A pending screenshot burst, filled one frame per `Present`.
@@ -282,12 +328,62 @@ fn execute(line: &str, shots: &Path) {
                 }
             }
         }
+        "pan" => PAN.store(args.first().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0).to_bits(), Relaxed),
+        "pos" => {
+            let at = [0, 1, 2].map(|i| args.get(i).and_then(|s| s.parse::<f32>().ok()));
+            if let [Some(x), Some(y), Some(z)] = at {
+                *MOVE_TO.lock().unwrap() = Some([x, y, z]);
+            }
+        }
+        "yaw" => {
+            if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
+                unsafe { write(game_main + YAW_GOAL, arg(0, 0) as f32) };
+            }
+        }
+        "state" => {
+            let cglobal = CGLOBAL.load(Relaxed);
+            let cgame = if cglobal == 0 { 0 } else { unsafe { read::<usize>(cglobal + CGAME) } };
+            let state = if cgame == 0 { -1 } else { unsafe { read::<i32>(cgame + SCENE_STATE) } };
+            let mut line = format!("autotest: scene state {state:#x}");
+            if let Some((cgame, game_main)) = in_game(cglobal) {
+                let leader = unsafe { read::<usize>(cgame + LEADER) };
+                if leader != 0 {
+                    let at = unsafe { read::<[f32; 3]>(leader + 0x400) };
+                    line += &format!(", Adol at {at:?}");
+                }
+                line += &format!(", yaw goal {}", unsafe { read::<f32>(game_main + YAW_GOAL) });
+            }
+            log(&line);
+        }
+        "dump" => {
+            let path = shots.join(format!("{}.dmp", args.first().copied().unwrap_or("hang")));
+            match dump(&path) {
+                Ok(()) => log(&format!("autotest: wrote {}", path.display())),
+                Err(e) => log_error(&format!("autotest: dump failed: {e}")),
+            }
+        }
         "log" => {}
         "quit" => unsafe {
             let _ = TerminateProcess(GetCurrentProcess(), 0);
         },
         _ => log_error(&format!("autotest: unknown command {line}")),
     }
+}
+
+/// Writes a minidump of this process, every thread's stack included.
+fn dump(path: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    type MiniDumpWriteDump =
+        unsafe extern "system" fn(isize, u32, isize, u32, *const c_void, *const c_void, *const c_void) -> i32;
+    let dbghelp = unsafe { LoadLibraryW(w!("dbghelp.dll")) }.map_err(|e| e.to_string())?;
+    let write = unsafe { GetProcAddress(dbghelp, s!("MiniDumpWriteDump")) }.ok_or("no MiniDumpWriteDump")?;
+    let write: MiniDumpWriteDump = unsafe { std::mem::transmute(write) };
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    // MiniDumpWithThreadInfo | MiniDumpWithDataSegs
+    let ok = unsafe {
+        write(GetCurrentProcess().0 as isize, GetCurrentProcessId(), file.as_raw_handle() as isize, 0x1001, std::ptr::null(), std::ptr::null(), std::ptr::null())
+    };
+    if ok == 0 { Err("MiniDumpWriteDump failed".into()) } else { Ok(()) }
 }
 
 /// Before `IDXGISwapChain::Present`: copies the back buffer for a pending
