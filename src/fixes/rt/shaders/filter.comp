@@ -1,7 +1,8 @@
 #version 460
 
 // Averages the traced occlusion over each 4x4 block, whose pixels took
-// different directions, among the pixels at the same depth, then blends it
+// different directions, among the pixels on the same surface: those whose
+// depth is what the surface's slope predicts there. It then blends it
 // into the previous frames' average at the same point: the point is moved
 // into the previous frame's view, and its average there, blended from the
 // four nearest pixels at its depth, is kept. Points the traced scene does
@@ -38,13 +39,21 @@ void main() {
         imageStore(accumulated, h, vec4(1.0, c.g, 0.0, 0.0));
         return;
     }
+    // The depth's slope per pixel on each axis, from the neighbour nearer in
+    // depth, so a pixel on an edge keeps its own surface's.
+    float zl = texelFetch(traced, clamp(h - ivec2(1, 0), ivec2(0), size - 1), 0).g;
+    float zr = texelFetch(traced, clamp(h + ivec2(1, 0), ivec2(0), size - 1), 0).g;
+    float zu = texelFetch(traced, clamp(h - ivec2(0, 1), ivec2(0), size - 1), 0).g;
+    float zd = texelFetch(traced, clamp(h + ivec2(0, 1), ivec2(0), size - 1), 0).g;
+    vec2 slope = vec2(abs(zr - c.g) < abs(c.g - zl) ? zr - c.g : c.g - zl, abs(zd - c.g) < abs(c.g - zu) ? zd - c.g : c.g - zu);
     float sum = 0.0;
     float weight = 0.0;
     for (int y = -2; y < 2; y++) {
         for (int x = -2; x < 2; x++) {
             vec4 o = texelFetch(traced, clamp(h + ivec2(x, y), ivec2(0), size - 1), 0);
-            // A neighbour at another depth is on another surface.
-            float w = o.b * max(0.0, 1.0 - abs(o.g - c.g) / (0.05 * c.g + 0.05));
+            // A neighbour off the surface's plane is on another surface.
+            float expected = c.g + dot(vec2(x, y), slope);
+            float w = o.b * max(0.0, 1.0 - abs(o.g - expected) / (0.02 * c.g + 0.05));
             if (x == 0 && y == 0) {
                 w = max(w, 0.001);
             }
@@ -72,7 +81,9 @@ void main() {
                 }
                 vec4 old = texelFetch(previous, q, 0);
                 // The previous clip w is the point's view depth then.
-                if (old.b > 0.0 && abs(old.g - abs(then.w)) < 0.03 * old.g + 0.05) {
+                // Within a pixel's worth of the surface's slope, as the point
+                // falls between the previous frame's pixels.
+                if (old.b > 0.0 && abs(old.g - abs(then.w)) < 0.03 * old.g + 0.05 + abs(slope.x) + abs(slope.y)) {
                     float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
                     kept += vec3(old.r, old.b, 1.0) * w;
                 }
