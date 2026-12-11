@@ -18,7 +18,8 @@ layout(push_constant) uniform Params {
     float maxDepth;
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
-    // 1 shows the occlusion alone, 2 how many frames it averages; for the test harness.
+    // 1 shows the occlusion alone, 2 how many frames it averages, 3 the points
+    // the traced scene holds; for the test harness.
     uint show;
 };
 
@@ -42,7 +43,8 @@ void main() {
     }
 
     ivec2 osize = textureSize(accumulated, 0);
-    vec2 at = (vec2(px) + 0.5) * vec2(osize) / vec2(size) - 0.5;
+    // The occlusion's pixel q holds the depth buffer's pixel 2q.
+    vec2 at = vec2(px) * vec2(dsize) / vec2(size) * 0.5;
     ivec2 base = ivec2(floor(at));
     float sum = 0.0;
     float weight = 0.0;
@@ -59,10 +61,11 @@ void main() {
     }
     float open = sum / weight;
     float ao = pow(clamp(1.0 - (1.0 - open) * strength, 0.0, 1.0), 1.5);
-    if (show == 2u) {
-        // The frames averaged at the nearest pixel, black for one, white for all.
+    if (show >= 2u) {
+        // 2: the frames averaged at the nearest pixel, black for one, white
+        // for all; 3: white where the traced scene holds the point.
         vec4 o = texelFetch(accumulated, clamp(ivec2(at + 0.5), ivec2(0), osize - 1), 0);
-        ao = o.b / 32.0;
+        ao = show == 2u ? o.b / 32.0 : float(o.b > 0.0);
     }
     imageStore(result, px, alone ? vec4(vec3(ao), 1.0) : vec4(c.rgb * ao, c.a));
 }

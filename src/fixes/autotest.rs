@@ -6,7 +6,7 @@
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
-//! `aoshow 0|1|2` (scene, occlusion alone, frames averaged), `pos <x> <y>
+//! `aoshow 0|1|2|3` (scene, occlusion alone, frames averaged, points held), `pos <x> <y>
 //! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
@@ -408,6 +408,13 @@ fn execute(line: &str, shots: &Path) {
                     line += &format!(", Adol at {at:?}");
                 }
                 line += &format!(", yaw goal {}", unsafe { read::<f32>(game_main + YAW_GOAL) });
+                let view = &super::rt::view::LAST_MAX_DEPTH;
+                line += &format!(
+                    ", AO max depth {}, {} instances, {} stale draws dropped",
+                    f32::from_bits(view.load(Relaxed)),
+                    super::rt::view::LAST_INSTANCES.load(Relaxed),
+                    super::rt::view::LAST_DROPPED.load(Relaxed)
+                );
             }
             log(&line);
         }

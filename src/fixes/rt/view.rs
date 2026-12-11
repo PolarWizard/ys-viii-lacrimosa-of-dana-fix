@@ -50,9 +50,17 @@ static VIEW: AtomicBool = AtomicBool::new(false);
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-/// For the test harness: 1 shows the occlusion alone, in grey, and 2 how
-/// many frames it averages.
+/// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
+/// frames it averages, and 3 the points the traced scene holds.
 pub static SHOW_OCCLUSION: AtomicU32 = AtomicU32::new(0);
+/// For the test harness: the last HBAO command's raw max view depth (f32
+/// bits) and the last traced frame's instance count.
+#[cfg(feature = "autotest")]
+pub static LAST_MAX_DEPTH: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_INSTANCES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_DROPPED: AtomicU32 = AtomicU32::new(0);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -244,6 +252,8 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
     let depth = unsafe { depth.GetResource() }.ok()?.cast().ok()?;
     let target = unsafe { target.GetResource() }.ok()?.cast().ok()?;
     let (strength, max_depth) = unsafe { (read::<f32>(payload + 0x98), read::<f32>(payload + 0x9c)) };
+    #[cfg(feature = "autotest")]
+    LAST_MAX_DEPTH.store(max_depth.to_bits(), Relaxed);
     // HBAO+ only cuts occlusion off by depth below 1000.
     let max_depth = if max_depth < 1000.0 { max_depth } else { f32::INFINITY };
     Some((target, Pass::Occlusion { depth, strength, max_depth }))
@@ -272,7 +282,16 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     let Some((target, work)) = work else { return pass() };
     let projection = unsafe { read::<[f32; 16]>(payload + 0x18) };
     let result = if matches!(work, Pass::View) { pass() } else { 0 };
-    let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    // Draws after the last HBAO pass, in the late passes, were recorded with
+    // the camera of the frame before; only the frame's own camera's are kept.
+    #[cfg(feature = "autotest")]
+    let total = draws.len();
+    if let Some(view) = shared_view(&draws) {
+        draws.retain(|d| d.matrices[16..32] == view);
+    }
+    #[cfg(feature = "autotest")]
+    LAST_DROPPED.store((total - draws.len()) as u32, Relaxed);
     TRACER.with(|slot| {
         let mut slot = slot.borrow_mut();
         let traced = (|| {
@@ -915,6 +934,8 @@ impl Tracer {
             count += 1;
         }
 
+        #[cfg(feature = "autotest")]
+        LAST_INSTANCES.store(count, Relaxed);
         let tlases = [self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
         let general = vk::ImageLayout::GENERAL;
@@ -1118,17 +1139,22 @@ impl Tracer {
 /// cb0. Each mesh is built once into a bottom-level acceleration structure
 /// from copies of DXVK's buffers, so DXVK's own buffers are never changed;
 /// each frame's top level places one instance per draw in view space, by that
-/// draw's own world and view matrices, so each mesh lies where it was drawn. Skinned, instanced,
+/// draw's own world and view matrices, so each mesh lies where it was drawn;
+/// draws of the late passes after HBAO+ land in the next frame's list with the
+/// camera of the frame before, so only the draws with the frame's most common
+/// view matrix are traced. Skinned, instanced,
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
 /// post-processing and HUD still draw on top. The occlusion runs instead of
 /// HBAO+: at half resolution it rebuilds each pixel's view-space point from
-/// the depth buffer and the same projection, checks with a ray from the eye
-/// that the traced scene holds it, takes its normal from the neighbouring
-/// depths, and casts four short rays that stop at their first hit, each 4x4
-/// block of pixels covering 64 directions. A filter pass averages each block
+/// the depth buffer and the same projection, checks that the traced scene has a
+/// surface there (searching only the stretch of the eye's ray around the point,
+/// as nearer the scene holds back faces and near-clipped parts the depth buffer
+/// never got), takes its normal from the neighbouring depths, and casts four
+/// short rays weighted by their nearest hit's distance, each 4x4 block of
+/// pixels covering 64 directions. A filter pass averages each block
 /// over the pixels at its depth and blends that into the last frame's
 /// average at the same point, found through both frames' view and projection
 /// matrices and read from the four nearest pixels at its depth; at full resolution the target's colour times the

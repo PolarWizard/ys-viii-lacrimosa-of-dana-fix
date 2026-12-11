@@ -46,7 +46,8 @@ void main() {
         return;
     }
     ivec2 dsize = textureSize(depth, 0);
-    ivec2 dp = h * dsize / size;
+    // Each pixel stands for the depth buffer's pixel at twice its coordinates.
+    ivec2 dp = min(2 * h, dsize - 1);
     float z = texelFetch(depth, dp, 0).r;
     mat4 unproject = inverse(proj);
     vec3 p = at(dp, dsize, unproject);
@@ -55,26 +56,31 @@ void main() {
         imageStore(occlusion, h, vec4(1.0, 60000.0, 0.0, 0.0));
         return;
     }
-    // The eye's ray to the point must end on it, or the point is not in the scene.
+    // The traced scene must have a surface at the point, or the point is not
+    // in it. Only the stretch of the eye's ray around the point is searched:
+    // nearer, the scene holds faces the depth buffer never got, such as back
+    // faces and parts before the near plane.
     float distance = length(p);
+    float tolerance = 0.02 * distance + 0.05;
     rayQueryEXT eye;
-    rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, p / distance, distance * 1.05 + 0.5);
+    rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, vec3(0.0),
+        max(distance - tolerance, 0.0), p / distance, distance + tolerance);
     while (rayQueryProceedEXT(eye)) {}
-    bool held = rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT
-        && abs(rayQueryGetIntersectionTEXT(eye, true) - distance) < 0.02 * distance + 0.05;
+    bool held = rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
     if (!held) {
         imageStore(occlusion, h, vec4(1.0, abs(p.z), 0.0, 0.0));
         return;
     }
 
     // The surface's normal from the neighbour nearer in depth on each axis,
-    // so a pixel on an edge keeps its own surface; turned to face the eye.
+    // so a pixel on an edge keeps its own surface, or the one inside the
+    // image at its border; turned to face the eye.
     vec3 l = at(dp - ivec2(1, 0), dsize, unproject);
     vec3 r = at(dp + ivec2(1, 0), dsize, unproject);
     vec3 u = at(dp - ivec2(0, 1), dsize, unproject);
     vec3 d = at(dp + ivec2(0, 1), dsize, unproject);
-    vec3 dx = abs(r.z - p.z) < abs(p.z - l.z) ? r - p : p - l;
-    vec3 dy = abs(d.z - p.z) < abs(p.z - u.z) ? d - p : p - u;
+    vec3 dx = dp.x == 0 || (dp.x < dsize.x - 1 && abs(r.z - p.z) < abs(p.z - l.z)) ? r - p : p - l;
+    vec3 dy = dp.y == 0 || (dp.y < dsize.y - 1 && abs(d.z - p.z) < abs(p.z - u.z)) ? d - p : p - u;
     vec3 n = normalize(cross(dx, dy));
     if (dot(n, p) > 0.0) {
         n = -n;
@@ -95,8 +101,9 @@ void main() {
         float s = sqrt(u1);
         float phi = 6.2831853 * u2;
         vec3 dir = t * (s * cos(phi)) + b * (s * sin(phi)) + n * sqrt(1.0 - u1);
+        // The nearest hit, whose distance weights it.
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, origin, 0.0, dir, radius);
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, dir, radius);
         while (rayQueryProceedEXT(q)) {}
         bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         open += hit ? rayQueryGetIntersectionTEXT(q, true) / radius : 1.0;

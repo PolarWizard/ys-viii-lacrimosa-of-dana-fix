@@ -70,11 +70,12 @@ void main() {
     float frames = 1.0;
     if (history != 0u) {
         ivec2 dsize = textureSize(depth, 0);
-        ivec2 dp = h * dsize / size;
+        ivec2 dp = min(2 * h, dsize - 1);
         vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
         vec4 then = reproject * vec4(ndc, texelFetch(depth, dp, 0).r, 1.0);
         vec2 uv = then.xy / then.w * vec2(0.5, -0.5) + 0.5;
-        vec2 at = uv * vec2(size) - 0.5;
+        // The previous frame's pixel q holds the depth buffer's pixel 2q.
+        vec2 at = (uv * vec2(dsize) - 0.5) * 0.5;
         ivec2 base = ivec2(floor(at));
         vec2 f = at - vec2(base);
         vec3 kept = vec3(0.0);
@@ -89,7 +90,7 @@ void main() {
                 // its view depth then over its view depth now.
                 // Within a pixel's worth of the surface's slope, as the point
                 // falls between the previous frame's pixels.
-                if (old.b > 0.0 && abs(old.g - abs(then.w) * c.g) < 0.03 * old.g + 0.05 + abs(slope.x) + abs(slope.y)) {
+                if (then.w > 0.0 && old.b > 0.0 && abs(old.g - then.w * c.g) < 0.03 * old.g + 0.05 + abs(slope.x) + abs(slope.y)) {
                     float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
                     kept += vec3(old.r, old.b, 1.0) * w;
                 }
