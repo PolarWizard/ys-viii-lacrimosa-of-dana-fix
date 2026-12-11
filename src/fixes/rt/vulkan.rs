@@ -14,8 +14,6 @@ const EXTENSIONS: [&CStr; 3] =
     [ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME, ash::khr::deferred_host_operations::NAME];
 
 static CREATE_DEVICE: OnceLock<vk::PFN_vkCreateDevice> = OnceLock::new();
-static GET_DEVICE_PROC_ADDR: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
-static CREATE_BUFFER: OnceLock<vk::PFN_vkCreateBuffer> = OnceLock::new();
 static ENUMERATE_EXTENSIONS: OnceLock<vk::PFN_vkEnumerateDeviceExtensionProperties> = OnceLock::new();
 static GET_INSTANCE_PROC_ADDR: OnceLock<vk::PFN_vkGetInstanceProcAddr> = OnceLock::new();
 
@@ -111,73 +109,38 @@ unsafe extern "system" fn create_device(
     unsafe { original(physical_device, info, allocator, device) }
 }
 
-unsafe extern "system" fn get_device_proc_addr(device: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
-    let found = unsafe { GET_DEVICE_PROC_ADDR.get().unwrap()(device, name) };
-    if let Some(f) = found
-        && device.as_raw() == RT_DEVICE.load(Relaxed)
-        && unsafe { CStr::from_ptr(name) } == c"vkCreateBuffer"
-    {
-        let _ = CREATE_BUFFER.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCreateBuffer>(f) });
-        return Some(unsafe { std::mem::transmute::<vk::PFN_vkCreateBuffer, unsafe extern "system" fn()>(create_buffer) });
-    }
-    found
-}
-
-unsafe extern "system" fn create_buffer(
-    device: vk::Device,
-    info: *const vk::BufferCreateInfo<'_>,
-    allocator: *const vk::AllocationCallbacks<'_>,
-    buffer: *mut vk::Buffer,
-) -> vk::Result {
-    let original = CREATE_BUFFER.get().unwrap();
-    let base = unsafe { &*info };
-    if device.as_raw() == RT_DEVICE.load(Relaxed) && base.usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
-        let mut readable = *base;
-        readable.usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        return unsafe { original(device, &readable, allocator, buffer) };
-    }
-    unsafe { original(device, info, allocator, buffer) }
-}
-
 fn export<T>(module: windows::Win32::Foundation::HMODULE, name: &CStr) -> Option<T> {
     let f = unsafe { GetProcAddress(module, PCSTR(name.as_ptr() as *const u8)) }?;
     Some(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&f) })
 }
 
-/// Adds the ray-tracing extensions to the Vulkan device DXVK creates, and lets
-/// its buffers feed acceleration structure builds.
+/// Adds the ray-tracing extensions to the Vulkan device DXVK creates.
 ///
 /// # How it was found
 ///
 /// DXVK (3.2.1) loads `vulkan-1.dll`, takes `vkGetInstanceProcAddr` from its
-/// exports and asks it for `vkCreateDevice` and `vkGetDeviceProcAddr`, then
-/// fetches every device function through `vkGetDeviceProcAddr`. The Khronos
-/// loader answers those two names with its own exported entry points, so
-/// detours on the exports see DXVK's calls whenever DXVK looked them up. DXVK
-/// enables no ray-tracing extension (its log lists the enabled ones), enables
-/// buffer device addresses for its descriptor buffers, and suballocates D3D11
-/// buffers from Vulkan buffers created with `SHADER_DEVICE_ADDRESS` usage.
+/// exports and asks it for `vkCreateDevice`. The Khronos loader answers that
+/// name with its own exported entry point, so a detour on the export sees
+/// DXVK's call whenever DXVK looked it up. DXVK enables no ray-tracing
+/// extension (its log lists the enabled ones) and enables buffer device
+/// addresses for its descriptor buffers.
 ///
 /// # Why it works
 ///
 /// The device is created with `VK_KHR_acceleration_structure`,
 /// `VK_KHR_ray_query` and `VK_KHR_deferred_host_operations` added and their
 /// features chained in front of DXVK's, which DXVK does not use and so never
-/// notices. Buffers with device addresses get
-/// `ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY` usage, which acceleration
-/// structure builds require of their vertex, index and instance inputs. If the
-/// GPU lacks an extension, or the device fails with them, it is created as
-/// DXVK asked.
+/// notices. DXVK's own buffers are left as they are. If the GPU lacks an
+/// extension, or the device fails with them, it is created as DXVK asked.
 pub fn install() {
     let Ok(vulkan) = (unsafe { LoadLibraryW(w!("vulkan-1.dll")) }) else {
         log_warn("rt: no vulkan-1.dll, ray tracing off");
         return;
     };
-    let (Some(gipa), Some(enumerate), Some(create), Some(gdpa)) = (
+    let (Some(gipa), Some(enumerate), Some(create)) = (
         export::<vk::PFN_vkGetInstanceProcAddr>(vulkan, c"vkGetInstanceProcAddr"),
         export::<vk::PFN_vkEnumerateDeviceExtensionProperties>(vulkan, c"vkEnumerateDeviceExtensionProperties"),
         export::<usize>(vulkan, c"vkCreateDevice"),
-        export::<usize>(vulkan, c"vkGetDeviceProcAddr"),
     ) else {
         log_error("rt: vulkan-1.dll lacks an expected export, ray tracing off");
         return;
@@ -187,6 +150,4 @@ pub fn install() {
     let module = ModuleInfo::new(vulkan);
     let Some(original) = detour_at(&module, "rt (vkCreateDevice)", create, create_device as *const u8) else { return };
     let _ = CREATE_DEVICE.set(unsafe { std::mem::transmute::<usize, vk::PFN_vkCreateDevice>(original) });
-    let Some(original) = detour_at(&module, "rt (vkGetDeviceProcAddr)", gdpa, get_device_proc_addr as *const u8) else { return };
-    let _ = GET_DEVICE_PROC_ADDR.set(unsafe { std::mem::transmute::<usize, vk::PFN_vkGetDeviceProcAddr>(original) });
 }
