@@ -11,10 +11,11 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NEXT, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -25,6 +26,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, rea
 
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
+const BLUR_SHADER: &[u8] = include_bytes!("shaders/blur.spv");
 
 /// HBAO+'s radius as `Cmd14_HBAO` sets it, in view-space units (one meter
 /// per unit): how far an occluder darkens a point.
@@ -176,6 +178,16 @@ unsafe fn capture(r: usize, entry: usize) {
         context.OMGetRenderTargets(Some(&mut views), None);
         // Only the main pass binds two targets, the scene colour and normals.
         let [Some(colour), Some(_)] = &views else { return };
+        // See-through surfaces such as water write no depth, and block no light.
+        let mut state = None;
+        context.OMGetDepthStencilState(Some(&mut state), None);
+        if let Some(state) = state {
+            let mut desc = D3D11_DEPTH_STENCIL_DESC::default();
+            state.GetDesc(&mut desc);
+            if desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO {
+                return;
+            }
+        }
         if SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none()) {
             SCENE_VIEW.set(colour.as_raw() as usize);
             let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
@@ -354,12 +366,18 @@ impl Drop for Surface {
     }
 }
 
-/// The traced image: a D3D11 texture the compute shaders write through DXVK's
-/// Vulkan image.
-struct Output {
+/// A D3D11 texture the compute shaders use through DXVK's Vulkan image.
+struct Image {
     _texture: ID3D11Texture2D,
     surface: Surface,
     view: vk::ImageView,
+}
+
+/// The traced images: the colour written over the target, and the
+/// occlusion at half its resolution.
+struct Output {
+    colour: Image,
+    occlusion: Image,
     width: u32,
     height: u32,
 }
@@ -382,13 +400,12 @@ struct Tracer {
     instances: Buffer,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    /// The debug view's and the occlusion's.
-    pipelines: [vk::Pipeline; 2],
+    /// The debug view's, the occlusion's and its blur's.
+    pipelines: [vk::Pipeline; 3],
     sampler: vk::Sampler,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
-    frames: u32,
     temp: Vec<Buffer>,
     /// The frame's views of D3D11 images, which can be freed after it.
     views: Vec<vk::ImageView>,
@@ -399,7 +416,6 @@ struct Tracer {
 #[repr(C)]
 struct Params {
     projection: [f32; 16],
-    frame: u32,
     radius: f32,
     strength: f32,
     max_depth: f32,
@@ -449,7 +465,8 @@ impl Tracer {
         .map_err(err("create top level"))?;
 
         // The compute pipelines: binding 0 the scene, 1 the image written, and
-        // for the occlusion 2 the depth and 3 the colour it darkens.
+        // for the occlusion 2 the depth, 3 the colour it darkens, and 4 and 5
+        // the occlusion traced and blurred.
         let stage = vk::ShaderStageFlags::COMPUTE;
         let sampled = |binding| {
             vk::DescriptorSetLayoutBinding::default()
@@ -471,13 +488,19 @@ impl Tracer {
                 .stage_flags(stage),
             sampled(2),
             sampled(3),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(stage),
+            sampled(5),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("descriptor set layout"))?;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
@@ -498,7 +521,7 @@ impl Tracer {
             unsafe { d.destroy_shader_module(module, None) };
             Ok(pipeline.map_err(|(_, e)| format!("compute pipeline: {e:?}"))?[0])
         };
-        let pipelines = [pipeline(VIEW_SHADER)?, pipeline(AO_SHADER)?];
+        let pipelines = [pipeline(VIEW_SHADER)?, pipeline(AO_SHADER)?, pipeline(BLUR_SHADER)?];
         let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("sampler"))?;
 
         let command_pool = unsafe {
@@ -531,7 +554,6 @@ impl Tracer {
             cmd,
             fence,
             in_flight: false,
-            frames: 0,
             temp: Vec::new(),
             views: Vec::new(),
             output: None,
@@ -587,44 +609,51 @@ impl Tracer {
         Ok((handle, 0))
     }
 
-    /// A texture of the scene's size for the view, made again when the size
-    /// changes.
+    /// The traced images for a target of `width` x `height`, made again
+    /// when the size changes.
     fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32) -> Res<&Output> {
         if self.output.as_ref().is_some_and(|o| (o.width, o.height) == (width, height)) {
             return Ok(self.output.as_ref().unwrap());
         }
         if let Some(old) = self.output.take() {
-            unsafe { self.device.destroy_image_view(old.view, None) };
+            for image in [old.colour, old.occlusion] {
+                unsafe { self.device.destroy_image_view(image.view, None) };
+            }
         }
         let device = unsafe { target.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            ..Default::default()
+        let image = |width: u32, height: u32, format: DXGI_FORMAT, vk_format: vk::Format| -> Res<Image> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
+            let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
+            let surface = unsafe { Surface::of(&texture) }?;
+            let view = unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(surface.image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk_format)
+                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
+                    None,
+                )
+            }
+            .map_err(err("image view"))?;
+            Ok(Image { _texture: texture, surface, view })
         };
-        let mut texture = None;
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
-        let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
-        let surface = unsafe { Surface::of(&texture) }?;
-        let view = unsafe {
-            self.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(surface.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(vk::Format::R8G8B8A8_UNORM)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
-                None,
-            )
-        }
-        .map_err(err("image view"))?;
+        let colour = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
+        let occlusion = image(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT)?;
         log(&format!("rt: tracing {width}x{height} into the scene colour"));
-        Ok(self.output.insert(Output { _texture: texture, surface, view, width, height }))
+        Ok(self.output.insert(Output { colour, occlusion, width, height }))
     }
 
     /// Builds the frame's scene from `draws` and traces `work` into `target`.
@@ -666,12 +695,13 @@ impl Tracer {
             }
         };
         let (width, height) = (desc.Width, desc.Height);
-        let (view, surface, out_image, layout) = {
+        let (view, surface, out_image, layout, occlusion, occlusion_surface, occlusion_layout) = {
             let o = self.ensure_output(target, width, height)?;
-            if !o.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 return Err("the traced image cannot be copied from".into());
             }
-            (o.view, o.surface.this, o.surface.image, o.surface.layout)
+            let (c, a) = (&o.colour, &o.occlusion);
+            (c.view, c.surface.this, c.surface.image, c.surface.layout, a.view, a.surface.this, a.surface.layout)
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
@@ -806,8 +836,11 @@ impl Tracer {
         if let Some(depth) = &depth {
             for (surface, aspect) in [(depth, vk::ImageAspectFlags::DEPTH), (&dest, vk::ImageAspectFlags::COLOR)] {
                 let image_view = self.view_of(surface, aspect)?;
-                sampled.push([vk::DescriptorImageInfo { sampler: self.sampler, image_view, image_layout: general }]);
+                sampled.push((vk::DescriptorType::COMBINED_IMAGE_SAMPLER, [vk::DescriptorImageInfo { sampler: self.sampler, image_view, image_layout: general }]));
             }
+            let image = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: occlusion, image_layout: general }];
+            sampled.push((vk::DescriptorType::STORAGE_IMAGE, image));
+            sampled.push((vk::DescriptorType::COMBINED_IMAGE_SAMPLER, image));
         }
         let mut writes = vec![
             vk::WriteDescriptorSet::default()
@@ -818,14 +851,8 @@ impl Tracer {
                 .push_next(&mut scene),
             vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
         ];
-        for (binding, info) in (2..).zip(&sampled) {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(binding)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(info),
-            );
+        for (binding, (ty, info)) in (2..).zip(&sampled) {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).descriptor_type(*ty).image_info(info));
         }
         unsafe { d.update_descriptor_sets(&writes, &[]) };
 
@@ -874,18 +901,25 @@ impl Tracer {
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
-        self.frames = self.frames.wrapping_add(1);
-        let (pipeline, strength, max_depth) = match work {
-            Pass::View => (self.pipelines[0], 0.0, 0.0),
-            Pass::Occlusion { strength, max_depth, .. } => (self.pipelines[1], *strength, *max_depth),
+        let (strength, max_depth) = match work {
+            Pass::View => (0.0, 0.0),
+            Pass::Occlusion { strength, max_depth, .. } => (*strength, *max_depth),
         };
-        let params = Params { projection: *projection, frame: self.frames, radius: AO_RADIUS, strength, max_depth };
+        let params = Params { projection: *projection, radius: AO_RADIUS, strength, max_depth };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
-        unsafe {
+        let dispatch = |pipeline, width: u32, height: u32| unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
+        };
+        match work {
+            Pass::View => dispatch(self.pipelines[0], width, height),
+            Pass::Occlusion { .. } => {
+                dispatch(self.pipelines[1], width.div_ceil(2), height.div_ceil(2));
+                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+                dispatch(self.pipelines[2], width, height);
+            }
         }
         // A blit, unlike a copy, converts to the target's format.
         barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
@@ -903,6 +937,9 @@ impl Tracer {
         if layout != general {
             vk_.transition(surface, colour, layout, general);
         }
+        if occlusion_layout != general {
+            vk_.transition(occlusion_surface, colour, occlusion_layout, general);
+        }
         vk_.transition(dest.this, colour, dest.layout, general);
         if let Some(depth) = &depth {
             vk_.transition(depth.this, depth.aspects(), depth.layout, general);
@@ -916,6 +953,9 @@ impl Tracer {
         vk_.transition(dest.this, colour, general, dest.layout);
         if layout != general {
             vk_.transition(surface, colour, general, layout);
+        }
+        if occlusion_layout != general {
+            vk_.transition(occlusion_surface, colour, general, occlusion_layout);
         }
         submitted.map_err(err("submit"))?;
         self.in_flight = true;
@@ -981,11 +1021,14 @@ impl Tracer {
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
 /// post-processing and HUD still draw on top. The occlusion runs instead of
-/// HBAO+: it rebuilds each pixel's view-space point from the depth buffer and
-/// the same projection, takes its normal from the neighbouring depths, and
-/// casts four short cosine-weighted rays; the target's colour times the open
-/// share, with HBAO+'s scale and power, is blitted back over the target, so
-/// the passes after it see it as they saw HBAO+'s.
+/// HBAO+: at half resolution it rebuilds each pixel's view-space point from
+/// the depth buffer and the same projection, takes its normal from the
+/// neighbouring depths, and casts four short rays that stop at their first
+/// hit, each 4x4 block of pixels covering 64 directions; a full-resolution
+/// pass averages each block over the pixels at its depth, and the target's
+/// colour times that open share, with HBAO+'s scale and power, is blitted
+/// back over the target, so the passes after it see it as they saw HBAO+'s.
+/// Draws that write no depth, such as water, are left out of the scene.
 pub fn capture_scene(module: &ModuleInfo) -> bool {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \
