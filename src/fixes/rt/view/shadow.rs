@@ -654,9 +654,9 @@ impl Masker {
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             let (tw, th) = trace_size(mask.target.0, mask.target.1);
-            // The trace, the blurs and the encode, each part timed; the
-            // checkerboard is encoded alone.
-            let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width, mask.height)]];
+            // The trace, the blurs and the encode, four texels across per
+            // invocation, each part timed; the checkerboard is encoded alone.
+            let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width.div_ceil(4), mask.height)]];
             for (part, passes) in parts.into_iter().enumerate() {
                 for &(pipeline, width, height) in passes.iter().filter(|p| traced || p.0 == 3) {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);

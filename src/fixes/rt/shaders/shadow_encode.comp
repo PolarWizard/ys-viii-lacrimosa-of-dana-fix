@@ -25,18 +25,13 @@ layout(push_constant) uniform Params {
 // The dither's thresholds' ranks, by row then column modulo 4.
 const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
 
-void main() {
-    ivec2 size = imageSize(mask);
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(px, size))) {
-        return;
-    }
+// The mask texel at px: 1 lit, 0 in shadow.
+float encode(ivec2 px, ivec2 size) {
     vec2 target = vec2(info.yz);
     // The texel's centre in the target's pixels, whose centres are at k + 0.5.
     vec2 pixel = vec2(px - (size - ivec2(info.yz)) / 2);
     if (any(lessThan(pixel, vec2(0.0))) || any(greaterThan(pixel, target))) {
-        imageStore(mask, px, vec4(1.0));
-        return;
+        return 1.0;
     }
     float v;
     if (info.x == 0u) {
@@ -63,5 +58,18 @@ void main() {
         v = min(sum.x, sum.y) / sum.z;
     }
     float threshold = (RANKS[(px.y & 1) * 4 + (px.x & 3)] + 0.5) / 8.0;
-    imageStore(mask, px, vec4(v > threshold ? 1.0 : 0.0));
+    return v > threshold ? 1.0 : 0.0;
+}
+
+// Four texels across per invocation.
+void main() {
+    ivec2 size = imageSize(mask);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 1);
+    if (px.y >= size.y) {
+        return;
+    }
+    for (int i = 0; i < 4 && px.x + i < size.x; i++) {
+        ivec2 p = px + ivec2(i, 0);
+        imageStore(mask, p, vec4(encode(p, size)));
+    }
 }

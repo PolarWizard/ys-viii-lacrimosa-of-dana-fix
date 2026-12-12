@@ -17,8 +17,10 @@ layout(binding = 3, rgba16f) uniform readonly image2D traced;
 layout(binding = 4, rgba16f) uniform image2D across;
 layout(binding = 5, rgba16f) uniform writeonly image2D down;
 
-// Samples each way: two of the widest gaussian width.
-const int REACH = 16;
+// Taps each way: every sample out to 4, then every other one, which stands
+// for the one skipped too, out to 16, two of the widest gaussian width.
+const int TAPS = 10;
+const int OFFSETS[TAPS + 1] = int[](0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16);
 
 vec4 source(ivec2 p) {
     return AXIS == 0 ? imageLoad(traced, p) : imageLoad(across, p);
@@ -46,7 +48,8 @@ void main() {
         float tolerance = 0.02 * z + 0.05;
         float sum = 0.0;
         float weight = 0.0;
-        for (int j = -REACH; j <= REACH; j++) {
+        for (int k = -TAPS; k <= TAPS; k++) {
+            int j = k < 0 ? -OFFSETS[-k] : OFFSETS[k];
             ivec2 p = h + j * step;
             if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
                 continue;
@@ -57,7 +60,7 @@ void main() {
             float w = 0.0;
             if (zj > 0.0 && expected > 0.0) {
                 float s = max(self.y, o.y);
-                w = exp(-0.5 * float(j * j) / (s * s)) * max(0.0, 1.0 - abs(zj - 1.0 / expected) / tolerance);
+                w = (abs(j) > 4 ? 2.0 : 1.0) * exp(-0.5 * float(j * j) / (s * s)) * max(0.0, 1.0 - abs(zj - 1.0 / expected) / tolerance);
             }
             if (j == 0) {
                 w = 1.0;
