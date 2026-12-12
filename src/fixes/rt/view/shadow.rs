@@ -44,9 +44,11 @@ const STAMPS: u32 = 4;
 const TRACE_SCALE: f64 = 0.4;
 
 /// The sun's angular radius, in degrees, that sets how fast penumbrae widen
-/// with the blocker's distance: a little over the real sun's 0.27, toward
-/// the game's own softer shadows.
-const SUN_RADIUS: f64 = 0.4;
+/// with the blocker's distance. An artistic choice well under the real
+/// sun's 0.27: with that, shadows of far casters such as cliffs come out
+/// nearly as soft as the game's own filtered ones, and this keeps them a
+/// little softer than hard instead.
+const SUN_RADIUS: f64 = 0.1;
 
 /// `Gfx_RecordSetCB`'s stage numbers for the vertex and pixel shaders.
 const VS: u32 = 5;
@@ -297,8 +299,9 @@ fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, s
     let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
     let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
     // A length across the view at unit depth spans projection[0] times half
-    // the trace's width in samples.
-    let spread = sun_radius().to_radians().tan() * f64::from(projection[0]) * f64::from(trace_size(target.0, target.1).0) / 2.0;
+    // the trace's width in samples; a disc of radius r spreads light as a
+    // gaussian of width r / 2.
+    let spread = sun_radius().to_radians().tan() * f64::from(projection[0]) * f64::from(trace_size(target.0, target.1).0) / 4.0;
     Some(Params {
         unproject: unproject.map(|x| x as f32),
         to_shadow: to_shadow.map(|x| x as f32),
@@ -1040,9 +1043,10 @@ pub fn after_main_pass() {
 /// terminator still face the sun where the facet does not, so a facet test
 /// there would cut straight-edged dark wedges into sunlit rock; the game's
 /// own N.L term darkens those points by the smooth normal. The visibility is
-/// then blurred across and down by a gaussian as wide as the sun's disc seen
-/// from the receiver over the blocker's distance, on screen at the point's
-/// depth, and only among samples on the same surface, so penumbrae widen
+/// then blurred across and down by a gaussian whose width is half the
+/// radius of the sun's disc seen from the receiver over the blocker's
+/// distance, as a disc's own spread is, on screen at the point's depth,
+/// capped at three samples, and only among samples on the same surface, so penumbrae widen
 /// away from their casters as a real sun's do: each sample takes the widest
 /// width of the samples within two of their own widths, so both sides of an
 /// edge blur alike and its profile rises evenly. Each sample also filters

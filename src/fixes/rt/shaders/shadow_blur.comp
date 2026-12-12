@@ -19,7 +19,7 @@ layout(binding = 4, rgba16f) uniform image2D across;
 layout(binding = 5, rgba16f) uniform writeonly image2D down;
 
 // Taps each way, every sample: two of the widest gaussian width.
-const int TAPS = 16;
+const int TAPS = 6;
 
 vec4 source(ivec2 p) {
     return AXIS == 0 ? imageLoad(traced, p) : imageLoad(across, p);

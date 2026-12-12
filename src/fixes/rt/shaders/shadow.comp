@@ -42,7 +42,7 @@ layout(push_constant) uniform Params {
 const float GRAZING = 0.1;
 // The penumbra's gaussian width bounds, in samples.
 const float LEAST_WIDTH = 1.0;
-const float MOST_WIDTH = 8.0;
+const float MOST_WIDTH = 3.0;
 // The widest spiral filter value the shadow map is read with, for the
 // casters only it holds: a radius of 3.2 of its texels, against the 8 of
 // the game's widest setting, 10.
