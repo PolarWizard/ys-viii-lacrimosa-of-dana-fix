@@ -198,14 +198,15 @@ fn after_flush(ctx: &Context, first: bool) {
 /// meshes the traced frame builds. After each late-pass flush a hook records
 /// a command of type 0x14 whose payload starts with a non-canonical value; at
 /// replay the HBAO+ detour sees that value and runs the water pass in place of
-/// HBAO+, right after the water draws. The pass copies the scene colour and
-/// casts one ray per pixel of the rectangle the water meshes' boxes cover on
+/// HBAO+, right after the water draws. The pass reads the scene colour (the
+/// image itself where it can be sampled, else a copy) and casts one ray per
+/// pixel of the rectangle the water meshes' boxes cover on
 /// screen (the whole screen when one reaches behind the eye, or its mesh's
-/// box is not read back yet) from the eye into the water scene; a hit beyond
-/// the depth buffer's point is water behind a nearer surface, and a hit on a
-/// surface facing up in the world is water. From the hit a mirrored ray goes
+/// box is not read back yet) from the eye into the water scene, no farther
+/// than the depth buffer's point, so water behind a nearer surface is not
+/// found; a hit on a surface facing up in the world is water. From the hit a mirrored ray goes
 /// into the traced frame's static scene, which holds no water, so water never
-/// mirrors itself. The mirrored colour is the copy's where the ray's hit
+/// mirrors itself. The mirrored colour is the scene colour where the ray's hit
 /// projects on screen, as that is the surface's lit colour, but only where
 /// the screen shows that hit: the depth buffer there lies at the hit's
 /// distance, and the point is clear of the screen's edges. A hit off screen,
@@ -595,12 +596,32 @@ impl Water {
         }
         .map_err(err("water depth view"))?;
         slot.views.push(depth_view);
+        // The shader reads the scene colour itself where it can sample it as
+        // the copy's format, else a copy of it.
+        let sampled = dest.usage.contains(vk::ImageUsageFlags::SAMPLED) && dest.format == vk::Format::R8G8B8A8_UNORM;
+        let source = if sampled {
+            let view = unsafe {
+                d.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(dest.image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(dest.format)
+                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
+                    None,
+                )
+            }
+            .map_err(err("water colour view"))?;
+            slot.views.push(view);
+            view
+        } else {
+            o.before.view
+        };
 
         let scenes = [tracer.tlas, self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&scenes);
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
-            (image(tracer.sampler, depth_view), image(tracer.sampler, o.before.view), image(vk::Sampler::null(), o.colour.view));
+            (image(tracer.sampler, depth_view), image(tracer.sampler, source), image(vk::Sampler::null(), o.colour.view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
         let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(slot.set).dst_binding(binding).descriptor_type(ty);
@@ -670,7 +691,9 @@ impl Water {
             // From once the work before it on the queue is done.
             d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
-            d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
+            if !sampled {
+                d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
+            }
             d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 32 - cleared, 0);
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);

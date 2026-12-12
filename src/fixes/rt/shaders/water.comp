@@ -8,25 +8,23 @@
 // surface is not found; a hit on a surface facing up is water. Water mirrors
 // about world up, so the slightly tilted triangles of a level stretch mirror
 // one continuous image instead of one with a seam at each polygon edge. The
-// reflected ray goes into the static scene. A hit is
-// mirrored only where the screen shows it: it lies on screen, the depth
-// buffer there is at its distance, and it is clear of the screen's edges,
-// with the copied colour there. Hidden behind a nearer surface (such as
-// foliage, which the static scene leaves out), it takes the pixels around
-// that show a surface at its distance, the hidden surface seen past the
-// nearer one. A hit off screen, behind the eye or with no such pixels around
-// has no colour on screen, and its pixel keeps the water's own; the weight
-// fades over a band at the edges and at the depth tolerance, so those
-// regions have no hard borders. A miss takes the sky where its direction
-// lies on screen, else the frame's average sky. The reflection is blended in
-// by Schlick's Fresnel for water (F0 0.02), weak looking down and strong at
-// grazing angles, and fades out as the surface turns steep (rapids, falls),
-// whose white water does not mirror. With the
-// debug view on, water is shown
-// cyan instead. Only water pixels are written: the output already holds the
-// scene colour, copied into it, so the rectangle copied back leaves every
-// other pixel as it was. The counts the test harness reads are kept only
-// when COUNT is set.
+// reflected ray goes into the static scene. A hit is mirrored only where the
+// screen shows it: it lies on screen, the depth buffer there is at its
+// distance, and it is clear of the screen's edges; it takes the scene colour
+// there. Hidden behind a nearer surface (such as foliage, which the static
+// scene leaves out), it takes the pixels around that show a surface at its
+// distance, the hidden surface seen past the nearer one. A hit off screen,
+// behind the eye or with no such pixels around has no colour on screen, and
+// its pixel keeps the water's own; the weight fades over a band at the edges
+// and at the depth tolerance, so those regions have no hard borders. A miss
+// takes the sky where its direction lies on screen, else the frame's average
+// sky. The reflection is blended in by Schlick's Fresnel for water (F0 0.02),
+// weak looking down and strong at grazing angles, and fades out as the
+// surface turns steep (rapids, falls), whose white water does not mirror.
+// With the debug view on, water is shown cyan instead. Only water pixels are
+// read and written: the output already holds the scene colour, copied into
+// it, so the rectangle copied back leaves every other pixel as it was. The
+// counts the test harness reads are kept only when COUNT is set.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
 layout(binding = 0) uniform accelerationStructureEXT scene;
@@ -123,15 +121,15 @@ void main() {
     if (all(lessThan(ivec2(gl_GlobalInvocationID.xy), rect.zw))) {
         vec4 ahead = unproject * vec4(ndcOf(px, size), 0.5, 1.0);
         vec3 dir = normalize(ahead.xyz / ahead.w);
+        // The ray stops at the surface the depth buffer holds, so water behind
+        // it is not found, and most rays end before reaching the water at all
+        // (the sky is infinitely far).
+        float shown = shownDistance(px, size);
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, dir, 1.0e7);
+        rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, dir, shown < 0.0 ? 1.0e7 : shown * 1.02 + 0.1);
         while (rayQueryProceedEXT(q)) {}
-        // Water behind the surface the depth buffer holds is hidden (the sky
-        // is infinitely far). Only pixels whose ray found water read the
-        // depth and colour, and only water pixels are written.
-        bool found = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
-        float shown = found ? shownDistance(px, size) : 0.0;
-        if (found && (shown < 0.0 || rayQueryGetIntersectionTEXT(q, true) <= shown * 1.02 + 0.1)) {
+        // Only water pixels read the colour and are written.
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
             vec4 c = texelFetch(before, px, 0);
             vec3 v[3];
             rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, v);
