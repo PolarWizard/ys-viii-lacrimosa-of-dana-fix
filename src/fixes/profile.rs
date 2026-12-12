@@ -901,7 +901,12 @@ unsafe extern "system" fn pending_bind(a: usize, b: usize, c: usize, d: usize) -
 /// Also where the ray-traced passes run, in place of HBAO+ or after it. The
 /// HBAO+ bucket's timestamps bracket the whole command: the tracer submits
 /// its Vulkan work between DXVK's flush of the work before it and the work
-/// after, on the same queue, so the bucket holds the traced passes too.
+/// after, on the same queue, so the bucket holds the traced passes too. It
+/// is an upper bound on them: the closing mark runs only once DXVK submits
+/// its next work, at its own next flush or at Present, so any GPU idle after
+/// the traced passes counts here (and, with Delete keeping HBAO+, the idle
+/// while the game thread records HBAO+ and the tracer's frame). The `rt gpu:`
+/// line holds the passes alone; the two agree when the verdict is gpu.
 unsafe extern "system" fn hbao(a: usize, b: usize, c: usize, d: usize) -> usize {
     let on = ON.load(Relaxed);
     if on {
