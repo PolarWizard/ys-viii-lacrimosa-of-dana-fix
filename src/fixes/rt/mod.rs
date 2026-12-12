@@ -2,6 +2,7 @@
 
 mod gpu;
 mod selftest;
+pub mod timing;
 pub mod view;
 mod vulkan;
 

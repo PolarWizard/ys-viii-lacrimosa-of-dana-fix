@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, V
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
+use super::timing::{self, Timing};
 use super::{INTEROP, Interop};
 use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
@@ -394,7 +395,9 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     LAST_DROPPED.store((total - draws.len()) as u32, Relaxed);
     TRACER.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let traced = (|| {
+        let started = Instant::now();
+        let mut hbao_time = Duration::ZERO;
+        let traced = (|| -> Res<()> {
             let interop = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
             if slot.is_none() {
                 *slot = Some(Tracer::new(interop)?);
@@ -411,9 +414,15 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             // does not hold; the colour before it is kept for those it does.
             if let (Pass::Occlusion { .. }, true, Some(hbao)) = (&work, HBAO_KEPT.load(Relaxed), pass.take()) {
                 tracer.save_colour(interop, &target)?;
+                let hbao_started = Instant::now();
                 result = hbao();
+                hbao_time = hbao_started.elapsed();
             }
-            tracer.frame(interop, frame, draws, &projection, &target, &work)
+            tracer.frame(interop, frame, draws, &projection, &target, &work)?;
+            if let Some(timing) = &mut tracer.timing {
+                timing.cpu(started.elapsed().saturating_sub(hbao_time));
+            }
+            Ok(())
         })();
         if let Err(e) = traced {
             log_error(&format!("rt: ray tracing off: {e}"));
@@ -658,6 +667,7 @@ struct Tracer {
     /// The last occlusion frame's number, view and projection.
     previous: Option<(u32, [f32; 16], [f32; 16])>,
     cutouts: cutout::Cutouts,
+    timing: Option<Timing>,
 }
 
 /// The shaders' push constants; the debug view's take only the projection.
@@ -806,6 +816,7 @@ impl Tracer {
         };
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
         let cutouts = cutout::Cutouts::new(d, &memory)?;
+        let timing = Timing::new(&instance, d, vk_.physical_device, vk_.queue_family);
         Ok(Tracer {
             device,
             accel,
@@ -832,6 +843,7 @@ impl Tracer {
             output: None,
             previous: None,
             cutouts,
+            timing,
         })
     }
 
@@ -843,6 +855,9 @@ impl Tracer {
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
             self.cutouts.read(&self.device);
+            if let Some(timing) = &mut self.timing {
+                timing.read(&self.device);
+            }
         }
         for (key, at, stride, vertices) in self.pending.drain(..) {
             let mut bounds = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
@@ -945,7 +960,7 @@ impl Tracer {
         let before = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
         let half = || image(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
         let (traced, history) = (half()?, [half()?, half()?]);
-        log(&format!("rt: tracing {width}x{height} into the scene colour"));
+        log(&format!("rt: tracing {width}x{height} into the scene colour, occlusion at {}x{}", width.div_ceil(2), height.div_ceil(2)));
         Ok(self.output.insert(Output { colour, before, traced, history, width, height }))
     }
 
@@ -971,9 +986,15 @@ impl Tracer {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(err("begin"))?;
+            if let Some(timing) = &mut self.timing {
+                timing.begin_save(d, cmd);
+            }
             d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
             d.cmd_copy_image(cmd, dest.image, general, image, general, &[region]);
             d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+            if let Some(timing) = &self.timing {
+                timing.stamp(d, cmd, timing::SAVE_END);
+            }
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
         let colour = vk::ImageAspectFlags::COLOR;
@@ -1321,12 +1342,21 @@ impl Tracer {
             )
         };
         let build = Stage::ACCELERATION_STRUCTURE_BUILD_KHR;
+        let stamp = |query| {
+            if let Some(timing) = &self.timing {
+                timing.stamp(&d, cmd, query);
+            }
+        };
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(err("begin"))?;
         }
+        if let Some(timing) = &self.timing {
+            timing.begin_frame(&d, cmd);
+        }
         self.cutouts.record(&d, cmd, self.sampler)?;
+        stamp(timing::MEASURE);
         if let Some(input) = &input {
             barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
             for f in &fresh {
@@ -1341,6 +1371,7 @@ impl Tracer {
             unsafe { accel.cmd_build_acceleration_structures(cmd, &infos, &ranges) };
             barrier(build, build);
         }
+        stamp(timing::BLAS);
         let geometry = [instances_geometry(self.instances.address)];
         let tlas_build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
@@ -1351,6 +1382,7 @@ impl Tracer {
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
+        stamp(timing::TLAS);
         let (strength, max_depth, reproject) = match work {
             Pass::View => (0.0, 0.0, None),
             Pass::Occlusion { strength, max_depth, .. } => {
@@ -1383,14 +1415,21 @@ impl Tracer {
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         };
+        // The debug view's trace counts as ao; its filter and composite are empty.
         match work {
-            Pass::View => dispatch(self.pipelines[0], width, height),
+            Pass::View => {
+                dispatch(self.pipelines[0], width, height);
+                stamp(timing::AO);
+                stamp(timing::FILTER);
+            }
             Pass::Occlusion { .. } => {
                 let (half_width, half_height) = (width.div_ceil(2), height.div_ceil(2));
                 dispatch(self.pipelines[1], half_width, half_height);
                 barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+                stamp(timing::AO);
                 dispatch(self.pipelines[2], half_width, half_height);
                 barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+                stamp(timing::FILTER);
                 dispatch(self.pipelines[3], width, height);
             }
         }
@@ -1401,6 +1440,7 @@ impl Tracer {
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
         unsafe { d.cmd_blit_image(cmd, out_image, general, dest.image, general, &[blit], vk::Filter::NEAREST) };
         barrier(Stage::TRANSFER, Stage::ALL_COMMANDS);
+        stamp(timing::COMPOSITE);
         unsafe { d.end_command_buffer(cmd) }.map_err(err("end"))?;
 
         // DXVK submits its pending work (and the images' moves to the layouts
