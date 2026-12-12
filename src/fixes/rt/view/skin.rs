@@ -40,9 +40,12 @@
 //! The palette is copied from its heap source at the moment the game copies
 //! it into the ring, before the ring is unmapped, and kept under the same
 //! (buffer, first constant) key the draw binds as cb1, as cb0's matrices are
-//! kept. Each copy carries the traced frame it was made in, and copies more
-//! than eight traced frames old are dropped, so a key the ring hands out
-//! again never finds a stale palette and the map stays small. A draw whose
+//! kept. A key the ring hands out again is overwritten by the next draw's
+//! copy, so a draw finds its own palette as long as every upload is copied.
+//! Uploads are not copied while the skinned meshes or the tracing are off,
+//! so then every copy is dropped: a draw recorded in that time finds no
+//! palette, never another draw's older one under its key. Copies more than
+//! eight frames old are dropped too, so the map stays small. A draw whose
 //! palette is missing, as on the first frame traced, is skipped.
 //!
 //! The skinning is the vertex shader's, run in a compute shader on copies of
@@ -93,10 +96,10 @@ pub static SKINNED: AtomicBool = AtomicBool::new(true);
 /// The palettes' largest size: 256 bones, the vertex shaders' `uBone[256]`.
 const MAX_PALETTE: u32 = 256 * 64;
 
-/// Traced frames a palette copy stays for.
+/// Frames a palette copy stays for.
 const PALETTE_FRAMES: u32 = 8;
 
-/// The traced frame count, which stamps each palette copy.
+/// The frame count, which stamps each palette copy.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 /// Each bone palette uploaded, by (ring buffer, first constant), with the
@@ -105,12 +108,12 @@ type Palette = Arc<[[f32; 4]]>;
 type Palettes = HashMap<(usize, u32), (u32, Palette)>;
 static PALETTES: LazyLock<Mutex<Palettes>> = LazyLock::new(Default::default);
 
-/// Palettes copied since the last traced frame, and their size range in
+/// Palettes copied since the last frame, and their size range in
 /// bytes.
 static RECORDED: AtomicU32 = AtomicU32::new(0);
 static LARGEST: AtomicU32 = AtomicU32::new(0);
 static SMALLEST: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Skinned draws left out since the last traced frame: no palette, another
+/// Skinned draws left out since the last frame: no palette, another
 /// vertex size, or past the caps.
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
 
@@ -138,7 +141,7 @@ pub(super) fn skip() {
     SKIPPED.fetch_add(1, Relaxed);
 }
 
-/// The palette uploaded under cb1's (buffer, first constant), if fresh.
+/// The palette uploaded under cb1's (buffer, first constant), if copied.
 pub(super) fn palette(buffer: usize, first: u32) -> Option<Palette> {
     lock(&PALETTES).get(&(buffer, first)).map(|(_, palette)| palette.clone())
 }
@@ -161,8 +164,8 @@ unsafe fn record(ctx: &Context) {
     SMALLEST.fetch_min(size, Relaxed);
 }
 
-/// Starts a traced frame: counts the palettes copied since the last, and
-/// drops the copies too old to be drawn.
+/// Starts a frame: counts the palettes copied since the last, and drops the
+/// copies too old to be drawn, or all of them while none are copied.
 pub(super) fn next_frame() {
     let (count, largest, smallest) = (RECORDED.swap(0, Relaxed), LARGEST.swap(0, Relaxed), SMALLEST.swap(u32::MAX, Relaxed));
     let skipped = SKIPPED.swap(0, Relaxed);
@@ -173,7 +176,8 @@ pub(super) fn next_frame() {
         LAST_SKIN_SKIPPED.store(skipped, Relaxed);
     }
     let generation = GENERATION.fetch_add(1, Relaxed).wrapping_add(1);
-    lock(&PALETTES).retain(|_, (made, _)| generation.wrapping_sub(*made) < PALETTE_FRAMES);
+    let copying = tracing() && SKINNED.load(Relaxed);
+    lock(&PALETTES).retain(|_, (made, _)| copying && generation.wrapping_sub(*made) < PALETTE_FRAMES);
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if count > 0 && (!LOGGED.swap(true, Relaxed) || generation.is_multiple_of(1800)) {
         log(&format!("rt: bone palettes {count}/frame, {smallest}..{largest} B, {skipped} skinned draws skipped"));
