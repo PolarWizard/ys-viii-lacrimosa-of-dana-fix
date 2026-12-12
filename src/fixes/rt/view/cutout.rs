@@ -28,7 +28,9 @@ const MAX_MEASURED: u32 = 256;
 /// are left out.
 const CUT_SHARE: f32 = 0.05;
 
-/// The mip level measured is the first no wider or taller than this.
+/// The mip level measured is the first no wider or taller than this; on a
+/// larger level (a texture with too few mips) the count samples a grid this
+/// size spread over it, as `cutout.comp` does.
 const MEASURED_SIZE: u32 = 128;
 
 /// A texture being measured, with its counter's texel total and the view
@@ -133,7 +135,7 @@ impl Cutouts {
     }
 
     /// A view of the level of `texture` to measure, the layout it is read
-    /// in, and the level's width and height.
+    /// in, and the width and height of the grid the count samples on it.
     fn level_view(d: &ash::Device, texture: &ID3D11Texture2D) -> Res<(vk::ImageView, vk::ImageLayout, u32, u32)> {
         let surface = unsafe { Surface::of(texture) }?;
         // DXVK keeps a texture between its commands in this layout.
@@ -151,7 +153,8 @@ impl Cutouts {
             )
         }
         .map_err(err("image view"))?;
-        Ok((view, surface.layout, (desc.Width >> level).max(1), (desc.Height >> level).max(1)))
+        let grid = |size: u32| (size >> level).clamp(1, MEASURED_SIZE);
+        Ok((view, surface.layout, grid(desc.Width), grid(desc.Height)))
     }
 
     /// Records into `cmd` a count of each queued texture's see-through
