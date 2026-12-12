@@ -929,12 +929,15 @@ impl Tracer {
     /// frees its build inputs and views.
     fn wait(&mut self) -> Res<()> {
         if self.in_flight {
+            let waited = Instant::now();
             unsafe { self.device.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("wait"))?;
+            let waited = waited.elapsed();
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
             self.cutouts.read(&self.device);
             if let Some(timing) = &mut self.timing {
                 timing.read(&self.device);
+                timing.wait(waited);
             }
         }
         for (key, at, stride, vertices) in self.pending.drain(..) {

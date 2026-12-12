@@ -418,9 +418,9 @@ fn execute(line: &str, shots: &Path) {
                     super::rt::view::LAST_DROPPED.load(Relaxed),
                     super::rt::view::LAST_CUT_OUT.load(Relaxed)
                 );
-                let [measure, blas, tlas, ao, filter, composite, save, cpu, sync] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
+                let [measure, blas, tlas, ao, filter, composite, save, cpu, sync, wait] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
                 line += &format!(
-                    ", rt gpu ms: measure {measure:.3} blas {blas:.3} tlas {tlas:.3} ao {ao:.3} filter {filter:.3} composite {composite:.3} save {save:.3}, rt cpu {cpu:.3} ms (DXVK sync {sync:.3})"
+                    ", rt gpu ms: measure {measure:.3} blas {blas:.3} tlas {tlas:.3} ao {ao:.3} filter {filter:.3} composite {composite:.3} save {save:.3}, rt cpu {cpu:.3} ms (GPU wait {wait:.3}, DXVK sync {sync:.3})"
                 );
                 use super::rt::view::skin;
                 line += &format!(
