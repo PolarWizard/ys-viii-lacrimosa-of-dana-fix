@@ -18,8 +18,8 @@ use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
-    D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD2, VK_NUMPAD3};
@@ -70,6 +70,8 @@ const PS_LEAST: usize = 0x60;
 static CHECKER: AtomicBool = AtomicBool::new(false);
 static TRACED: AtomicBool = AtomicBool::new(false);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// Set once a target too large for the mask has been logged.
+static TOO_LARGE: AtomicBool = AtomicBool::new(false);
 /// Set once both draw hooks are in: without them the keys do nothing, as
 /// nothing would clear the constant copies or put back a swap.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -221,6 +223,13 @@ fn mask_matrix(view: &[f32], projection: &[f32], target: (u32, u32)) -> [f32; 16
 fn mask_size(width: u32, height: u32) -> (u32, u32) {
     let size = |n: u32| n + 2 * n.div_ceil(18);
     (size(width), size(height))
+}
+
+/// Whether the mask for a target of `width` x `height` is within D3D11's
+/// largest 2D texture; the game's highest render scales give larger targets.
+fn mask_fits(width: u32, height: u32) -> bool {
+    let (width, height) = mask_size(width, height);
+    width.max(height) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
 }
 
 /// The trace's size for a target of `width` x `height`.
@@ -801,6 +810,12 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                 if w.camera == Some(camera) && masker.mask.as_ref().is_some_and(|m| m.target == target) {
                     return Ok(true);
                 }
+                if !mask_fits(target.0, target.1) {
+                    if !TOO_LARGE.swap(true, Relaxed) {
+                        log(&format!("rt: a {}x{} target needs a shadow mask over D3D11's largest texture; its shadows stay the game's", target.0, target.1));
+                    }
+                    return Ok(false);
+                }
                 // Once the frame's HBAO+ command has run, at most two passes
                 // until the next: the main pass's camera, and the late
                 // passes' of the frame before.
@@ -1045,7 +1060,7 @@ pub(super) fn install(module: &ModuleInfo) {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_matrix, mask_size, multiply, receives, sun_direction, trace_params, trace_size};
+    use super::{mask_fits, mask_matrix, mask_size, multiply, receives, sun_direction, trace_params, trace_size};
 
     fn apply(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
         std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i * 4 + j]).sum())
@@ -1133,6 +1148,8 @@ mod tests {
     fn mask_covers_the_inset() {
         assert_eq!(mask_size(7680, 2160), (8534, 2400));
         assert_eq!(trace_size(7680, 2160), (3072, 864));
+        assert!(mask_fits(7680, 2160) && mask_fits(14744, 4320));
+        assert!(!mask_fits(15360, 4320));
     }
 
     #[test]
