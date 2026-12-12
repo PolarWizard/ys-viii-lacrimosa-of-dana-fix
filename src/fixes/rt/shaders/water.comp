@@ -2,11 +2,16 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 
-// Water, one invocation per pixel of the scene colour. The eye's ray goes
-// into the water scene no farther than the depth buffer's point, so water
-// behind a nearer surface is not found; a hit on a surface facing up is
-// water, shown cyan. Every other pixel keeps the copied colour, as the whole
-// image is written back.
+// Reflections on water, one invocation per pixel of the scene colour. The
+// eye's ray goes into the water scene no farther than the depth buffer's
+// point, so water behind a nearer surface is not found; a hit on a surface
+// facing up is water. Its reflected ray goes into the static scene: a hit
+// takes the copied colour where it lies on screen (at the screen's edge when
+// it lies off it, the average sky behind the eye), a miss the sky where its direction lies on screen, else
+// the frame's average sky. The reflection is blended in by Schlick's Fresnel
+// for water (F0 0.02), weak looking down and strong at grazing angles. With
+// the debug view on, water is shown cyan instead. Every other pixel keeps the
+// copied colour, as the whole image is written back.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1) uniform accelerationStructureEXT water;
@@ -30,11 +35,25 @@ layout(push_constant) uniform Params {
     uint show;
 };
 
-shared uint counted;
+// Water pixels, reflections that hit (and of them off screen), and misses.
+shared uint counts[4];
+
+// The pixel a view-space point or direction (w = 0) projects to, and whether
+// it is on screen; false too behind the eye.
+bool project(vec4 v, ivec2 size, out ivec2 at) {
+    vec4 clip = proj * v;
+    vec2 uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
+    at = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
+    return clip.w > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+}
+
+bool isSky(float z) {
+    return z <= 0.0 || z >= 1.0;
+}
 
 void main() {
-    if (gl_LocalInvocationIndex == 0u) {
-        counted = 0u;
+    if (gl_LocalInvocationIndex < 4u) {
+        counts[gl_LocalInvocationIndex] = 0u;
     }
     barrier();
     ivec2 size = imageSize(target);
@@ -48,7 +67,7 @@ void main() {
         // The sky, at either end of the depth range, is infinitely far.
         float z = texelFetch(depth, px, 0).r;
         float far = 1.0e7;
-        if (z > 0.0 && z < 1.0) {
+        if (!isSky(z)) {
             vec4 p = unproject * vec4(ndc, z, 1.0);
             far = length(p.xyz / p.w) * 1.02 + 0.1;
         }
@@ -62,16 +81,50 @@ void main() {
             if (dot(n, dir) > 0.0) {
                 n = -n;
             }
+            float facing = dot(n, -dir);
             // Falls, glass and other steep surfaces are not mirrors.
             if (dot(n, normalize(up.xyz)) >= 0.9) {
-                atomicAdd(counted, 1u);
-                c.rgb = vec3(0.0, 1.0, 1.0) * (0.3 + 0.7 * dot(n, -dir));
+                atomicAdd(counts[0], 1u);
+                if (show != 0u) {
+                    c.rgb = vec3(0.0, 1.0, 1.0) * (0.3 + 0.7 * facing);
+                } else {
+                    float t = rayQueryGetIntersectionTEXT(q, true);
+                    // Off the surface by more than its error at this distance.
+                    vec3 origin = dir * t + n * (0.01 + 0.002 * t);
+                    vec3 r = reflect(dir, n);
+                    rayQueryEXT s;
+                    rayQueryInitializeEXT(s, scene, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, r, 1.0e4);
+                    while (rayQueryProceedEXT(s)) {}
+                    vec3 mirrored = sky.rgb;
+                    ivec2 at;
+                    if (rayQueryGetIntersectionTypeEXT(s, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                        atomicAdd(counts[1], 1u);
+                        vec3 hit = origin + r * rayQueryGetIntersectionTEXT(s, true);
+                        bool behind = (proj * vec4(hit, 1.0)).w <= 0.0;
+                        if (!project(vec4(hit, 1.0), size, at)) {
+                            atomicAdd(counts[2], 1u);
+                        }
+                        if (!behind) {
+                            mirrored = texelFetch(before, at, 0).rgb;
+                        }
+                    } else {
+                        atomicAdd(counts[3], 1u);
+                        if (project(vec4(r, 0.0), size, at) && isSky(texelFetch(depth, at, 0).r)) {
+                            mirrored = texelFetch(before, at, 0).rgb;
+                        }
+                    }
+                    float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
+                    c.rgb = mix(c.rgb, mirrored, fresnel);
+                }
             }
         }
         imageStore(target, px, c);
     }
     barrier();
-    if (gl_LocalInvocationIndex == 0u && counted > 0u) {
-        atomicAdd(pixels, counted);
+    if (gl_LocalInvocationIndex == 0u && counts[0] > 0u) {
+        atomicAdd(pixels, counts[0]);
+        atomicAdd(hits, counts[1]);
+        atomicAdd(offscreen, counts[2]);
+        atomicAdd(misses, counts[3]);
     }
 }
