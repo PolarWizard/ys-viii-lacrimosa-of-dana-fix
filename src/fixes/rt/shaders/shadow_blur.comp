@@ -10,18 +10,18 @@
 // the widest width that reached it, for the pass down.
 layout(constant_id = 0) const int AXIS = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
-// Visibility, width, view depth (0 where no surface), the shadow map's share.
+// Visibility, width, view depth (0 where no surface), the shadow map's
+// share; after the pass across the width is the widest met, and after the
+// pass down it is unused.
 layout(binding = 3, rgba16f) uniform readonly image2D traced;
-// Visibility and width after the pass across.
 layout(binding = 4, rgba16f) uniform image2D across;
-// Visibility after both passes.
 layout(binding = 5, rgba16f) uniform writeonly image2D down;
 
 // Samples each way: two of the widest gaussian width.
 const int REACH = 16;
 
-vec2 source(ivec2 p) {
-    return AXIS == 0 ? imageLoad(traced, p).rg : imageLoad(across, p).rg;
+vec4 source(ivec2 p) {
+    return AXIS == 0 ? imageLoad(traced, p) : imageLoad(across, p);
 }
 
 void main() {
@@ -31,16 +31,16 @@ void main() {
         return;
     }
     ivec2 step = AXIS == 0 ? ivec2(1, 0) : ivec2(0, 1);
-    vec2 self = source(h);
-    float z = imageLoad(traced, h).b;
+    vec4 self = source(h);
+    float z = self.b;
     float open = self.x;
     float widest = self.y;
     if (z > 0.0) {
         // The slope of 1/depth, which is linear across a plane on screen,
         // from the neighbour nearer in depth, so a sample on an edge keeps
         // its own surface's.
-        float zb = imageLoad(traced, clamp(h - step, ivec2(0), size - 1)).b;
-        float za = imageLoad(traced, clamp(h + step, ivec2(0), size - 1)).b;
+        float zb = source(clamp(h - step, ivec2(0), size - 1)).b;
+        float za = source(clamp(h + step, ivec2(0), size - 1)).b;
         float inv = 1.0 / z;
         float slope = abs(za - z) < abs(z - zb) ? (za > 0.0 ? 1.0 / za - inv : 0.0) : (zb > 0.0 ? inv - 1.0 / zb : 0.0);
         float tolerance = 0.02 * z + 0.05;
@@ -51,8 +51,8 @@ void main() {
             if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
                 continue;
             }
-            vec2 o = source(p);
-            float zj = imageLoad(traced, p).b;
+            vec4 o = source(p);
+            float zj = o.b;
             float expected = inv + float(j) * slope;
             float w = 0.0;
             if (zj > 0.0 && expected > 0.0) {
@@ -71,8 +71,8 @@ void main() {
         open = sum / weight;
     }
     if (AXIS == 0) {
-        imageStore(across, h, vec4(open, widest, 0.0, 0.0));
+        imageStore(across, h, vec4(open, widest, self.ba));
     } else {
-        imageStore(down, h, vec4(open));
+        imageStore(down, h, vec4(open, 0.0, self.ba));
     }
 }

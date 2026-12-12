@@ -13,7 +13,7 @@
 // samples on the texel's surface, darkened by the shadow map's share.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r32f) uniform writeonly image2D mask;
-layout(binding = 3, rgba16f) uniform readonly image2D traced;
+// The blurred visibility, unused, view depth and the shadow map's share.
 layout(binding = 5, rgba16f) uniform readonly image2D down;
 
 layout(push_constant) uniform Params {
@@ -43,21 +43,21 @@ void main() {
         ivec2 cell = ivec2(floor(pixel / 32.0));
         v = float((cell.x + cell.y) & 1);
     } else {
-        ivec2 tsize = imageSize(traced);
+        ivec2 tsize = imageSize(down);
         vec2 at = pixel / target * vec2(tsize) - 0.5;
         ivec2 base = ivec2(floor(at));
         vec2 f = at - vec2(base);
-        float zref = imageLoad(traced, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
+        float zref = imageLoad(down, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
         vec3 sum = vec3(0.0);
         for (int y = 0; y < 2; y++) {
             for (int x = 0; x < 2; x++) {
                 ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
-                vec4 t = imageLoad(traced, q);
+                vec4 t = imageLoad(down, q);
                 float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
                 if (abs(t.b - zref) > 0.02 * zref + 0.05) {
                     w = 0.0;
                 }
-                sum += vec3(imageLoad(down, q).r, t.a, 1.0) * w;
+                sum += vec3(t.r, t.a, 1.0) * w;
             }
         }
         v = min(sum.x, sum.y) / sum.z;

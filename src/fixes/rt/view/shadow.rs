@@ -35,6 +35,9 @@ const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
 const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
 
+/// Timestamps per mask pass: its start and the end of each of its three parts.
+const STAMPS: u32 = 4;
+
 /// Trace samples per pixel of the game's target, along each axis.
 const TRACE_SCALE: f64 = 0.5;
 
@@ -386,11 +389,12 @@ struct Masker {
     /// HBAO+ commands does not wait for the first.
     slots: [Slot; 2],
     next: usize,
-    /// Each slot's start and end timestamps, the milliseconds per tick, and
-    /// the GPU time and count of the passes since the last log line.
+    /// Each slot's timestamps (start, after the trace, the blurs and the
+    /// encode), the milliseconds per tick, and the GPU time of each part
+    /// and count of the passes since the last log line.
     stamps: vk::QueryPool,
     tick_ms: f64,
-    gpu_ms: f64,
+    gpu_ms: [f64; 3],
     timed: u32,
     since: Instant,
 }
@@ -493,7 +497,7 @@ impl Masker {
         let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
         let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default().address_mode_u(clamp).address_mode_v(clamp), None) }
             .map_err(err("shadow sampler"))?;
-        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(4), None) }
+        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * STAMPS), None) }
             .map_err(err("shadow timestamps"))?;
         let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
         Ok(Masker {
@@ -508,7 +512,7 @@ impl Masker {
             next: 0,
             stamps,
             tick_ms,
-            gpu_ms: 0.0,
+            gpu_ms: [0.0; 3],
             timed: 0,
             since: Instant::now(),
         })
@@ -522,17 +526,23 @@ impl Masker {
             unsafe { d.wait_for_fences(&[slot.fence], true, 2_000_000_000) }.map_err(err("shadow wait"))?;
             unsafe { d.reset_fences(&[slot.fence]) }.map_err(err("shadow reset fence"))?;
             slot.in_flight = false;
-            let mut ticks = [0u64; 2];
-            if unsafe { d.get_query_pool_results(self.stamps, 2 * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
-                self.gpu_ms += ticks[1].wrapping_sub(ticks[0]) as f64 * self.tick_ms;
+            let mut ticks = [0u64; STAMPS as usize];
+            if unsafe { d.get_query_pool_results(self.stamps, STAMPS * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+                for (part, ms) in self.gpu_ms.iter_mut().enumerate() {
+                    *ms += ticks[part + 1].wrapping_sub(ticks[part]) as f64 * self.tick_ms;
+                }
                 self.timed += 1;
             }
             if self.timed > 0 && self.since.elapsed() >= Duration::from_secs(5) {
-                let ms = self.gpu_ms / f64::from(self.timed);
-                log(&format!("rt shadow gpu: {ms:.3} ms per mask pass ({} passes)", self.timed));
+                let [trace, blur, encode] = self.gpu_ms.map(|ms| ms / f64::from(self.timed));
+                let total = trace + blur + encode;
+                log(&format!(
+                    "rt shadow gpu: trace {trace:.3}, blur {blur:.3}, encode {encode:.3}, total {total:.3} ms per mask pass ({} passes)",
+                    self.timed
+                ));
                 #[cfg(feature = "autotest")]
-                LAST_SHADOW_GPU_US.store((ms * 1000.0) as u32, Relaxed);
-                (self.gpu_ms, self.timed, self.since) = (0.0, 0, Instant::now());
+                LAST_SHADOW_GPU_US.store((total * 1000.0) as u32, Relaxed);
+                (self.gpu_ms, self.timed, self.since) = ([0.0; 3], 0, Instant::now());
             }
         }
         if let Some(view) = slot.shadow_view.take() {
@@ -636,23 +646,26 @@ impl Masker {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(err("begin"))?;
-            d.cmd_reset_query_pool(cmd, self.stamps, 2 * i as u32, 2);
+            let first = STAMPS * i as u32;
+            d.cmd_reset_query_pool(cmd, self.stamps, first, STAMPS);
             // After the draws that read the last mask.
             barrier(all, compute);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2 * i as u32);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             let (tw, th) = trace_size(mask.target.0, mask.target.1);
-            // The checkerboard is encoded alone.
-            let passes: &[(usize, u32, u32)] =
-                if traced { &[(0, tw, th), (1, tw, th), (2, tw, th), (3, mask.width, mask.height)] } else { &[(3, mask.width, mask.height)] };
-            for &(pipeline, width, height) in passes {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);
-                d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
-                barrier(compute, compute);
+            // The trace, the blurs and the encode, each part timed; the
+            // checkerboard is encoded alone.
+            let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width, mask.height)]];
+            for (part, passes) in parts.into_iter().enumerate() {
+                for &(pipeline, width, height) in passes.iter().filter(|p| traced || p.0 == 3) {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);
+                    d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
+                    barrier(compute, compute);
+                }
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1 + part as u32);
             }
             barrier(compute, all);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2 * i as u32 + 1);
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
         let colour = vk::ImageAspectFlags::COLOR;
