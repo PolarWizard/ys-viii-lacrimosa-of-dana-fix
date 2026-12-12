@@ -1413,7 +1413,7 @@ impl Tracer {
         if let Some(address) = self.skins.prepare(&d, &accel, &self.memory, skinned, &camera_view.unwrap_or_default())? {
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
-                instance_custom_index_and_mask: vk::Packed24_8::new(skin::SKINNED_INDEX, 0xff),
+                instance_custom_index_and_mask: vk::Packed24_8::new(skin::SKINNED_INDEX, skin::SKINNED_MASK),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
                     vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
@@ -1439,7 +1439,7 @@ impl Tracer {
             let w = multiply(&world, &wide_view).map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
-                instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, 0xff),
+                instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, skin::STATIC_MASK),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
                     vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
@@ -1759,7 +1759,12 @@ impl Tracer {
 /// the same point, found through both frames' view and projection matrices
 /// and read from the four nearest pixels at its depth, keeping at most four
 /// frames where a point or ray of the block meets a skinned mesh (its
-/// instance's custom index bit), so a moving character leaves no trail. At
+/// instance's custom index bit), so a moving character leaves no trail. The
+/// skinned instance has its own instance mask bit, and the rays from a point
+/// the eye's ray finds on it trace only the static instances, so a character
+/// is darkened by the world but not by its own limbs, its hair cards (traced
+/// as whole quads) or another character, which HBAO+'s depth never sees
+/// either. At
 /// full resolution the target's colour times the open share, with HBAO+'s scale and power, is
 /// blitted back over the target, so the passes after it see it as they saw
 /// HBAO+'s; with HBAO+ kept, the copied colour times the open share is mixed

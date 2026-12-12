@@ -57,7 +57,9 @@
 //! frame's skinned draws, one geometry each, so a character that moves or
 //! leaves the view is never kept in an old pose, and two characters sharing a
 //! mesh are two geometries. The instance's custom index carries
-//! [`SKINNED_INDEX`], so the occlusion knows its hits move. The copies of the
+//! [`SKINNED_INDEX`], so the occlusion knows its hits move, and its own mask
+//! bit, [`SKINNED_MASK`], so the occlusion's rays from a point on a skinned
+//! mesh can pass it by. The copies of the
 //! game's buffers are held until the frame that reads them is done.
 //!
 //! While a frame lays out the same skinned draws as the last, in the same
@@ -102,6 +104,12 @@ pub(super) const STRIDE: u32 = 88;
 /// The custom index bit of the skinned meshes' instance; static meshes'
 /// indices stay far below it.
 pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
+
+/// The instance mask bits of the skinned meshes' instance and of the static
+/// ones; the occlusion's rays from a point on a skinned mesh trace only the
+/// static bit.
+pub(super) const SKINNED_MASK: u8 = 0x02;
+pub(super) const STATIC_MASK: u8 = 0x01;
 
 /// The most skinned draws and vertices one frame skins; the rest are
 /// skipped.
