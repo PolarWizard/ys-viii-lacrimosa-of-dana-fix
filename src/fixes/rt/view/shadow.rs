@@ -38,8 +38,10 @@ const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
 /// Timestamps per mask pass: its start and the end of each of its three parts.
 const STAMPS: u32 = 4;
 
-/// Trace samples per pixel of the game's target, along each axis.
-const TRACE_SCALE: f64 = 0.5;
+/// Trace samples per pixel of the game's target, along each axis: the
+/// blur's least width, a sample, is then 2.5 pixels, under the game's own
+/// filtered shadow edges.
+const TRACE_SCALE: f64 = 0.4;
 
 /// The sun's angular radius, in degrees, that sets how fast penumbrae widen
 /// with the blocker's distance: a little over the real sun's 0.27, toward
@@ -984,10 +986,11 @@ pub fn after_main_pass() {
 /// camera, after DXVK's work up to it, at most twice between two HBAO+
 /// commands, so not while the game draws menus.
 ///
-/// Traced, each sample of a grid at half the target's resolution casts a ray
+/// Traced, each sample of a grid at 0.4 of the target's resolution casts a ray
 /// from the eye through its screen point into the scene the last HBAO+
 /// command built, which lies in that frame's view space, and from the
-/// surface it hits a ray toward the sun, which finds the nearest blocker. A
+/// surface it hits a ray toward the sun, which finds the nearest blocker,
+/// unless the game's shadow map leaves the point no light at all. A
 /// facet within about 6 degrees of edge-on to the sun, or turned from it,
 /// casts no sun ray: the scene's meshes are low-poly and smooth-shaded, and
 /// the game lights them by their vertex normals, which near the shadow's
@@ -1124,7 +1127,7 @@ mod tests {
     #[test]
     fn mask_covers_the_inset() {
         assert_eq!(mask_size(7680, 2160), (8534, 2400));
-        assert_eq!(trace_size(7680, 2160), (3840, 1080));
+        assert_eq!(trace_size(7680, 2160), (3072, 864));
     }
 
     #[test]

@@ -102,6 +102,12 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     vec3 hit = eye.xyz + dir * t;
     float depth = t * dot(dir, forward);
     float lit = mapLit(hit, pixel);
+    // Where the shadow map leaves no light the point is dark whatever the
+    // sun ray finds, and a sample one blur width out is still within the
+    // map's own soft edge.
+    if (lit == 0.0) {
+        return vec4(0.0, LEAST_WIDTH, depth, lit);
+    }
 
     // The surface's facet normal, turned to face the eye. A facet at a
     // grazing angle to the sun or turned from it keeps the shadow map's
