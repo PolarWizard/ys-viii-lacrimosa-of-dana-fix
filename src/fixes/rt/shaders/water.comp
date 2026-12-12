@@ -19,7 +19,11 @@
 // screen or behind the eye has no colour on screen, and its pixel keeps the
 // water's own; the weight fades over a band at the edges and at the depth
 // tolerance, so those regions have no hard borders. A miss takes the sky
-// where its direction lies on screen, else the frame's average sky. The
+// where its direction lies on screen, else the frame's average sky, unless
+// the eye cannot see the ray's start: at the foot of a rock face rising from
+// the water, the start lifted off the water can be inside the rock, and the
+// ray leaves the scene through its back; such a pixel keeps the water's own
+// colour, not a pale line of sky along the shore. The
 // water's ripples, read as the slope of its own colour, tilt the mirror a
 // little, so it is not a sharp copy of upright things over moving water. The
 // reflection is blended in by Schlick's Fresnel for water (F0 0.02), weak
@@ -60,6 +64,9 @@ layout(push_constant) uniform Params {
 
 // Water pixels, reflections that hit (and of them off screen), and misses.
 shared uint counts[4];
+
+// The instance mask bit of the static meshes; the skinned instance has 0x02.
+const uint STATIC_INSTANCES = 0x01u;
 
 // Where a view-space point or direction (w = 0) projects to, 0 to 1 from the
 // screen's top left, and whether that is on screen in front of the eye.
@@ -145,10 +152,15 @@ void main() {
         vec3 dir = normalize(ahead.xyz / ahead.w);
         // The ray stops at the surface the depth buffer holds, so water behind
         // it is not found, and most rays end before reaching the water at all
-        // (the sky is infinitely far).
+        // (the sky is infinitely far). Past it only by the gap between the
+        // depth buffer's points and the traced surfaces they are on, as the
+        // water's vertex shaders draw its vertices unmoved: a rock face rising
+        // from the water is nearer than the water's plane behind it by little
+        // just above the waterline, and a longer stretch takes that rock for
+        // water, whose reflected ray starts behind the rock face.
         float shown = shownDistance(px, size);
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, dir, shown < 0.0 ? 1.0e7 : shown * 1.02 + 0.1);
+        rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, dir, shown < 0.0 ? 1.0e7 : shown * 1.003 + 0.01);
         while (rayQueryProceedEXT(q)) {}
         // Only water pixels read the colour and are written.
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
@@ -229,6 +241,13 @@ void main() {
                             if (isSky(texelFetch(depth, at, 0).r)) {
                                 mirrored = texelFetch(before, at, 0).rgb;
                             }
+                        }
+                        float reach = length(origin);
+                        rayQueryEXT eye;
+                        rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, STATIC_INSTANCES, vec3(0.0), 0.0, origin / reach, reach * 0.999);
+                        while (rayQueryProceedEXT(eye)) {}
+                        if (rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                            weight = 0.0;
                         }
                     }
                     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
