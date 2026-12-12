@@ -487,6 +487,16 @@ fn inside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
     })
 }
 
+/// Whether a mesh placed by `world`, with model-space `bounds`, has its origin
+/// within half the box's world-space diagonal of `at`: a pose that close to
+/// one the game drew this frame is the same object moved there, as two
+/// copies of one mesh that close would overlap.
+fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
+    let diagonal: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| f64::from(bounds[i + 3] - bounds[i]) * world[4 * i + j]).sum());
+    let distance: f64 = (0..3).map(|i| (world[12 + i] - at[i]).powi(2)).sum();
+    distance < diagonal.iter().map(|d| d * d).sum::<f64>() / 4.0
+}
+
 /// The view matrix most of the frame's draws were recorded with.
 fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
     let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
@@ -970,7 +980,8 @@ impl Tracer {
 
     /// Merges the frame's `draws`, seen with `view` and `projection`, into the
     /// kept instances, and drops the kept ones the frame shows are gone: those
-    /// wholly inside the view that the game did not draw, those it has not
+    /// wholly inside the view that the game did not draw, the old poses of a
+    /// mesh the game drew this frame close by, those it has not
     /// drawn for [`KEEP_FRAMES`], those whose buffers only the kept instances
     /// still hold, all of them after a camera cut, and past
     /// [`MAX_INSTANCES`] the least recently drawn.
@@ -988,7 +999,11 @@ impl Tracer {
             self.kept.clear();
         }
         self.camera = camera.map(|c| (c, now));
+        // Where the frame drew each mesh, so a mesh that moves leaves no
+        // trail of its earlier poses.
+        let mut drawn: HashMap<MeshKey, Vec<[f64; 3]>> = HashMap::new();
         for draw in draws {
+            drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
             self.kept.insert(draw.instance(), (draw, frame));
         }
         // The kept instances' own references to each buffer: a buffer with no
@@ -1015,7 +1030,11 @@ impl Tracer {
                 return false;
             }
             match meshes.get(&draw.key()) {
-                Some(Mesh { bounds: Some(bounds), .. }) => !inside(bounds, &multiply(&wide(&draw.matrices[..16]), &to_clip)),
+                Some(Mesh { bounds: Some(bounds), .. }) => {
+                    let world = wide(&draw.matrices[..16]);
+                    let moved = drawn.get(&draw.key()).is_some_and(|poses| poses.iter().any(|at| near(bounds, &world, at)));
+                    !moved && !inside(bounds, &multiply(&world, &to_clip))
+                }
                 Some(_) => true,
                 None => false,
             }
@@ -1474,7 +1493,9 @@ impl Tracer {
 /// turns. The host reads each new mesh's vertex bounds from the build input
 /// once the build is done. A kept instance is dropped when its bounds lie
 /// wholly inside the frustum and the game did not draw it, as the game draws
-/// every mesh with a part in view, so it is gone or moved; when it was not
+/// every mesh with a part in view, so it is gone or moved; when the game drew
+/// its mesh this frame within half the mesh's diagonal of it, as the same
+/// object moved, so a door or lift leaves no trail of poses; when it was not
 /// drawn for 600 frames; when the game has released its buffers, which the
 /// kept instances hold so their addresses stay theirs; and, all of them, when
 /// the camera jumps 50 m or the traced frames pause for a quarter second, as
@@ -1545,7 +1566,17 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{inside, invert, multiply};
+    use super::{inside, invert, multiply, near};
+
+    #[test]
+    fn pose_near_drawn_pose() {
+        // A 2 m box, scaled by 3 and placed at x = 10: half its diagonal is 3 * sqrt(3).
+        let bounds = [-1., -1., -1., 1., 1., 1.];
+        let world = [3., 0., 0., 0., 0., 3., 0., 0., 0., 0., 3., 0., 10., 0., 0., 1.];
+        assert!(near(&bounds, &world, &[10., 0., 0.]));
+        assert!(near(&bounds, &world, &[15., 0., 0.]));
+        assert!(!near(&bounds, &world, &[16., 0., 0.]));
+    }
 
     #[test]
     fn box_inside_frustum() {
