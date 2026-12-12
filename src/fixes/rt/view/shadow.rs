@@ -129,6 +129,16 @@ fn sun_radius() -> f64 {
 
 /// Whether a shadow mode is on, so the draws are captured and the constants
 /// copied.
+/// Waits for every mask pass in flight: they trace the top level the HBAO+
+/// command built last, and so the bottom levels it holds.
+pub(super) fn settle_all() -> Res<()> {
+    MASKER.with(|slot| {
+        let mut slot = slot.try_borrow_mut().map_err(|_| "shadow masker in use".to_string())?;
+        let Some(masker) = slot.as_mut() else { return Ok(()) };
+        (0..masker.slots.len()).try_for_each(|i| masker.settle(i))
+    })
+}
+
 pub fn on() -> bool {
     CHECKER.load(Relaxed) || TRACED.load(Relaxed)
 }

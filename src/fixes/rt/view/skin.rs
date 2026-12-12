@@ -462,6 +462,9 @@ impl Skins {
         if self.storage.as_ref().is_none_or(|g| g.size < sizes.acceleration_structure_size) {
             regrown = true;
             if self.bottom != vk::AccelerationStructureKHR::null() {
+                // The mask and water passes queued since the last traced
+                // frame may still trace it.
+                super::settle_tracing(d)?;
                 unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
                 self.bottom = vk::AccelerationStructureKHR::null();
             }

@@ -588,8 +588,8 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             if let Some(tracer) = slot.as_ref() {
                 let _ = water::settle(&tracer.device);
             }
-            // shortcut: drops the tracer without freeing its Vulkan objects, a one-off leak after an error.
-            *slot = None;
+            // shortcut: leaks the tracer, Vulkan and D3D11 objects alike, as work it submitted may still use them; a one-off leak after an error.
+            std::mem::forget(slot.take());
         }
     });
     result
@@ -713,8 +713,18 @@ fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], 
     Some(multiply(&multiply(&back, &wide(old_view)), &wide(old_projection)).map(|x| x as f32))
 }
 
+/// Waits for the shadow mask's and the water's passes, which trace the top
+/// level built last and so the bottom levels it holds.
+fn settle_tracing(d: &ash::Device) -> Res<()> {
+    water::settle(d)?;
+    shadow::settle_all()
+}
+
 struct Mesh {
     index: u32,
+    structure: vk::AccelerationStructureKHR,
+    /// The block its bottom level is in.
+    block: usize,
     address: vk::DeviceAddress,
     /// The least and greatest corners of its vertices, once read back.
     bounds: Option<[f32; 6]>,
@@ -731,6 +741,7 @@ struct Fresh {
     copies: [(vk::Buffer, vk::BufferCopy); 2],
     vertices: u64,
     structure: vk::AccelerationStructureKHR,
+    block: usize,
     address: vk::DeviceAddress,
     scratch_at: u64,
 }
@@ -804,11 +815,15 @@ struct Output {
     scale: u32,
 }
 
-/// Bottom levels live in 64 MB blocks of one buffer each.
+/// Bottom levels live in 64 MB blocks of one buffer each. A block is
+/// filled from the start and used again from the start once none of its
+/// bottom levels is left.
 struct Block {
     buffer: Buffer,
     size: u64,
     used: u64,
+    /// Its bottom levels not destroyed yet.
+    live: u32,
 }
 
 struct Tracer {
@@ -830,6 +845,10 @@ struct Tracer {
     /// How long the camera has moved over the traced frames.
     moving: Duration,
     blocks: Vec<Block>,
+    /// The bottom levels of the meshes evicted, with their block, destroyed
+    /// at the next traced frame: until then the last top level and the
+    /// passes tracing it may still reach them.
+    dead: Vec<(vk::AccelerationStructureKHR, usize)>,
     tlas: vk::AccelerationStructureKHR,
     tlas_scratch: Buffer,
     instances: Buffer,
@@ -1015,6 +1034,7 @@ impl Tracer {
             camera: None,
             moving: Duration::ZERO,
             blocks: Vec::new(),
+            dead: Vec::new(),
             tlas,
             tlas_scratch,
             instances,
@@ -1090,20 +1110,39 @@ impl Tracer {
         Ok(view)
     }
 
-    /// Room for a bottom level of `size` bytes: its buffer and offset.
-    // shortcut: bottom levels are never freed, so memory grows with every mesh seen; evict unused meshes for the AO pass.
-    fn storage(&mut self, size: u64) -> Res<(vk::Buffer, u64)> {
+    /// Room for a bottom level of `size` bytes: its buffer, offset and block.
+    fn storage(&mut self, size: u64) -> Res<(vk::Buffer, u64, usize)> {
         let size = size.next_multiple_of(256);
-        if let Some(block) = self.blocks.iter_mut().find(|b| b.size - b.used >= size) {
+        if let Some((i, block)) = self.blocks.iter_mut().enumerate().find(|(_, b)| b.size - b.used >= size) {
             block.used += size;
-            return Ok((block.buffer.buffer, block.used - size));
+            block.live += 1;
+            return Ok((block.buffer.buffer, block.used - size, i));
         }
         let block_size = size.max(64 << 20);
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
         let buffer = Buffer::new(&self.device, &self.memory, block_size, usage, false)?;
         let handle = buffer.buffer;
-        self.blocks.push(Block { buffer, size: block_size, used: size });
-        Ok((handle, 0))
+        self.blocks.push(Block { buffer, size: block_size, used: size, live: 1 });
+        Ok((handle, 0, self.blocks.len() - 1))
+    }
+
+    /// Destroys the bottom levels of the meshes evicted before the last
+    /// traced frame, once the passes that may trace the top level holding
+    /// them are done, and empties the blocks left without any.
+    fn bury(&mut self) -> Res<()> {
+        if self.dead.is_empty() {
+            return Ok(());
+        }
+        settle_tracing(&self.device)?;
+        for (structure, block) in self.dead.drain(..) {
+            unsafe { self.accel.destroy_acceleration_structure(structure, None) };
+            let block = &mut self.blocks[block];
+            block.live -= 1;
+            if block.live == 0 {
+                block.used = 0;
+            }
+        }
+        Ok(())
     }
 
     /// The traced images for a target of `width` x `height`, made again
@@ -1223,7 +1262,14 @@ impl Tracer {
         for buffer in held {
             *ours.entry(buffer.as_raw() as usize).or_default() += 1;
         }
-        self.meshes.retain(|_, mesh| mesh.buffers.iter().all(|b| unsafe { references(b) } > ours[&(b.as_raw() as usize)]));
+        let dead = &mut self.dead;
+        self.meshes.retain(|_, mesh| {
+            let held = mesh.buffers.iter().all(|b| unsafe { references(b) } > ours[&(b.as_raw() as usize)]);
+            if !held {
+                dead.push((mesh.structure, mesh.block));
+            }
+            held
+        });
         self.kept.retain(|_, (draw, ..)| self.meshes.contains_key(&draw.key()));
     }
 
@@ -1294,6 +1340,7 @@ impl Tracer {
     /// earlier frames, and traces `work` into `target`.
     fn frame(&mut self, vk_: &Interop, frame: u32, draws: Vec<Draw>, projection: &[f32; 16], target: &ID3D11Texture2D, work: &Pass) -> Res<()> {
         self.wait()?;
+        self.bury()?;
         // After the wait: the last frame's build copies read the buffers.
         self.evict_freed();
         log_projection_match(&draws, projection);
@@ -1380,6 +1427,7 @@ impl Tracer {
                 ],
                 vertices: vb_size / u64::from(draw.stride),
                 structure: vk::AccelerationStructureKHR::null(),
+                block: 0,
                 address: 0,
                 scratch_at: 0,
             });
@@ -1415,7 +1463,8 @@ impl Tracer {
                 .geometries(std::slice::from_ref(geometry));
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[f.key.2 / 3], &mut sizes) };
-            let (buffer, offset) = self.storage(sizes.acceleration_structure_size)?;
+            let (buffer, offset, block) = self.storage(sizes.acceleration_structure_size)?;
+            f.block = block;
             f.structure = unsafe {
                 accel.create_acceleration_structure(
                     &vk::AccelerationStructureCreateInfoKHR::default()
@@ -1448,7 +1497,7 @@ impl Tracer {
         }
         for f in &fresh {
             let index = self.meshes.len() as u32;
-            self.meshes.insert(f.key, Mesh { index, address: f.address, bounds: None, buffers: f.buffers.clone() });
+            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, address: f.address, bounds: None, buffers: f.buffers.clone() });
         }
         match &camera_view {
             Some(view) => self.keep(frame, draws, view, projection),
@@ -1657,7 +1706,11 @@ impl Tracer {
                 stamp(timing::FILTER);
                 dispatch(self.pipelines[3], width, height);
             }
-            Pass::Scene => {}
+            Pass::Scene => {
+                // No occlusion: its stamps mark nothing, so the frame's are all written.
+                stamp(timing::AO);
+                stamp(timing::FILTER);
+            }
         }
         // A blit, unlike a copy, converts to the target's format.
         if !matches!(work, Pass::Scene) {
