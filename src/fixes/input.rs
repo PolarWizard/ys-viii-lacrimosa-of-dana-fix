@@ -1,9 +1,10 @@
 //! Key and button state shared by the keyboard, the mouse and the pads.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::fixes::window::game_in_front;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, inject_hook, read, rip_target, write};
 
 /// `FUN_140012740(input, action, key bytes)`.
 type BoundKeyDownFn = unsafe extern "system" fn(usize, i32, usize) -> i32;
@@ -111,6 +112,98 @@ pub fn hold_mouse_binds(module: &ModuleInfo) -> bool {
     true
 }
 
+/// The buttons held without a break since before the pad state was last
+/// cleared.
+static KEPT: AtomicU32 = AtomicU32::new(0);
+/// The button mask of the previous input update.
+static LAST_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// The buttons that get no press edge on an update that reads `mask`:
+/// `previous` is the pad state's previous mask, `last` the mask the update
+/// before stored there, and `kept` the earlier answer. A `previous` of zero
+/// after a non-zero `last` means the state was cleared in between; then only
+/// the buttons that were already down before the clear and never released
+/// stay without an edge.
+fn kept_buttons(previous: u32, last: u32, kept: u32, mask: u32) -> u32 {
+    let cleared = previous == 0 && last != 0;
+    (if cleared { kept } else { previous }) & mask
+}
+
+/// Stops a button that was already held when an input lock began (a map
+/// change, a save, the moments after a load) from counting as pressed again
+/// when the lock ends.
+///
+/// # How it was found
+///
+/// The input update `FUN_1401d2cc0(pad state, .., CPad, &mask, ..)` reads
+/// the button mask and hands it to `FUN_1401d71b0`, whose first call
+/// `FUN_1401cba60` derives the presses from the mask the state kept at +0:
+///
+/// ```text
+/// CALL FUN_14001eb40            ; Input_ReadPad(CPad, 0)
+/// MOV  RCX,RBX                  ; sig start, 0x1401d2d2f
+/// MOV  [R14],EAX                ; the mask
+/// CALL FUN_140022660
+/// MOVSS XMM7,[RSP+0xb0]         ; 0x1401d2d3a                 <- hook
+/// MOV  RCX,RDI                  ; the pad state
+/// MOV  EDX,[R14]
+/// MOVAPS XMM2,XMM7
+/// MOV  R15D,[RDI]               ; previous mask, for the d-pad presses
+/// CALL FUN_1401d71b0            ; presses = mask & ~[RDI], then [RDI] = mask
+/// ```
+///
+/// While HUD+0x19a9c1, CGame+0x2c7064 or the countdown CGame+0x2c7280 (3
+/// updates after a load) is set, or the save worker runs, the frame function
+/// `FUN_1401c5ec0` wipes the pad state before every update step:
+///
+/// ```text
+/// LEA  RDX,[RDI+0x16c0c8] / LEA RCX,[RDI+0x120448]
+/// CALL FUN_1401d7160            ; 0x1401c670c: memset(state, 0, 0x164), mask word = 0
+/// LEA  RDX,[RDI+0x16c0c8] / LEA RCX,[RDI+0x120448]
+/// CALL FUN_1401d6d60            ; 0x1401c671f: presses, levels, sticks, timers
+/// ```
+///
+/// The first call zeroes the previous mask at +0 with everything else, so
+/// on the next input update every button that is down counts as newly
+/// pressed, and when the lock ends that press reaches the game. The second
+/// call, `FUN_1401d6d60`, is the reset the game uses on its own in 12 other
+/// places: it clears the same presses and levels but leaves +0, so after it
+/// a held button needs a new press. The PC save dialog `FUN_14040ac30` keeps its own state
+/// (`DAT_140707660`) from its own pad read and takes nothing from these
+/// presses.
+///
+/// # Why it works
+///
+/// The hook runs on every input update, before the previous mask is read,
+/// whichever caller runs the update. A previous mask of zero after an update
+/// that stored a non-zero one means the state was wiped in between. Then the
+/// hook writes back the buttons that were down before the wipe and have been
+/// down on every update since, so they get no press; in the other case it
+/// only notes which of the previous mask's buttons are still down. A button
+/// first read down during the lock, or on the one update before a wipe, is
+/// not in that set, because no step has seen its press: it counts as pressed
+/// on every update until the lock ends, as before, so a press made just
+/// before the end still arrives. The levels the hold actions and the cursor repeat read
+/// come from the new mask and are unchanged. Nothing here depends on the
+/// aspect ratio.
+pub fn keep_held_buttons_held(module: &ModuleInfo) -> bool {
+    const BEFORE_PRESSES_SIG: &str = "48 8B CB    41 89 06    E8 ?? ?? ?? ??    F3 0F 10 BC 24 B0 00 00 00    48 8B CF    41 8B 16    0F 28 D7    44 8B 3F    E8";
+    const BEFORE_PRESSES: usize = 11;
+
+    let sh = SignatureHook { tag: "input (held buttons)", signature: BEFORE_PRESSES_SIG, offset: BEFORE_PRESSES };
+    inject_hook(true, module, &sh, |ctx| {
+        let state = ctx.rdi as usize;
+        let (previous, mask) = unsafe { (read::<u32>(state), read::<u32>(ctx.r14 as usize)) };
+        let kept = kept_buttons(previous, LAST_MASK.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed), mask);
+        // A zero previous mask with buttons kept is the wiped state.
+        if previous == 0 && kept != 0 {
+            unsafe { write(state, kept) };
+        }
+        KEPT.store(kept, Ordering::Relaxed);
+        LAST_MASK.store(mask, Ordering::Relaxed);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +216,38 @@ mod tests {
         assert_eq!(mouse_held_bit(0x70), Some(0x200));
         assert_eq!(mouse_held_bit(0x71), None);
         assert_eq!(mouse_held_bit(i32::MIN), None);
+    }
+
+    /// Runs updates with the masks in `masks`; a `None` wipes the state as
+    /// the lock does. Returns the presses of each update.
+    fn presses(masks: &[Option<u32>]) -> Vec<u32> {
+        let (mut state, mut last, mut kept) = (0, 0, 0);
+        let mut out = Vec::new();
+        for &mask in masks {
+            let Some(mask) = mask else {
+                state = 0;
+                continue;
+            };
+            kept = kept_buttons(state, last, kept, mask);
+            out.push(mask & !kept);
+            (state, last) = (mask, mask);
+        }
+        out
+    }
+
+    #[test]
+    fn a_button_held_through_a_wipe_is_not_pressed_again() {
+        assert_eq!(presses(&[Some(1), Some(1), None, Some(1), None, Some(1), Some(1)]), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_press_during_the_lock_arrives_when_it_ends() {
+        // Button 2 goes down on the second locked update and is still down after the lock.
+        assert_eq!(presses(&[Some(1), Some(1), None, Some(1), None, Some(3), None, Some(3), Some(3)]), [1, 0, 0, 2, 2, 0]);
+    }
+
+    #[test]
+    fn a_release_during_the_lock_allows_a_new_press() {
+        assert_eq!(presses(&[Some(1), Some(1), None, Some(0), None, Some(1), Some(1)]), [1, 0, 0, 1, 0]);
     }
 }

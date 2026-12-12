@@ -23,6 +23,7 @@
 - Gives the second co-op player's sticks the standard dead zone and nearly full range, and ignores that pad while another window is in front
 - Asks about empty controller slots once a second instead of on every read
 - Keeps an action bound to a mouse button down while the button is held, as with a key
+- Stops a button that was already held when a map change, load or save began from counting as pressed again afterwards
 - Saves options with every system save, so changes survive a crash
 - Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
 - Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
