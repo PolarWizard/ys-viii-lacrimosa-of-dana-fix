@@ -357,8 +357,13 @@ impl Water {
         };
         let pipelines = [pipeline(SKY_SHADER)?, pipeline(WATER_SHADER)?];
 
-        let pool = unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family), None) }
-            .map_err(err("water command pool"))?;
+        let pool = unsafe {
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }
+        .map_err(err("water command pool"))?;
         let cmd = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }
             .map_err(err("water command buffer"))?[0];
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?;
