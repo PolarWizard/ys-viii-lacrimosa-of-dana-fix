@@ -499,6 +499,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             log_error(&format!("rt: ray tracing off: {e}"));
             VIEW.store(false, Relaxed);
             AO.store(false, Relaxed);
+            shadow::off();
             if let Some(tracer) = slot.as_ref() {
                 let _ = water::settle(&tracer.device);
             }

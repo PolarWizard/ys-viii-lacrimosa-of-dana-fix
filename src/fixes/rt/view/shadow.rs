@@ -81,6 +81,12 @@ pub fn on() -> bool {
     CHECKER.load(Relaxed) || TRACED.load(Relaxed)
 }
 
+/// Switches both shadow modes off, after an error.
+pub fn off() {
+    CHECKER.store(false, Relaxed);
+    TRACED.store(false, Relaxed);
+}
+
 /// Constant buffer copies taken while the game records them, by (stage,
 /// buffer, first constant): where in `bytes` and how many. One frame's worth,
 /// cleared by the first record after a replay.
@@ -651,10 +657,9 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             Ok(false) => return vanilla(),
             Err(e) => {
                 log_error(&format!("rt: shadows off: {e}"));
-                CHECKER.store(false, Relaxed);
-                TRACED.store(false, Relaxed);
-                // shortcut: drops the masker without freeing its Vulkan objects, a one-off leak after an error.
-                MASKER.with(|m| *m.borrow_mut() = None);
+                off();
+                // shortcut: leaks the masker, Vulkan and D3D11 objects alike, as a mask pass may still be writing the mask; a one-off leak after an error.
+                MASKER.with(|m| std::mem::forget(m.borrow_mut().take()));
                 return Ok(());
             }
         }
