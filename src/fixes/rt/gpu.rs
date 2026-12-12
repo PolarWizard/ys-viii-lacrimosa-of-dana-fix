@@ -19,7 +19,8 @@ pub struct Buffer {
 
 impl Buffer {
     /// A buffer of `size` bytes in host-visible, coherent memory (mapped) when
-    /// `host`, else in device-local memory.
+    /// `host`, cached where the GPU offers it so the CPU reads it fast, else
+    /// in device-local memory.
     pub fn new(
         d: &ash::Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
@@ -37,8 +38,9 @@ impl Buffer {
             vk::MemoryPropertyFlags::DEVICE_LOCAL
         };
         let types = &memory.memory_types[..memory.memory_type_count as usize];
-        let Some(index) = (0..types.len()).find(|&i| req.memory_type_bits & (1 << i) != 0 && types[i].property_flags.contains(want))
-        else {
+        let find = |want: vk::MemoryPropertyFlags| (0..types.len()).find(|&i| req.memory_type_bits & (1 << i) != 0 && types[i].property_flags.contains(want));
+        let cached = if host { find(want | vk::MemoryPropertyFlags::HOST_CACHED) } else { None };
+        let Some(index) = cached.or_else(|| find(want)) else {
             unsafe { d.destroy_buffer(buffer, None) };
             return Err(format!("no memory type with flags {:#x}", want.as_raw()));
         };
