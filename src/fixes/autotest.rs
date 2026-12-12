@@ -8,6 +8,7 @@
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
 //! `pos <x> <y>
 //! <z>` (moves Adol within the map), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
+//! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
 
@@ -105,6 +106,8 @@ struct Burst {
 
 static BURST: Mutex<Option<Burst>> = Mutex::new(None);
 static WRITTEN: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
+/// A pending shadow-map dump: the file and the side of the square around Adol.
+static SHADOW_DUMP: Mutex<Option<(PathBuf, u32)>> = Mutex::new(None);
 
 /// Whether the virtual keyboard holds `key` down.
 pub fn key_down(key: i32) -> bool {
@@ -314,6 +317,16 @@ fn execute(line: &str, shots: &Path) {
             sleep(120);
         }
         "wait" => sleep(arg(0, 0)),
+        "shadowmap" => {
+            let path = shots.join(args.first().copied().unwrap_or("shadow")).with_extension("raw");
+            *SHADOW_DUMP.lock().unwrap() = Some((path, arg(1, 1024).clamp(16, 8192) as u32));
+            for _ in 0..500 {
+                sleep(20);
+                if SHADOW_DUMP.lock().unwrap().is_none() {
+                    break;
+                }
+            }
+        }
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;
@@ -393,6 +406,12 @@ fn dump(path: &Path) -> Result<(), String> {
 /// Before `IDXGISwapChain::Present`: copies the back buffer for a pending
 /// burst, and once it has every frame, maps them into bitmaps.
 pub fn present(chain: *mut c_void) {
+    if let Some((path, side)) = SHADOW_DUMP.lock().unwrap().take() {
+        match dump_shadow_map(&path, side) {
+            Ok(line) => log(&format!("autotest: {line}")),
+            Err(e) => log_error(&format!("autotest: shadow map dump failed: {e}")),
+        }
+    }
     let mut burst = BURST.lock().unwrap();
     let Some(b) = burst.as_mut() else { return };
     let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&chain) }) else { return };
@@ -444,6 +463,62 @@ pub fn present(chain: *mut c_void) {
         *burst = None;
     } else if burst.as_ref().is_some_and(|b| b.staged.len() >= b.frames) {
         *burst = None;
+    }
+}
+
+/// Writes the 24-bit depth of the shadow map, one little-endian `u32` per
+/// texel, in a `side` x `side` square centred on Adol's shadow-map texel.
+/// The shadow map is CGame+0x251bb8's render target; its depth buffer is
+/// record+0x10 and that buffer's view +0x20. The light's view and projection
+/// are GameMain+0x1da94 and +0x1dad4 (row-vector).
+fn dump_shadow_map(path: &Path, side: u32) -> Result<String, String> {
+    let (cgame, game_main) = in_game(CGLOBAL.load(Relaxed)).ok_or("not in gameplay")?;
+    unsafe {
+        let record = read::<usize>(cgame + 0x251bb8);
+        let depth = if record == 0 { 0 } else { read::<usize>(record + 0x10) };
+        let view = if depth == 0 { 0 } else { read::<usize>(depth + 0x20) } as *mut c_void;
+        let view = windows::Win32::Graphics::Direct3D11::ID3D11DepthStencilView::from_raw_borrowed(&view).ok_or("no shadow map")?;
+        let texture: ID3D11Texture2D = view.GetResource().and_then(|r| r.cast()).map_err(|e| e.to_string())?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let leader = read::<usize>(cgame + LEADER);
+        let at = if leader == 0 { [0.0; 3] } else { read::<[f32; 3]>(leader + 0x400) };
+        let lv = read::<[f32; 16]>(game_main + 0x1da94);
+        let lp = read::<[f32; 16]>(game_main + 0x1dad4);
+        let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r * 4 + c]).sum()) };
+        let clip = mul(mul([at[0], at[1], at[2], 1.0], &lv), &lp);
+        let (u, v, z) = (clip[0] / clip[3] * 0.5 + 0.5, 0.5 - clip[1] / clip[3] * 0.5, clip[2] / clip[3]);
+        let side = side.min(desc.Width).min(desc.Height);
+        let cx = ((u * desc.Width as f32) as i64 - side as i64 / 2).clamp(0, (desc.Width - side) as i64) as u32;
+        let cy = ((v * desc.Height as f32) as i64 - side as i64 / 2).clamp(0, (desc.Height - side) as i64) as u32;
+        let device = texture.GetDevice().map_err(|e| e.to_string())?;
+        let context = device.GetImmediateContext().map_err(|e| e.to_string())?;
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).map_err(|e| e.to_string())?;
+        let staging = staging.ok_or("no staging texture")?;
+        context.CopyResource(&staging, &texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity((side * side * 4) as usize);
+        for y in cy..cy + side {
+            let row = (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize) as *const u32;
+            for x in cx..cx + side {
+                out.extend_from_slice(&(*row.add(x as usize) & 0xff_ffff).to_le_bytes());
+            }
+        }
+        context.Unmap(&staging, 0);
+        std::fs::write(path, out).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "shadow map {}x{} {:?}: {side}x{side} at ({cx}, {cy}) -> {}; Adol {at:?} at uv ({u}, {v}) depth {z}; light view {lv:?} proj {lp:?}",
+            desc.Width, desc.Height, desc.Format, path.display()
+        ))
     }
 }
 
