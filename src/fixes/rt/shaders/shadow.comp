@@ -1,0 +1,32 @@
+#version 460
+
+// The shadow mask the game's model pixel shaders read in place of the shadow
+// map, one texel per point of the screen: 0 in shadow, 1 lit. The game's
+// shader looks a point up at u = 0.05 + 0.45 (x + 1), v = 0.05 + 0.45 (1 - y)
+// of its NDC, inside the band its edge fade leaves whole; texels outside
+// that band are lit.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1, r32f) uniform writeonly image2D mask;
+
+layout(push_constant) uniform Params {
+    // The mode (0 a checkerboard of 32-pixel squares), and the width and
+    // height of the game's target in pixels.
+    uvec4 info;
+};
+
+void main() {
+    ivec2 size = imageSize(mask);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, size))) {
+        return;
+    }
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    vec2 ndc = ((uv - 0.05) / 0.9 * 2.0 - 1.0) * vec2(1.0, -1.0);
+    if (any(greaterThan(abs(ndc), vec2(1.0)))) {
+        imageStore(mask, px, vec4(1.0));
+        return;
+    }
+    vec2 pixel = (ndc * vec2(0.5, -0.5) + 0.5) * vec2(info.yz);
+    ivec2 cell = ivec2(floor(pixel / 32.0));
+    imageStore(mask, px, vec4(float((cell.x + cell.y) & 1)));
+}

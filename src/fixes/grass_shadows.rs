@@ -82,9 +82,11 @@ fn sharp() -> [f32; 3] {
     [FILTER, SHARP_PUSH, RECV]
 }
 
-/// Whether the sharp mode's values apply.
+/// Whether the sharp mode's values apply. The traced sun shadows read the
+/// game's filter value and shadow matrix back from the draws' constants, so
+/// while they are on the sharp mode is the soft one.
 fn sharp_now() -> bool {
-    MODE.load(Relaxed) == SHARP
+    MODE.load(Relaxed) == SHARP && !crate::fixes::rt::view::shadow::on()
 }
 
 /// Lowers by `by` the depth (z / w) the row-vector matrix `m` gives every
@@ -341,7 +343,9 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// the screen's edges as the camera turns. Numpad 5 goes from this to the
 /// soft mode (`SOFT_PUSH`, the game's filter, no receiver offset), then to
 /// the game's picture, where the `JNZ` is restored and the hook does
-/// nothing.
+/// nothing. While the traced sun shadows or their checker are on, the sharp
+/// mode's three values give way to the soft mode's, as those read the
+/// filter value and the shadow matrix back from the draws' constants.
 pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     const SKIP_SIG: &str = "83 BF 48 DD 01 00 00    75 32    48 8B 8F 00 1E 00 00";
     const MASK_SIG: &str = "83 BB 48 DD 01 00 00    B8 00 00 00 40    B9 FF FF FF FF";

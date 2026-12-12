@@ -32,6 +32,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, rea
 mod cutout;
 pub mod skin;
 pub mod water;
+pub mod shadow;
 
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
@@ -197,12 +198,13 @@ fn poll_keys() {
 
 /// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    VIEW.load(Relaxed) || AO.load(Relaxed)
+    VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on()
 }
 
 /// Copies the matrices a vertex shader's cb0 starts with while the game
 /// records them: by the time the draw runs, that constant buffer is unmapped.
 unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
+    unsafe { shadow::record(ctx, mapped, next) };
     if !tracing() || ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
         return;
     }
@@ -417,6 +419,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     let frame = FRAMES.fetch_add(1, Relaxed);
     skin::next_frame();
     poll_keys();
+    shadow::after_main_pass();
     let payload = unsafe { read::<usize>(entry + 8) };
     let scene = SCENE.with(|s| s.borrow_mut().take());
     let work = if VIEW.load(Relaxed) {
@@ -1729,6 +1732,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
         skin::hook(module);
         water::install(module);
     }
+    shadow::install(module);
     hooked
 }
 
