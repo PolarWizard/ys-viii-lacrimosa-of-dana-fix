@@ -152,7 +152,7 @@ fn main(this_module: HMODULE) {
         if hud_viewport && world_ui {
             report("hud (side areas)", fixes::hud::show_world_ui_in_side_areas(&module, w, h, region));
         }
-        report("menus (world map aspect)", fixes::menus::fix_world_map_aspect(&module));
+        report("menus (wide world map)", fixes::warp_menu::widen(&module));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
         report("scene (screen captures)", fixes::scene::capture_full_screen(&module, w, h));

@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log_error, pattern_scan_all, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, rip_target};
 
 /// `FUN_1400b9390(menu, layer)`: the journal's page-curl draw.
 type PageCurlFn = unsafe extern "system" fn(u64, u64);
@@ -97,48 +97,4 @@ pub fn fix_journal_page_turn(module: &ModuleInfo, h: i32) -> bool {
     };
     let _ = PAGE_CURL.set(unsafe { std::mem::transmute::<usize, PageCurlFn>(original) });
     true
-}
-
-/// Gives the world map the 16:9 aspect of the region it is drawn in.
-///
-/// # How it was found
-///
-/// The world map menu (warp map) builds its perspective in `FUN_1403169d0`
-/// from the output size, and its mouse-picking projection in `FUN_14030f290`
-/// from the internal render size (`DAT_1406ca9c0`/`DAT_1406ca9c4`), with the
-/// same instruction sequence:
-///
-/// ```text
-/// MOVD     XMM2,[width]
-/// CVTDQ2PS XMM2,XMM2
-/// MOVD     XMM0,[height]
-/// CVTDQ2PS XMM0,XMM0
-/// DIVSS    XMM2,XMM0           ; aspect = width / height
-///                              <- hook
-/// MOVSS    XMM1,[fov]
-/// ...
-/// CALL     FUN_1401cef80       ; perspective(fov, aspect, near, far)
-/// ```
-///
-/// # Why it works
-///
-/// The map is drawn in the fit rect, which is 16:9, so an aspect of
-/// width / height (3.56 at 32:9) squeezed it 2x horizontally, and picking used
-/// the same wrong projection. Setting XMM2 to 16/9 at both sites matches the
-/// region; the map's markers are projected with the same matrices and follow.
-pub fn fix_world_map_aspect(module: &ModuleInfo) -> bool {
-    const ASPECT_SIG: &str =
-        "66 0F 6E 15 ?? ?? ?? ??    0F 5B D2    66 0F 6E 05 ?? ?? ?? ??    0F 5B C0    F3 0F 5E D0    F3 0F 10 0D";
-    const AFTER_DIVIDE: usize = 26;
-
-    let sites = pattern_scan_all(module.address, ASPECT_SIG);
-    if sites.len() != 2 {
-        log_error(&format!("world_map_aspect: expected 2 perspective sites, found {}", sites.len()));
-        return false;
-    }
-    sites.into_iter().all(|site| {
-        hook_at(module, "world_map_aspect", site + AFTER_DIVIDE, |ctx| {
-            ctx.xmm2.f32()[0] = 16.0 / 9.0;
-        })
-    })
 }
