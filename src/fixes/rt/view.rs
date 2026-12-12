@@ -92,8 +92,8 @@ struct Draw {
     stride: u32,
     matrices: Matrices,
     /// The colour texture whose alpha the pixel shader cuts the surface by,
-    /// if it blends by alpha.
-    texture: Option<ID3D11Texture2D>,
+    /// and the alpha below which its texels count as see-through.
+    texture: Option<(ID3D11Texture2D, f32)>,
 }
 
 impl Draw {
@@ -196,17 +196,21 @@ unsafe fn static_mesh_shader(r: usize) -> bool {
 }
 
 /// The texture at pixel shader slot 0, the colour texture whose alpha the
-/// model pixel shaders test and blend by; none when the draw blends no
-/// alpha or the texture's format has none.
-unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<ID3D11Texture2D> {
+/// model pixel shaders test and blend by, and the alpha below which its
+/// texels count as see-through: one half for a draw that blends, which
+/// mostly shows what is behind such texels, and the low alpha-test
+/// reference, 15/255, for one that does not, which discards them. None when
+/// the texture's format has no alpha.
+unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Texture2D, f32)> {
     unsafe {
         let mut blend = None;
         context.OMGetBlendState(Some(&mut blend), None, None);
-        let mut desc = D3D11_BLEND_DESC::default();
-        blend?.GetDesc(&mut desc);
-        if !desc.RenderTarget[0].BlendEnable.as_bool() {
-            return None;
-        }
+        let blends = blend.is_some_and(|b| {
+            let mut desc = D3D11_BLEND_DESC::default();
+            b.GetDesc(&mut desc);
+            desc.RenderTarget[0].BlendEnable.as_bool()
+        });
+        let reference = if blends { 0.5 } else { 15.0 / 255.0 };
         let mut views = [None];
         context.PSGetShaderResources(0, Some(&mut views));
         let [Some(view)] = views else { return None };
@@ -215,7 +219,7 @@ unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<ID3D11Texture
         if [DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB].contains(&desc.Format) {
             return None;
         }
-        view.GetResource().ok()?.cast().ok()
+        Some((view.GetResource().ok()?.cast().ok()?, reference))
     }
 }
 
@@ -1317,8 +1321,9 @@ impl Tracer {
 /// target, so the passes after it see it as they saw HBAO+'s. Draws that
 /// write no depth, such as water, and two-sided ones, such as leaf cards, are
 /// left out of the scene, so points on them, as on characters and grass, keep
-/// HBAO+'s occlusion. So are draws that blend by alpha with a colour texture
-/// more than a twentieth of whose texels are below half alpha, such as grass
+/// HBAO+'s occlusion. So are draws with a colour texture more than a
+/// twentieth of whose texels are see-through, below half alpha if the draw
+/// blends and below the alpha-test reference if it does not, such as grass
 /// clumps and flower patches: their alpha cuts the quads the scene would hold
 /// whole, which would darken the ground around them. Each such texture is
 /// measured once on the GPU, a count over one of its small mip levels, and

@@ -24,8 +24,8 @@ const CUT_OUT: u8 = 2;
 /// The most textures measured in one frame; the rest wait for the next.
 const MAX_MEASURED: u32 = 256;
 
-/// The share of a texture's texels below half alpha past which its draws
-/// are left out.
+/// The share of a texture's texels below its reference alpha past which its
+/// draws are left out.
 const CUT_SHARE: f32 = 0.05;
 
 /// The mip level measured is the first no wider or taller than this; on a
@@ -48,8 +48,9 @@ pub(super) struct Cutouts {
     pool: vk::DescriptorPool,
     /// One counter per texture measured this frame, host-visible.
     counts: Buffer,
-    /// Textures seen unmeasured this frame, to measure in its command buffer.
-    queued: Vec<ID3D11Texture2D>,
+    /// Textures seen unmeasured this frame, to measure in its command buffer,
+    /// with the alpha below which a texel counts as see-through.
+    queued: Vec<(ID3D11Texture2D, f32)>,
     /// Textures in the frame on the GPU, whose counts are read once it is done.
     measuring: Vec<Measuring>,
     /// Draws left out of the last frame's scene as cut out.
@@ -97,7 +98,7 @@ impl Cutouts {
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_MEASURED).pool_sizes(&pool_sizes), None) }
             .map_err(err("cut-out descriptor pool"))?;
-        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: 4 }];
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: 8 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
@@ -114,11 +115,11 @@ impl Cutouts {
         Ok(Cutouts { pipeline, layout, set_layout, pool, counts, queued: Vec::new(), measuring: Vec::new(), left_out: 0 })
     }
 
-    /// Whether a draw whose colour texture is `texture` goes into the scene:
-    /// not if its texture is cut out, nor before it is measured, which this
-    /// queues.
-    pub(super) fn keep(&mut self, texture: Option<&ID3D11Texture2D>) -> bool {
-        let Some(texture) = texture else { return true };
+    /// Whether a draw whose colour texture and reference alpha are `texture`
+    /// goes into the scene: not if its texture is cut out, nor before it is
+    /// measured, which this queues.
+    pub(super) fn keep(&mut self, texture: Option<&(ID3D11Texture2D, f32)>) -> bool {
+        let Some((texture, reference)) = texture else { return true };
         match measured(texture) {
             Some(SOLID) => true,
             Some(_) => {
@@ -126,8 +127,8 @@ impl Cutouts {
                 false
             }
             None => {
-                if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|t| t.as_raw() == texture.as_raw()) {
-                    self.queued.push(texture.clone());
+                if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
+                    self.queued.push((texture.clone(), *reference));
                 }
                 false
             }
@@ -165,7 +166,7 @@ impl Cutouts {
         }
         unsafe { std::ptr::write_bytes(self.counts.mapped as *mut u32, 0, self.queued.len()) };
         unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
-        for texture in std::mem::take(&mut self.queued) {
+        for (texture, reference) in std::mem::take(&mut self.queued) {
             let (view, layout, width, height) = match Self::level_view(d, &texture) {
                 Ok(v) => v,
                 Err(e) => {
@@ -189,7 +190,8 @@ impl Cutouts {
             unsafe {
                 d.update_descriptor_sets(&writes, &[]);
                 d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
-                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &slot.to_ne_bytes());
+                let push = [slot.to_ne_bytes(), reference.to_ne_bytes()].concat();
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
                 d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
             }
             self.measuring.push(Measuring { texture, texels: width * height, view });

@@ -1,10 +1,10 @@
 #version 460
 
 // Counts, at the points of a grid of at most 128x128 spread evenly over one
-// mip level of a draw's colour texture, the texels whose alpha is below one
-// half: the share of the surface the game's pixel shaders cut away or blend
-// mostly through. Each workgroup sums its points in shared memory and adds
-// the sum to the texture's counter once.
+// mip level of a draw's colour texture, the texels whose alpha is below a
+// reference: the share of the surface the game's pixel shaders cut away or
+// blend mostly through. Each workgroup sums its points in shared memory and
+// adds the sum to the texture's counter once.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D tex;
 layout(binding = 1) buffer Counts {
@@ -14,6 +14,8 @@ layout(binding = 1) buffer Counts {
 layout(push_constant) uniform Params {
     // This texture's counter.
     uint slot;
+    // The alpha below which a texel counts as see-through.
+    float reference;
 };
 
 shared uint group_cut;
@@ -26,7 +28,7 @@ void main() {
     ivec2 size = textureSize(tex, 0);
     ivec2 grid = min(size, ivec2(128));
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (all(lessThan(p, grid)) && texelFetch(tex, p * size / grid, 0).a < 0.5) {
+    if (all(lessThan(p, grid)) && texelFetch(tex, p * size / grid, 0).a < reference) {
         atomicAdd(group_cut, 1u);
     }
     barrier();
