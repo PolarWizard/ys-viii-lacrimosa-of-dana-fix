@@ -221,7 +221,12 @@ fn after_flush(ctx: &Context, first: bool) {
 /// the water's own colour, the weight fading over a band at the edges and at
 /// the depth tolerance so the regions have no hard borders. Water
 /// mirrors about world up, so the slightly tilted triangles of a level
-/// stretch mirror one continuous image, with no seam at each polygon edge. A
+/// stretch mirror one continuous image, with no seam at each polygon edge.
+/// The water's ripples, read as the slope of its own colour around the pixel,
+/// tilt the mirror by up to about a degree before the ray is cast, so the
+/// reflection breaks up as on rippled water, across silhouettes too; a flat
+/// mirror copies upright trunks and posts into sharp stripes over the moving
+/// water. A
 /// ray that hits nothing takes the sky where its direction projects on
 /// screen, or a running average of the sky pixels in the top of the frame.
 /// It is mixed into the water's colour by Schlick's Fresnel with water's
