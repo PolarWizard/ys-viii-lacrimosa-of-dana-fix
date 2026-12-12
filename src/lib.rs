@@ -69,6 +69,8 @@ fn main(this_module: HMODULE) {
 
         #[cfg(feature = "autotest")]
         report("autotest", fixes::autotest::install(&module));
+        #[cfg(feature = "quickboot")]
+        report("quickboot", fixes::quickboot::install(&module));
 
         let config = config::load(this_module);
         if !config.super_enable {

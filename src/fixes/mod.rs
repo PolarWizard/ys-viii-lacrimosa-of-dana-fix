@@ -60,6 +60,8 @@ pub mod occlusion;
 pub mod pad;
 pub mod profile;
 pub mod prompts;
+#[cfg(feature = "quickboot")]
+pub mod quickboot;
 pub mod resolution;
 pub mod scene;
 pub mod settings;

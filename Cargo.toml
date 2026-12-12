@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 [features]
 # Test-only remote control (src/fixes/autotest.rs); never in a release.
 autotest = []
+# Test-only boot straight into the autosave (src/fixes/quickboot.rs); never in a release.
+quickboot = []
 
 [dependencies]
 grapnel = "0.1.2"
