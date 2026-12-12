@@ -51,6 +51,12 @@ unsafe extern "system" fn system_save(game: usize) {
     }
 }
 
+/// The PC-system singleton, once `save_with_system_save` found it.
+#[cfg(feature = "autotest")]
+pub fn pc_system() -> Option<usize> {
+    GAME.get().map(|g| unsafe { (g.pc_system)() })
+}
+
 /// The double-NUL-terminated list of strings at `ptr`, without the final NUL.
 ///
 /// # Safety
