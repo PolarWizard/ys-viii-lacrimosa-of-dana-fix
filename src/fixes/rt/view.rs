@@ -528,7 +528,9 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             {
                 tracer.kept.clear();
                 tracer.skins.release();
+                let dead = tracer.dead.len();
                 tracer.evict_freed();
+                tracer.dead_untraced |= tracer.dead.len() > dead;
             }
         });
         return pass();
@@ -846,9 +848,13 @@ struct Tracer {
     moving: Duration,
     blocks: Vec<Block>,
     /// The bottom levels of the meshes evicted, with their block, destroyed
-    /// at the next traced frame: until then the last top level and the
-    /// passes tracing it may still reach them.
+    /// at the next traced frame, after its wait for the last one: work
+    /// submitted before that frame's may still reach them.
     dead: Vec<(vk::AccelerationStructureKHR, usize)>,
+    /// Whether `dead` holds bottom levels evicted on an untraced frame. The
+    /// top level, not built again then, still holds them, and the water's
+    /// passes since may still trace it.
+    dead_untraced: bool,
     tlas: vk::AccelerationStructureKHR,
     tlas_scratch: Buffer,
     instances: Buffer,
@@ -1035,6 +1041,7 @@ impl Tracer {
             moving: Duration::ZERO,
             blocks: Vec::new(),
             dead: Vec::new(),
+            dead_untraced: false,
             tlas,
             tlas_scratch,
             instances,
@@ -1126,14 +1133,18 @@ impl Tracer {
         Ok((handle, 0, self.blocks.len() - 1))
     }
 
-    /// Destroys the bottom levels of the meshes evicted before the last
-    /// traced frame, once the passes that may trace the top level holding
-    /// them are done, and empties the blocks left without any.
+    /// Destroys the bottom levels of the meshes evicted before this frame,
+    /// once nothing may trace them, and empties the blocks left without any.
+    /// Called after [`Tracer::wait`]: its fence covers all work submitted
+    /// before the last traced frame's, so only evictions on untraced frames
+    /// need the mask and water passes waited for too.
     fn bury(&mut self) -> Res<()> {
         if self.dead.is_empty() {
             return Ok(());
         }
-        settle_tracing(&self.device)?;
+        if std::mem::take(&mut self.dead_untraced) {
+            settle_tracing(&self.device)?;
+        }
         for (structure, block) in self.dead.drain(..) {
             unsafe { self.accel.destroy_acceleration_structure(structure, None) };
             let block = &mut self.blocks[block];

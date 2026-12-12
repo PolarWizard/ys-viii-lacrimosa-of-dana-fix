@@ -127,8 +127,6 @@ fn sun_radius() -> f64 {
     SUN_RADIUS
 }
 
-/// Whether a shadow mode is on, so the draws are captured and the constants
-/// copied.
 /// Waits for every mask pass in flight: they trace the top level the HBAO+
 /// command built last, and so the bottom levels it holds.
 pub(super) fn settle_all() -> Res<()> {
@@ -139,6 +137,8 @@ pub(super) fn settle_all() -> Res<()> {
     })
 }
 
+/// Whether a shadow mode is on, so the draws are captured and the constants
+/// copied.
 pub fn on() -> bool {
     CHECKER.load(Relaxed) || TRACED.load(Relaxed)
 }
