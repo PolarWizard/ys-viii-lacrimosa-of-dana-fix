@@ -56,6 +56,7 @@ pub mod gpu;
 pub mod grass_shadows;
 pub mod heap;
 pub mod hud;
+pub mod input;
 pub mod loading;
 pub mod menus;
 pub mod occlusion;

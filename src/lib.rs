@@ -99,6 +99,7 @@ fn main(this_module: HMODULE) {
         report("pad (partner dead zone)", fixes::pad::match_partner_dead_zone(&module));
         report("pad (partner background input)", fixes::pad::ignore_partner_unfocused(&module));
         report("pad (empty slots)", fixes::pad::skip_empty_slots(&module));
+        report("input (mouse binds)", fixes::input::hold_mouse_binds(&module));
         report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));
         report("ai (flee heading)", fixes::ai::flee_straight_away(&module));
         report("combat (Earth Orb curses)", fixes::combat::orb_blocks_curses(&module));
