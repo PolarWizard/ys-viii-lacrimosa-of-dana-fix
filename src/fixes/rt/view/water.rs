@@ -42,8 +42,8 @@ static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 /// For the test harness: the last water pass's draws, those placed in its
 /// scene, those whose mesh is not built yet, those recorded with another
 /// camera than the traced scene's; how many water passes the last frame ran;
-/// and, from the pass before, its water pixels, their reflections that hit
-/// the scene, those of the hits off screen, and those that missed.
+/// and, from the last pass waited for, its water pixels, their reflections
+/// that hit the scene, those of the hits off screen, and those that missed.
 #[cfg(feature = "autotest")]
 pub static LAST_WATER_DRAWS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -275,23 +275,54 @@ struct Params {
     show: u32,
 }
 
-/// The water pass's own Vulkan objects; the static scene, the sampler and the
-/// traced images are the tracer's.
-struct Water {
+/// What one water pass writes from the host or reads while it runs. A frame
+/// can run two passes, one per late-pass layer, so two of these take turns,
+/// and a pass waits only for the one two runs back, never for the frame's
+/// other one.
+struct Slot {
     set: vk::DescriptorSet,
-    layout: vk::PipelineLayout,
-    /// The sky average's, then the water's.
-    pipelines: [vk::Pipeline; 2],
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
     instances: Buffer,
-    tlas: vk::AccelerationStructureKHR,
-    tlas_scratch: Buffer,
     /// What the shader counts: the sky colour, then water pixels.
     stats: Buffer,
     /// The views of the game's images the pass in flight reads.
     views: Vec<vk::ImageView>,
+}
+
+impl Slot {
+    /// Waits for the pass in flight, takes its counts and frees its views.
+    fn settle(&mut self, d: &ash::Device) -> Res<()> {
+        if self.in_flight {
+            unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("water wait"))?;
+            unsafe { d.reset_fences(&[self.fence]) }.map_err(err("water reset fence"))?;
+            self.in_flight = false;
+            #[cfg(feature = "autotest")]
+            for (i, counter) in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES].into_iter().enumerate() {
+                counter.store(unsafe { read::<u32>(self.stats.mapped + 16 + 4 * i) }, Relaxed);
+            }
+        }
+        for view in self.views.drain(..) {
+            unsafe { d.destroy_image_view(view, None) };
+        }
+        Ok(())
+    }
+}
+
+/// The water pass's own Vulkan objects; the static scene, the sampler and the
+/// traced images are the tracer's. The water scene and its scratch are
+/// shared by both slots: only the GPU uses them, and each pass's barriers
+/// order it after the one before on the queue.
+struct Water {
+    layout: vk::PipelineLayout,
+    /// The sky average's, then the water's.
+    pipelines: [vk::Pipeline; 2],
+    slots: [Slot; 2],
+    /// The slot the next pass takes.
+    next: usize,
+    tlas: vk::AccelerationStructureKHR,
+    tlas_scratch: Buffer,
     logged: bool,
 }
 
@@ -300,8 +331,11 @@ impl Water {
     fn new(t: &Tracer, vk_: &Interop) -> Res<Self> {
         let d = &t.device;
         let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        let instances = Buffer::new(d, &t.memory, u64::from(MAX_WATER) * 64, input, true)?;
-        let geometry = [instances_geometry(instances.address)];
+        let instances = [
+            Buffer::new(d, &t.memory, u64::from(MAX_WATER) * 64, input, true)?,
+            Buffer::new(d, &t.memory, u64::from(MAX_WATER) * 64, input, true)?,
+        ];
+        let geometry = [instances_geometry(instances[0].address)];
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
             .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
@@ -320,9 +354,14 @@ impl Water {
             )
         }
         .map_err(err("create water top level"))?;
-        let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+        let stats = [
+            Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER, true)?,
+            Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER, true)?,
+        ];
         // A daylight blue until the sky is seen, which its alpha of 0 marks.
-        unsafe { (stats.mapped as *mut [f32; 8]).write([0.55, 0.65, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0]) };
+        for stats in &stats {
+            unsafe { (stats.mapped as *mut [f32; 8]).write([0.55, 0.65, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0]) };
+        }
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
         // copied, 4 the colour written, 5 the counts.
@@ -335,11 +374,13 @@ impl Water {
             .collect();
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("water descriptor set layout"))?;
-        let pool_sizes = types.map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 1 });
-        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
+        let pool_sizes = types.map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 2 });
+        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&pool_sizes), None) }
             .map_err(err("water descriptor pool"))?;
-        let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
-            .map_err(err("water descriptor set"))?[0];
+        let sets = unsafe {
+            d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout, set_layout]))
+        }
+        .map_err(err("water descriptor sets"))?;
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
@@ -364,34 +405,31 @@ impl Water {
             )
         }
         .map_err(err("water command pool"))?;
-        let cmd = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }
-            .map_err(err("water command buffer"))?[0];
-        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?;
-        Ok(Water { set, layout, pipelines, cmd, fence, in_flight: false, instances, tlas, tlas_scratch, stats, views: Vec::new(), logged: false })
+        let cmds = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)) }
+            .map_err(err("water command buffers"))?;
+        let fences = [
+            unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?,
+            unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?,
+        ];
+        let ([first, second], [first_stats, second_stats]) = (instances, stats);
+        let slot = |i: usize, instances, stats| Slot { set: sets[i], cmd: cmds[i], fence: fences[i], in_flight: false, instances, stats, views: Vec::new() };
+        let slots = [slot(0, first, first_stats), slot(1, second, second_stats)];
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, logged: false })
     }
 
     /// Places `batch`'s water in the water scene and traces it into its scene
     /// colour, after the traced frame's work on the queue.
     fn reflect(&mut self, tracer: &Tracer, vk_: &Interop, batch: Batch) -> Res<()> {
         let d = &tracer.device;
-        // One frame old by now, so this does not stall.
-        if self.in_flight {
-            unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("water wait"))?;
-            unsafe { d.reset_fences(&[self.fence]) }.map_err(err("water reset fence"))?;
-            self.in_flight = false;
-            #[cfg(feature = "autotest")]
-            for (i, counter) in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES].into_iter().enumerate() {
-                counter.store(unsafe { read::<u32>(self.stats.mapped + 16 + 4 * i) }, Relaxed);
-            }
-        }
-        for view in self.views.drain(..) {
-            unsafe { d.destroy_image_view(view, None) };
-        }
+        let slot = &mut self.slots[self.next];
+        // Two runs back: at least the frame's other pass, so this does not
+        // stall.
+        slot.settle(d)?;
         let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
 
         // One instance per water draw, placed as the traced frame's are.
         let wide_view = view.map(f64::from);
-        let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
+        let out = slot.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let total = batch.draws.len();
         let (mut placed, mut stale, mut unbuilt) = (0u32, 0u32, 0u32);
         let mut projection = None;
@@ -455,16 +493,16 @@ impl Water {
             )
         }
         .map_err(err("water depth view"))?;
-        self.views.push(depth_view);
+        slot.views.push(depth_view);
 
         let scenes = [tracer.tlas, self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&scenes);
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, o.before.view), image(vk::Sampler::null(), o.colour.view));
-        let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
+        let stats = [vk::DescriptorBufferInfo { buffer: slot.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
-        let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).descriptor_type(ty);
+        let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(slot.set).dst_binding(binding).descriptor_type(ty);
         let writes = [
             // Two descriptors from binding 0 run on into binding 1.
             write(0, T::ACCELERATION_STRUCTURE_KHR).descriptor_count(2).push_next(&mut scene),
@@ -475,10 +513,10 @@ impl Water {
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
         // The counts start again; the sky colour carries over.
-        unsafe { std::ptr::write_bytes((self.stats.mapped + 16) as *mut u8, 0, 16) };
+        unsafe { std::ptr::write_bytes((slot.stats.mapped + 16) as *mut u8, 0, 16) };
 
         // Record: copy the colour, build the water scene, trace, blit back.
-        let cmd = self.cmd;
+        let cmd = slot.cmd;
         type Stage = vk::PipelineStageFlags;
         let barrier = |src: Stage, dst: Stage| unsafe {
             d.cmd_pipeline_barrier(
@@ -497,7 +535,7 @@ impl Water {
         let copy = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width, height, depth: 1 }, ..Default::default() };
         let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
-        let geometry = [instances_geometry(self.instances.address)];
+        let geometry = [instances_geometry(slot.instances.address)];
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
             .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
@@ -517,7 +555,7 @@ impl Water {
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
             tracer.accel.cmd_build_acceleration_structures(cmd, &[build], &[&range]);
             barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[slot.set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
             d.cmd_dispatch(cmd, 1, 1, 1);
@@ -542,14 +580,15 @@ impl Water {
         vk_.transition(depth.this, depth.aspects(), depth.layout, general);
         vk_.flush();
         let cmds = [cmd];
-        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], slot.fence) });
         vk_.transition(depth.this, depth.aspects(), general, depth.layout);
         vk_.transition(dest.this, colour_aspect, general, dest.layout);
         for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
             vk_.transition(surface, colour_aspect, general, layout);
         }
         submitted.map_err(err("water submit"))?;
-        self.in_flight = true;
+        slot.in_flight = true;
+        self.next ^= 1;
         Ok(())
     }
 }
