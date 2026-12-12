@@ -385,6 +385,9 @@ enum Pass {
     /// Ambient occlusion from the `depth` texture, multiplied into the target
     /// in place of HBAO+'s, with HBAO+'s `strength` and `max_depth`.
     Occlusion { depth: ID3D11Texture2D, strength: f32, max_depth: f32 },
+    /// The scene alone, for the shadow mask; HBAO+ runs as the game runs it.
+    // shortcut: still allocates the traced images of the other passes (about 230 MB at 7680x2160); skip them if memory matters.
+    Scene,
 }
 
 /// HBAO+'s inputs in its command's payload: the depth texture, and the
@@ -426,6 +429,8 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
         scene.map(|target| (target, Pass::View))
     } else if AO.load(Relaxed) {
         unsafe { occlusion(payload) }
+    } else if shadow::on() {
+        scene.map(|target| (target, Pass::Scene))
     } else {
         None
     };
@@ -446,7 +451,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     let projection = unsafe { read::<[f32; 16]>(payload + 0x18) };
     let mut pass = Some(pass);
     let mut result = 0;
-    if matches!(work, Pass::View) {
+    if matches!(work, Pass::View | Pass::Scene) {
         result = pass.take().map_or(0, |pass| pass());
     }
     let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
@@ -1185,7 +1190,7 @@ impl Tracer {
         }
         // The occlusion reads the depth buffer and the colour it darkens.
         let depth = match work {
-            Pass::View => None,
+            Pass::View | Pass::Scene => None,
             Pass::Occlusion { depth: texture, .. } => {
                 let depth = unsafe { Surface::of(texture) }?;
                 if !(dest.usage & depth.usage).contains(vk::ImageUsageFlags::SAMPLED) {
@@ -1478,11 +1483,13 @@ impl Tracer {
             .dst_acceleration_structure(self.tlas)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
+        // After the shadow mask's trace of the last top level.
+        barrier(Stage::ALL_COMMANDS, build);
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
         stamp(timing::TLAS);
         let (strength, max_depth, reproject) = match work {
-            Pass::View => (0.0, 0.0, None),
+            Pass::View | Pass::Scene => (0.0, 0.0, None),
             Pass::Occlusion { strength, max_depth, .. } => {
                 // The last frame's average is only of use if it is of the frame just before.
                 let now = camera_view.map(|view| (frame, view, *projection));
@@ -1530,13 +1537,16 @@ impl Tracer {
                 stamp(timing::FILTER);
                 dispatch(self.pipelines[3], width, height);
             }
+            Pass::Scene => {}
         }
         // A blit, unlike a copy, converts to the target's format.
-        barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
-        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
-        let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
-        unsafe { d.cmd_blit_image(cmd, out_image, general, dest.image, general, &[blit], vk::Filter::NEAREST) };
+        if !matches!(work, Pass::Scene) {
+            barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
+            let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
+            let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
+            unsafe { d.cmd_blit_image(cmd, out_image, general, dest.image, general, &[blit], vk::Filter::NEAREST) };
+        }
         barrier(Stage::TRANSFER, Stage::ALL_COMMANDS);
         stamp(timing::COMPOSITE);
         unsafe { d.end_command_buffer(cmd) }.map_err(err("end"))?;
@@ -1666,7 +1676,9 @@ impl Tracer {
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
-/// post-processing and HUD still draw on top. With the occlusion on, HBAO+
+/// post-processing and HUD still draw on top. With only a shadow mode on, the
+/// scene is built and nothing traced at the HBAO+ command, which runs as the
+/// game runs it. With the occlusion on, HBAO+
 /// does not run, unless Delete keeps it for the points the traced scene does
 /// not hold: then a Vulkan submission of its own first copies the target's
 /// colour, and HBAO+ darkens the target as usual. At half resolution the occlusion rebuilds
