@@ -58,11 +58,14 @@ static MOVE_TO: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 /// `[CGlobal+0x172178]` is CGame; its scene state at +0x251bf0 is 0x20 in
 /// gameplay, and GameMain is at +0x251bf8. The field camera is
 /// GameMain+0x1e18; `Camera_UpdateManualFollow` eases its yaw toward the goal
-/// at +0xb7c (degrees). Adol is the actor at CGame+0x2e61f8, placed at +0x400.
+/// at +0xb7c (degrees), and its pitch toward the goal at +0xb80, which it
+/// eases back only while Adol moves. Adol is the actor at CGame+0x2e61f8,
+/// placed at +0x400.
 const CGAME: usize = 0x172178;
 const SCENE_STATE: usize = 0x251bf0;
 const GAME_MAIN: usize = 0x251bf8;
 const YAW_GOAL: usize = 0x1e18 + 0xb7c;
+const PITCH_GOAL: usize = 0x1e18 + 0xb80;
 const LEADER: usize = 0x2e61f8;
 
 /// CGame and GameMain while in gameplay; none before the first frame
@@ -361,6 +364,11 @@ fn execute(line: &str, shots: &Path) {
         "yaw" => {
             if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
                 unsafe { write(game_main + YAW_GOAL, arg(0, 0) as f32) };
+            }
+        }
+        "pitch" => {
+            if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
+                unsafe { write(game_main + PITCH_GOAL, arg(0, 0) as f32) };
             }
         }
         "state" => {
