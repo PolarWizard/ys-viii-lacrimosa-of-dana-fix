@@ -1772,8 +1772,8 @@ impl Tracer {
 /// 1.50 ms for the four occlusion rays; with two occlusion rays it takes
 /// 1.12 ms, with one 0.75 ms. So each ray a pixel casts costs about 0.37 ms a
 /// frame, and the number of rays is what the trace's time follows: a top
-/// level built for speed makes the trace slower (1.88 to 2.39 ms), and
-/// leaving the undrawn instances out of it saves 0.01 ms. One ray where a
+/// level built for a fast build instead of a fast trace makes the trace
+/// slower (1.88 to 2.39 ms), and leaving the undrawn instances out of it saves 0.01 ms. One ray where a
 /// point's average is merely old doubles the flicker in creases, and an
 /// average over more frames darkens whatever sways.
 ///
