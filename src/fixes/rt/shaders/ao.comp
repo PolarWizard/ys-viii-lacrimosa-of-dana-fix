@@ -1,23 +1,34 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
 
 // Ambient occlusion by ray tracing, at a lower resolution than the depth
 // buffer. Each pixel's point is rebuilt in view space from the depth buffer,
-// and four short rays leave it over its surface's hemisphere, a quarter turn
-// apart and each in its own band of elevation, so every pixel looks all
-// round. The pixels of each 4x4 block turn theirs by different sixteenths of
-// a quarter, 64 directions in all, which the filter pass averages over the
-// block and over frames. Each frame turns the whole pattern and shifts it
-// within its bands by the next point of an R2 sequence, so the average over
-// frames covers the hemisphere evenly and a surface's occlusion no longer
-// depends on which pixels it lands on. A point the traced scene does not
-// hold, such as on grass, is marked so, and gets HBAO+'s if it is kept.
+// and the eye's ray through it finds the traced surface there. Four short
+// rays leave that surface at the ray's hit, over the hit triangle's
+// hemisphere, a quarter turn apart and each in its own band of elevation, so
+// every pixel looks all round. The pixels of each 4x4 block turn theirs by
+// different sixteenths of a quarter, 64 directions in all, which the filter
+// pass averages over the block and over frames. Each frame turns the whole
+// pattern and shifts it within its bands by the next point of an R2
+// sequence, so the average over frames covers the hemisphere evenly and a
+// surface's occlusion no longer depends on which pixels it lands on.
+//
+// A point the traced scene does not hold, such as on grass, is marked so,
+// and gets HBAO+'s if it is kept. The scene holds a point only if a traced
+// surface lies at it: a blade of grass a hand above the ground is not the
+// ground. Were it taken for the ground, with its rays cast from the blade's
+// point over the blade's sideways normal, they would start in the air and
+// hit the ground at once, and every plant the scene leaves out would stand
+// in a dark ring.
+//
 // A point on a skinned mesh, or one with a ray that hits one, is marked as
 // moving, so the filter keeps only a short history there. A point on a
 // skinned mesh casts its rays past the skinned meshes, so a character's arms,
 // hair cards and clothes do not darken each other; the ground and other
 // static occluders still darken it, and rays from other points still hit
-// characters and mark the point moving.
+// characters and mark the point moving. So does a point with a skinned mesh
+// only near it, on a character's part the scene leaves out.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D depth;
@@ -44,8 +55,9 @@ layout(push_constant) uniform Params {
 const uint RAYS = 4u;
 // The custom index bit of the skinned meshes' instance.
 const uint SKINNED = 0x800000u;
-// The instance mask bit of the static meshes; the skinned instance has 0x02.
+// The instance mask bits of the static meshes and of the skinned instance.
 const uint STATIC_INSTANCES = 0x01u;
+const uint SKINNED_INSTANCES = 0x02u;
 
 vec3 at(ivec2 p, ivec2 size, mat4 unproject) {
     p = clamp(p, ivec2(0), size - 1);
@@ -74,41 +86,68 @@ void main() {
     // The traced scene must have a surface at the point, or the point is not
     // in it. Only the stretch of the eye's ray around the point is searched:
     // nearer, the scene holds faces the depth buffer never got, such as back
-    // faces and parts before the near plane. The nearest surface in that
-    // stretch is the one the depth buffer saw, so a hem or foot just above
-    // the ground behind it is taken as the character's.
+    // faces and parts before the near plane. The stretch is several times the
+    // gap between the depth buffer's points and the traced surfaces they are
+    // on, and less than a plant's pixels stand off the ground behind them.
     float distance = length(p);
-    float tolerance = 0.02 * distance + 0.05;
+    float tolerance = 0.003 * distance + 0.01;
     rayQueryEXT eye;
     rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0),
         max(distance - tolerance, 0.0), p / distance, distance + tolerance);
     while (rayQueryProceedEXT(eye)) {}
-    bool held = rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
-    if (!held) {
+    // Where the rays leave from, and the surface's normal there.
+    vec3 surface = p;
+    vec3 n;
+    if (rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        // The eye ray's hit and the hit triangle's normal, from its corners
+        // placed in view space so an instance scaled unevenly keeps it right.
+        vec3 corner[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(eye, true, corner);
+        mat4x3 place = rayQueryGetIntersectionObjectToWorldEXT(eye, true);
+        vec3 a = place * vec4(corner[0], 1.0);
+        n = cross(place * vec4(corner[1], 1.0) - a, place * vec4(corner[2], 1.0) - a);
+        surface = p / distance * rayQueryGetIntersectionTEXT(eye, true);
+    } else {
+        // A character's two-sided parts, such as cloth and some skin, are not
+        // in the scene, but lie on or among its parts that are: a point with
+        // a skinned mesh a hand before or behind it is taken as that
+        // character's. Its rays pass the skinned meshes by, so they may leave
+        // the point itself, with the normal the depth buffer has there: from
+        // the neighbour nearer in depth on each axis, so a pixel on an edge
+        // keeps its own surface, or the one inside the image at its border.
+        tolerance = 0.02 * distance + 0.05;
+        rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, vec3(0.0),
+            max(distance - tolerance, 0.0), p / distance, distance + tolerance);
+        while (rayQueryProceedEXT(eye)) {}
+        if (rayQueryGetIntersectionTypeEXT(eye, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+            imageStore(occlusion, h, vec4(1.0, abs(p.z), 0.0, 0.0));
+            return;
+        }
+        vec3 l = at(dp - ivec2(1, 0), dsize, unproject);
+        vec3 r = at(dp + ivec2(1, 0), dsize, unproject);
+        vec3 u = at(dp - ivec2(0, 1), dsize, unproject);
+        vec3 d = at(dp + ivec2(0, 1), dsize, unproject);
+        vec3 dx = dp.x == 0 || (dp.x < dsize.x - 1 && abs(r.z - p.z) < abs(p.z - l.z)) ? r - p : p - l;
+        vec3 dy = dp.y == 0 || (dp.y < dsize.y - 1 && abs(d.z - p.z) < abs(p.z - u.z)) ? d - p : p - u;
+        n = cross(dx, dy);
+    }
+    // A surface without area has no normal, and its point counts as not held.
+    if (dot(n, n) == 0.0) {
         imageStore(occlusion, h, vec4(1.0, abs(p.z), 0.0, 0.0));
         return;
     }
-    bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED) != 0u;
-    uint cull = moving ? STATIC_INSTANCES : 0xFFu;
-
-    // The surface's normal from the neighbour nearer in depth on each axis,
-    // so a pixel on an edge keeps its own surface, or the one inside the
-    // image at its border; turned to face the eye.
-    vec3 l = at(dp - ivec2(1, 0), dsize, unproject);
-    vec3 r = at(dp + ivec2(1, 0), dsize, unproject);
-    vec3 u = at(dp - ivec2(0, 1), dsize, unproject);
-    vec3 d = at(dp + ivec2(0, 1), dsize, unproject);
-    vec3 dx = dp.x == 0 || (dp.x < dsize.x - 1 && abs(r.z - p.z) < abs(p.z - l.z)) ? r - p : p - l;
-    vec3 dy = dp.y == 0 || (dp.y < dsize.y - 1 && abs(d.z - p.z) < abs(p.z - u.z)) ? d - p : p - u;
-    vec3 n = normalize(cross(dx, dy));
+    // Turned to face the eye.
+    n = normalize(n);
     if (dot(n, p) > 0.0) {
         n = -n;
     }
+    bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED) != 0u;
+    uint cull = moving ? STATIC_INSTANCES : 0xFFu;
     vec3 t = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 b = cross(n, t);
 
-    // Off the surface by more than the depth buffer's error at this distance.
-    vec3 origin = p + n * (0.01 + 0.002 * distance);
+    // Off the surface by more than its error at this distance.
+    vec3 origin = surface + n * (0.01 + 0.002 * distance);
     uint cell = uint(h.x & 3) + 4u * uint(h.y & 3);
     float open = 0.0;
     float lift = fract(float(frame) * 0.7548777);

@@ -1759,10 +1759,19 @@ impl Tracer {
 /// not hold: then a Vulkan submission of its own first copies the target's
 /// colour, and HBAO+ darkens the target as usual. At half resolution the occlusion rebuilds
 /// each pixel's view-space point from the depth buffer and the same
-/// projection, checks that the traced scene has a surface there (searching
-/// only the stretch of the eye's ray around the point, as nearer the scene
-/// holds back faces and near-clipped parts the depth buffer never got), takes
-/// its normal from the neighbouring depths, and casts four short rays weighted
+/// projection, and looks for the traced surface there, along the eye's ray
+/// within 1 cm plus 0.3% of the distance of the point: nearer, the scene
+/// holds back faces and near-clipped parts the depth buffer never got, and
+/// the depth buffer holds plants the scene leaves out, whose points a hand
+/// above the ground are not the ground's (rays cast from them would start in
+/// the air, hit the ground at once and darken a ring round every plant). In
+/// the harness the points of the surfaces the scene holds lay within 2 mm
+/// plus 0.05% of the distance of them. A point without such a surface but
+/// with a skinned mesh within 5 cm plus 2% of the distance on the eye's ray
+/// is on a character's two-sided part, left out like the leaf cards, and is
+/// shaded from the point itself with the normal of the neighbouring depths.
+/// Every other held point is shaded from the ray's hit, with the hit
+/// triangle's normal. Each casts four short rays weighted
 /// by their nearest hit's distance, each 4x4 block of pixels covering 64
 /// directions, which turn each frame. A filter pass averages each block over
 /// the pixels at its depth and blends that into the last frame's average at
