@@ -212,14 +212,19 @@ fn after_flush(ctx: &Context, first: bool) {
 /// screen, behind the eye or behind a nearer surface (foliage, which the
 /// traced scene leaves out, or a trunk before a cliff) has no colour on
 /// screen; the edge pixel or the nearer surface taken for it stretches that
-/// colour over the water in streaks and patches. Those pixels keep the
-/// water's own colour, the weight fading over a band at the edges and at the
-/// depth tolerance so the regions have no hard borders. A ray that hits nothing takes
+/// colour over the water in streaks and patches. A hidden hit takes instead
+/// the pixels around its own that show a surface at its distance, the hidden
+/// surface seen past leaves or a trunk; with none, as off screen or behind the
+/// eye, the pixel keeps the water's own colour, the weight fading over a band
+/// at the edges and at the depth tolerance so the regions have no hard
+/// borders. Water mirrors as if level, about world up, so the sloped stretches
+/// of a river's mesh continue the level ones' reflection instead of starting
+/// their own at a polygon edge. A ray that hits nothing takes
 /// the sky where its direction projects on screen, or a running average of the
 /// sky pixels in the top of the frame. It is mixed into the water's colour by
 /// Schlick's Fresnel with water's reflectance of 0.02 head on, so looking
 /// down the water keeps the game's look and at grazing angles it mirrors,
-/// and faded in as the surface turns from steep (falls) to level. The
+/// and faded out as the surface turns steep (falls). The
 /// rectangle is blitted back over the scene colour, so the effects and
 /// post-processing after it draw on top.
 pub(super) fn install(module: &ModuleInfo) {

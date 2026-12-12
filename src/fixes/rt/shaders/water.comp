@@ -5,18 +5,23 @@
 // Reflections on water, one invocation per pixel of the rectangle of the
 // scene colour the water's meshes cover. The eye's ray goes into the water
 // scene no farther than the depth buffer's point, so water behind a nearer
-// surface is not found; a hit on a surface facing up is water. Its reflected
-// ray goes into the static scene. A hit is mirrored only where the screen
-// shows it: it lies on screen, the depth buffer there is at its distance, and
-// it is clear of the screen's edges, with the copied colour there. A hit off
-// screen, behind the eye or hidden behind a nearer surface (such as foliage,
-// which the static scene leaves out) has no colour on screen, and its pixel
-// keeps the water's own; the confidence fades over a band at the edges and
-// at the depth tolerance, so those regions have no hard borders. A miss takes
-// the sky where its direction lies on screen, else the frame's average sky.
-// The reflection is blended in by Schlick's Fresnel for water (F0 0.02),
-// weak looking down and strong at grazing angles, and fades in as the surface
-// turns from steep (falls) to flat. With the debug view on, water is shown
+// surface is not found; a hit on a surface facing up is water. Water mirrors
+// as if level, about world up: the sloped stretches of a river's mesh then
+// continue the level ones' reflection instead of starting their own at a
+// polygon edge. The reflected ray goes into the static scene. A hit is
+// mirrored only where the screen shows it: it lies on screen, the depth
+// buffer there is at its distance, and it is clear of the screen's edges,
+// with the copied colour there. Hidden behind a nearer surface (such as
+// foliage, which the static scene leaves out), it takes the pixels around
+// that show a surface at its distance, the hidden surface seen past the
+// nearer one. A hit off screen, behind the eye or with no such pixels around
+// has no colour on screen, and its pixel keeps the water's own; the weight
+// fades over a band at the edges and at the depth tolerance, so those
+// regions have no hard borders. A miss takes the sky where its direction
+// lies on screen, else the frame's average sky. The reflection is blended in
+// by Schlick's Fresnel for water (F0 0.02), weak looking down and strong at
+// grazing angles, and fades out as the surface turns steep (falls). With the
+// debug view on, water is shown
 // cyan instead. Every other pixel keeps the copied colour, as the whole
 // rectangle is written back. The counts the test harness reads are kept only
 // when COUNT is set.
@@ -69,6 +74,41 @@ bool isSky(float z) {
     return z <= 0.0 || z >= 1.0;
 }
 
+// The view-space distance of the surface pixel px shows, or -1 for the sky.
+float shownDistance(ivec2 px, ivec2 size) {
+    float z = texelFetch(depth, px, 0).r;
+    if (isSky(z)) {
+        return -1.0;
+    }
+    vec4 p = unproject * vec4(ndcOf(px, size), z, 1.0);
+    return length(p.xyz / p.w);
+}
+
+// The mean colour of the pixels around `at` that show a surface `distance`
+// away, within `tol`, and how sure that is (1 from three pixels): the hit
+// surface seen past a nearer one in front of it at `at`. Rings of eight
+// pixels at growing radii; the first with any match counts.
+vec4 around(ivec2 at, ivec2 size, float distance, float tol) {
+    const vec2 ring[8] = vec2[8](vec2(1.0, 0.0), vec2(0.7071, 0.7071), vec2(0.0, 1.0), vec2(-0.7071, 0.7071),
+                                 vec2(-1.0, 0.0), vec2(-0.7071, -0.7071), vec2(0.0, -1.0), vec2(0.7071, -0.7071));
+    float radius = 0.003 * float(size.y);
+    for (int i = 0; i < 4; i++, radius *= 2.0) {
+        vec3 sum = vec3(0.0);
+        float found = 0.0;
+        for (int k = 0; k < 8; k++) {
+            ivec2 p = at + ivec2(ring[k] * radius);
+            if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size)) && abs(shownDistance(p, size) - distance) < tol) {
+                sum += texelFetch(before, p, 0).rgb;
+                found += 1.0;
+            }
+        }
+        if (found > 0.0) {
+            return vec4(sum / found, min(found / 3.0, 1.0));
+        }
+    }
+    return vec4(0.0);
+}
+
 void main() {
     if (COUNT) {
         if (gl_LocalInvocationIndex < 4u) {
@@ -100,18 +140,19 @@ void main() {
             if (dot(n, dir) > 0.0) {
                 n = -n;
             }
-            float facing = dot(n, -dir);
+            vec3 upward = normalize(up.xyz);
             // Falls, glass and other steep surfaces are not mirrors.
-            float level = smoothstep(0.85, 0.95, dot(n, normalize(up.xyz)));
-            if (level > 0.0) {
+            float level = smoothstep(0.3, 0.7, dot(n, upward));
+            float facing = dot(upward, -dir);
+            if (level > 0.0 && facing > 0.0) {
                 if (COUNT) atomicAdd(counts[0], 1u);
                 if (show != 0u) {
                     c.rgb = vec3(0.0, 1.0, 1.0) * (0.3 + 0.7 * facing);
                 } else {
                     float t = rayQueryGetIntersectionTEXT(q, true);
                     // Off the surface by more than its error at this distance.
-                    vec3 origin = dir * t + n * (0.01 + 0.002 * t);
-                    vec3 r = reflect(dir, n);
+                    vec3 origin = dir * t + upward * (0.01 + 0.002 * t);
+                    vec3 r = reflect(dir, upward);
                     rayQueryEXT s;
                     rayQueryInitializeEXT(s, scene, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, r, 1.0e4);
                     while (rayQueryProceedEXT(s)) {}
@@ -126,19 +167,22 @@ void main() {
                         weight = 0.0;
                         if (project(vec4(hit, 1.0), uv)) {
                             ivec2 at = ivec2(uv * vec2(size));
-                            float zs = texelFetch(depth, at, 0).r;
-                            if (!isSky(zs)) {
-                                vec4 shown = unproject * vec4(ndcOf(at, size), zs, 1.0);
+                            float shown = shownDistance(at, size);
+                            if (shown >= 0.0) {
                                 float dh = length(hit);
                                 // The depth buffer's error and the traced
                                 // scene's simplifications grow with distance.
                                 float tol = 0.02 * dh + 0.15;
-                                float match = 1.0 - smoothstep(tol, 2.0 * tol, abs(length(shown.xyz / shown.w) - dh));
+                                float match = 1.0 - smoothstep(tol, 2.0 * tol, abs(shown - dh));
+                                vec4 seen = match < 1.0 ? around(at, size, dh, tol) : vec4(0.0);
+                                float sure = match + (1.0 - match) * seen.a;
+                                if (sure > 0.0) {
+                                    mirrored = (texelFetch(before, at, 0).rgb * match + seen.rgb * (1.0 - match) * seen.a) / sure;
+                                }
                                 // In units of the height, so the sides of a
                                 // wide screen fade over as narrow a band.
                                 vec2 margin = min(uv, 1.0 - uv) * vec2(float(size.x) / float(size.y), 1.0);
-                                weight = match * smoothstep(0.0, 0.03, min(margin.x, margin.y));
-                                mirrored = texelFetch(before, at, 0).rgb;
+                                weight = sure * smoothstep(0.0, 0.03, min(margin.x, margin.y));
                             }
                         } else if (COUNT) {
                             atomicAdd(counts[2], 1u);
