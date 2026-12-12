@@ -395,14 +395,14 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     LAST_DROPPED.store((total - draws.len()) as u32, Relaxed);
     TRACER.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let started = Instant::now();
-        let mut hbao_time = Duration::ZERO;
         let traced = (|| -> Res<()> {
             let interop = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
             if slot.is_none() {
                 *slot = Some(Tracer::new(interop)?);
             }
             let tracer = slot.as_mut().unwrap();
+            // The CPU time of the frame's tracing, past the tracer's creation and without HBAO+.
+            let (started, mut hbao_time) = (Instant::now(), Duration::ZERO);
             // Draws cut out by their textures, such as grass clumps, are left
             // out, as their whole quads would occlude; so are draws whose
             // texture is not measured yet, which this frame measures.
