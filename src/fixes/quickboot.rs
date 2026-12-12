@@ -50,8 +50,8 @@ const SAVE_SIZE: u64 = 0xc8000;
 /// A 5-byte NOP over a `CALL rel32`.
 const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
 
-/// Until the first title screen is reached or left.
-static ARMED: AtomicBool = AtomicBool::new(true);
+/// From a complete install until the first title screen is reached or left.
+static ARMED: AtomicBool = AtomicBool::new(false);
 /// The title is in its load step because of us; the next load request is ours.
 static FORCE: AtomicBool = AtomicBool::new(false);
 static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
@@ -102,6 +102,7 @@ pub fn install(module: &ModuleInfo) -> bool {
     }
     write_code(movie, &NOP5);
     log(&format!("{tag} : Skipped the logo movie @ {}+{:x}", module.name, module.rva(movie)));
+    ARMED.store(true, Relaxed);
     true
 }
 
