@@ -215,9 +215,11 @@ fn after_flush(ctx: &Context, first: bool) {
 /// pixel or the nearer surface taken for it stretches that colour over the
 /// water in streaks and patches. A hidden hit takes instead the pixels around
 /// its own that show a surface at its distance, the hidden surface seen past
-/// leaves or a trunk; with none, as off screen or behind the eye, the pixel
-/// keeps the water's own colour, the weight fading over a band at the edges
-/// and at the depth tolerance so the regions have no hard borders. Water
+/// leaves or a trunk; what that leaves unsure takes the blurred screen around
+/// the hit at half weight, as the water's own colour there would outline the
+/// occluder in light streaks. Off screen or behind the eye, the pixel keeps
+/// the water's own colour, the weight fading over a band at the edges and at
+/// the depth tolerance so the regions have no hard borders. Water
 /// mirrors about world up, so the slightly tilted triangles of a level
 /// stretch mirror one continuous image, with no seam at each polygon edge. A
 /// ray that hits nothing takes the sky where its direction projects on
