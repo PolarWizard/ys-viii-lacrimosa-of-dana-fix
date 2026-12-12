@@ -4,7 +4,7 @@
 // of the sky pixels (depth at either end of its range) on a 16x16 grid over
 // the top 60% of the copied scene colour, blended into the running average.
 // With 16 or fewer sky samples the average stays as it was; before any, it is
-// the host's default, marked by an alpha of 0.
+// 0, which the water shader reads as its default.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 3) uniform sampler2D before;

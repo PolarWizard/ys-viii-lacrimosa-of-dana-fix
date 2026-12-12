@@ -296,8 +296,9 @@ struct Slot {
     fence: vk::Fence,
     in_flight: bool,
     instances: Buffer,
-    /// What the shader counts: the sky colour, then water pixels.
-    stats: Buffer,
+    /// The pass's counts, copied from the shader's: water pixels, hits, hits
+    /// off screen, misses.
+    counts: Buffer,
     /// The views of the game's images the pass in flight reads.
     views: Vec<vk::ImageView>,
 }
@@ -311,7 +312,7 @@ impl Slot {
             self.in_flight = false;
             #[cfg(feature = "autotest")]
             for (i, counter) in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES].into_iter().enumerate() {
-                counter.store(unsafe { read::<u32>(self.stats.mapped + 16 + 4 * i) }, Relaxed);
+                counter.store(unsafe { read::<u32>(self.counts.mapped + 4 * i) }, Relaxed);
             }
         }
         for view in self.views.drain(..) {
@@ -322,9 +323,9 @@ impl Slot {
 }
 
 /// The water pass's own Vulkan objects; the static scene, the sampler and the
-/// traced images are the tracer's. The water scene and its scratch are
-/// shared by both slots: only the GPU uses them, and each pass's barriers
-/// order it after the one before on the queue.
+/// traced images are the tracer's. The water scene, its scratch and the
+/// shader's stats are shared by both slots: only the GPU uses them, and each
+/// pass's barriers order it after the one before on the queue.
 struct Water {
     layout: vk::PipelineLayout,
     /// The sky average's, then the water's.
@@ -334,6 +335,12 @@ struct Water {
     next: usize,
     tlas: vk::AccelerationStructureKHR,
     tlas_scratch: Buffer,
+    /// The shader's: the running sky average, then the pass's counts. In
+    /// device memory, as the shader's atomics on host memory would each cross
+    /// the bus, at a cost that grows with the water on screen.
+    stats: Buffer,
+    /// Whether a pass has cleared the sky average yet.
+    sky_cleared: bool,
     logged: bool,
 }
 
@@ -365,17 +372,15 @@ impl Water {
             )
         }
         .map_err(err("create water top level"))?;
-        let stats = [
-            Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER, true)?,
-            Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER, true)?,
+        let transfer = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
+        let counts = [
+            Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
+            Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
         ];
-        // A daylight blue until the sky is seen, which its alpha of 0 marks.
-        for stats in &stats {
-            unsafe { (stats.mapped as *mut [f32; 8]).write([0.55, 0.65, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0]) };
-        }
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
-        // copied, 4 the colour written, 5 the counts.
+        // copied, 4 the colour written, 5 the sky average and counts.
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let types = [T::ACCELERATION_STRUCTURE_KHR, T::ACCELERATION_STRUCTURE_KHR, T::COMBINED_IMAGE_SAMPLER, T::COMBINED_IMAGE_SAMPLER, T::STORAGE_IMAGE, T::STORAGE_BUFFER];
@@ -397,10 +402,14 @@ impl Water {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("water pipeline layout"))?;
+        // The water shader counts only for the test harness.
+        let count = vk::Bool32::from(cfg!(feature = "autotest")).to_ne_bytes();
+        let entries = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: count.len() }];
+        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&count);
         let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
             let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
             let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main").specialization_info(&specialization);
             let pipeline = unsafe {
                 d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
             };
@@ -422,10 +431,10 @@ impl Water {
             unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?,
             unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?,
         ];
-        let ([first, second], [first_stats, second_stats]) = (instances, stats);
-        let slot = |i: usize, instances, stats| Slot { set: sets[i], cmd: cmds[i], fence: fences[i], in_flight: false, instances, stats, views: Vec::new() };
-        let slots = [slot(0, first, first_stats), slot(1, second, second_stats)];
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, logged: false })
+        let ([first, second], [first_counts, second_counts]) = (instances, counts);
+        let slot = |i: usize, instances, counts| Slot { set: sets[i], cmd: cmds[i], fence: fences[i], in_flight: false, instances, counts, views: Vec::new() };
+        let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, stats, sky_cleared: false, logged: false })
     }
 
     /// Waits for both slots' passes.
@@ -516,7 +525,7 @@ impl Water {
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, o.before.view), image(vk::Sampler::null(), o.colour.view));
-        let stats = [vk::DescriptorBufferInfo { buffer: slot.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
+        let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
         let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(slot.set).dst_binding(binding).descriptor_type(ty);
         let writes = [
@@ -528,8 +537,8 @@ impl Water {
             write(5, T::STORAGE_BUFFER).buffer_info(&stats),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
-        // The counts start again; the sky colour carries over.
-        unsafe { std::ptr::write_bytes((slot.stats.mapped + 16) as *mut u8, 0, 16) };
+        // The counts start again; the sky average carries over once cleared.
+        let cleared = if std::mem::replace(&mut self.sky_cleared, true) { 16 } else { 0 };
 
         // Record: copy the colour, build the water scene, trace, blit back.
         let cmd = slot.cmd;
@@ -568,6 +577,7 @@ impl Water {
                 .map_err(err("begin"))?;
             barrier(all, all);
             d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
+            d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 32 - cleared, 0);
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
             tracer.accel.cmd_build_acceleration_structures(cmd, &[build], &[&range]);
             barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
@@ -578,8 +588,10 @@ impl Water {
             barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
-            barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER | Stage::HOST);
+            barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
             d.cmd_blit_image(cmd, o.colour.surface.image, general, dest.image, general, &[blit], vk::Filter::NEAREST);
+            d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
+            barrier(Stage::TRANSFER, Stage::HOST);
             // Every later submission, the next traced frame's included, waits
             // for this one's reads and writes.
             barrier(all, all);
