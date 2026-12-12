@@ -180,7 +180,7 @@ fn poll_keys() {
         (VK_PRIOR, &VIEW, "debug view (Page Up)"),
         (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)"),
         (VK_DELETE, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (Delete)"),
-        (VK_NUMPAD1, &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1)"),
+        (VK_NUMPAD1, &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1, with NumLock on)"),
     ];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;

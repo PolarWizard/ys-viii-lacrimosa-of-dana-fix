@@ -91,6 +91,7 @@ const MAX_DRAWS: usize = 1024;
 const MAX_VERTICES: u32 = 2 << 20;
 
 /// Whether skinned meshes join the traced scene, switched with Numpad 1.
+/// With NumLock off that key is End, the HUD key.
 pub static SKINNED: AtomicBool = AtomicBool::new(true);
 
 /// The palettes' largest size: 256 bones, the vertex shaders' `uBone[256]`.
