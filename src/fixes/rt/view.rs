@@ -433,6 +433,9 @@ unsafe fn capture(r: usize, entry: usize) {
         context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
         let Some(buffer) = buffer else { return };
         let Some(matrices) = lock(&CONSTANTS).get(&(buffer.as_raw() as usize, first)).copied() else { return };
+        if vanishing(&matrices[..16]) {
+            return;
+        }
         let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
         // A skinned draw's texture alpha is not measured: every one blends, and
@@ -659,6 +662,29 @@ fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
     let diagonal: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| f64::from(bounds[i + 3] - bounds[i]) * world[4 * i + j]).sum());
     let distance: f64 = (0..3).map(|i| (world[12 + i] - at[i]).powi(2)).sum();
     distance < diagonal.iter().map(|d| d * d).sum::<f64>() / 4.0
+}
+
+/// Whether `world` scales its mesh to nothing: by under a millionth along
+/// each axis, going by its determinant.
+///
+/// # How it was found
+///
+/// With the camera still, the harness's count of instances kept undrawn rose
+/// by some 150 at a time, to over a thousand in a minute, all of one mesh:
+/// 192 triangles, 2.5 m long and a hand wide, drawn every frame at the hand
+/// of a party member standing across the screen's edge, with the axes of its
+/// world matrix 9.5e-13 long. The game hides it by scaling it to 1e-12.
+///
+/// # Why it works
+///
+/// A mesh that small has no surface a ray could hit. Kept, it also has no
+/// size by which [`near`] could tell an earlier pose of it as the same
+/// object moved, so while its point lay outside the view every frame's pose
+/// would stay in the scene.
+fn vanishing(world: &[f32]) -> bool {
+    let w = world;
+    let volume = w[0] * (w[5] * w[10] - w[6] * w[9]) - w[1] * (w[4] * w[10] - w[6] * w[8]) + w[2] * (w[4] * w[9] - w[5] * w[8]);
+    volume.abs() < 1e-18
 }
 
 /// The view matrix most of the frame's draws were recorded with.
@@ -1840,7 +1866,17 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{inside, invert, multiply, near};
+    use super::{inside, invert, multiply, near, vanishing};
+
+    #[test]
+    fn mesh_scaled_to_nothing() {
+        let scaled = |s: f32| [s, 0., 0., 0., 0., 0., s, 0., 0., -s, 0., 0., 100., -1370., 11., 1.];
+        assert!(vanishing(&scaled(1e-12)));
+        assert!(vanishing(&scaled(0.0)));
+        // A model in millimetres, drawn in meters.
+        assert!(!vanishing(&scaled(0.001)));
+        assert!(!vanishing(&scaled(1.0)));
+    }
 
     #[test]
     fn pose_near_drawn_pose() {
