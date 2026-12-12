@@ -109,6 +109,7 @@ fn main(this_module: HMODULE) {
         report("profile", fixes::profile::install(&module));
         report("gpu (shadow depth only, minimap)", fixes::gpu::install(&module));
         report("occlusion (late queries)", fixes::occlusion::read_late(&module));
+        report("ssao (render size)", fixes::ssao::match_render_size(&module));
         report("swap chain (flip model)", fixes::swap_chain::use_flip_model(&module));
 
         // At 16:9 and narrower the game's own layout is already right.
