@@ -10,13 +10,13 @@
 //! covers the title and full-screen map cameras.
 //! [`capture_full_screen`] widens the crossfade, loading-screen and full-screen
 //! map captures, and [`fix_full_map`] draws the map's backdrop across the
-//! screen.
+//! screen, with [`crate::fixes::full_map`] widening the map itself.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_INSERT};
 
-use crate::fixes::commands;
+use crate::fixes::{commands, full_map};
 use crate::fixes::window::game_in_front;
 use crate::utils::{
     ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target,
@@ -26,7 +26,7 @@ use crate::utils::{
 /// Whether the full-screen map shows the live scene and its backdrop across
 /// the screen: set once its hooks are in; Insert turns it off to compare with
 /// the map boxed to 16:9.
-static WIDE_MAP: AtomicBool = AtomicBool::new(false);
+pub(super) static WIDE_MAP: AtomicBool = AtomicBool::new(false);
 static WIDE_MAP_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Called once per drawn frame from the main loop: Insert, edge-triggered with
@@ -34,6 +34,8 @@ static WIDE_MAP_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 /// taken when the map opens, so reopen the map after switching.
 pub fn poll_key() {
     let down = unsafe { GetAsyncKeyState(i32::from(VK_INSERT.0)) } as u16 & 0x8000 != 0;
+    #[cfg(feature = "autotest")]
+    let down = down || crate::fixes::autotest::key_down(i32::from(VK_INSERT.0));
     if down && !WIDE_MAP_KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         let on = !WIDE_MAP.fetch_xor(true, Relaxed);
         log(&format!("scene: wide full-screen map {} (Insert)", if on { "on" } else { "off" }));
@@ -189,8 +191,8 @@ pub fn fix_shared_3d_aspect(module: &ModuleInfo, aspect: f32) -> bool {
 /// While the full-screen map is open (game object +0x2c7100 == 1) the
 /// composite is still full-width, so the live scene shows at the sides; the
 /// map's terrain, drawn right after with the composite's viewport, is put back
-/// in the fit rect by [`fix_full_map`], where its icons are laid out in the 2D
-/// pass.
+/// in the fit rect by [`fix_full_map`] unless the map itself is wide
+/// ([`full_map::wide`]).
 pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const SCENE_BIND_SIG: &str =
         "44 88 6C 24 20    48 8B CF    E8 ?? ?? ?? ??    45 33 C9    44 89 6C 24 20    41 8D 55 07";
@@ -365,8 +367,9 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
     aspect_set && widened && boxed
 }
 
-/// Draws the full-screen map's backdrop across the whole screen while its
-/// terrain, fog and icons stay in the fit rect.
+/// Draws the full-screen map's backdrop across the whole screen, and installs
+/// [`full_map`], which widens the terrain, fog and icons to match. Without
+/// it they stay in the fit rect.
 ///
 /// # How it was found
 ///
@@ -399,9 +402,11 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
 ///
 /// [`fix_scene_viewport`] leaves the composite full-width, so the quads before
 /// the hook span the screen, and [`capture_full_screen`] makes the capture a
-/// whole-screen image that maps back 1:1. The viewport recorded after the
-/// backdrop puts the terrain back in the fit rect it is projected for, and
-/// the following 2D pass sets the fit rect itself. The fog shader computes its
+/// whole-screen image that maps back 1:1. While the map is not wide
+/// ([`full_map::wide`]), the viewport recorded after the backdrop puts the
+/// terrain back in the fit rect it is then projected for; a wide map's
+/// terrain keeps the whole-screen viewport. The following 2D pass sets the
+/// fit rect itself. The fog shader computes its
 /// texture coordinate as `(pixel - origin) / size`; with the whole screen as
 /// origin and size it reads the capture at the pixel's own position.
 pub fn fix_full_map(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
@@ -419,7 +424,9 @@ pub fn fix_full_map(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32,
     };
     let (x, y, rw, rh) = region;
     let installed = hook_at(module, backdrop.tag, after_backdrop, move |ctx| {
-        commands::record_viewport(ctx.r13 as usize, x, y, rw, rh);
+        if !full_map::wide() {
+            commands::record_viewport(ctx.r13 as usize, x, y, rw, rh);
+        }
     }) && hook_at(module, fog.tag, after_rect, move |ctx| {
         if WIDE_MAP.load(Relaxed) {
             ctx.xmm3.f32()[0] = 0.0;
@@ -429,5 +436,5 @@ pub fn fix_full_map(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32,
         }
     });
     WIDE_MAP.store(installed, Relaxed);
-    installed
+    installed && full_map::install(module, w as f32 / h as f32, w, h, region)
 }

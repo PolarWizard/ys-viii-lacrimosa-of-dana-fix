@@ -7,7 +7,8 @@
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
 //! `pos <x> <y>
-//! <z>` (moves Adol within the map), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
+//! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
+//! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
 //! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
 //! setting back before the session ends),
@@ -67,6 +68,11 @@ const GAME_MAIN: usize = 0x251bf8;
 const YAW_GOAL: usize = 0x1e18 + 0xb7c;
 const PITCH_GOAL: usize = 0x1e18 + 0xb80;
 const LEADER: usize = 0x2e61f8;
+/// GameMain's open requests, which the field update (`GameMain_Update`,
+/// 0x140288610) takes like the bound key and then clears: the area map and
+/// the world map.
+const AREA_MAP_REQUEST: usize = 0x181600;
+const WORLD_MAP_REQUEST: usize = 0x181610;
 
 /// CGame and GameMain while in gameplay; none before the first frame
 /// publishes CGlobal.
@@ -359,6 +365,13 @@ fn execute(line: &str, shots: &Path) {
             let at = [0, 1, 2].map(|i| args.get(i).and_then(|s| s.parse::<f32>().ok()));
             if let [Some(x), Some(y), Some(z)] = at {
                 *MOVE_TO.lock().unwrap() = Some([x, y, z]);
+            }
+        }
+        "map" | "worldmap" => {
+            let request = if command == "map" { AREA_MAP_REQUEST } else { WORLD_MAP_REQUEST };
+            match in_game(CGLOBAL.load(Relaxed)) {
+                Some((_, game_main)) => unsafe { write(game_main + request, 1i32) },
+                None => log_error("autotest: not in gameplay"),
             }
         }
         "yaw" => {
