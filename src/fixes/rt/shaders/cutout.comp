@@ -1,0 +1,25 @@
+#version 460
+
+// Counts the texels of one mip level of a draw's colour texture whose alpha
+// is below one half: the share of the surface the game's pixel shaders cut
+// away or blend mostly through.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D tex;
+layout(binding = 1) buffer Counts {
+    uint cut[];
+};
+
+layout(push_constant) uniform Params {
+    // This texture's counter.
+    uint slot;
+};
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, textureSize(tex, 0)))) {
+        return;
+    }
+    if (texelFetch(tex, p, 0).a < 0.5) {
+        atomicAdd(cut[slot], 1u);
+    }
+}

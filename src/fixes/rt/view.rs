@@ -11,11 +11,14 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
-    D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
+    D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -23,6 +26,8 @@ use super::gpu::{Buffer, Res, err};
 use super::{INTEROP, Interop};
 use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
+
+mod cutout;
 
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
@@ -65,6 +70,9 @@ pub static LAST_MAX_DEPTH: AtomicU32 = AtomicU32::new(0);
 pub static LAST_INSTANCES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_DROPPED: AtomicU32 = AtomicU32::new(0);
+/// For the test harness: the last traced frame's draws left out as cut out.
+#[cfg(feature = "autotest")]
+pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
 static KEYS_DOWN: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -83,6 +91,9 @@ struct Draw {
     indices: u32,
     stride: u32,
     matrices: Matrices,
+    /// The colour texture whose alpha the pixel shader cuts the surface by,
+    /// if it blends by alpha.
+    texture: Option<ID3D11Texture2D>,
 }
 
 impl Draw {
@@ -184,6 +195,30 @@ unsafe fn static_mesh_shader(r: usize) -> bool {
     shown
 }
 
+/// The texture at pixel shader slot 0, the colour texture whose alpha the
+/// model pixel shaders test and blend by; none when the draw blends no
+/// alpha or the texture's format has none.
+unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<ID3D11Texture2D> {
+    unsafe {
+        let mut blend = None;
+        context.OMGetBlendState(Some(&mut blend), None, None);
+        let mut desc = D3D11_BLEND_DESC::default();
+        blend?.GetDesc(&mut desc);
+        if !desc.RenderTarget[0].BlendEnable.as_bool() {
+            return None;
+        }
+        let mut views = [None];
+        context.PSGetShaderResources(0, Some(&mut views));
+        let [Some(view)] = views else { return None };
+        let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+        view.GetDesc(&mut desc);
+        if [DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB].contains(&desc.Format) {
+            return None;
+        }
+        view.GetResource().ok()?.cast().ok()
+    }
+}
+
 /// Notes a draw's mesh and matrices if it is a model the view shows.
 unsafe fn capture(r: usize, entry: usize) {
     unsafe {
@@ -230,7 +265,7 @@ unsafe fn capture(r: usize, entry: usize) {
         let Some(matrices) = lock(&CONSTANTS).get(&(buffer.as_raw() as usize, first)).copied() else { return };
         let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture: colour_texture(context) };
         DRAWS.with(|d| {
             let mut draws = d.borrow_mut();
             // Without HBAO passes (menus) nothing takes the draws.
@@ -312,6 +347,14 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
                 *slot = Some(Tracer::new(interop)?);
             }
             let tracer = slot.as_mut().unwrap();
+            // Draws cut out by their textures, such as grass clumps, are left
+            // out, as their whole quads would occlude; so are draws whose
+            // texture is not measured yet, which this frame measures.
+            tracer.wait()?;
+            tracer.cutouts.left_out = 0;
+            draws.retain(|d| tracer.cutouts.keep(d.texture.as_ref()));
+            #[cfg(feature = "autotest")]
+            LAST_CUT_OUT.store(tracer.cutouts.left_out, Relaxed);
             // HBAO+ still darkens the target, for the points the traced scene
             // does not hold; the colour before it is kept for those it does.
             if let (Pass::Occlusion { .. }, true, Some(hbao)) = (&work, HBAO_KEPT.load(Relaxed), pass.take()) {
@@ -522,6 +565,7 @@ struct Tracer {
     output: Option<Output>,
     /// The last occlusion frame's number, view and projection.
     previous: Option<(u32, [f32; 16], [f32; 16])>,
+    cutouts: cutout::Cutouts,
 }
 
 /// The shaders' push constants; the debug view's take only the projection.
@@ -669,6 +713,7 @@ impl Tracer {
             return Err("two command buffers asked, other count given".into());
         };
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
+        let cutouts = cutout::Cutouts::new(d, &memory)?;
         Ok(Tracer {
             device,
             accel,
@@ -690,15 +735,18 @@ impl Tracer {
             views: Vec::new(),
             output: None,
             previous: None,
+            cutouts,
         })
     }
 
-    /// Waits for the last frame's work, then frees its build inputs and views.
+    /// Waits for the last frame's work, then takes its texture measures and
+    /// frees its build inputs and views.
     fn wait(&mut self) -> Res<()> {
         if self.in_flight {
             unsafe { self.device.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("wait"))?;
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
+            self.cutouts.read(&self.device);
         }
         for b in self.temp.drain(..) {
             unsafe { b.destroy(&self.device) };
@@ -1071,6 +1119,7 @@ impl Tracer {
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(err("begin"))?;
         }
+        self.cutouts.record(&d, cmd, self.sampler)?;
         if let Some(input) = &input {
             barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
             for f in &fresh {
@@ -1218,6 +1267,22 @@ impl Tracer {
 /// positions. Within one frame the draws' cb0 copies hold more than one
 /// view matrix, so no single one of them is the frame's camera.
 ///
+/// Every model pixel shader samples its colour texture at slot 0 and discards
+/// the pixel when that alpha times the vertex alpha is below `altest`, the
+/// first float of its cb0 (DXBC of the `usershd` pixel shaders: `mad` of
+/// `t0.w` and `v.w` minus `cb0[0].x`, `lt`, `discard_nz`). `altest` is never
+/// zero for models: `Mesh_ApplyMaterialRenderState` (0x14002d020) turns the
+/// alpha test on for every material, `Gfx_SetRenderState(R, 2, 1, ref)`, with
+/// a reference of 15 or 240 of 255 (`R+0x644c0` / `R+0x644c4`, set in
+/// `C3DBase_InitDrawThread` 0x140023350) by the material's param 3, and
+/// `Mesh_BuildDrawConstants` (0x1403040b0) writes it as `ref / 255`. So the
+/// shader and its constants cannot tell a cut-out card from a solid wall; only
+/// the texture's alpha can. The same material code picks alpha blending
+/// (`SRC_ALPHA`, `INV_SRC_ALPHA`) unless the material is marked opaque and
+/// none of its textures has alpha (`Mesh_BindMaterialTextures` 0x14002fac0
+/// through `TexMgr_WaitSlotHasAlpha` 0x1403729a0), in which case blending is
+/// off and alpha only tests against the low reference.
+///
 /// # Why it works
 ///
 /// The matrices are copied when the game records them, keyed by buffer and
@@ -1252,7 +1317,13 @@ impl Tracer {
 /// target, so the passes after it see it as they saw HBAO+'s. Draws that
 /// write no depth, such as water, and two-sided ones, such as leaf cards, are
 /// left out of the scene, so points on them, as on characters and grass, keep
-/// HBAO+'s occlusion.
+/// HBAO+'s occlusion. So are draws that blend by alpha with a colour texture
+/// more than a twentieth of whose texels are below half alpha, such as grass
+/// clumps and flower patches: their alpha cuts the quads the scene would hold
+/// whole, which would darken the ground around them. Each such texture is
+/// measured once on the GPU, a count over one of its small mip levels, and
+/// carries the result as D3D11 private data, which dies with it; until then
+/// its draws are left out.
 pub fn capture_scene(module: &ModuleInfo) -> bool {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \
