@@ -3,17 +3,23 @@
 #extension GL_EXT_ray_tracing_position_fetch : require
 
 // Reflections on water, one invocation per pixel of the rectangle of the
-// scene colour the water's meshes cover. The
-// eye's ray goes into the water scene no farther than the depth buffer's
-// point, so water behind a nearer surface is not found; a hit on a surface
-// facing up is water. Its reflected ray goes into the static scene: a hit
-// takes the copied colour where it lies on screen (at the screen's edge when
-// it lies off it, the average sky behind the eye), a miss the sky where its direction lies on screen, else
-// the frame's average sky. The reflection is blended in by Schlick's Fresnel
-// for water (F0 0.02), weak looking down and strong at grazing angles. With
-// the debug view on, water is shown cyan instead. Every other pixel keeps the
-// copied colour, as the whole rectangle is written back. The counts the test
-// harness reads are kept only when COUNT is set.
+// scene colour the water's meshes cover. The eye's ray goes into the water
+// scene no farther than the depth buffer's point, so water behind a nearer
+// surface is not found; a hit on a surface facing up is water. Its reflected
+// ray goes into the static scene. A hit is mirrored only where the screen
+// shows it: it lies on screen, the depth buffer there is at its distance, and
+// it is clear of the screen's edges, with the copied colour there. A hit off
+// screen, behind the eye or hidden behind a nearer surface (such as foliage,
+// which the static scene leaves out) has no colour on screen, and its pixel
+// keeps the water's own; the confidence fades over a band at the edges and
+// at the depth tolerance, so those regions have no hard borders. A miss takes
+// the sky where its direction lies on screen, else the frame's average sky.
+// The reflection is blended in by Schlick's Fresnel for water (F0 0.02),
+// weak looking down and strong at grazing angles, and fades in as the surface
+// turns from steep (falls) to flat. With the debug view on, water is shown
+// cyan instead. Every other pixel keeps the copied colour, as the whole
+// rectangle is written back. The counts the test harness reads are kept only
+// when COUNT is set.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
 layout(binding = 0) uniform accelerationStructureEXT scene;
@@ -46,13 +52,17 @@ layout(push_constant) uniform Params {
 // Water pixels, reflections that hit (and of them off screen), and misses.
 shared uint counts[4];
 
-// The pixel a view-space point or direction (w = 0) projects to, and whether
-// it is on screen; false too behind the eye.
-bool project(vec4 v, ivec2 size, out ivec2 at) {
+// Where a view-space point or direction (w = 0) projects to, 0 to 1 from the
+// screen's top left, and whether that is on screen in front of the eye.
+bool project(vec4 v, out vec2 uv) {
     vec4 clip = proj * v;
-    vec2 uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
-    at = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
+    uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
     return clip.w > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+}
+
+// The NDC of pixel px's centre.
+vec2 ndcOf(ivec2 px, ivec2 size) {
+    return (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);
 }
 
 bool isSky(float z) {
@@ -70,7 +80,7 @@ void main() {
     ivec2 px = rect.xy + ivec2(gl_GlobalInvocationID.xy);
     if (all(lessThan(ivec2(gl_GlobalInvocationID.xy), rect.zw))) {
         vec4 c = texelFetch(before, px, 0);
-        vec2 ndc = (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);
+        vec2 ndc = ndcOf(px, size);
         vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
         vec3 dir = normalize(ahead.xyz / ahead.w);
         // The sky, at either end of the depth range, is infinitely far.
@@ -92,7 +102,8 @@ void main() {
             }
             float facing = dot(n, -dir);
             // Falls, glass and other steep surfaces are not mirrors.
-            if (dot(n, normalize(up.xyz)) >= 0.9) {
+            float level = smoothstep(0.85, 0.95, dot(n, normalize(up.xyz)));
+            if (level > 0.0) {
                 if (COUNT) atomicAdd(counts[0], 1u);
                 if (show != 0u) {
                     c.rgb = vec3(0.0, 1.0, 1.0) * (0.3 + 0.7 * facing);
@@ -106,25 +117,43 @@ void main() {
                     while (rayQueryProceedEXT(s)) {}
                     // A daylight blue until the sky is seen.
                     vec3 mirrored = sky.a == 0.0 ? vec3(0.55, 0.65, 0.80) : sky.rgb;
-                    ivec2 at;
+                    // How much of the mirrored colour is the reflection's.
+                    float weight = 1.0;
+                    vec2 uv;
                     if (rayQueryGetIntersectionTypeEXT(s, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
                         if (COUNT) atomicAdd(counts[1], 1u);
                         vec3 hit = origin + r * rayQueryGetIntersectionTEXT(s, true);
-                        bool behind = (proj * vec4(hit, 1.0)).w <= 0.0;
-                        if (!project(vec4(hit, 1.0), size, at)) {
-                            if (COUNT) atomicAdd(counts[2], 1u);
-                        }
-                        if (!behind) {
-                            mirrored = texelFetch(before, at, 0).rgb;
+                        weight = 0.0;
+                        if (project(vec4(hit, 1.0), uv)) {
+                            ivec2 at = ivec2(uv * vec2(size));
+                            float zs = texelFetch(depth, at, 0).r;
+                            if (!isSky(zs)) {
+                                vec4 shown = unproject * vec4(ndcOf(at, size), zs, 1.0);
+                                float dh = length(hit);
+                                // The depth buffer's error and the traced
+                                // scene's simplifications grow with distance.
+                                float tol = 0.02 * dh + 0.15;
+                                float match = 1.0 - smoothstep(tol, 2.0 * tol, abs(length(shown.xyz / shown.w) - dh));
+                                // In units of the height, so the sides of a
+                                // wide screen fade over as narrow a band.
+                                vec2 margin = min(uv, 1.0 - uv) * vec2(float(size.x) / float(size.y), 1.0);
+                                weight = match * smoothstep(0.0, 0.03, min(margin.x, margin.y));
+                                mirrored = texelFetch(before, at, 0).rgb;
+                            }
+                        } else if (COUNT) {
+                            atomicAdd(counts[2], 1u);
                         }
                     } else {
                         if (COUNT) atomicAdd(counts[3], 1u);
-                        if (project(vec4(r, 0.0), size, at) && isSky(texelFetch(depth, at, 0).r)) {
-                            mirrored = texelFetch(before, at, 0).rgb;
+                        if (project(vec4(r, 0.0), uv)) {
+                            ivec2 at = ivec2(uv * vec2(size));
+                            if (isSky(texelFetch(depth, at, 0).r)) {
+                                mirrored = texelFetch(before, at, 0).rgb;
+                            }
                         }
                     }
                     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
-                    c.rgb = mix(c.rgb, mirrored, fresnel);
+                    c.rgb = mix(c.rgb, mirrored, fresnel * weight * level);
                 }
             }
         }

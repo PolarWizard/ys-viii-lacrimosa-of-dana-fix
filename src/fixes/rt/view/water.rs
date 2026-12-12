@@ -206,13 +206,20 @@ fn after_flush(ctx: &Context, first: bool) {
 /// a hit on a surface facing up in the world is water. From the hit a mirrored
 /// ray goes into the traced frame's static scene, which holds no water, so
 /// water never mirrors itself. The mirrored colour is the copy's where the
-/// ray's hit projects on screen, as that is the surface's lit colour; off
-/// screen it is the nearest edge pixel's, which matches the surfaces just
-/// past the edge better than any flat colour. A ray that hits nothing takes
+/// ray's hit projects on screen, as that is the surface's lit colour, but
+/// only where the screen shows that hit: the depth buffer there lies at the
+/// hit's distance, and the point is clear of the screen's edges. A hit off
+/// screen, behind the eye or behind a nearer surface (foliage, which the
+/// traced scene leaves out, or a trunk before a cliff) has no colour on
+/// screen; the edge pixel or the nearer surface taken for it stretches that
+/// colour over the water in streaks and patches. Those pixels keep the
+/// water's own colour, the weight fading over a band at the edges and at the
+/// depth tolerance so the regions have no hard borders. A ray that hits nothing takes
 /// the sky where its direction projects on screen, or a running average of the
 /// sky pixels in the top of the frame. It is mixed into the water's colour by
 /// Schlick's Fresnel with water's reflectance of 0.02 head on, so looking
-/// down the water keeps the game's look and at grazing angles it mirrors. The
+/// down the water keeps the game's look and at grazing angles it mirrors,
+/// and faded in as the surface turns from steep (falls) to level. The
 /// rectangle is blitted back over the scene colour, so the effects and
 /// post-processing after it draw on top.
 pub(super) fn install(module: &ModuleInfo) {
