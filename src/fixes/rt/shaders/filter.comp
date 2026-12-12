@@ -24,7 +24,6 @@ layout(push_constant) uniform Params {
     mat4 reproject;
     float radius;
     float strength;
-    float maxDepth;
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
     uint show;

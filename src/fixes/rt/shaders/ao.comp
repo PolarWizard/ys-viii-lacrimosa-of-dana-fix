@@ -53,9 +53,8 @@ layout(push_constant) uniform Params {
     mat4 reproject;
     // How far an occluder counts, in view-space units.
     float radius;
-    // HBAO+'s occlusion scale and the view depth past which there is none.
+    // HBAO+'s occlusion scale.
     float strength;
-    float maxDepth;
     // 1 if the previous frame's average is of the frame just before.
     uint history;
     uint show;
@@ -100,8 +99,9 @@ void main() {
     float z = texelFetch(depth, dp, 0).r;
     mat4 unproject = inverse(proj);
     vec3 p = at(dp, dsize, unproject);
-    // The sky, at either end of the depth range, and far points are open.
-    if (z <= 0.0 || z >= 1.0 || abs(p.z) > maxDepth) {
+    // The sky, at either end of the depth range, is open. Far points are
+    // traced too: the traced scene holds every surface drawn, near or far.
+    if (z <= 0.0 || z >= 1.0) {
         imageStore(occlusion, h, vec4(1.0, 60000.0, 0.0, 0.0));
         return;
     }

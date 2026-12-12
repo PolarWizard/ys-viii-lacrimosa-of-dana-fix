@@ -21,7 +21,6 @@ layout(push_constant) uniform Params {
     mat4 reproject;
     float radius;
     float strength;
-    float maxDepth;
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
     // 1 shows the occlusion alone, 2 how many frames it averages, 3 the points
@@ -51,7 +50,7 @@ void main() {
     vec4 v = inverse(proj) * vec4(ndc, z, 1.0);
     float viewZ = abs(v.z / v.w);
     bool alone = show != 0u;
-    if (z <= 0.0 || z >= 1.0 || viewZ > maxDepth) {
+    if (z <= 0.0 || z >= 1.0) {
         imageStore(result, px, alone ? vec4(1.0) : c);
         return;
     }

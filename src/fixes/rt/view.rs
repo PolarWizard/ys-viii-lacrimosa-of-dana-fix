@@ -468,8 +468,8 @@ enum Pass {
     /// The debug view, over the scene colour.
     View,
     /// Ambient occlusion from the `depth` texture, multiplied into the target
-    /// in place of HBAO+'s, with HBAO+'s `strength` and `max_depth`.
-    Occlusion { depth: ID3D11Texture2D, strength: f32, max_depth: f32 },
+    /// in place of HBAO+'s, with HBAO+'s `strength`.
+    Occlusion { depth: ID3D11Texture2D, strength: f32 },
     /// The scene alone, for the shadow mask; HBAO+ runs as the game runs it.
     // shortcut: still allocates the traced images of the other passes (about 230 MB at 7680x2160); skip them if memory matters.
     Scene,
@@ -483,12 +483,10 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
     let target = unsafe { ID3D11RenderTargetView::from_raw_borrowed(&target) }?;
     let depth = unsafe { depth.GetResource() }.ok()?.cast().ok()?;
     let target = unsafe { target.GetResource() }.ok()?.cast().ok()?;
-    let (strength, max_depth) = unsafe { (read::<f32>(payload + 0x98), read::<f32>(payload + 0x9c)) };
+    let strength = unsafe { read::<f32>(payload + 0x98) };
     #[cfg(feature = "autotest")]
-    LAST_MAX_DEPTH.store(max_depth.to_bits(), Relaxed);
-    // HBAO+ only cuts occlusion off by depth below 1000.
-    let max_depth = if max_depth < 1000.0 { max_depth } else { f32::INFINITY };
-    Some((target, Pass::Occlusion { depth, strength, max_depth }))
+    LAST_MAX_DEPTH.store(unsafe { read::<u32>(payload + 0x9c) }, Relaxed);
+    Some((target, Pass::Occlusion { depth, strength }))
 }
 
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
@@ -887,7 +885,6 @@ struct Params {
     reproject: [f32; 16],
     radius: f32,
     strength: f32,
-    max_depth: f32,
     history: u32,
     show: u32,
     frame: u32,
@@ -1666,9 +1663,9 @@ impl Tracer {
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
         stamp(timing::TLAS);
-        let (strength, max_depth, reproject) = match work {
-            Pass::View | Pass::Scene => (0.0, 0.0, None),
-            Pass::Occlusion { strength, max_depth, .. } => {
+        let (strength, reproject) = match work {
+            Pass::View | Pass::Scene => (0.0, None),
+            Pass::Occlusion { strength, .. } => {
                 // The last frame's average is only of use if it is of the frame just before.
                 let now = camera_view.map(|view| (frame, view, *projection));
                 let reproject = match (now, std::mem::replace(&mut self.previous, now)) {
@@ -1677,7 +1674,7 @@ impl Tracer {
                     }
                     _ => None,
                 };
-                (*strength, *max_depth, reproject)
+                (*strength, reproject)
             }
         };
         let params = Params {
@@ -1685,7 +1682,6 @@ impl Tracer {
             reproject: reproject.unwrap_or_default(),
             radius: AO_RADIUS,
             strength,
-            max_depth,
             history: u32::from(reproject.is_some()),
             show: SHOW_OCCLUSION.load(Relaxed),
             frame,
@@ -1802,7 +1798,9 @@ impl Tracer {
 /// The payload also holds the depth texture's view (+0), and the target
 /// (+0x10) HBAO+ multiplies its occlusion into (F7 makes it overwrite); its
 /// occlusion scale (+0x98) and the view depth past which it has none (+0x9c,
-/// used below 1000). `Cmd14_HBAO` sets a radius of 2.0, at one meter per
+/// used below 1000; 84 in the field). The traced occlusion takes the scale
+/// but not that depth: past it, HBAO+ cuts off at a line that moves with the
+/// camera. `Cmd14_HBAO` sets a radius of 2.0, at one meter per
 /// view-space unit, and a power of 1.5. The main pass draws into an MRT whose target 0
 /// is the scene colour (R8G8B8A8) and target 1 the normals; by the HBAO
 /// command a linear-depth pass has bound other targets, and other passes
