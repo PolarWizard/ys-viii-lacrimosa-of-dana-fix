@@ -343,6 +343,12 @@ fn execute(line: &str, shots: &Path) {
             Some(pc) => unsafe { write(pc + 0x110, arg(0, 2) as i32) },
             None => log_error("autotest: no PC system"),
         },
+        "shscale" => {
+            use super::rt::view::shadow as s;
+            let f = |i: usize| args.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0).to_bits();
+            s::TEST_SCALE.store(f(0), Relaxed);
+            s::TEST_RADIUS.store(f(1), Relaxed);
+        }
         "grass" => {
             use super::grass_shadows as g;
             let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);

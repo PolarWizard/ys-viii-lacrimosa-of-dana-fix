@@ -96,6 +96,34 @@ pub static LAST_SHADOW_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
 /// microseconds.
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_GPU_US: AtomicU32 = AtomicU32::new(0);
+/// For the test harness, the trace scale and the sun's radius in degrees
+/// (f32 bits) used in place of `TRACE_SCALE` and `SUN_RADIUS`; 0 keeps those.
+#[cfg(feature = "autotest")]
+pub static TEST_SCALE: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static TEST_RADIUS: AtomicU32 = AtomicU32::new(0);
+
+/// The harness's value in `test`, if it set one.
+#[cfg(feature = "autotest")]
+fn tested(test: &AtomicU32) -> Option<f64> {
+    Some(f64::from(f32::from_bits(test.load(Relaxed)))).filter(|&v| v > 0.0)
+}
+
+fn trace_scale() -> f64 {
+    #[cfg(feature = "autotest")]
+    if let Some(scale) = tested(&TEST_SCALE) {
+        return scale;
+    }
+    TRACE_SCALE
+}
+
+fn sun_radius() -> f64 {
+    #[cfg(feature = "autotest")]
+    if let Some(radius) = tested(&TEST_RADIUS) {
+        return radius;
+    }
+    SUN_RADIUS
+}
 
 /// Whether a shadow mode is on, so the draws are captured and the constants
 /// copied.
@@ -234,7 +262,7 @@ fn mask_fits(width: u32, height: u32) -> bool {
 
 /// The trace's size for a target of `width` x `height`.
 fn trace_size(width: u32, height: u32) -> (u32, u32) {
-    let size = |n: u32| (f64::from(n) * TRACE_SCALE).ceil() as u32;
+    let size = |n: u32| (f64::from(n) * trace_scale()).ceil() as u32;
     (size(width), size(height))
 }
 
@@ -270,7 +298,7 @@ fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, s
     let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
     // A length across the view at unit depth spans projection[0] times half
     // the trace's width in samples.
-    let spread = SUN_RADIUS.to_radians().tan() * f64::from(projection[0]) * f64::from(trace_size(target.0, target.1).0) / 2.0;
+    let spread = sun_radius().to_radians().tan() * f64::from(projection[0]) * f64::from(trace_size(target.0, target.1).0) / 2.0;
     Some(Params {
         unproject: unproject.map(|x| x as f32),
         to_shadow: to_shadow.map(|x| x as f32),
@@ -340,8 +368,9 @@ struct Mask {
     down: Image,
     width: u32,
     height: u32,
-    /// The game's target the mask covers.
+    /// The game's target the mask covers, and the trace's size.
     target: (u32, u32),
+    trace: (u32, u32),
 }
 
 impl Mask {
@@ -565,7 +594,7 @@ impl Masker {
     /// The mask for a target of `target` pixels, made again when the size
     /// changes.
     fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32)) -> Res<&Mask> {
-        if self.mask.as_ref().is_some_and(|m| m.target == target) {
+        if self.mask.as_ref().is_some_and(|m| m.target == target && m.trace == trace_size(target.0, target.1)) {
             return Ok(self.mask.as_ref().unwrap());
         }
         // DXVK does not see the mask passes, so they must be done before the
@@ -587,7 +616,7 @@ impl Masker {
         let half = || image(d, device, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
         let (traced, across, down) = (half()?, half()?, half()?);
         log(&format!("rt: shadow mask {width}x{height}, traced at {tw}x{th}, for a {}x{} target", target.0, target.1));
-        Ok(self.mask.insert(Mask { mask, srv, traced, across, down, width, height, target }))
+        Ok(self.mask.insert(Mask { mask, srv, traced, across, down, width, height, target, trace: (tw, th) }))
     }
 
     /// Writes the mask by `params` in a submission of its own, after DXVK's
@@ -664,7 +693,7 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
-            let (tw, th) = trace_size(mask.target.0, mask.target.1);
+            let (tw, th) = mask.trace;
             // The trace, the blurs and the encode, four texels across per
             // invocation, each part timed; the checkerboard is encoded alone.
             let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width.div_ceil(4), mask.height)]];
