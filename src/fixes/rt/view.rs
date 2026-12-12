@@ -1522,9 +1522,10 @@ impl Tracer {
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
-/// post-processing and HUD still draw on top. With the occlusion on, a Vulkan
-/// submission of its own first copies the target's colour, and HBAO+ then
-/// darkens the target as usual. At half resolution the occlusion rebuilds
+/// post-processing and HUD still draw on top. With the occlusion on, HBAO+
+/// does not run, unless Delete keeps it for the points the traced scene does
+/// not hold: then a Vulkan submission of its own first copies the target's
+/// colour, and HBAO+ darkens the target as usual. At half resolution the occlusion rebuilds
 /// each pixel's view-space point from the depth buffer and the same
 /// projection, checks that the traced scene has a surface there (searching
 /// only the stretch of the eye's ray around the point, as nearer the scene
@@ -1535,13 +1536,14 @@ impl Tracer {
 /// the pixels at its depth and blends that into the last frame's average at
 /// the same point, found through both frames' view and projection matrices
 /// and read from the four nearest pixels at its depth. At full resolution the
-/// copied colour times the open share, with HBAO+'s scale and power, is mixed
+/// target's colour times the open share, with HBAO+'s scale and power, is
+/// blitted back over the target, so the passes after it see it as they saw
+/// HBAO+'s; with HBAO+ kept, the copied colour times the open share is mixed
 /// with the colour HBAO+ darkened by the share of the four nearest points at
-/// the pixel's depth that the traced scene holds, and blitted back over the
-/// target, so the passes after it see it as they saw HBAO+'s. Draws that
-/// write no depth, such as water, and two-sided ones, such as leaf cards, are
-/// left out of the scene, so points on them, as on characters and grass, keep
-/// HBAO+'s occlusion. So are draws with a colour texture more than a
+/// the pixel's depth that the traced scene holds. Draws that write no depth,
+/// such as water, and two-sided ones, such as leaf cards, are left out of the
+/// scene, so points on them, as on characters and grass, get no occlusion
+/// unless HBAO+ is kept. So are draws with a colour texture more than a
 /// twentieth of whose texels are see-through, below half alpha if the draw
 /// blends and below the alpha-test reference if it does not, such as grass
 /// clumps and flower patches: their alpha cuts the quads the scene would hold

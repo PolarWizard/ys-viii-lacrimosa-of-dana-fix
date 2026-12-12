@@ -2,8 +2,9 @@
 
 // Ambient occlusion at full resolution: the accumulated occlusion of the
 // nearest lower-resolution pixels at the pixel's depth darkens the target's
-// colour from before HBAO+, with HBAO+'s scale and power, where the traced
-// scene holds the point; where it does not, such as on characters and
+// colour, with HBAO+'s scale and power, where the traced scene holds the
+// point. With HBAO+ kept, the colour from before HBAO+ is darkened instead,
+// and where the scene does not hold the point, such as on characters and
 // leaves, the target keeps HBAO+'s, blended by the share of the neighbours
 // the scene holds.
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -73,7 +74,8 @@ void main() {
             weight += w;
         }
     }
-    // A pixel no neighbour matches in depth, such as on a thin branch, keeps HBAO+'s.
+    // A pixel no neighbour matches in depth, such as on a thin branch, keeps
+    // the target's colour.
     float share = held / max(weight, 1e-4) * clamp(weight / 0.05, 0.0, 1.0);
     float open = held > 0.0 ? sum / held : 1.0;
     float traced = pow(clamp(1.0 - (1.0 - open) * strength, 0.0, 1.0), 1.5);
