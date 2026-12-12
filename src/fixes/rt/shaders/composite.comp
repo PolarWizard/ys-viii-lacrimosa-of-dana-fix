@@ -4,7 +4,7 @@
 // nearest lower-resolution pixels at the pixel's depth darkens the target's
 // colour, with HBAO+'s scale and power, where the traced scene holds the
 // point. With HBAO+ kept, the colour from before HBAO+ is darkened instead,
-// and where the scene does not hold the point, such as on characters and
+// and where the scene does not hold the point, such as on grass and
 // leaves, the target keeps HBAO+'s, blended by the share of the neighbours
 // the scene holds.
 layout(local_size_x = 8, local_size_y = 8) in;

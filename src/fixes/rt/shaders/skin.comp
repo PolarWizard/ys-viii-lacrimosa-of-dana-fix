@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Skins one draw's vertices as the game's skinned vertex shaders do, and
+// writes their view-space positions for the traced scene's build. Each
+// vertex's four weights are normalised by their sum, and its position is
+// the weighted sum of its four bones' affine row-vector matrices applied to
+// its rest position, then placed by the draw's world and the frame's view
+// matrix. A vertex whose weights are all zero keeps its rest position.
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows { vec4 r[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Floats { float f[]; };
+
+layout(push_constant) uniform Params {
+    // The draw's world times the frame's view, row-vector, which GLSL's
+    // column-major mat4 reads as its transpose, so view = toView * local.
+    mat4 toView;
+    // The rest vertices: position at word 0, weights (four unorm bytes) at
+    // word 20, bone indices (four bytes) at word 21.
+    uvec2 rest;
+    // The palette, four rows per bone.
+    uvec2 bones;
+    // Three floats per vertex written.
+    uvec2 positions;
+    uint strideWords;
+    uint vertices;
+    uint matrices;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= vertices) {
+        return;
+    }
+    Words v = Words(rest);
+    uint at = i * strideWords;
+    vec3 p = uintBitsToFloat(uvec3(v.w[at], v.w[at + 1u], v.w[at + 2u]));
+    vec4 weight = unpackUnorm4x8(v.w[at + 20u]);
+    uint index = v.w[at + 21u];
+    float sum = dot(weight, vec4(1.0));
+    vec3 local = p;
+    if (sum > 0.0) {
+        Rows b = Rows(bones);
+        local = vec3(0.0);
+        for (uint k = 0u; k < 4u; k++) {
+            // Clamped, so a bad index cannot read past the palette.
+            uint m = min((index >> (8u * k)) & 0xffu, matrices - 1u) * 4u;
+            local += weight[k] / sum * (b.r[m].xyz * p.x + b.r[m + 1u].xyz * p.y + b.r[m + 2u].xyz * p.z + b.r[m + 3u].xyz);
+        }
+    }
+    vec3 viewed = (toView * vec4(local, 1.0)).xyz;
+    Floats o = Floats(positions);
+    o.f[3u * i] = viewed.x;
+    o.f[3u * i + 1u] = viewed.y;
+    o.f[3u * i + 2u] = viewed.z;
+}

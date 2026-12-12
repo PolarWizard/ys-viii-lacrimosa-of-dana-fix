@@ -1,5 +1,7 @@
 //! Skinned meshes, such as characters, in the traced scene: the bone
-//! palettes the game uploads for them are copied as it records them.
+//! palettes the game uploads for them are copied as it records them, and
+//! each frame a compute shader skins every captured skinned draw from its
+//! palette into one bottom-level acceleration structure, built anew.
 //!
 //! # How it was found
 //!
@@ -23,6 +25,16 @@
 //! `Gfx_RotateCB`, so a (buffer, first constant) pair comes back only after
 //! about 16 MB of constants, several frames.
 //!
+//! The skinned vertex shaders (families 00, 15, 17, 35 and 110, the `b`, `ub`
+//! and `v` variants, the only ones with the shader list's bone flag set)
+//! share their skinning code (DXBC of `15b_vv`): the four weights are
+//! divided by their sum, the indices shifted left by two, and the position
+//! is the weighted sum of `x * cb1[i] + y * cb1[i + 1] + z * cb1[i + 2] +
+//! cb1[i + 3]` over the four bones, which cb0's world and view matrices then
+//! place. Every skinned main-pass draw in RenderDoc captures has an 88-byte
+//! vertex: position (floats) at 0, weights (four unorm bytes) at 80 and bone
+//! indices (four bytes) at 84, in a 32-bit triangle list.
+//!
 //! # Why it works
 //!
 //! The palette is copied from its heap source at the moment the game copies
@@ -30,16 +42,50 @@
 //! (buffer, first constant) key the draw binds as cb1, as cb0's matrices are
 //! kept. Each copy carries the traced frame it was made in, and copies more
 //! than eight traced frames old are dropped, so a key the ring hands out
-//! again never finds a stale palette and the map stays small.
+//! again never finds a stale palette and the map stays small. A draw whose
+//! palette is missing, as on the first frame traced, is skipped.
+//!
+//! The skinning is the vertex shader's, run in a compute shader on copies of
+//! the draw's vertex and index buffers, so DXVK's own buffers are only ever
+//! copied from; it writes view-space positions, through the draw's world and
+//! the frame's view matrix, so one instance with an identity transform places
+//! them all where the game drew them. The bottom level holds only the
+//! frame's skinned draws, one geometry each, so a character that moves or
+//! leaves the view is never kept in an old pose, and two characters sharing a
+//! mesh are two geometries. The instance's custom index carries
+//! [`SKINNED_INDEX`], so the occlusion knows its hits move. The copies of the
+//! game's buffers are held until the frame that reads them is done.
+//!
+//! shortcut: the one bottom level is rebuilt whole every frame and cannot be
+//! refit; refitting would need a bottom level per draw, keyed by mesh and
+//! occurrence.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use ash::vk;
 use grapnel::Context;
+use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 
-use super::{lock, log, tracing};
+use super::super::gpu::{Buffer, Res, err};
+use super::{Draw, MeshKey, lock, log, multiply, tracing, vulkan_buffer};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at};
+
+const SKIN_SHADER: &[u8] = include_bytes!("../shaders/skin.spv");
+
+/// The skinned vertex size every skinned draw has, with weights at 80 and
+/// bone indices at 84.
+pub(super) const STRIDE: u32 = 88;
+
+/// The custom index bit of the skinned meshes' instance; static meshes'
+/// indices stay far below it.
+pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
+
+/// The most skinned draws and vertices one frame skins; the rest are
+/// skipped.
+const MAX_DRAWS: usize = 1024;
+const MAX_VERTICES: u32 = 2 << 20;
 
 /// Whether skinned meshes join the traced scene, switched with Numpad 1.
 pub static SKINNED: AtomicBool = AtomicBool::new(true);
@@ -64,6 +110,9 @@ static PALETTES: LazyLock<Mutex<Palettes>> = LazyLock::new(Default::default);
 static RECORDED: AtomicU32 = AtomicU32::new(0);
 static LARGEST: AtomicU32 = AtomicU32::new(0);
 static SMALLEST: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Skinned draws left out since the last traced frame: no palette, another
+/// vertex size, or past the caps.
+static SKIPPED: AtomicU32 = AtomicU32::new(0);
 
 /// For the test harness: the last frame's palettes copied and the largest
 /// one's size in bytes.
@@ -71,6 +120,28 @@ static SMALLEST: AtomicU32 = AtomicU32::new(u32::MAX);
 pub static LAST_PALETTES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_PALETTE_BYTES: AtomicU32 = AtomicU32::new(0);
+/// For the test harness: the last traced frame's skinned draws and their
+/// vertices, and the skinned draws skipped.
+#[cfg(feature = "autotest")]
+pub static LAST_SKINNED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_SKIN_VERTICES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_SKIN_SKIPPED: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn on() -> bool {
+    SKINNED.load(Relaxed)
+}
+
+/// Counts a skinned draw left out.
+pub(super) fn skip() {
+    SKIPPED.fetch_add(1, Relaxed);
+}
+
+/// The palette uploaded under cb1's (buffer, first constant), if fresh.
+pub(super) fn palette(buffer: usize, first: u32) -> Option<Palette> {
+    lock(&PALETTES).get(&(buffer, first)).map(|(_, palette)| palette.clone())
+}
 
 /// Copies a bone palette as `Gfx_UploadCB` copies it into the ring.
 unsafe fn record(ctx: &Context) {
@@ -94,16 +165,18 @@ unsafe fn record(ctx: &Context) {
 /// drops the copies too old to be drawn.
 pub(super) fn next_frame() {
     let (count, largest, smallest) = (RECORDED.swap(0, Relaxed), LARGEST.swap(0, Relaxed), SMALLEST.swap(u32::MAX, Relaxed));
+    let skipped = SKIPPED.swap(0, Relaxed);
     #[cfg(feature = "autotest")]
     {
         LAST_PALETTES.store(count, Relaxed);
         LAST_PALETTE_BYTES.store(largest, Relaxed);
+        LAST_SKIN_SKIPPED.store(skipped, Relaxed);
     }
     let generation = GENERATION.fetch_add(1, Relaxed).wrapping_add(1);
     lock(&PALETTES).retain(|_, (made, _)| generation.wrapping_sub(*made) < PALETTE_FRAMES);
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if count > 0 && (!LOGGED.swap(true, Relaxed) || generation.is_multiple_of(1800)) {
-        log(&format!("rt: bone palettes {count}/frame, {smallest}..{largest} B"));
+        log(&format!("rt: bone palettes {count}/frame, {smallest}..{largest} B, {skipped} skinned draws skipped"));
     }
 }
 
@@ -115,4 +188,308 @@ pub(super) fn hook(module: &ModuleInfo) -> bool {
     let tag = "rt (bone palettes)";
     let Some(at) = find(module, &SignatureHook { tag, signature: UPLOAD_CB_SIG, offset: 0xe }) else { return false };
     hook_at(module, tag, at, |ctx| unsafe { record(ctx) })
+}
+
+/// The skinning shader's push constants.
+#[repr(C)]
+struct Params {
+    to_view: [f32; 16],
+    rest: vk::DeviceAddress,
+    bones: vk::DeviceAddress,
+    positions: vk::DeviceAddress,
+    stride_words: u32,
+    vertices: u32,
+    matrices: u32,
+}
+
+/// One skinned draw of the frame: its shader constants, the address of its
+/// indices and their count.
+struct Job {
+    params: Params,
+    index: vk::DeviceAddress,
+    indices: u32,
+}
+
+/// A buffer that only grows, and its size.
+struct Grown {
+    buffer: Buffer,
+    size: u64,
+}
+
+/// Makes `slot` at least `size` bytes, with room to grow; the GPU must be
+/// done with the old buffer. Whether it made a new one.
+fn grow(d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, slot: &mut Option<Grown>, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Res<bool> {
+    if slot.as_ref().is_some_and(|g| g.size >= size) {
+        return Ok(false);
+    }
+    if let Some(old) = slot.take() {
+        unsafe { old.buffer.destroy(d) };
+    }
+    let size = (size + size / 2).max(1 << 20);
+    *slot = Some(Grown { buffer: Buffer::new(d, memory, size, usage, host)?, size });
+    Ok(true)
+}
+
+/// The skinned meshes' pipeline, buffers and bottom level, reused each frame.
+pub(super) struct Skins {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    /// The rest vertices and indices, copied from DXVK's buffers.
+    input: Option<Grown>,
+    /// The palettes, written by the host.
+    palettes: Option<Grown>,
+    /// The skinned view-space positions the bottom level is built from.
+    positions: Option<Grown>,
+    scratch: Option<Grown>,
+    storage: Option<Grown>,
+    bottom: vk::AccelerationStructureKHR,
+    address: vk::DeviceAddress,
+    /// The copies into `input`: source buffer and region.
+    copies: Vec<(vk::Buffer, vk::BufferCopy)>,
+    jobs: Vec<Job>,
+    /// The frame's skinned draws, holding the buffers the copies read.
+    held: Vec<Draw>,
+}
+
+impl Skins {
+    pub(super) fn new(d: &ash::Device) -> Res<Self> {
+        let stage = vk::ShaderStageFlags::COMPUTE;
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
+        let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None) }
+            .map_err(err("skin pipeline layout"))?;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(SKIN_SHADER)).map_err(|e| format!("shader: {e}"))?;
+        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
+        let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+        let pipeline = unsafe {
+            d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
+        };
+        unsafe { d.destroy_shader_module(module, None) };
+        let pipeline = pipeline.map_err(|(_, e)| format!("skin pipeline: {e:?}"))?[0];
+        Ok(Skins {
+            pipeline,
+            layout,
+            input: None,
+            palettes: None,
+            positions: None,
+            scratch: None,
+            storage: None,
+            bottom: vk::AccelerationStructureKHR::null(),
+            address: 0,
+            copies: Vec::new(),
+            jobs: Vec::new(),
+            held: Vec::new(),
+        })
+    }
+
+    /// Lets go of the last frame's draws, once it is done.
+    pub(super) fn release(&mut self) {
+        self.held.clear();
+    }
+
+    /// One triangle geometry per job, from its skinned positions.
+    fn geometries(&self) -> Vec<vk::AccelerationStructureGeometryKHR<'static>> {
+        self.jobs
+            .iter()
+            .map(|job| {
+                let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                    .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: job.params.positions })
+                    .vertex_stride(12)
+                    .max_vertex(job.params.vertices - 1)
+                    .index_type(vk::IndexType::UINT32)
+                    .index_data(vk::DeviceOrHostAddressConstKHR { device_address: job.index });
+                vk::AccelerationStructureGeometryKHR::default()
+                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
+                    .flags(vk::GeometryFlagsKHR::OPAQUE)
+            })
+            .collect()
+    }
+
+    /// Lays out the frame's skinned `draws`, seen with `view`, in the
+    /// buffers, writes their palettes, and makes room for their bottom
+    /// level: its address, or None without skinned draws. The GPU must be
+    /// done with the last frame.
+    pub(super) fn prepare(
+        &mut self,
+        d: &ash::Device,
+        accel: &ash::khr::acceleration_structure::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        draws: Vec<Draw>,
+        view: &[f32; 16],
+    ) -> Res<Option<vk::DeviceAddress>> {
+        self.copies.clear();
+        self.jobs.clear();
+        self.held = draws;
+        // Where each draw's rest mesh, palette and positions go: a mesh drawn
+        // twice is copied once.
+        let mut rest: HashMap<MeshKey, (u64, u64, u32)> = HashMap::new();
+        let mut layout = Vec::new();
+        let (mut input_size, mut palette_size, mut position_size, mut vertex_total) = (0u64, 0u64, 0u64, 0u32);
+        for (i, draw) in self.held.iter().enumerate() {
+            let Some(bones) = &draw.bones else { continue };
+            let key = draw.key();
+            let (vb_at, ib_at, vertices) = match rest.get(&key) {
+                Some(&at) => at,
+                None => {
+                    let (Some((vb, vb_offset)), Some((ib, ib_offset))) = (unsafe { vulkan_buffer(&draw.vb) }, unsafe { vulkan_buffer(&draw.ib) }) else {
+                        skip();
+                        continue;
+                    };
+                    let mut desc = D3D11_BUFFER_DESC::default();
+                    unsafe { draw.vb.GetDesc(&mut desc) };
+                    let vertices = desc.ByteWidth / draw.stride;
+                    // A copy of no bytes is invalid.
+                    if vertices == 0 || draw.indices < 3 {
+                        skip();
+                        continue;
+                    }
+                    let vb_size = u64::from(vertices * draw.stride);
+                    let vb_at = input_size;
+                    let ib_at = (vb_at + vb_size).next_multiple_of(256);
+                    input_size = (ib_at + u64::from(draw.indices) * 4).next_multiple_of(256);
+                    self.copies.push((vb, vk::BufferCopy { src_offset: vb_offset, dst_offset: vb_at, size: vb_size }));
+                    self.copies.push((ib, vk::BufferCopy { src_offset: ib_offset, dst_offset: ib_at, size: u64::from(draw.indices) * 4 }));
+                    rest.insert(key, (vb_at, ib_at, vertices));
+                    (vb_at, ib_at, vertices)
+                }
+            };
+            if layout.len() == MAX_DRAWS || vertex_total + vertices > MAX_VERTICES {
+                skip();
+                continue;
+            }
+            layout.push((i, vb_at, ib_at, vertices, palette_size, position_size));
+            palette_size += (bones.len() * 16) as u64;
+            position_size = (position_size + u64::from(vertices) * 12).next_multiple_of(16);
+            vertex_total += vertices;
+        }
+        #[cfg(feature = "autotest")]
+        {
+            LAST_SKINNED.store(layout.len() as u32, Relaxed);
+            LAST_SKIN_VERTICES.store(vertex_total, Relaxed);
+        }
+        if layout.is_empty() {
+            return Ok(None);
+        }
+        type U = vk::BufferUsageFlags;
+        let built_from = U::STORAGE_BUFFER | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        grow(d, memory, &mut self.input, input_size, built_from | U::TRANSFER_DST, false)?;
+        grow(d, memory, &mut self.palettes, palette_size, U::STORAGE_BUFFER, true)?;
+        grow(d, memory, &mut self.positions, position_size, built_from, false)?;
+        let (Some(input), Some(palettes), Some(positions)) = (&self.input, &self.palettes, &self.positions) else {
+            return Err("skin buffers missing".into());
+        };
+        let wide_view = view.map(f64::from);
+        for (at, vb_at, ib_at, vertices, palette_at, positions_at) in layout {
+            let draw = &self.held[at];
+            let bones = draw.bones.as_deref().unwrap_or_default();
+            unsafe { std::ptr::copy_nonoverlapping(bones.as_ptr(), (palettes.buffer.mapped + palette_at as usize) as *mut [f32; 4], bones.len()) };
+            let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
+            self.jobs.push(Job {
+                params: Params {
+                    to_view: multiply(&world, &wide_view).map(|x| x as f32),
+                    rest: input.buffer.address + vb_at,
+                    bones: palettes.buffer.address + palette_at,
+                    positions: positions.buffer.address + positions_at,
+                    stride_words: STRIDE / 4,
+                    vertices,
+                    matrices: (bones.len() / 4) as u32,
+                },
+                index: input.buffer.address + ib_at,
+                indices: draw.indices,
+            });
+        }
+
+        let geometries = self.geometries();
+        let info = build_info(&geometries);
+        let counts: Vec<u32> = self.jobs.iter().map(|job| job.indices / 3).collect();
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &counts, &mut sizes) };
+        grow(d, memory, &mut self.scratch, sizes.build_scratch_size + 256, U::STORAGE_BUFFER, false)?;
+        if self.storage.as_ref().is_none_or(|g| g.size < sizes.acceleration_structure_size) {
+            if self.bottom != vk::AccelerationStructureKHR::null() {
+                unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
+                self.bottom = vk::AccelerationStructureKHR::null();
+            }
+            grow(d, memory, &mut self.storage, sizes.acceleration_structure_size, U::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
+            let Some(storage) = &self.storage else { return Err("skin bottom level storage missing".into()) };
+            self.bottom = unsafe {
+                accel.create_acceleration_structure(
+                    &vk::AccelerationStructureCreateInfoKHR::default()
+                        .buffer(storage.buffer.buffer)
+                        .size(storage.size)
+                        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
+                    None,
+                )
+            }
+            .map_err(err("create skinned bottom level"))?;
+            self.address = unsafe {
+                accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(self.bottom))
+            };
+            log(&format!("rt: skinned bottom level of {} KB for {} draws, {vertex_total} vertices", storage.size >> 10, self.jobs.len()));
+        }
+        Ok(Some(self.address))
+    }
+
+    /// Records the frame's skinning and bottom-level build into `cmd`, with
+    /// `barrier` between the steps.
+    pub(super) fn record(
+        &self,
+        d: &ash::Device,
+        accel: &ash::khr::acceleration_structure::Device,
+        cmd: vk::CommandBuffer,
+        barrier: &dyn Fn(vk::PipelineStageFlags, vk::PipelineStageFlags),
+    ) {
+        let (Some(input), Some(scratch), false) = (&self.input, &self.scratch, self.jobs.is_empty()) else { return };
+        type Stage = vk::PipelineStageFlags;
+        let build = Stage::ACCELERATION_STRUCTURE_BUILD_KHR;
+        barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
+        for (source, region) in &self.copies {
+            unsafe { d.cmd_copy_buffer(cmd, *source, input.buffer.buffer, std::slice::from_ref(region)) };
+        }
+        barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER | build);
+        unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
+        for job in &self.jobs {
+            let params = unsafe { std::slice::from_raw_parts((&raw const job.params).cast::<u8>(), size_of::<Params>()) };
+            unsafe {
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
+                d.cmd_dispatch(cmd, job.params.vertices.div_ceil(64), 1, 1);
+            }
+        }
+        barrier(Stage::COMPUTE_SHADER, build);
+        let geometries = self.geometries();
+        let info = build_info(&geometries)
+            .dst_acceleration_structure(self.bottom)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch.buffer.address.next_multiple_of(256) });
+        let ranges: Vec<_> = self.jobs.iter().map(|job| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(job.indices / 3)).collect();
+        unsafe { accel.cmd_build_acceleration_structures(cmd, &[info], &[&ranges]) };
+        barrier(build, build);
+    }
+}
+
+/// The skinned bottom level's build: built anew, fast to trace, its hit
+/// triangles' positions readable by the debug view.
+fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
+    vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE | vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .geometries(geometries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Params;
+    use std::mem::offset_of;
+
+    #[test]
+    fn params_match_the_shader_block() {
+        // skin.comp: mat4, three uvec2 addresses, three uints.
+        assert_eq!(offset_of!(Params, rest), 64);
+        assert_eq!(offset_of!(Params, bones), 72);
+        assert_eq!(offset_of!(Params, positions), 80);
+        assert_eq!(offset_of!(Params, stride_words), 88);
+        assert_eq!(offset_of!(Params, matrices), 96);
+        assert!(size_of::<Params>() <= 128, "past the push constants every GPU has");
+    }
 }

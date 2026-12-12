@@ -11,7 +11,7 @@
 // within its bands by the next point of an R2 sequence, so the average over
 // frames covers the hemisphere evenly and a surface's occlusion no longer
 // depends on which pixels it lands on. A point the traced scene does not
-// hold, such as on a character or grass, is marked so, and gets HBAO+'s if it is kept.
+// hold, such as on grass, is marked so, and gets HBAO+'s if it is kept.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D depth;

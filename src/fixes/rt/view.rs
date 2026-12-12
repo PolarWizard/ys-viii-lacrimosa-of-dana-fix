@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_SAMPLE_DESC,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
@@ -63,6 +63,8 @@ const CUT_GAP: Duration = Duration::from_secs(2);
 /// Vertex shader families, the digits that start their file names, whose
 /// vertices only the world matrix moves: no bones, no instance stream.
 const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
+/// Vertex shader families whose vertices bones move, by the palette in cb1.
+const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
 static VIEW: AtomicBool = AtomicBool::new(false);
 /// Ray-traced ambient occlusion in place of HBAO+, switched with Page Down.
@@ -91,7 +93,7 @@ pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
 /// game did not draw that frame.
 #[cfg(feature = "autotest")]
 pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
-static KEYS_DOWN: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static KEYS_DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
@@ -119,6 +121,8 @@ struct Draw {
     /// The colour texture whose alpha the pixel shader cuts the surface by,
     /// and the alpha below which its texels count as see-through.
     texture: Option<(ID3D11Texture2D, f32)>,
+    /// A skinned draw's bone palette.
+    bones: Option<Arc<[[f32; 4]]>>,
 }
 
 impl Draw {
@@ -131,7 +135,8 @@ impl Draw {
     }
 }
 
-/// Per entry of the game's shader table: 0 not seen yet, 1 shown, 2 skipped.
+/// Per entry of the game's shader table: 0 not seen yet, 1 shown, 2 skipped,
+/// 3 shown skinned.
 static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
 
 // The draws, the scene target and the tracer belong to the render thread,
@@ -175,6 +180,7 @@ fn poll_keys() {
         (VK_PRIOR, &VIEW, "debug view (Page Up)"),
         (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)"),
         (VK_DELETE, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (Delete)"),
+        (VK_NUMPAD1, &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1)"),
     ];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
@@ -215,23 +221,33 @@ unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
     }
 }
 
-/// Whether the bound vertex shader draws a model that only its world matrix
-/// places. Logs each shader the first time it is seen.
-unsafe fn static_mesh_shader(r: usize) -> bool {
+/// Whether the bound vertex shader draws a model the view shows: Some(false)
+/// for one that only its world matrix places, Some(true) for a skinned one.
+/// Logs each shader the first time it is seen.
+unsafe fn model_shader(r: usize) -> Option<bool> {
     let index = unsafe { read::<i32>(r + 0x1ec8) };
-    let Some(seen) = usize::try_from(index).ok().and_then(|i| SHADERS.get(i)) else { return false };
-    match seen.load(Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
+    let seen = usize::try_from(index).ok().and_then(|i| SHADERS.get(i))?;
+    let mut kind = seen.load(Relaxed);
+    if kind == 0 {
+        let name = unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index as usize * 0x48) };
+        let digits = name.iter().take_while(|c| c.is_ascii_digit()).count();
+        let what;
+        (kind, what) = if STATIC_FAMILIES.contains(&&name[..digits]) {
+            (1, "shown")
+        } else if SKINNED_FAMILIES.contains(&&name[..digits]) {
+            (3, "skinned")
+        } else {
+            (2, "skipped")
+        };
+        seen.store(kind, Relaxed);
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        log(&format!("rt: vertex shader {} {what}", String::from_utf8_lossy(&name[..end])));
     }
-    let name = unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index as usize * 0x48) };
-    let digits = name.iter().take_while(|c| c.is_ascii_digit()).count();
-    let shown = STATIC_FAMILIES.contains(&&name[..digits]);
-    seen.store(if shown { 1 } else { 2 }, Relaxed);
-    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    log(&format!("rt: vertex shader {} {}", String::from_utf8_lossy(&name[..end]), if shown { "shown" } else { "skipped" }));
-    shown
+    match kind {
+        1 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
 }
 
 /// The texture at pixel shader slot 0, the colour texture whose alpha the
@@ -269,9 +285,10 @@ unsafe fn capture(r: usize, entry: usize) {
         let [indices, primitive, stride, offset] = read::<[u32; 4]>(p);
         let (ib, vb) = (read::<usize>(p + 0x10), read::<usize>(p + 0x18));
         let instanced = read::<usize>(r + 0x648f0) != 0 && read::<u32>(r + 0x648f8) != 0 && read::<i32>(r + 0x648fc) >= 1;
-        if primitive & 0xff != 0 || offset != 0 || stride < 12 || vb == 0 || ib == 0 || instanced || !static_mesh_shader(r) {
+        if primitive & 0xff != 0 || offset != 0 || stride < 12 || vb == 0 || ib == 0 || instanced {
             return;
         }
+        let Some(skinned) = model_shader(r) else { return };
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
         let mut views = [None, None];
@@ -302,13 +319,38 @@ unsafe fn capture(r: usize, entry: usize) {
             let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
             SCENE.with(|s| *s.borrow_mut() = target);
         }
+        let bones = if skinned {
+            if !skin::on() {
+                return;
+            }
+            if stride != skin::STRIDE {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    log(&format!("rt: a skinned draw with a {stride}-byte vertex is skipped"));
+                }
+                skin::skip();
+                return;
+            }
+            let (mut buffer, mut first) = (None, 0u32);
+            context.VSGetConstantBuffers1(1, 1, Some(&mut buffer), Some(&mut first), None);
+            let Some(bones) = buffer.and_then(|b| skin::palette(b.as_raw() as usize, first)) else {
+                skin::skip();
+                return;
+            };
+            Some(bones)
+        } else {
+            None
+        };
         let (mut buffer, mut first) = (None, 0u32);
         context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
         let Some(buffer) = buffer else { return };
         let Some(matrices) = lock(&CONSTANTS).get(&(buffer.as_raw() as usize, first)).copied() else { return };
         let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture: colour_texture(context) };
+        // A skinned draw's texture alpha is not measured: every one blends, and
+        // a share over the whole texture says nothing of the texels it uses.
+        let texture = if skinned { None } else { colour_texture(context) };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, bones };
         DRAWS.with(|d| {
             let mut draws = d.borrow_mut();
             // Without HBAO passes (menus) nothing takes the draws.
@@ -374,6 +416,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
                 && tracer.wait().is_ok()
             {
                 tracer.kept.clear();
+                tracer.skins.release();
                 tracer.evict_freed();
             }
         });
@@ -670,6 +713,7 @@ struct Tracer {
     previous: Option<(u32, [f32; 16], [f32; 16])>,
     cutouts: cutout::Cutouts,
     timing: Option<Timing>,
+    skins: skin::Skins,
 }
 
 /// The shaders' push constants; the debug view's take only the projection.
@@ -819,6 +863,7 @@ impl Tracer {
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
         let cutouts = cutout::Cutouts::new(d, &memory)?;
         let timing = Timing::new(&instance, d, vk_.physical_device, vk_.queue_family);
+        let skins = skin::Skins::new(d)?;
         Ok(Tracer {
             device,
             accel,
@@ -846,6 +891,7 @@ impl Tracer {
             previous: None,
             cutouts,
             timing,
+            skins,
         })
     }
 
@@ -1148,6 +1194,9 @@ impl Tracer {
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
+        let camera_view = shared_view(&draws);
+        // Skinned draws are skinned and built anew each frame, and never kept.
+        let (skinned, draws): (Vec<Draw>, Vec<Draw>) = draws.into_iter().partition(|d| d.bones.is_some());
 
         // Meshes seen for the first time: DXVK's vertex and index buffers are
         // copied into one host-visible input buffer, built from it, and the
@@ -1249,7 +1298,6 @@ impl Tracer {
             let index = self.meshes.len() as u32;
             self.meshes.insert(f.key, Mesh { index, address: f.address, bounds: None, buffers: f.buffers.clone() });
         }
-        let camera_view = shared_view(&draws);
         match &camera_view {
             Some(view) => self.keep(frame, draws, view, projection),
             None => self.kept.clear(),
@@ -1261,6 +1309,20 @@ impl Tracer {
         // column vectors, so it is the transpose without its last row.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
+        // The skinned meshes, already in view space; without a view there are no draws.
+        if let Some(address) = self.skins.prepare(&d, &accel, &self.memory, skinned, &camera_view.unwrap_or_default())? {
+            let instance = vk::AccelerationStructureInstanceKHR {
+                transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
+                instance_custom_index_and_mask: vk::Packed24_8::new(skin::SKINNED_INDEX, 0xff),
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                    0,
+                    vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+                ),
+                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: address },
+            };
+            unsafe { out.write(instance) };
+            count = 1;
+        }
         #[cfg(feature = "autotest")]
         let mut kept = 0u32;
         let wide_view = camera_view.map(|v| v.map(f64::from)).unwrap_or_default();
@@ -1377,6 +1439,7 @@ impl Tracer {
             unsafe { accel.cmd_build_acceleration_structures(cmd, &infos, &ranges) };
             barrier(build, build);
         }
+        self.skins.record(&d, &accel, cmd, &barrier);
         stamp(timing::BLAS);
         let geometry = [instances_geometry(self.instances.address)];
         let tlas_build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
@@ -1567,8 +1630,10 @@ impl Tracer {
 /// mesh's buffers, so their addresses stay its own, and lets the mesh go once
 /// the game has released them; and, all of them, when the camera jumps 50 m
 /// or the traced frames pause for two seconds, as on a map change. Past the
-/// top level's 16384 instances the least recently drawn go first. Skinned,
-/// instanced, shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
+/// top level's 16384 instances the least recently drawn go first. Skinned
+/// meshes, such as characters, join the scene from their bone palettes (see
+/// [`skin`]), never kept past the frame that drew them; instanced, shadow
+/// and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
@@ -1592,7 +1657,7 @@ impl Tracer {
 /// with the colour HBAO+ darkened by the share of the four nearest points at
 /// the pixel's depth that the traced scene holds. Draws that write no depth,
 /// such as water, and two-sided ones, such as leaf cards, are left out of the
-/// scene, so points on them, as on characters and grass, get no occlusion
+/// scene, so points on them, as on grass, get no occlusion
 /// unless HBAO+ is kept. So are draws with a colour texture more than a
 /// twentieth of whose texels are see-through, below half alpha if the draw
 /// blends and below the alpha-test reference if it does not, such as grass
