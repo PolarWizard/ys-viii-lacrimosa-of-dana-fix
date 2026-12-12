@@ -364,12 +364,14 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
         None
     };
     let Some((target, work)) = work else {
-        // Untraced, the kept instances would hold buffers the game frees.
+        // Untraced, the kept instances and cached meshes would hold buffers
+        // the game frees.
         TRACER.with(|slot| {
-            if let Some(tracer) = slot.borrow_mut().as_mut().filter(|t| !t.kept.is_empty())
+            if let Some(tracer) = slot.borrow_mut().as_mut()
                 && tracer.wait().is_ok()
             {
                 tracer.kept.clear();
+                tracer.evict_freed();
             }
         });
         return pass();
@@ -524,11 +526,15 @@ struct Mesh {
     address: vk::DeviceAddress,
     /// The least and greatest corners of its vertices, once read back.
     bounds: Option<[f32; 6]>,
+    /// Its vertex and index buffers, held so their addresses, the cache's
+    /// key, cannot pass to new buffers while the mesh is cached.
+    buffers: [ID3D11Buffer; 2],
 }
 
 /// A mesh seen for the first time this frame, on its way into the cache.
 struct Fresh {
     key: MeshKey,
+    buffers: [ID3D11Buffer; 2],
     stride: u32,
     copies: [(vk::Buffer, vk::BufferCopy); 2],
     vertices: u64,
@@ -985,13 +991,26 @@ impl Tracer {
         submitted.map_err(err("submit"))
     }
 
+    /// Drops the cached meshes whose buffers the game has freed, and the kept
+    /// instances of them: a buffer with no references beyond the cache's and
+    /// the kept instances' is one the game has released.
+    fn evict_freed(&mut self) {
+        let mut ours: HashMap<usize, u32> = HashMap::new();
+        let held = self.kept.values().flat_map(|(draw, ..)| [&draw.vb, &draw.ib]).chain(self.meshes.values().flat_map(|m| &m.buffers));
+        for buffer in held {
+            *ours.entry(buffer.as_raw() as usize).or_default() += 1;
+        }
+        self.meshes.retain(|_, mesh| mesh.buffers.iter().all(|b| unsafe { references(b) } > ours[&(b.as_raw() as usize)]));
+        self.kept.retain(|_, (draw, ..)| self.meshes.contains_key(&draw.key()));
+    }
+
     /// Merges the frame's `draws`, seen with `view` and `projection`, into the
     /// kept instances, and drops the kept ones the frame shows are gone: those
     /// wholly inside the view that the game did not draw, the old poses of a
     /// mesh the game drew this frame close by, those it has not drawn for
-    /// [`KEEP_MOVING`] of camera motion, those whose buffers only the kept instances
-    /// still hold, all of them after a camera cut, and past
-    /// [`MAX_INSTANCES`] the least recently drawn.
+    /// [`KEEP_MOVING`] of camera motion, those whose mesh is not cached, all of
+    /// them after a camera cut, and past [`MAX_INSTANCES`] the least recently
+    /// drawn.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
@@ -1017,28 +1036,14 @@ impl Tracer {
             drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
             self.kept.insert(draw.instance(), (draw, frame, self.moving));
         }
-        // The kept instances' own references to each buffer: a buffer with no
-        // others is one the game has freed.
-        let mut ours: HashMap<usize, u32> = HashMap::new();
-        for (draw, ..) in self.kept.values() {
-            for buffer in [&draw.vb, &draw.ib] {
-                *ours.entry(buffer.as_raw() as usize).or_default() += 1;
-            }
-        }
-        let freed = |buffer: &ID3D11Buffer| unsafe { references(buffer) } <= ours.get(&(buffer.as_raw() as usize)).copied().unwrap_or(0);
         let to_clip = multiply(&wide(view), &wide(projection));
         let meshes = &self.meshes;
-        let mut gone = Vec::new();
         let moving = self.moving;
         self.kept.retain(|_, (draw, last, moved)| {
             if *last == frame {
                 return true;
             }
             if moving - *moved > KEEP_MOVING {
-                return false;
-            }
-            if freed(&draw.vb) || freed(&draw.ib) {
-                gone.push(draw.key());
                 return false;
             }
             match meshes.get(&draw.key()) {
@@ -1051,10 +1056,6 @@ impl Tracer {
                 None => false,
             }
         });
-        // A freed buffer's address can be given to a new one.
-        for key in gone {
-            self.meshes.remove(&key);
-        }
         let excess = self.kept.len().saturating_sub(MAX_INSTANCES as usize);
         if excess > 0 {
             let mut oldest: Vec<_> =
@@ -1070,6 +1071,8 @@ impl Tracer {
     /// earlier frames, and traces `work` into `target`.
     fn frame(&mut self, vk_: &Interop, frame: u32, draws: Vec<Draw>, projection: &[f32; 16], target: &ID3D11Texture2D, work: &Pass) -> Res<()> {
         self.wait()?;
+        // After the wait: the last frame's build copies read the buffers.
+        self.evict_freed();
         log_projection_match(&draws, projection);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
@@ -1141,6 +1144,7 @@ impl Tracer {
             input_size = (ib_at + ib_size).next_multiple_of(256);
             fresh.push(Fresh {
                 key,
+                buffers: [draw.vb.clone(), draw.ib.clone()],
                 stride: draw.stride,
                 copies: [
                     (vb, vk::BufferCopy { src_offset: vb_offset, dst_offset: vb_at, size: vb_size }),
@@ -1216,7 +1220,7 @@ impl Tracer {
         }
         for f in &fresh {
             let index = self.meshes.len() as u32;
-            self.meshes.insert(f.key, Mesh { index, address: f.address, bounds: None });
+            self.meshes.insert(f.key, Mesh { index, address: f.address, bounds: None, buffers: f.buffers.clone() });
         }
         let camera_view = shared_view(&draws);
         match &camera_view {
@@ -1509,12 +1513,12 @@ impl Tracer {
 /// its mesh this frame within half the mesh's diagonal of it, as the same
 /// object moved, so a door or lift leaves no trail of poses; when the camera
 /// has moved for a minute in all since its last draw, as a still camera sees
-/// nothing kept again; when the game has released its buffers, which the
-/// kept instances hold so their addresses stay theirs; and, all of them, when
-/// the camera jumps 50 m or the traced frames pause for two seconds, as on a
-/// map change. Past the top level's 16384 instances the least recently
-/// drawn go first. Skinned, instanced,
-/// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
+/// nothing kept again; when its mesh leaves the cache, which holds each
+/// mesh's buffers, so their addresses stay its own, and lets the mesh go once
+/// the game has released them; and, all of them, when the camera jumps 50 m
+/// or the traced frames pause for two seconds, as on a map change. Past the
+/// top level's 16384 instances the least recently drawn go first. Skinned,
+/// instanced, shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
 /// converting it to the scene's format, so the late effects,
