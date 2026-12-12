@@ -57,6 +57,9 @@ const FILTER_MODE: usize = 0x2c;
 static CHECKER: AtomicBool = AtomicBool::new(false);
 static TRACED: AtomicBool = AtomicBool::new(false);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// Set once both draw hooks are in: without them the keys do nothing, as
+/// nothing would clear the constant copies or put back a swap.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// For the test harness, the last main pass's: draws whose shadow input was
 /// swapped, those of them with the shadow map at t2, receiver draws left
@@ -717,7 +720,7 @@ pub fn after_main_pass() {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
         #[cfg(feature = "autotest")]
         let down = down || crate::fixes::autotest::key_down(i32::from(key.0));
-        if down && !was_down.load(Relaxed) && game_in_front() {
+        if down && !was_down.load(Relaxed) && game_in_front() && INSTALLED.load(Relaxed) {
             let on = !state.fetch_xor(true, Relaxed);
             switched = true;
             log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
@@ -824,7 +827,7 @@ pub(super) fn install(module: &ModuleInfo) {
     else {
         return;
     };
-    hook_at(module, "rt (shadow swap)", before, |ctx| {
+    let swap = hook_at(module, "rt (shadow swap)", before, |ctx| {
         if on() {
             REPLAYED.store(true, Relaxed);
             if let Err(e) = unsafe { before_draw(ctx.rbx as usize, ctx.rsi as usize) } {
@@ -832,7 +835,8 @@ pub(super) fn install(module: &ModuleInfo) {
             }
         }
     });
-    hook_at(module, "rt (shadow restore)", after, |ctx| unsafe { after_draw(ctx.rbx as usize) });
+    let restore = hook_at(module, "rt (shadow restore)", after, |ctx| unsafe { after_draw(ctx.rbx as usize) });
+    INSTALLED.store(swap && restore, Relaxed);
 }
 
 #[cfg(test)]
