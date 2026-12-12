@@ -7,15 +7,16 @@
 // shadow mask. Per sample: a ray from the eye through it finds the scene's
 // surface there, and a ray from that point toward the sun whether the scene
 // shadows it and, if so, how far away the blocker is, which sets how wide
-// its penumbra spreads. The game's shadow map is filtered at the point as
-// the receivers' shaders filter it, so casters the scene does not hold,
-// such as characters and trees, keep their shadows.
+// its penumbra spreads. The game's shadow map is filtered at the point,
+// narrower than the receivers' shaders filter it, and counts only where its
+// caster is one the scene does not hold, such as a tree's leaf cards, so
+// those keep their shadows while the scene's casters cast traced ones.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D shadowMap;
-// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples
-// (0 where the shadow map leaves no light), the view depth (0 where no surface is hit), and the share the shadow map
-// leaves lit.
+// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples,
+// the view depth (0 where no surface is hit), and the share the shadow map
+// leaves lit by casters the scene does not hold.
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 
 // Matrices are the game's row-vector ones, which GLSL's column-major mat4
@@ -42,38 +43,55 @@ const float GRAZING = 0.1;
 // The penumbra's gaussian width bounds, in samples.
 const float LEAST_WIDTH = 1.0;
 const float MOST_WIDTH = 8.0;
+// The widest spiral filter value the shadow map is read with, for the
+// casters only it holds: a radius of 3.2 of its texels, against the 8 of
+// the game's widest setting, 10.
+const float FOREIGN = 4.0;
 
-// How many of the four texels around uv occlude depth z.
-float occluding(vec2 uv, float z) {
-    return dot(vec4(greaterThanEqual(vec4(z), textureGather(shadowMap, uv, 0))), vec4(1.0));
+// How many of the four texels around uv occlude depth z; adds to held the
+// tap's offset and their depths, times that count, and the count.
+float occluding(vec2 uv, float z, vec2 offset, inout vec4 held) {
+    vec4 texels = textureGather(shadowMap, uv, 0);
+    vec4 occluders = vec4(greaterThanEqual(vec4(z), texels));
+    float count = dot(occluders, vec4(1.0));
+    held += vec4(offset * count, dot(occluders, texels), count);
+    return count;
 }
 
 // The share of the point the game's shadow map leaves lit, as the
 // receivers' pixel shaders work it out: occluded where z - 0.0005 >= texel,
 // faded out within 0.05 of the map's edges; filter 0 gathers once, 1 five
 // times a texel apart, larger values 16 times on a spiral that widens with
-// the value, turned per pixel by interleaved gradient noise.
-float mapLit(vec3 hit, vec2 pixel) {
+// the value, capped at FOREIGN, turned per pixel by interleaved gradient
+// noise. s is the point in the map; held the occluding texels' mean offset
+// from it and mean depth, and their count.
+float mapLit(vec3 hit, vec2 pixel, out vec3 s, out vec4 held) {
     vec4 shadow = toShadow * vec4(hit, 1.0);
-    vec3 s = shadow.xyz / shadow.w;
+    s = shadow.xyz / shadow.w;
+    held = vec4(0.0);
     vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
     float z = s.z - 0.0005;
     float filterValue = uintBitsToFloat(info.w);
     float occluded = 0.0;
     if (filterValue == 0.0) {
-        occluded = occluding(s.xy, z);
+        occluded = occluding(s.xy, z, vec2(0.0), held);
     } else if (filterValue == 1.0) {
         float d = 1.0 / float(textureSize(shadowMap, 0).x);
-        occluded = 0.2 * (occluding(s.xy, z) + occluding(s.xy + vec2(-d, -d), z) + occluding(s.xy + vec2(-d, d), z)
-            + occluding(s.xy + vec2(d, -d), z) + occluding(s.xy + vec2(d, d), z));
+        occluded = 0.2 * (occluding(s.xy, z, vec2(0.0), held) + occluding(s.xy + vec2(-d, -d), z, vec2(-d, -d), held)
+            + occluding(s.xy + vec2(-d, d), z, vec2(-d, d), held) + occluding(s.xy + vec2(d, -d), z, vec2(d, -d), held)
+            + occluding(s.xy + vec2(d, d), z, vec2(d, d), held));
     } else {
-        float radius = 0.000033 * filterValue;
+        float radius = 0.000033 * min(filterValue, FOREIGN);
         float turn = 6.283185 * fract(52.982918 * fract(dot(pixel, vec2(0.067111, 0.005837))));
         for (int i = 0; i < 16; i++) {
             float a = float(i) * 2.4 + turn;
-            occluded += occluding(s.xy + radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a)), z);
+            vec2 offset = radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a));
+            occluded += occluding(s.xy + offset, z, offset, held);
         }
         occluded *= 0.0625;
+    }
+    if (held.w > 0.0) {
+        held.xyz /= held.w;
     }
     return 1.0 - occluded * fade.x * fade.y;
 }
@@ -101,14 +119,9 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     float t = rayQueryGetIntersectionTEXT(q, true);
     vec3 hit = eye.xyz + dir * t;
     float depth = t * dot(dir, forward);
-    float lit = mapLit(hit, pixel);
-    // Where the shadow map leaves no light the point is dark whatever the
-    // sun ray finds; width 0 keeps it out of the blur, so a caster only the
-    // map holds does not spread into the light, and a traced penumbra keeps
-    // to the light side of the map's own soft edge.
-    if (lit == 0.0) {
-        return vec4(0.0, 0.0, depth, lit);
-    }
+    vec3 s;
+    vec4 held;
+    float lit = mapLit(hit, pixel, s, held);
 
     // The surface's facet normal, turned to face the eye. A facet at a
     // grazing angle to the sun or turned from it keeps the shadow map's
@@ -126,13 +139,35 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // Off the surface by more than the hit's error at this distance; the
     // nearest blocker, whose distance sets the penumbra's width.
     rayQueryEXT sun;
-    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT, 0xFF, hit + n * (0.02 + 0.002 * t), 0.0, light.xyz, 1.0e4);
+    vec3 origin = hit + n * (0.02 + 0.002 * t);
+    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, light.xyz, 1.0e4);
     while (rayQueryProceedEXT(sun)) {}
-    if (rayQueryGetIntersectionTypeEXT(sun, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-        return vec4(1.0, LEAST_WIDTH, depth, lit);
+    if (rayQueryGetIntersectionTypeEXT(sun, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+        // The scene's own shadow: the map's edge of the same caster would
+        // only widen it.
+        float width = clamp(rayQueryGetIntersectionTEXT(sun, true) * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
+        return vec4(0.0, width, depth, 1.0);
     }
-    float width = clamp(rayQueryGetIntersectionTEXT(sun, true) * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
-    return vec4(0.0, width, depth, lit);
+    // Lit by the scene, yet the map's filter finds occluders. Centred on
+    // the point, they cover it, and the sun ray just missed them: a caster
+    // the scene lacks. Off to one side, they may be the soft edge of a
+    // caster the scene holds, spilling past its traced shadow: one more ray
+    // toward the sun from beside the point, under the occluders' centre and
+    // over the stretch of the ray where their depth in the map lies, tells.
+    if (lit < 1.0 && length(held.xy) * float(textureSize(shadowMap, 0).x) >= 0.5) {
+        mat3 m = mat3(toShadow);
+        float deeper = (m * light.xyz).z;
+        float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
+        float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
+        rayQueryEXT beside;
+        rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
+            origin + inverse(m) * vec3(held.xy, 0.0), max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
+        while (rayQueryProceedEXT(beside)) {}
+        if (rayQueryGetIntersectionTypeEXT(beside, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            lit = 1.0;
+        }
+    }
+    return vec4(1.0, LEAST_WIDTH, depth, lit);
 }
 
 void main() {

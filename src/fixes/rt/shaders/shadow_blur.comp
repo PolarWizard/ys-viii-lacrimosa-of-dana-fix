@@ -7,13 +7,12 @@
 // shadow edge blurs evenly on both sides, as wide as its blocker is far,
 // and the light's sharp default holds elsewhere. Only samples on the same
 // surface take part: those whose depth is what the surface's slope
-// predicts there; samples the shadow map leaves dark (width 0) are left
-// out, as the encode's minimum with the map darkens them anyway. The pass
+// predicts there. The shadow map's share rides along untouched. The pass
 // across hands its widths on to the pass down.
 layout(constant_id = 0) const int AXIS = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
-// Visibility, width (0 where the map is dark), view depth (0 where no
-// surface), the shadow map's share; after the pass across the width is the
+// Visibility, width, view depth (0 where no surface), the shadow map's
+// share; after the pass across the width is the
 // one chosen, and after the pass down it is unused.
 layout(binding = 3, rgba16f) uniform readonly image2D traced;
 layout(binding = 4, rgba16f) uniform image2D across;
@@ -37,7 +36,7 @@ void main() {
     float z = self.b;
     float open = self.x;
     float width = self.y;
-    if (z > 0.0 && width > 0.0) {
+    if (z > 0.0) {
         // The slope of 1/depth, which is linear across a plane on screen,
         // from the neighbour nearer in depth, so a sample on an edge keeps
         // its own surface's.
@@ -54,7 +53,7 @@ void main() {
             if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size))) {
                 vec4 o = source(p);
                 float expected = inv + float(j) * slope;
-                if (o.b > 0.0 && o.y > 0.0 && expected > 0.0) {
+                if (o.b > 0.0 && expected > 0.0) {
                     tap = vec2(o.x, max(0.0, 1.0 - abs(o.b - 1.0 / expected) / tolerance));
                     if (tap.y > 0.0 && float(abs(j)) <= 2.0 * o.y) {
                         width = max(width, o.y);

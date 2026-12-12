@@ -360,8 +360,8 @@ struct Swapped {
 struct Mask {
     mask: Image,
     srv: ID3D11ShaderResourceView,
-    /// The trace: visibility, penumbra width (0 where the shadow map leaves
-    /// no light), view depth, the shadow map's share lit.
+    /// The trace: visibility, penumbra width, view depth, the share the
+    /// shadow map leaves lit by casters the scene does not hold.
     traced: Image,
     /// The visibility blurred across, with the width chosen, then down.
     across: Image,
@@ -1033,8 +1033,7 @@ pub fn after_main_pass() {
 /// Traced, each sample of a grid at 0.4 of the target's resolution casts a ray
 /// from the eye through its screen point into the scene the last HBAO+
 /// command built, which lies in that frame's view space, and from the
-/// surface it hits a ray toward the sun, which finds the nearest blocker,
-/// unless the game's shadow map leaves the point no light at all. A
+/// surface it hits a ray toward the sun, which finds the nearest blocker. A
 /// facet within about 6 degrees of edge-on to the sun, or turned from it,
 /// casts no sun ray: the scene's meshes are low-poly and smooth-shaded, and
 /// the game lights them by their vertex normals, which near the shadow's
@@ -1046,13 +1045,18 @@ pub fn after_main_pass() {
 /// depth, and only among samples on the same surface, so penumbrae widen
 /// away from their casters as a real sun's do: each sample takes the widest
 /// width of the samples within two of their own widths, so both sides of an
-/// edge blur alike and its profile rises evenly. Samples the shadow map
-/// leaves dark take no part, so a caster only the map holds does not spread
-/// into the light; there the penumbra keeps to the light side of the map's
-/// own soft edge, which the encode's minimum keeps. Each sample also filters the
-/// game's shadow map as the receivers' shaders filter it, by the filter
-/// value their cb0 holds, so casters the scene does not hold, such as
-/// characters and trees, keep their shadows as soft as the game draws them.
+/// edge blur alike and its profile rises evenly. Each sample also filters
+/// the game's shadow map as the receivers' shaders do, by the filter value
+/// their cb0 holds but with the spiral's value capped at 4, and keeps that
+/// share only for casters the scene does not hold, such as trees' leaf
+/// cards, which are cut-outs: where the sun ray hits, the share is 1, as
+/// the map's own soft edge of the same caster would only widen the traced
+/// one; where it misses and the map's occluding taps lie off to one side of
+/// the point, a second ray toward the sun from under their mean offset, over
+/// the stretch of the ray where their mean map depth lies, finds whether
+/// they are the spill of a scene caster's map edge (share 1) or a caster
+/// the scene lacks (share kept). Occluders centred on the point are a
+/// caster the sun ray would have hit had the scene held it.
 /// The mask has a texel per pixel, padded so every pixel's centre falls on a
 /// texel corner within the band the shaders' edge fade leaves whole; mode
 /// 1's gathers, at the centre and one texel along each diagonal by the
