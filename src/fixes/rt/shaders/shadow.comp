@@ -156,14 +156,17 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // caster the scene holds, spilling past its traced shadow: one more ray
     // toward the sun from beside the point, under the occluders' centre and
     // over the stretch of the ray where their depth in the map lies, tells.
+    // The step aside keeps the map's depth, so it may dip into the receiver;
+    // lifted back to the receiver's plane, the ray cannot hit it from below.
     if (lit < 1.0 && length(held.xy) * float(textureSize(shadowMap, 0).x) >= 0.5) {
         mat3 m = mat3(toShadow);
         float deeper = (m * light.xyz).z;
         float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
         float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
+        vec3 aside = inverse(m) * vec3(held.xy, 0.0);
         rayQueryEXT beside;
         rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
-            origin + inverse(m) * vec3(held.xy, 0.0), max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
+            origin + aside + n * max(-dot(aside, n), 0.0), max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
         while (rayQueryProceedEXT(beside)) {}
         if (rayQueryGetIntersectionTypeEXT(beside, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
             lit = 1.0;
