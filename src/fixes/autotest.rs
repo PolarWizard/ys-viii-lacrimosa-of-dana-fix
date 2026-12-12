@@ -62,8 +62,12 @@ const GAME_MAIN: usize = 0x251bf8;
 const YAW_GOAL: usize = 0x1e18 + 0xb7c;
 const LEADER: usize = 0x2e61f8;
 
-/// CGame and GameMain while in gameplay.
+/// CGame and GameMain while in gameplay; none before the first frame
+/// publishes CGlobal.
 fn in_game(cglobal: usize) -> Option<(usize, usize)> {
+    if cglobal == 0 {
+        return None;
+    }
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
     if cgame == 0 || unsafe { read::<i32>(cgame + SCENE_STATE) } != 0x20 {
         return None;
