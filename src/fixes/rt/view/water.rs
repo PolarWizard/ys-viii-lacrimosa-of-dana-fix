@@ -201,33 +201,33 @@ fn after_flush(ctx: &Context, first: bool) {
 /// HBAO+, right after the water draws. The pass copies the scene colour and
 /// casts one ray per pixel of the rectangle the water meshes' boxes cover on
 /// screen (the whole screen when one reaches behind the eye, or its mesh's
-/// box is not read back yet) from the eye into the water scene, no farther than
-/// the depth buffer's point, so water behind a nearer surface is not found;
-/// a hit on a surface facing up in the world is water. From the hit a mirrored
-/// ray goes into the traced frame's static scene, which holds no water, so
-/// water never mirrors itself. The mirrored colour is the copy's where the
-/// ray's hit projects on screen, as that is the surface's lit colour, but
-/// only where the screen shows that hit: the depth buffer there lies at the
-/// hit's distance, and the point is clear of the screen's edges. A hit off
-/// screen, behind the eye or behind a nearer surface (foliage, which the
-/// traced scene leaves out, or a trunk before a cliff) has no colour on
-/// screen; the edge pixel or the nearer surface taken for it stretches that
-/// colour over the water in streaks and patches. A hidden hit takes instead
-/// the pixels around its own that show a surface at its distance, the hidden
-/// surface seen past leaves or a trunk; with none, as off screen or behind the
-/// eye, the pixel keeps the water's own colour, the weight fading over a band
-/// at the edges and at the depth tolerance so the regions have no hard
-/// borders. Water mirrors about world up, so the slightly tilted triangles of
-/// a level stretch mirror one continuous image, with no seam at each polygon
-/// edge. A ray that hits nothing takes
-/// the sky where its direction projects on screen, or a running average of the
-/// sky pixels in the top of the frame. It is mixed into the water's colour by
-/// Schlick's Fresnel with water's reflectance of 0.02 head on, so looking
-/// down the water keeps the game's look and at grazing angles it mirrors,
-/// and faded out as the surface turns steep (rapids, falls), whose white
-/// water does not mirror. The
-/// rectangle is blitted back over the scene colour, so the effects and
-/// post-processing after it draw on top.
+/// box is not read back yet) from the eye into the water scene; a hit beyond
+/// the depth buffer's point is water behind a nearer surface, and a hit on a
+/// surface facing up in the world is water. From the hit a mirrored ray goes
+/// into the traced frame's static scene, which holds no water, so water never
+/// mirrors itself. The mirrored colour is the copy's where the ray's hit
+/// projects on screen, as that is the surface's lit colour, but only where
+/// the screen shows that hit: the depth buffer there lies at the hit's
+/// distance, and the point is clear of the screen's edges. A hit off screen,
+/// behind the eye or behind a nearer surface (foliage, which the traced scene
+/// leaves out, or a trunk before a cliff) has no colour on screen; the edge
+/// pixel or the nearer surface taken for it stretches that colour over the
+/// water in streaks and patches. A hidden hit takes instead the pixels around
+/// its own that show a surface at its distance, the hidden surface seen past
+/// leaves or a trunk; with none, as off screen or behind the eye, the pixel
+/// keeps the water's own colour, the weight fading over a band at the edges
+/// and at the depth tolerance so the regions have no hard borders. Water
+/// mirrors about world up, so the slightly tilted triangles of a level
+/// stretch mirror one continuous image, with no seam at each polygon edge. A
+/// ray that hits nothing takes the sky where its direction projects on
+/// screen, or a running average of the sky pixels in the top of the frame.
+/// It is mixed into the water's colour by Schlick's Fresnel with water's
+/// reflectance of 0.02 head on, so looking down the water keeps the game's
+/// look and at grazing angles it mirrors, and faded out as the surface turns
+/// steep (rapids, falls), whose white water does not mirror. Only the water
+/// pixels are read and written, into an output holding a copy of the scene
+/// colour's rectangle, which is copied back over the scene colour, so the
+/// effects and post-processing after it draw on top.
 pub(super) fn install(module: &ModuleInfo) {
     const AFTER_LAYER_1_SIG: &str = "C7 44 24 20 01 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
          E8 ?? ?? ?? ??    41 B8 FF FF FF FF";
@@ -634,9 +634,17 @@ impl Water {
         };
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let copy = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width, height, depth: 1 }, ..Default::default() };
-        // Only the rectangle traced is written back.
-        let corners = [vk::Offset3D { x: left as i32, y: top as i32, z: 0 }, vk::Offset3D { x: right as i32, y: bottom as i32, z: 1 }];
-        let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
+        // The rectangle traced: copied into the output, whose water pixels the
+        // shader writes, and back. Copies, like the one into `before`, move
+        // the bits without converting, so the round trip is exact.
+        let offset = vk::Offset3D { x: left as i32, y: top as i32, z: 0 };
+        let traced = vk::ImageCopy {
+            src_subresource: whole,
+            src_offset: offset,
+            dst_subresource: whole,
+            dst_offset: offset,
+            extent: vk::Extent3D { width: right - left, height: bottom - top, depth: 1 },
+        };
         let geometry = [instances_geometry(slot.instances.address)];
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
@@ -663,6 +671,7 @@ impl Water {
             d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
             d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
+            d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 32 - cleared, 0);
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
             tracer.accel.cmd_build_acceleration_structures(cmd, &[build], &[&range]);
@@ -675,7 +684,7 @@ impl Water {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);
             barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
-            d.cmd_blit_image(cmd, o.colour.surface.image, general, dest.image, general, &[blit], vk::Filter::NEAREST);
+            d.cmd_copy_image(cmd, o.colour.surface.image, general, dest.image, general, &[traced]);
             d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
             barrier(Stage::TRANSFER, Stage::HOST);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 1);
