@@ -1,7 +1,14 @@
-//! XInput controllers.
+//! XInput and DirectInput controllers.
+
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::fixes::window::game_in_front;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, pattern_scan, pattern_scan_all, read, write_code};
+use crate::utils::{
+    ModuleInfo, SignatureHook, find, find_import, hook_at, log, log_error, pattern_scan, pattern_scan_all, read,
+    write_code,
+};
 
 /// Gives pad rumble the strength the game asks for, instead of a scrambled
 /// value that is close only at full strength.
@@ -221,4 +228,96 @@ pub fn ignore_partner_unfocused(module: &ModuleInfo) -> bool {
             unsafe { std::ptr::write_bytes((state + GAMEPAD_IN_STATE) as *mut u8, 0, GAMEPAD_LEN) };
         }
     })
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut c_void) -> u32;
+
+const XUSER_MAX_COUNT: usize = 4;
+const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+const XINPUT_STATE_LEN: usize = 16;
+/// How long a slot found empty is reported empty without asking XInput.
+const EMPTY_SLOT_RETRY: Duration = Duration::from_secs(1);
+
+static XINPUT_GET_STATE: OnceLock<XInputGetStateFn> = OnceLock::new();
+/// Per XInput slot, when XInput last reported it empty.
+static EMPTY_SINCE: Mutex<[Option<Instant>; XUSER_MAX_COUNT]> = Mutex::new([None; XUSER_MAX_COUNT]);
+
+/// Whether a slot XInput reported empty at `empty_since` is still taken as
+/// empty at `now`, without a new read.
+fn still_empty(empty_since: Option<Instant>, now: Instant) -> bool {
+    empty_since.is_some_and(|at| now.saturating_duration_since(at) < EMPTY_SLOT_RETRY)
+}
+
+/// `XInputGetState` that asks XInput about an empty slot once a second.
+unsafe extern "system" fn xinput_get_state(slot: u32, state: *mut c_void) -> u32 {
+    let next = XINPUT_GET_STATE.get().unwrap();
+    let slot = slot as usize;
+    if slot >= XUSER_MAX_COUNT {
+        return unsafe { next(slot as u32, state) };
+    }
+    if still_empty(EMPTY_SINCE.lock().unwrap()[slot], Instant::now()) {
+        unsafe { std::ptr::write_bytes(state.cast::<u8>(), 0, XINPUT_STATE_LEN) };
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    let result = unsafe { next(slot as u32, state) };
+    EMPTY_SINCE.lock().unwrap()[slot] = (result == ERROR_DEVICE_NOT_CONNECTED).then(Instant::now);
+    result
+}
+
+/// Asks XInput about an empty controller slot once a second instead of on
+/// every read.
+///
+/// # How it was found
+///
+/// The game imports `XInputGetState` from `XINPUT9_1_0.dll` (import slot
+/// 0x1405a7718, thunk 0x1404cc8e0) and calls it for slots 0 to 3 from
+/// `FUN_14001eb40` (`Input_ReadPad`, 0x1400200e2), which the input update
+/// `FUN_1401d2cc0` runs five times per update, from `FUN_14040abd0` (the
+/// rumble pad search), and in co-op from `FUN_140288610` (0x14028a3cc,
+/// 0x14028a4eb). No caller remembers that a slot was empty:
+///
+/// ```text
+/// XOR  EAX,EAX / LEA RDX,[RSP+0x70] / MOV ECX,EDI   ; slot 0..3
+/// MOV  [RSP+0x70],RAX / MOV [RSP+0x78],RAX          ; state = 0
+/// CALL XInputGetState                               ; 0x1400200e2
+/// TEST EAX,EAX / JNZ next
+/// ```
+///
+/// With one pad, three of every four calls ask about a slot with no
+/// controller, which makes XInput look for a device each time; Microsoft's
+/// XInput guide says to avoid that on every frame.
+///
+/// # Why it works
+///
+/// The import slot points at a wrapper that calls the function the slot held
+/// before. When that returns `ERROR_DEVICE_NOT_CONNECTED` (1167) for a slot,
+/// the wrapper returns 1167 itself for the next second, with the state
+/// zeroed, which reads as no buttons to the co-op callers that do not test
+/// the result. Then the next call asks XInput again, so a pad switched on or
+/// plugged in is found within a second. A connected slot is read on every
+/// call as before. Nothing here depends on the aspect ratio.
+pub fn skip_empty_slots(module: &ModuleInfo) -> bool {
+    let tag = "pad (empty slots)";
+    let Some(slot) = find_import(module, tag, "XINPUT9_1_0.dll", "XInputGetState") else {
+        return false;
+    };
+    // The original must be in place before the slot sends calls to the wrapper.
+    let _ = XINPUT_GET_STATE.set(unsafe { std::mem::transmute::<usize, XInputGetStateFn>(read::<usize>(slot)) });
+    write_code(slot, &(xinput_get_state as *const () as usize).to_le_bytes());
+    log(&format!("{tag} : Hooked import XInputGetState @ {}+{:x}", module.name, module.rva(slot)));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_slot_is_asked_again_after_a_second() {
+        let found_empty = Instant::now();
+        assert!(!still_empty(None, found_empty));
+        assert!(still_empty(Some(found_empty), found_empty));
+        assert!(still_empty(Some(found_empty), found_empty + Duration::from_millis(999)));
+        assert!(!still_empty(Some(found_empty), found_empty + EMPTY_SLOT_RETRY));
+    }
 }
