@@ -20,6 +20,7 @@
 - Uses a flip-model swap chain; with VSync off and no G-SYNC or FreeSync display this allows tearing
 - Turns off the leftover debug keys F7, \ and Right Ctrl
 - Sends controller rumble at the strength the game asks for, and ignores a light trigger touch
+- Gives the second co-op player's sticks the standard dead zone and nearly full range, and ignores that pad while another window is in front
 - Saves options with every system save, so changes survive a crash
 - Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
 - Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
