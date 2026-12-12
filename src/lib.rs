@@ -99,6 +99,7 @@ fn main(this_module: HMODULE) {
         report("pad (partner dead zone)", fixes::pad::match_partner_dead_zone(&module));
         report("pad (partner background input)", fixes::pad::ignore_partner_unfocused(&module));
         report("pad (empty slots)", fixes::pad::skip_empty_slots(&module));
+        report("pad (gamepads first)", fixes::pad::open_gamepads_first(&module));
         report("input (mouse binds)", fixes::input::hold_mouse_binds(&module));
         report("input (held buttons)", fixes::input::keep_held_buttons_held(&module));
         report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));

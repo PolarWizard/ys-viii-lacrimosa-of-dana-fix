@@ -308,6 +308,85 @@ pub fn skip_empty_slots(module: &ModuleInfo) -> bool {
     true
 }
 
+/// `IDirectInput8::EnumDevices(this, type, callback, context, flags)`.
+type EnumDevicesFn = unsafe extern "system" fn(usize, u32, usize, usize, u32) -> i32;
+
+/// A device enumeration callback that ends the enumeration at once
+/// (`DIENUM_STOP`).
+unsafe extern "system" fn stop_enumeration(_instance: *const c_void, _context: *mut c_void) -> i32 {
+    0
+}
+
+/// Opens a DirectInput gamepad, when one is attached, before any other kind
+/// of game controller, so a wheel, a flight stick or a virtual joystick that
+/// Windows lists first no longer takes the game's one controller slot.
+///
+/// # How it was found
+///
+/// The game keeps one DirectInput device, at input+0x7a8. It looks for it in
+/// two places, at startup in `FUN_140028010` and once a second while there is
+/// none in the thread `FUN_140019800`, both with the same call:
+///
+/// ```text
+/// MOV  RCX,[RBX+0x7a0]          ; IDirectInput8 (the thread also loads RAX = [RCX])
+/// LEA  R8,[FUN_14001e8a0]       ; sig start, 0x1400280ff and 0x14001987d
+/// MOV  R9,RBX                   ; the input object
+/// MOV  dword ptr [RSP+0x20],1   ; DIEDFL_ATTACHEDONLY
+/// MOV  EDX,4                    ; DI8DEVCLASS_GAMECTRL        <- hook
+/// CALL [RAX+0x20]               ; EnumDevices
+/// ```
+///
+/// The callback `FUN_14001e8a0` calls `CreateDevice(instance GUID,
+/// &input+0x7a8, NULL)` and returns `DIENUM_STOP` when that succeeds, so the
+/// first device of the whole game-controller class that can be created is
+/// the one the game reads, whatever it is. XInput pads are read separately
+/// in every slot; a pad that only speaks DirectInput is not read at all when
+/// another controller comes first.
+///
+/// # Why it works
+///
+/// Before each of the two calls, the hook runs the same enumeration through
+/// the same vtable slot with the game's callback and context, restricted to
+/// `DI8DEVTYPE_GAMEPAD` (0x15). If that left a new device in input+0x7a8,
+/// the hook points R8 at a callback that returns `DIENUM_STOP`, so the
+/// game's own call enumerates one device, opens nothing and returns success
+/// as it does after a successful open. With no gamepad attached the slot is
+/// unchanged and the game's call runs as before over every class of
+/// controller. At the hook RCX, R8, R9 and the fifth argument at [RSP+0x20]
+/// are already set, and the hook restores every register but R8. Nothing
+/// here depends on the aspect ratio.
+pub fn open_gamepads_first(module: &ModuleInfo) -> bool {
+    const ENUM_SIG: &str = "4C 8D 05 ?? ?? ?? ??    4C 8B CB    C7 44 24 20 01 00 00 00    BA 04 00 00 00";
+    const DEVICE_CLASS_LOAD: usize = 18;
+    const ENUM_DEVICES: usize = 0x20;
+    const DEVICE: usize = 0x7a8;
+    const DI8DEVTYPE_GAMEPAD: u32 = 0x15;
+    const DIEDFL_ATTACHEDONLY: u32 = 1;
+    const SITES: usize = 2;
+
+    let tag = "pad (gamepads first)";
+    let sites = pattern_scan_all(module.address, ENUM_SIG);
+    if sites.len() != SITES {
+        log_error(&format!("{tag}: found {} sites, expected {SITES}", sites.len()));
+        return false;
+    }
+    sites.into_iter().all(|site| {
+        hook_at(module, tag, site + DEVICE_CLASS_LOAD, |ctx| {
+            let (direct_input, input) = (ctx.rcx as usize, ctx.r9 as usize);
+            unsafe {
+                let before = read::<usize>(input + DEVICE);
+                let enum_devices: EnumDevicesFn =
+                    std::mem::transmute(read::<usize>(read::<usize>(direct_input) + ENUM_DEVICES));
+                enum_devices(direct_input, DI8DEVTYPE_GAMEPAD, ctx.r8 as usize, input, DIEDFL_ATTACHEDONLY);
+                let after = read::<usize>(input + DEVICE);
+                if after != 0 && after != before {
+                    ctx.r8 = stop_enumeration as *const () as u64;
+                }
+            }
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

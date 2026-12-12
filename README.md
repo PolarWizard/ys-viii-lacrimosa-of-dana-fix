@@ -21,6 +21,7 @@
 - Turns off the leftover debug keys F7, \ and Right Ctrl
 - Sends controller rumble at the strength the game asks for, and ignores a light trigger touch
 - Gives the second co-op player's sticks the standard dead zone and nearly full range, and ignores that pad while another window is in front
+- Picks a DirectInput gamepad over a wheel, flight stick or virtual joystick that Windows lists first
 - Asks about empty controller slots once a second instead of on every read
 - Keeps an action bound to a mouse button down while the button is held, as with a key
 - Stops a button that was already held when a map change, load or save began from counting as pressed again afterwards
