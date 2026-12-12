@@ -433,12 +433,13 @@ fn execute(line: &str, shots: &Path) {
                 );
                 use super::rt::view::water as w;
                 line += &format!(
-                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {} passes, {} pixels, {} hits ({} off screen), {} sky",
+                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {} passes ({:.3} ms gpu), {} pixels, {} hits ({} off screen), {} sky",
                     w::LAST_WATER_DRAWS.load(Relaxed),
                     w::LAST_WATER_PLACED.load(Relaxed),
                     w::LAST_WATER_UNBUILT.load(Relaxed),
                     w::LAST_WATER_STALE.load(Relaxed),
                     w::LAST_WATER_PASSES.load(Relaxed),
+                    f32::from_bits(super::rt::timing::LAST_WATER_MS.load(Relaxed)),
                     w::LAST_WATER_PIXELS.load(Relaxed),
                     w::LAST_WATER_HITS.load(Relaxed),
                     w::LAST_WATER_OFFSCREEN.load(Relaxed),

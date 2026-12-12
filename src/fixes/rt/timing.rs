@@ -16,7 +16,9 @@
 //! still running the frame before, and the hand-over to DXVK:
 //! `FlushRenderingCommands` waits for DXVK's CS thread to run all recorded
 //! D3D11 work and `LockSubmissionQueue` for its submission thread to drain,
-//! so that share is the game thread waiting out DXVK's backlog.
+//! so that share is the game thread waiting out DXVK's backlog, not the
+//! tracer's own work. The water passes stamp their own command buffers, read
+//! once their fences are, and join the line as their mean per pass.
 
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,11 @@ pub const TLAS: u32 = 3;
 pub const AO: u32 = 4;
 pub const FILTER: u32 = 5;
 pub const COMPOSITE: u32 = 6;
+
+/// For the test harness: the current summary window's mean water pass in ms,
+/// as f32 bits.
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const SUMMARY: Duration = Duration::from_secs(5);
 /// A gap between read frames longer than this means the passes were off: what
@@ -62,6 +69,9 @@ pub struct Timing {
     frames: u32,
     saves: u32,
     cpu_frames: u32,
+    /// The water passes' GPU time over the window, and how many.
+    water_ms: f64,
+    water_passes: u32,
     since: Instant,
     last: Instant,
 }
@@ -101,6 +111,8 @@ impl Timing {
             frames: 0,
             saves: 0,
             cpu_frames: 0,
+            water_ms: 0.0,
+            water_passes: 0,
             since: now,
             last: now,
         })
@@ -141,6 +153,14 @@ impl Timing {
         self.sums[PARTS.len() + 3] += time.as_secs_f64() * 1e3;
     }
 
+    /// Adds one water pass, from its start and end timestamps.
+    pub fn water(&mut self, from: u64, to: u64) {
+        self.water_ms += self.ms(from, to);
+        self.water_passes += 1;
+        #[cfg(feature = "autotest")]
+        LAST_WATER_MS.store(((self.water_ms / f64::from(self.water_passes)) as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn ms(&self, from: u64, to: u64) -> f64 {
         ticks(from, to, self.mask) as f64 * self.tick_ms
     }
@@ -152,6 +172,7 @@ impl Timing {
         if now - self.last > GAP {
             self.sums = Default::default();
             (self.frames, self.saves, self.cpu_frames, self.since) = (0, 0, 0, now);
+            (self.water_ms, self.water_passes) = (0.0, 0);
         }
         self.last = now;
         let mut stamps = [0u64; FRAME_STAMPS as usize];
@@ -180,7 +201,10 @@ impl Timing {
         if now - self.since < SUMMARY || self.frames == 0 {
             return;
         }
-        let parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
+        let mut parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
+        if self.water_passes > 0 {
+            parts.push(format!("water {:.3} ({} passes)", self.water_ms / f64::from(self.water_passes), self.water_passes));
+        }
         let sum: f64 = (0..PARTS.len()).map(mean).sum();
         let save = if self.saves == 0 { String::new() } else { format!(", HBAO+ colour save {:.3} ms ({} frames)", mean(PARTS.len()), self.saves) };
         log(&format!(
@@ -194,6 +218,7 @@ impl Timing {
         ));
         self.sums = Default::default();
         (self.frames, self.saves, self.cpu_frames, self.since) = (0, 0, 0, now);
+        (self.water_ms, self.water_passes) = (0.0, 0);
     }
 }
 

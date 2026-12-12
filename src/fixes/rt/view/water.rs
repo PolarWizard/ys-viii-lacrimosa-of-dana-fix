@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD4};
 use windows::core::Interface;
 
 use super::super::gpu::{Buffer, Res, err};
+use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::{Draw, Surface, TRACER, Tracer, VIEW, instances_geometry, multiply, tracing};
 use crate::fixes::commands;
@@ -301,15 +302,24 @@ struct Slot {
     counts: Buffer,
     /// The views of the game's images the pass in flight reads.
     views: Vec<vk::ImageView>,
+    /// The pass's start and end timestamps.
+    stamps: vk::QueryPool,
 }
 
 impl Slot {
-    /// Waits for the pass in flight, takes its counts and frees its views.
-    fn settle(&mut self, d: &ash::Device) -> Res<()> {
+    /// Waits for the pass in flight, takes its counts and time and frees its
+    /// views.
+    fn settle(&mut self, d: &ash::Device, timing: Option<&mut Timing>) -> Res<()> {
         if self.in_flight {
             unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("water wait"))?;
             unsafe { d.reset_fences(&[self.fence]) }.map_err(err("water reset fence"))?;
             self.in_flight = false;
+            let mut stamps = [0u64; 2];
+            if let Some(timing) = timing
+                && unsafe { d.get_query_pool_results(self.stamps, 0, &mut stamps, vk::QueryResultFlags::TYPE_64) }.is_ok()
+            {
+                timing.water(stamps[0], stamps[1]);
+            }
             #[cfg(feature = "autotest")]
             for (i, counter) in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES].into_iter().enumerate() {
                 counter.store(unsafe { read::<u32>(self.counts.mapped + 4 * i) }, Relaxed);
@@ -431,25 +441,40 @@ impl Water {
             unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?,
             unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?,
         ];
+        let timestamps = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
+        let stamps = [
+            unsafe { d.create_query_pool(&timestamps, None) }.map_err(err("water timestamps"))?,
+            unsafe { d.create_query_pool(&timestamps, None) }.map_err(err("water timestamps"))?,
+        ];
         let ([first, second], [first_counts, second_counts]) = (instances, counts);
-        let slot = |i: usize, instances, counts| Slot { set: sets[i], cmd: cmds[i], fence: fences[i], in_flight: false, instances, counts, views: Vec::new() };
+        let slot = |i: usize, instances, counts| Slot {
+            set: sets[i],
+            cmd: cmds[i],
+            fence: fences[i],
+            in_flight: false,
+            instances,
+            counts,
+            views: Vec::new(),
+            stamps: stamps[i],
+        };
         let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
         Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, stats, sky_cleared: false, logged: false })
     }
 
     /// Waits for both slots' passes.
     fn settle(&mut self, d: &ash::Device) -> Res<()> {
-        self.slots.iter_mut().try_for_each(|slot| slot.settle(d))
+        self.slots.iter_mut().try_for_each(|slot| slot.settle(d, None))
     }
 
     /// Places `batch`'s water in the water scene and traces it into its scene
     /// colour, after the traced frame's work on the queue.
-    fn reflect(&mut self, tracer: &Tracer, vk_: &Interop, batch: Batch) -> Res<()> {
-        let d = &tracer.device;
+    fn reflect(&mut self, tracer: &mut Tracer, vk_: &Interop, batch: Batch) -> Res<()> {
         let slot = &mut self.slots[self.next];
         // Two runs back: at least the frame's other pass, so this does not
         // stall.
-        slot.settle(d)?;
+        slot.settle(&tracer.device, tracer.timing.as_mut())?;
+        let tracer = &*tracer;
+        let d = &tracer.device;
         let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
 
         // One instance per water draw, placed as the traced frame's are.
@@ -576,6 +601,9 @@ impl Water {
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(err("begin"))?;
             barrier(all, all);
+            // From once the work before it on the queue is done.
+            d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
+            d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
             d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 32 - cleared, 0);
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
@@ -592,6 +620,7 @@ impl Water {
             d.cmd_blit_image(cmd, o.colour.surface.image, general, dest.image, general, &[blit], vk::Filter::NEAREST);
             d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
             barrier(Stage::TRANSFER, Stage::HOST);
+            d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 1);
             // Every later submission, the next traced frame's included, waits
             // for this one's reads and writes.
             barrier(all, all);
