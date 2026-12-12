@@ -68,7 +68,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// For the test harness, the last main pass's: draws whose shadow input was
 /// swapped, those of them with the shadow map at t2, receiver draws left
 /// vanilla, the mask's size (width << 16 | height), the mask passes, and
-/// their flush and submit's CPU time in microseconds.
+/// their wait, flush and submit's CPU time in microseconds.
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_SUBSTITUTED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -309,15 +309,23 @@ struct Masker {
     vs: ID3D11Buffer,
     ps: ID3D11Buffer,
     mask: Option<Mask>,
-    /// The shadow map's view for the pass in flight, freed once it is done.
-    shadow_view: Option<vk::ImageView>,
     sampler: vk::Sampler,
-    set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// Two submissions' worth, used in turn, so the second pass between two
+    /// HBAO+ commands does not wait for the first.
+    slots: [Slot; 2],
+    next: usize,
+}
+
+/// One mask submission's objects.
+struct Slot {
+    set: vk::DescriptorSet,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
+    /// The shadow map's view for the pass in flight, freed once it is done.
+    shadow_view: Option<vk::ImageView>,
 }
 
 // The swap state belongs to the render thread, which replays the commands.
@@ -357,11 +365,11 @@ impl Masker {
         let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::COMBINED_IMAGE_SAMPLER)];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
-        let pool_sizes = [T::ACCELERATION_STRUCTURE_KHR, T::STORAGE_IMAGE, T::COMBINED_IMAGE_SAMPLER].map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 1 });
-        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
+        let pool_sizes = [T::ACCELERATION_STRUCTURE_KHR, T::STORAGE_IMAGE, T::COMBINED_IMAGE_SAMPLER].map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 2 });
+        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
-        let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
-            .map_err(err("shadow descriptor set"))?[0];
+        let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 2])) }
+            .map_err(err("shadow descriptor set"))?;
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
@@ -382,11 +390,29 @@ impl Masker {
             )
         }
         .map_err(err("shadow command pool"))?;
-        let cmd = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(1)) }
-            .map_err(err("shadow command buffer"))?[0];
-        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("shadow fence"))?;
+        let cmds = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(2)) }
+            .map_err(err("shadow command buffer"))?;
+        let slot = |i: usize| -> Res<Slot> {
+            let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("shadow fence"))?;
+            Ok(Slot { set: sets[i], cmd: cmds[i], fence, in_flight: false, shadow_view: None })
+        };
+        let slots = [slot(0)?, slot(1)?];
         let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("shadow sampler"))?;
-        Ok(Masker { device: d.clone(), vs, ps, mask: None, shadow_view: None, sampler, set, layout, pipeline, cmd, fence, in_flight: false })
+        Ok(Masker { device: d.clone(), vs, ps, mask: None, sampler, layout, pipeline, slots, next: 0 })
+    }
+
+    /// Waits for slot `i`'s submission, if any, and frees its shadow map view.
+    fn settle(&mut self, i: usize) -> Res<()> {
+        let (d, slot) = (&self.device, &mut self.slots[i]);
+        if slot.in_flight {
+            unsafe { d.wait_for_fences(&[slot.fence], true, 2_000_000_000) }.map_err(err("shadow wait"))?;
+            unsafe { d.reset_fences(&[slot.fence]) }.map_err(err("shadow reset fence"))?;
+            slot.in_flight = false;
+        }
+        if let Some(view) = slot.shadow_view.take() {
+            unsafe { d.destroy_image_view(view, None) };
+        }
+        Ok(())
     }
 
     /// The mask for a target of `target` pixels, made again when the size
@@ -395,6 +421,10 @@ impl Masker {
         if self.mask.as_ref().is_some_and(|m| m.target == target) {
             return Ok(self.mask.as_ref().unwrap());
         }
+        // DXVK does not see the mask passes, so they must be done before the
+        // mask goes.
+        self.settle(0)?;
+        self.settle(1)?;
         if let Some(old) = self.mask.take() {
             unsafe { self.device.destroy_image_view(old.view, None) };
         }
@@ -437,17 +467,15 @@ impl Masker {
 
     /// Writes the mask by `params` in a submission of its own, after DXVK's
     /// work so far and before the draws after it, tracing `scene` and reading
-    /// `shadow_map`. Returns the CPU time of the flush and submit.
+    /// `shadow_map`. Returns the CPU time of the wait for the slot, the flush
+    /// and the submit.
     fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, shadow_map: &ID3D11Texture2D) -> Res<Duration> {
+        let started = Instant::now();
+        let i = self.next;
+        self.next ^= 1;
+        self.settle(i)?;
         let d = &self.device;
-        if self.in_flight {
-            unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("shadow wait"))?;
-            unsafe { d.reset_fences(&[self.fence]) }.map_err(err("shadow reset fence"))?;
-            self.in_flight = false;
-        }
-        if let Some(view) = self.shadow_view.take() {
-            unsafe { d.destroy_image_view(view, None) };
-        }
+        let (set, cmd, fence) = (self.slots[i].set, self.slots[i].cmd, self.slots[i].fence);
         let shadow = unsafe { Surface::of(shadow_map) }?;
         if !shadow.usage.contains(vk::ImageUsageFlags::SAMPLED) {
             return Err("the shadow map's image cannot be sampled".into());
@@ -465,7 +493,7 @@ impl Masker {
             )
         }
         .map_err(err("shadow map view"))?;
-        self.shadow_view = Some(shadow_view);
+        self.slots[i].shadow_view = Some(shadow_view);
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
         let general = vk::ImageLayout::GENERAL;
         let tlases = [scene];
@@ -474,12 +502,11 @@ impl Masker {
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: shadow_view, image_layout: general }];
         use vk::DescriptorType as T;
         let writes = [
-            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut scene),
-            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(T::STORAGE_IMAGE).image_info(&image),
-            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(2).descriptor_type(T::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut scene),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(T::STORAGE_IMAGE).image_info(&image),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(T::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
         ];
         let params = unsafe { std::slice::from_raw_parts(params as *const Params as *const u8, size_of::<Params>()) };
-        let cmd = self.cmd;
         let barrier = |src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags| unsafe {
             d.cmd_pipeline_barrier(
                 cmd,
@@ -502,13 +529,12 @@ impl Masker {
             // After the draws that read the last mask.
             barrier(all, compute);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             d.cmd_dispatch(cmd, mask.width.div_ceil(8), mask.height.div_ceil(8), 1);
             barrier(compute, all);
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
-        let started = Instant::now();
         let colour = vk::ImageAspectFlags::COLOR;
         let layout = mask.surface.layout;
         if layout != general {
@@ -517,13 +543,13 @@ impl Masker {
         vk_.transition(shadow.this, shadow.aspects(), shadow.layout, general);
         vk_.flush();
         let cmds = [cmd];
-        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) });
         vk_.transition(shadow.this, shadow.aspects(), general, shadow.layout);
         if layout != general {
             vk_.transition(mask.surface.this, colour, general, layout);
         }
         submitted.map_err(err("shadow submit"))?;
-        self.in_flight = true;
+        self.slots[i].in_flight = true;
         Ok(started.elapsed())
     }
 }
