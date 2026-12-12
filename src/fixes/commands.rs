@@ -55,9 +55,14 @@ pub fn init(module: &ModuleInfo) -> bool {
 
 /// Records a viewport command for `(x, y, w, h)` into `renderer`'s command list.
 pub fn record_viewport(renderer: usize, x: i32, y: i32, w: i32, h: i32) {
+    record(renderer, 0xd, &[x, y, x + w, y + h]);
+}
+
+/// Records a command of type `kind` with `payload`, copied, into `renderer`'s
+/// command list.
+pub fn record(renderer: usize, kind: i32, payload: &[i32]) {
     let Some(record) = RECORD_COMMAND.get() else { return };
-    let payload = [x, y, x + w, y + h];
-    unsafe { record(renderer, 0xd, size_of_val(&payload) as u32, payload.as_ptr()) };
+    unsafe { record(renderer, kind, size_of_val(payload) as u32, payload.as_ptr()) };
 }
 
 /// Draws whatever the game records between `before` and `after` with a

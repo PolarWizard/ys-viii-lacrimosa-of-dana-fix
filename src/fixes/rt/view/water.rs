@@ -1,0 +1,537 @@
+//! Ray-traced reflections on water, switched with Numpad 4: the water
+//! surfaces the game draws, found by ray tracing a scene of their own, with
+//! the static scene mirrored in them.
+
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+#[cfg(feature = "autotest")]
+use std::sync::atomic::AtomicU32;
+
+use ash::vk;
+use grapnel::Context;
+use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Texture2D};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD4};
+use windows::core::Interface;
+
+use super::super::gpu::{Buffer, Res, err};
+use super::super::{INTEROP, Interop};
+use super::{Draw, Surface, TRACER, Tracer, VIEW, instances_geometry, multiply, tracing};
+use crate::fixes::commands;
+use crate::fixes::window::game_in_front;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
+
+const WATER_SHADER: &[u8] = include_bytes!("../shaders/water.spv");
+
+/// Vertex shader families that draw water: 155 the refracting map surfaces,
+/// 156 the ones that blend in the refraction drawn small.
+pub(super) const FAMILIES: [&[u8]; 2] = [b"155", b"156"];
+
+/// The most water draws one pass places.
+const MAX_WATER: u32 = 256;
+
+/// The first eight bytes of a water marker's payload. No pointer, which is
+/// what an HBAO+ command's payload starts with, can be non-canonical like it.
+const MAGIC: u64 = 0x8000_5741_5445_5221;
+
+/// Water reflections, switched with Numpad 4.
+static REFLECT: AtomicBool = AtomicBool::new(false);
+static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// For the test harness: the last water pass's draws, those placed in its
+/// scene, those whose mesh is not built yet, those recorded with another
+/// camera than the traced scene's; how many water passes the last frame ran;
+/// and the water pixels the pass before found.
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_DRAWS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_PLACED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_UNBUILT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_STALE: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_PASSES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_PIXELS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+static PASSES: AtomicU32 = AtomicU32::new(0);
+
+/// The water draws since the last marker, and the scene colour and depth
+/// they drew into.
+struct Batch {
+    draws: Vec<Draw>,
+    colour: Option<ID3D11Texture2D>,
+    depth: Option<ID3D11Texture2D>,
+}
+
+impl Batch {
+    const EMPTY: Batch = Batch { draws: Vec::new(), colour: None, depth: None };
+}
+
+// The render thread's, as the view's state is; never dropped, as they hold
+// D3D11 objects.
+thread_local! {
+    static BATCH: ManuallyDrop<RefCell<Batch>> = const { ManuallyDrop::new(RefCell::new(Batch::EMPTY)) };
+    /// Water draws whose mesh the next traced frame builds.
+    static UNBUILT: ManuallyDrop<RefCell<Vec<Draw>>> = const { ManuallyDrop::new(RefCell::new(Vec::new())) };
+    static WATER: ManuallyDrop<RefCell<Option<Water>>> = const { ManuallyDrop::new(RefCell::new(None)) };
+}
+
+pub(super) fn reflecting() -> bool {
+    REFLECT.load(Relaxed)
+}
+
+/// Adds a water draw, and the targets it draws into, to what the next marker
+/// reflects.
+pub(super) unsafe fn push(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
+    let mut depth = None;
+    unsafe { context.OMGetRenderTargets(None, Some(&mut depth)) };
+    let texture = |view: Option<windows::Win32::Graphics::Direct3D11::ID3D11Resource>| view.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
+    BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.draws.len() < MAX_WATER as usize {
+            b.colour = texture(unsafe { colour.GetResource() }.ok());
+            b.depth = texture(depth.and_then(|d| unsafe { d.GetResource() }.ok()));
+            b.draws.push(draw);
+        }
+    });
+}
+
+/// The water draws whose meshes are not built yet.
+pub(super) fn to_build() -> Vec<Draw> {
+    UNBUILT.with(|u| std::mem::take(&mut *u.borrow_mut()))
+}
+
+/// Whether command `entry`, of the HBAO+ type, is a water marker.
+pub(super) fn is_marker(entry: usize) -> bool {
+    unsafe { read::<u64>(read::<usize>(entry + 8)) == MAGIC }
+}
+
+fn poll_key() {
+    let key = i32::from(VK_NUMPAD4.0);
+    let down = unsafe { GetAsyncKeyState(key) } as u16 & 0x8000 != 0;
+    #[cfg(feature = "autotest")]
+    let down = down || crate::fixes::autotest::key_down(key);
+    if down && !KEY_DOWN.load(Relaxed) && game_in_front() {
+        let on = !REFLECT.fetch_xor(true, Relaxed);
+        log(&format!("rt: water reflections (Numpad 4) {}", if on { "on" } else { "off" }));
+    }
+    KEY_DOWN.store(down, Relaxed);
+}
+
+/// After a late-pass flush, while it records: queues a water marker. The
+/// first of the frame also polls Numpad 4.
+fn after_flush(ctx: &Context, first: bool) {
+    if first {
+        poll_key();
+        #[cfg(feature = "autotest")]
+        LAST_WATER_PASSES.store(PASSES.swap(0, Relaxed), Relaxed);
+    }
+    // A traced pass is on only once the HBAO+ detour, which takes the
+    // markers, has run.
+    if REFLECT.load(Relaxed) && tracing() {
+        let payload = [MAGIC as u32 as i32, (MAGIC >> 32) as u32 as i32, 0, 0];
+        commands::record(unsafe { read::<usize>(ctx.rdi as usize + 0x28) }, 0x14, &payload);
+    } else if first {
+        // Nothing reflects them, and they hold the game's buffers.
+        BATCH.with(|b| *b.borrow_mut() = Batch::EMPTY);
+        UNBUILT.with(|u| u.borrow_mut().clear());
+        #[cfg(feature = "autotest")]
+        for counter in [&LAST_WATER_DRAWS, &LAST_WATER_PLACED, &LAST_WATER_UNBUILT, &LAST_WATER_STALE, &LAST_WATER_PIXELS] {
+            counter.store(0, Relaxed);
+        }
+    }
+}
+
+/// Reflects the static scene in the water the game draws, while Numpad 4 and
+/// a traced pass (Page Down's occlusion or Page Up's view) are on.
+///
+/// # How it was found
+///
+/// `Game_Draw3DPass` (0x14028e4b0) records the main pass, `Post_HbaoPlus`
+/// (0x14028effe, which queues command 0x14), then the late passes:
+/// `DrawQueue_Flush` (0x14037e720) of layer 1 (call at 0x14028f43f),
+/// `DRAWEFX_ONWATER`, layer 2 (call at 0x14028f4ac), `CRipple_DrawWorld`,
+/// weather and overlays, `DRAWEFX_DELAY1` and layers 3 and 4. A node's layer
+/// is its own data (`Node_QueueForDraw` 0x140372ea0 queues it with
+/// `node+0x154`), so water may be in layer 1 or 2. At both calls `RDI` is the
+/// game and `[RDI+0x28]` the renderer. `R_QueueCommand` (0x140012180) copies a
+/// command's payload into the command list (`CmdCue_Push` 0x140012280), and
+/// `CmdCue_Execute` (0x14001dd70) hands every command of type 0x14 to
+/// `Cmd14_HBAO` (0x1400175e0), which reads its payload through `[entry+8]`;
+/// the payload of the game's own starts with the depth view's pointer.
+/// `Mesh_BuildDrawConstants` (0x1403040b0) binds the refraction copy
+/// (`CGame+0x251aa8`) for materials 0xa5 and 0xa7 and the small refraction
+/// target (`CGame+0x251ab0`) for 0xa6; their vertex shaders are families 155
+/// (`MAP_REFRACT`) and 156 (`MAP_HEAVYSHADER`) of the shader list, 157 being
+/// the skinned `CHARA_REFRACT`. Family 155 places its vertices by world, view
+/// and projection from cb0 with no displacement (RenderDoc captures; ripples
+/// are a distortion map in the pixel shader), so the mesh is the surface's
+/// shape. The refraction pixel shader samples the scene copy through that
+/// distortion, times the vertex colour, with no reflection term, and no pass
+/// draws one.
+///
+/// # Why it works
+///
+/// Water draws, captured like the static models but kept apart, form a scene
+/// of their own, placed in view space by the traced frame's camera, with the
+/// meshes the traced frame builds. After each late-pass flush a hook records
+/// a command of type 0x14 whose payload starts with a non-canonical value; at
+/// replay the HBAO+ detour sees that value and runs the water pass in place of
+/// HBAO+, right after the water draws. The pass copies the scene colour and
+/// casts one ray per pixel from the eye into the water scene, no farther than
+/// the depth buffer's point, so water behind a nearer surface is not found;
+/// a hit on a surface facing up in the world is water. The result is blitted
+/// back over the scene colour, so the effects and post-processing after it
+/// draw on top.
+pub(super) fn install(module: &ModuleInfo) {
+    const AFTER_LAYER_1_SIG: &str = "C7 44 24 20 01 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
+         E8 ?? ?? ?? ??    41 B8 FF FF FF FF";
+    const AFTER_LAYER_2_SIG: &str = "C7 44 24 20 02 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
+         E8 ?? ?? ?? ??    89 74 24 20";
+    // Past the flush's CALL.
+    const AFTER_CALL: usize = 0x1d;
+    let site = |tag, signature| find(module, &SignatureHook { tag, signature, offset: AFTER_CALL });
+    let (Some(first), Some(second)) = (site("rt (water, layer 1)", AFTER_LAYER_1_SIG), site("rt (water, layer 2)", AFTER_LAYER_2_SIG)) else {
+        return;
+    };
+    if !commands::init(module) {
+        return;
+    }
+    if hook_at(module, "rt (water, layer 1)", first, |ctx| after_flush(ctx, true))
+        && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false))
+    {
+        log("rt: water reflections ready (Numpad 4, with Page Down or Page Up on)");
+    }
+}
+
+/// Runs the water pass for the draws since the last marker.
+pub(super) fn run() {
+    #[cfg(feature = "autotest")]
+    PASSES.fetch_add(1, Relaxed);
+    let batch = BATCH.with(|b| std::mem::replace(&mut *b.borrow_mut(), Batch::EMPTY));
+    let Some(vk_) = INTEROP.get().filter(|_| !batch.draws.is_empty()) else { return };
+    TRACER.with(|tracer| {
+        let mut tracer = tracer.borrow_mut();
+        let Some(tracer) = tracer.as_mut() else { return };
+        WATER.with(|water| {
+            let mut water = water.borrow_mut();
+            let result = (|| {
+                if water.is_none() {
+                    *water = Some(Water::new(tracer, vk_)?);
+                }
+                water.as_mut().unwrap().reflect(tracer, vk_, batch)
+            })();
+            if let Err(e) = result {
+                log_error(&format!("rt: water reflections off: {e}"));
+                REFLECT.store(false, Relaxed);
+                // shortcut: drops the water pass without freeing its Vulkan objects, a one-off leak after an error.
+                *water = None;
+            }
+        });
+    });
+}
+
+/// Whether two view matrices are the same camera, but for rounding.
+fn views_close(a: &[f32], b: &[f32; 16]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-3 * y.abs().max(1.0))
+}
+
+/// World up (+Z) in the view space of row-vector `view`: its third row.
+fn up_in_view(view: &[f32; 16]) -> [f32; 4] {
+    [view[8], view[9], view[10], 0.0]
+}
+
+/// The water shader's push constants.
+#[repr(C)]
+struct Params {
+    projection: [f32; 16],
+    up: [f32; 4],
+    show: u32,
+}
+
+/// The water pass's own Vulkan objects; the static scene, the sampler and the
+/// traced images are the tracer's.
+struct Water {
+    set: vk::DescriptorSet,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    in_flight: bool,
+    instances: Buffer,
+    tlas: vk::AccelerationStructureKHR,
+    tlas_scratch: Buffer,
+    /// What the shader counts: the sky colour, then water pixels.
+    stats: Buffer,
+    /// The views of the game's images the pass in flight reads.
+    views: Vec<vk::ImageView>,
+    logged: bool,
+}
+
+impl Water {
+    // shortcut: objects made before a failing step are not freed, a one-off leak when the pass cannot start.
+    fn new(t: &Tracer, vk_: &Interop) -> Res<Self> {
+        let d = &t.device;
+        let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        let instances = Buffer::new(d, &t.memory, u64::from(MAX_WATER) * 64, input, true)?;
+        let geometry = [instances_geometry(instances.address)];
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .geometries(&geometry);
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe { t.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[MAX_WATER], &mut sizes) };
+        let storage = Buffer::new(d, &t.memory, sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
+        let tlas_scratch = Buffer::new(d, &t.memory, sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let tlas = unsafe {
+            t.accel.create_acceleration_structure(
+                &vk::AccelerationStructureCreateInfoKHR::default()
+                    .buffer(storage.buffer)
+                    .size(sizes.acceleration_structure_size)
+                    .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
+                None,
+            )
+        }
+        .map_err(err("create water top level"))?;
+        let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+        unsafe { std::ptr::write_bytes(stats.mapped as *mut u8, 0, 32) };
+
+        // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
+        // copied, 4 the colour written, 5 the counts.
+        use vk::DescriptorType as T;
+        let stage = vk::ShaderStageFlags::COMPUTE;
+        let types = [T::ACCELERATION_STRUCTURE_KHR, T::ACCELERATION_STRUCTURE_KHR, T::COMBINED_IMAGE_SAMPLER, T::COMBINED_IMAGE_SAMPLER, T::STORAGE_IMAGE, T::STORAGE_BUFFER];
+        let bindings: Vec<_> = (0..)
+            .zip(types)
+            .map(|(binding, ty)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage))
+            .collect();
+        let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
+            .map_err(err("water descriptor set layout"))?;
+        let pool_sizes = types.map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 1 });
+        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
+            .map_err(err("water descriptor pool"))?;
+        let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
+            .map_err(err("water descriptor set"))?[0];
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
+        let layout = unsafe {
+            d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
+        }
+        .map_err(err("water pipeline layout"))?;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(WATER_SHADER)).map_err(|e| format!("shader: {e}"))?;
+        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
+        let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+        let pipeline = unsafe {
+            d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
+        };
+        unsafe { d.destroy_shader_module(module, None) };
+        let pipeline = pipeline.map_err(|(_, e)| format!("water pipeline: {e:?}"))?[0];
+
+        let pool = unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family), None) }
+            .map_err(err("water command pool"))?;
+        let cmd = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }
+            .map_err(err("water command buffer"))?[0];
+        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("water fence"))?;
+        Ok(Water { set, layout, pipeline, cmd, fence, in_flight: false, instances, tlas, tlas_scratch, stats, views: Vec::new(), logged: false })
+    }
+
+    /// Places `batch`'s water in the water scene and traces it into its scene
+    /// colour, after the traced frame's work on the queue.
+    fn reflect(&mut self, tracer: &Tracer, vk_: &Interop, batch: Batch) -> Res<()> {
+        let d = &tracer.device;
+        // One frame old by now, so this does not stall.
+        if self.in_flight {
+            unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("water wait"))?;
+            unsafe { d.reset_fences(&[self.fence]) }.map_err(err("water reset fence"))?;
+            self.in_flight = false;
+            #[cfg(feature = "autotest")]
+            LAST_WATER_PIXELS.store(unsafe { read::<u32>(self.stats.mapped + 16) }, Relaxed);
+        }
+        for view in self.views.drain(..) {
+            unsafe { d.destroy_image_view(view, None) };
+        }
+        let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
+
+        // One instance per water draw, placed as the traced frame's are.
+        let wide_view = view.map(f64::from);
+        let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
+        let total = batch.draws.len();
+        let (mut placed, mut stale, mut unbuilt) = (0u32, 0u32, 0u32);
+        let mut projection = None;
+        for draw in batch.draws {
+            if !views_close(&draw.matrices[16..32], &view) {
+                stale += 1;
+                continue;
+            }
+            let Some(mesh) = tracer.meshes.get(&draw.key()) else {
+                unbuilt += 1;
+                UNBUILT.with(|u| u.borrow_mut().push(draw));
+                continue;
+            };
+            let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
+            let w = multiply(&world, &wide_view).map(|x| x as f32);
+            let instance = vk::AccelerationStructureInstanceKHR {
+                transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
+                instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, 0xff),
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                    0,
+                    vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+                ),
+                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
+            };
+            unsafe { out.add(placed as usize).write(instance) };
+            projection.get_or_insert_with(|| std::array::from_fn::<f32, 16, _>(|i| draw.matrices[32 + i]));
+            placed += 1;
+        }
+        #[cfg(feature = "autotest")]
+        {
+            LAST_WATER_DRAWS.store(total as u32, Relaxed);
+            LAST_WATER_PLACED.store(placed, Relaxed);
+            LAST_WATER_UNBUILT.store(unbuilt, Relaxed);
+            LAST_WATER_STALE.store(stale, Relaxed);
+        }
+        let Some(projection) = projection else { return Ok(()) };
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { colour.GetDesc(&mut desc) };
+        let (width, height) = (desc.Width, desc.Height);
+        let dest = unsafe { Surface::of(&colour) }?;
+        let depth = unsafe { Surface::of(&depth) }?;
+        if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST) || !depth.usage.contains(vk::ImageUsageFlags::SAMPLED) {
+            return Err("the scene colour cannot be copied, or the depth sampled".into());
+        }
+        let Some(o) = tracer.output.as_ref().filter(|o| (o.width, o.height) == (width, height)) else {
+            return Err(format!("the scene colour is {width}x{height}, the traced images are not"));
+        };
+        if !self.logged {
+            self.logged = true;
+            log(&format!("rt: water pass: {total} draws, {placed} placed ({stale} with another camera, {unbuilt} not built), target {width}x{height}"));
+        }
+        let general = vk::ImageLayout::GENERAL;
+        let depth_view = unsafe {
+            d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(depth.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(depth.format)
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1)),
+                None,
+            )
+        }
+        .map_err(err("water depth view"))?;
+        self.views.push(depth_view);
+
+        let scenes = [tracer.tlas, self.tlas];
+        let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&scenes);
+        let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
+        let (depth_info, before_info, colour_info) =
+            (image(tracer.sampler, depth_view), image(tracer.sampler, o.before.view), image(vk::Sampler::null(), o.colour.view));
+        let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
+        use vk::DescriptorType as T;
+        let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).descriptor_type(ty);
+        let writes = [
+            write(0, T::ACCELERATION_STRUCTURE_KHR).descriptor_count(2).push_next(&mut scene),
+            write(2, T::COMBINED_IMAGE_SAMPLER).image_info(&depth_info),
+            write(3, T::COMBINED_IMAGE_SAMPLER).image_info(&before_info),
+            write(4, T::STORAGE_IMAGE).image_info(&colour_info),
+            write(5, T::STORAGE_BUFFER).buffer_info(&stats),
+        ];
+        unsafe { d.update_descriptor_sets(&writes, &[]) };
+        // The counts start again; the sky colour carries over.
+        unsafe { std::ptr::write_bytes((self.stats.mapped + 16) as *mut u8, 0, 16) };
+
+        // Record: copy the colour, build the water scene, trace, blit back.
+        let cmd = self.cmd;
+        type Stage = vk::PipelineStageFlags;
+        let barrier = |src: Stage, dst: Stage| unsafe {
+            d.cmd_pipeline_barrier(
+                cmd,
+                src,
+                dst,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
+                &[],
+                &[],
+            )
+        };
+        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let copy = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width, height, depth: 1 }, ..Default::default() };
+        let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
+        let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
+        let geometry = [instances_geometry(self.instances.address)];
+        let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .geometries(&geometry)
+            .dst_acceleration_structure(self.tlas)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
+        let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(placed)];
+        let params = Params { projection, up: up_in_view(&view), show: u32::from(VIEW.load(Relaxed)) };
+        let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
+        let all = Stage::ALL_COMMANDS;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(err("begin"))?;
+            barrier(all, all);
+            d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
+            barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
+            tracer.accel.cmd_build_acceleration_structures(cmd, &[build], &[&range]);
+            barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
+            barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER | Stage::HOST);
+            d.cmd_blit_image(cmd, o.colour.surface.image, general, dest.image, general, &[blit], vk::Filter::NEAREST);
+            // Every later submission, the next traced frame's included, waits
+            // for this one's reads and writes.
+            barrier(all, all);
+            d.end_command_buffer(cmd).map_err(err("end"))?;
+        }
+
+        // As the traced frame does: DXVK's pending work first, ours after it.
+        let ours = [(o.before.surface.this, o.before.surface.layout), (o.colour.surface.this, o.colour.surface.layout)];
+        let colour_aspect = vk::ImageAspectFlags::COLOR;
+        for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
+            vk_.transition(surface, colour_aspect, layout, general);
+        }
+        vk_.transition(dest.this, colour_aspect, dest.layout, general);
+        vk_.transition(depth.this, depth.aspects(), depth.layout, general);
+        vk_.flush();
+        let cmds = [cmd];
+        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        vk_.transition(depth.this, depth.aspects(), general, depth.layout);
+        vk_.transition(dest.this, colour_aspect, general, dest.layout);
+        for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
+            vk_.transition(surface, colour_aspect, general, layout);
+        }
+        submitted.map_err(err("water submit"))?;
+        self.in_flight = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{up_in_view, views_close};
+
+    #[test]
+    fn up_is_the_third_row() {
+        let identity: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
+        assert_eq!(up_in_view(&identity), [0.0, 0.0, 1.0, 0.0]);
+        // Pitched 90 degrees about x: world +Z is view -Y.
+        let pitched = [1., 0., 0., 0., 0., 0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1.];
+        assert_eq!(up_in_view(&pitched), [0.0, -1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn close_views() {
+        let view: [f32; 16] = std::array::from_fn(|i| i as f32 * 100.0);
+        assert!(views_close(&view.map(|x| x + 1e-4), &view));
+        assert!(!views_close(&view.map(|x| x + 1e-2 * x.abs().max(1.0)), &view));
+    }
+}

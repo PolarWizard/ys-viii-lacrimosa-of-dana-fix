@@ -31,6 +31,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, rea
 
 mod cutout;
 pub mod skin;
+pub mod water;
 
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
@@ -135,8 +136,7 @@ impl Draw {
     }
 }
 
-/// Per entry of the game's shader table: 0 not seen yet, 1 shown, 2 skipped,
-/// 3 shown skinned.
+/// Per entry of the game's shader table: 0 not seen yet, else its kind.
 static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
 
 // The draws, the scene target and the tracer belong to the render thread,
@@ -221,33 +221,38 @@ unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
     }
 }
 
-/// Whether the bound vertex shader draws a model the view shows: Some(false)
-/// for one that only its world matrix places, Some(true) for a skinned one.
-/// Logs each shader the first time it is seen.
-unsafe fn model_shader(r: usize) -> Option<bool> {
+/// Kinds of vertex shader: a model that only its world matrix places, a
+/// skinned model, one that draws water, and the rest.
+const STATIC: u8 = 1;
+const SKIPPED: u8 = 2;
+const SKINNED: u8 = 3;
+const WATER: u8 = 4;
+
+/// The kind of the bound vertex shader. Logs each shader the first time it is
+/// seen.
+unsafe fn shader_kind(r: usize) -> u8 {
     let index = unsafe { read::<i32>(r + 0x1ec8) };
-    let seen = usize::try_from(index).ok().and_then(|i| SHADERS.get(i))?;
-    let mut kind = seen.load(Relaxed);
-    if kind == 0 {
-        let name = unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index as usize * 0x48) };
-        let digits = name.iter().take_while(|c| c.is_ascii_digit()).count();
-        let what;
-        (kind, what) = if STATIC_FAMILIES.contains(&&name[..digits]) {
-            (1, "shown")
-        } else if SKINNED_FAMILIES.contains(&&name[..digits]) {
-            (3, "skinned")
-        } else {
-            (2, "skipped")
-        };
-        seen.store(kind, Relaxed);
-        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        log(&format!("rt: vertex shader {} {what}", String::from_utf8_lossy(&name[..end])));
+    let Some(seen) = usize::try_from(index).ok().and_then(|i| SHADERS.get(i)) else { return SKIPPED };
+    let kind = seen.load(Relaxed);
+    if kind != 0 {
+        return kind;
     }
-    match kind {
-        1 => Some(false),
-        3 => Some(true),
-        _ => None,
-    }
+    let name = unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index as usize * 0x48) };
+    let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
+    let kind = if STATIC_FAMILIES.contains(&digits) {
+        STATIC
+    } else if SKINNED_FAMILIES.contains(&digits) {
+        SKINNED
+    } else if water::FAMILIES.contains(&digits) {
+        WATER
+    } else {
+        SKIPPED
+    };
+    seen.store(kind, Relaxed);
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let label = ["", "shown", "skipped", "skinned", "water"][kind as usize];
+    log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
+    kind
 }
 
 /// The texture at pixel shader slot 0, the colour texture whose alpha the
@@ -288,20 +293,26 @@ unsafe fn capture(r: usize, entry: usize) {
         if primitive & 0xff != 0 || offset != 0 || stride < 12 || vb == 0 || ib == 0 || instanced {
             return;
         }
-        let Some(skinned) = model_shader(r) else { return };
+        let kind = shader_kind(r);
+        let is_water = kind == WATER && water::reflecting();
+        let skinned = kind == SKINNED;
+        if kind != STATIC && !skinned && !is_water {
+            return;
+        }
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
         let mut views = [None, None];
         context.OMGetRenderTargets(Some(&mut views), None);
         // Only the main pass binds two targets, the scene colour and normals.
         let [Some(colour), Some(_)] = &views else { return };
-        // See-through surfaces such as water write no depth, and block no light.
+        // See-through surfaces write no depth, and block no light; water
+        // goes to a scene of its own whatever its depth and cull state.
         let mut state = None;
         context.OMGetDepthStencilState(Some(&mut state), None);
         if let Some(state) = state {
             let mut desc = D3D11_DEPTH_STENCIL_DESC::default();
             state.GetDesc(&mut desc);
-            if desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO {
+            if desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO && !is_water {
                 return;
             }
         }
@@ -310,7 +321,7 @@ unsafe fn capture(r: usize, entry: usize) {
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
-            if desc.CullMode == D3D11_CULL_NONE {
+            if desc.CullMode == D3D11_CULL_NONE && !is_water {
                 return;
             }
         }
@@ -349,8 +360,11 @@ unsafe fn capture(r: usize, entry: usize) {
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
-        let texture = if skinned { None } else { colour_texture(context) };
+        let texture = if skinned || is_water { None } else { colour_texture(context) };
         let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, bones };
+        if is_water {
+            return water::push(draw, context, colour);
+        }
         DRAWS.with(|d| {
             let mut draws = d.borrow_mut();
             // Without HBAO passes (menus) nothing takes the draws.
@@ -392,6 +406,10 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
 /// The profiler's detour of `Cmd14_HBAO` calls this around the original.
 pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
+    if water::is_marker(entry) {
+        water::run();
+        return 0;
+    }
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
@@ -1203,7 +1221,9 @@ impl Tracer {
         // copy is freed once built, after the host reads the vertices' bounds.
         let mut fresh: Vec<Fresh> = Vec::new();
         let mut input_size = 0u64;
-        for draw in &draws {
+        // Water meshes too, which the water pass places, never this scene.
+        let water_draws = water::to_build();
+        for draw in draws.iter().chain(&water_draws) {
             let key = draw.key();
             if self.meshes.contains_key(&key) || fresh.iter().any(|f| f.key == key) {
                 continue;
@@ -1657,9 +1677,10 @@ impl Tracer {
 /// blitted back over the target, so the passes after it see it as they saw
 /// HBAO+'s; with HBAO+ kept, the copied colour times the open share is mixed
 /// with the colour HBAO+ darkened by the share of the four nearest points at
-/// the pixel's depth that the traced scene holds. Draws that write no depth,
-/// such as water, and two-sided ones, such as leaf cards, are left out of the
-/// scene, so points on them, as on grass, get no occlusion
+/// the pixel's depth that the traced scene holds. Water draws go to a scene
+/// of their own, for the reflections; other draws that write no depth, and
+/// two-sided ones, such as leaf cards, are left out of the scene, so points
+/// on them, as on grass, get no occlusion
 /// unless HBAO+ is kept. So are draws with a colour texture more than a
 /// twentieth of whose texels are see-through, below half alpha if the draw
 /// blends and below the alpha-test reference if it does not, such as grass
@@ -1700,6 +1721,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
     // Without it static meshes still trace, and skinned draws find no palette.
     if hooked {
         skin::hook(module);
+        water::install(module);
     }
     hooked
 }

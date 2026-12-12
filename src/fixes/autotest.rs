@@ -431,6 +431,16 @@ fn execute(line: &str, shots: &Path) {
                     skin::LAST_SKIN_VERTICES.load(Relaxed),
                     skin::LAST_SKIN_SKIPPED.load(Relaxed)
                 );
+                use super::rt::view::water as w;
+                line += &format!(
+                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {} passes, {} pixels",
+                    w::LAST_WATER_DRAWS.load(Relaxed),
+                    w::LAST_WATER_PLACED.load(Relaxed),
+                    w::LAST_WATER_UNBUILT.load(Relaxed),
+                    w::LAST_WATER_STALE.load(Relaxed),
+                    w::LAST_WATER_PASSES.load(Relaxed),
+                    w::LAST_WATER_PIXELS.load(Relaxed)
+                );
             }
             log(&line);
         }
