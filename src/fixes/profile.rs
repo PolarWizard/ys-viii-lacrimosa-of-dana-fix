@@ -805,6 +805,8 @@ fn log_modules() {
 /// F11 pressed since the last frame, with the game window in front.
 fn key_pressed() -> bool {
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F11.0)) } as u16 & 0x8000 != 0;
+    #[cfg(feature = "autotest")]
+    let down = down || super::autotest::key_down(i32::from(VK_F11.0));
     let was_down = KEY_DOWN.swap(down, Relaxed);
     down && !was_down && game_in_front()
 }
