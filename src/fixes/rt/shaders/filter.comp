@@ -27,6 +27,13 @@ layout(push_constant) uniform Params {
     float maxDepth;
     // 1 if the previous frame's accumulation is of the frame just before.
     uint history;
+    uint show;
+    uint frame;
+    uint hbao;
+    uint full;
+    // How many of the depth buffer's pixels each of these pixels spans, each
+    // way: 2, or 3 with the debug switch.
+    uint scale;
 };
 
 // Frames past which the average stops weighting the newest less.
@@ -78,12 +85,12 @@ void main() {
     float frames = 1.0;
     if (history != 0u) {
         ivec2 dsize = textureSize(depth, 0);
-        ivec2 dp = min(2 * h, dsize - 1);
+        ivec2 dp = min(int(scale) * h, dsize - 1);
         vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
         vec4 then = reproject * vec4(ndc, texelFetch(depth, dp, 0).r, 1.0);
         vec2 uv = then.xy / then.w * vec2(0.5, -0.5) + 0.5;
-        // The previous frame's pixel q holds the depth buffer's pixel 2q.
-        vec2 at = (uv * vec2(dsize) - 0.5) * 0.5;
+        // The previous frame's pixel q holds the depth buffer's pixel scale * q.
+        vec2 at = (uv * vec2(dsize) - 0.5) / float(scale);
         ivec2 base = ivec2(floor(at));
         vec2 f = at - vec2(base);
         vec3 kept = vec3(0.0);

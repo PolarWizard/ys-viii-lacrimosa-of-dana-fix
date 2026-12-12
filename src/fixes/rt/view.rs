@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_SAMPLE_DESC,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_NUMPAD6, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
@@ -74,6 +74,9 @@ static AO: AtomicBool = AtomicBool::new(false);
 /// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
 /// the traced scene does not hold; a debug switch on Delete.
 static HBAO_KEPT: AtomicBool = AtomicBool::new(false);
+/// The occlusion traced at a third of the target's resolution instead of
+/// half, softer and cheaper; a debug switch on Numpad 6.
+static THIRD: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
@@ -98,7 +101,7 @@ pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
 /// game did not draw that frame.
 #[cfg(feature = "autotest")]
 pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
-static KEYS_DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static KEYS_DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
@@ -185,6 +188,7 @@ fn poll_keys() {
         (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)"),
         (VK_DELETE, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (Delete)"),
         (VK_NUMPAD1, &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1, with NumLock on)"),
+        (VK_NUMPAD6, &THIRD, "occlusion at a third of the resolution (Numpad 6, with NumLock on)"),
     ];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
@@ -787,9 +791,9 @@ struct Image {
 }
 
 /// The traced images: the colour written over the target, the target's
-/// colour before HBAO+, and at half its resolution the occlusion traced and
-/// its running average, one per frame parity, as each frame reads the last
-/// one's.
+/// colour before HBAO+, and at one `scale`th of its resolution the occlusion
+/// traced and its running average, one per frame parity, as each frame reads
+/// the last one's.
 struct Output {
     colour: Image,
     before: Image,
@@ -797,6 +801,7 @@ struct Output {
     history: [Image; 2],
     width: u32,
     height: u32,
+    scale: u32,
 }
 
 /// Bottom levels live in 64 MB blocks of one buffer each.
@@ -863,6 +868,7 @@ struct Params {
     frame: u32,
     hbao: u32,
     full: u32,
+    scale: u32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -1101,11 +1107,14 @@ impl Tracer {
     }
 
     /// The traced images for a target of `width` x `height`, made again
-    /// when the size changes.
+    /// when the size or the occlusion's share of it changes.
     fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32) -> Res<&Output> {
-        if self.output.as_ref().is_some_and(|o| (o.width, o.height) == (width, height)) {
+        let scale = if THIRD.load(Relaxed) { 3 } else { 2 };
+        if self.output.as_ref().is_some_and(|o| (o.width, o.height, o.scale) == (width, height, scale)) {
             return Ok(self.output.as_ref().unwrap());
         }
+        // The new images hold no average of the last frame.
+        self.previous = None;
         if self.output.is_some() {
             water::settle(&self.device)?;
         }
@@ -1147,10 +1156,10 @@ impl Tracer {
         };
         let colour = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
         let before = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
-        let half = || image(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
-        let (traced, history) = (half()?, [half()?, half()?]);
-        log(&format!("rt: tracing {width}x{height} into the scene colour, occlusion at {}x{}", width.div_ceil(2), height.div_ceil(2)));
-        Ok(self.output.insert(Output { colour, before, traced, history, width, height }))
+        let small = || image(width.div_ceil(scale), height.div_ceil(scale), DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
+        let (traced, history) = (small()?, [small()?, small()?]);
+        log(&format!("rt: tracing {width}x{height} into the scene colour, occlusion at {}x{}", width.div_ceil(scale), height.div_ceil(scale)));
+        Ok(self.output.insert(Output { colour, before, traced, history, width, height, scale }))
     }
 
     /// Copies `target`'s colour before HBAO+ darkens it, in a submission of
@@ -1324,14 +1333,14 @@ impl Tracer {
         };
         let (width, height) = (desc.Width, desc.Height);
         let parity = (frame & 1) as usize;
-        let (view, out_image, before, traced, last, accumulated, ours) = {
+        let (view, out_image, before, traced, last, accumulated, ours, scale) = {
             let o = self.ensure_output(target, width, height)?;
             if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 return Err("the traced image cannot be copied from".into());
             }
             let ours: Vec<_> =
                 [&o.colour, &o.before, &o.traced, &o.history[0], &o.history[1]].iter().map(|i| (i.surface.this, i.surface.layout)).collect();
-            (o.colour.view, o.colour.surface.image, o.before.view, o.traced.view, o.history[parity ^ 1].view, o.history[parity].view, ours)
+            (o.colour.view, o.colour.surface.image, o.before.view, o.traced.view, o.history[parity ^ 1].view, o.history[parity].view, ours, o.scale)
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
@@ -1622,6 +1631,7 @@ impl Tracer {
             frame,
             hbao: u32::from(HBAO_KEPT.load(Relaxed)),
             full: FULL_RAYS.load(Relaxed),
+            scale,
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {
@@ -1638,11 +1648,11 @@ impl Tracer {
                 stamp(timing::FILTER);
             }
             Pass::Occlusion { .. } => {
-                let (half_width, half_height) = (width.div_ceil(2), height.div_ceil(2));
-                dispatch(self.pipelines[1], half_width, half_height);
+                let (small_width, small_height) = (width.div_ceil(scale), height.div_ceil(scale));
+                dispatch(self.pipelines[1], small_width, small_height);
                 barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
                 stamp(timing::AO);
-                dispatch(self.pipelines[2], half_width, half_height);
+                dispatch(self.pipelines[2], small_width, small_height);
                 barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
                 stamp(timing::FILTER);
                 dispatch(self.pipelines[3], width, height);
@@ -1850,7 +1860,11 @@ impl Tracer {
 /// whole, which would darken the ground around them. Each such texture is
 /// measured once on the GPU, a count over one of its small mip levels, and
 /// carries the result as D3D11 private data, which dies with it; until then
-/// its draws are left out.
+/// its draws are left out. Numpad 6, a debug switch, traces and averages the
+/// occlusion at a third of the resolution instead of half, for less than
+/// half the rays: creases come out softer and lighter, as each occlusion
+/// pixel and each averaged block then covers one and a half times the
+/// screen in each direction.
 pub fn capture_scene(module: &ModuleInfo) -> bool {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \
