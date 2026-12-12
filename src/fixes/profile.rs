@@ -733,7 +733,7 @@ impl Profiler {
         let gpu_parts = [
             (SHADOW, "shadow"),
             (MAIN_3D, "3D"),
-            (HBAO, "HBAO+"),
+            (HBAO, "HBAO+/RT"),
             (POST, "post"),
             (TWO_D, "2D"),
             (UNLABELLED, "unlabelled"),
@@ -898,17 +898,20 @@ unsafe extern "system" fn pending_bind(a: usize, b: usize, c: usize, d: usize) -
     unsafe { original(PENDING_BIND_FN)(a, b, c, d) }
 }
 
-/// Also where the ray-traced debug view draws, after HBAO+.
+/// Also where the ray-traced passes run, in place of HBAO+ or after it. The
+/// HBAO+ bucket's timestamps bracket the whole command: the tracer submits
+/// its Vulkan work between DXVK's flush of the work before it and the work
+/// after, on the same queue, so the bucket holds the traced passes too.
 unsafe extern "system" fn hbao(a: usize, b: usize, c: usize, d: usize) -> usize {
-    super::rt::around_hbao(b, || {
-        if !ON.load(Relaxed) {
-            return unsafe { original(HBAO_FN)(a, b, c, d) };
-        }
+    let on = ON.load(Relaxed);
+    if on {
         with(|p| p.mark((HBAO_LABEL, HBAO)));
-        let result = unsafe { original(HBAO_FN)(a, b, c, d) };
+    }
+    let result = super::rt::around_hbao(b, || unsafe { original(HBAO_FN)(a, b, c, d) });
+    if on {
         with(|p| p.mark(p.tag));
-        result
-    })
+    }
+    result
 }
 
 unsafe extern "system" fn flush(a: usize, b: usize, c: usize, d: usize) -> usize {
