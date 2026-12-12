@@ -12,7 +12,7 @@
 // pass averages over the block and over frames. Each frame turns the whole
 // pattern and shifts it within its bands by the next point of an R2
 // sequence, so the average over frames covers the hemisphere evenly and a
-// surface's occlusion no longer depends on which pixels it lands on.
+// surface's occlusion does not depend on which pixels it lands on.
 //
 // A point the traced scene does not hold, such as on grass, is marked so,
 // and gets HBAO+'s if it is kept. The scene holds a point only if a traced
