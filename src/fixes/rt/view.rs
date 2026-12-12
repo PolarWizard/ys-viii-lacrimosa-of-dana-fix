@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_END, VK_NEXT, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
@@ -49,8 +49,8 @@ static VIEW: AtomicBool = AtomicBool::new(false);
 /// Ray-traced ambient occlusion in place of HBAO+, switched with Page Down.
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
-/// the traced scene does not hold; a debug switch on End.
-static HBAO_KEPT: AtomicBool = AtomicBool::new(true);
+/// the traced scene does not hold; a debug switch on Delete.
+static HBAO_KEPT: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
@@ -124,7 +124,7 @@ fn poll_keys() {
     let keys = [
         (VK_PRIOR, &VIEW, "debug view (Page Up)"),
         (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)"),
-        (VK_END, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (End)"),
+        (VK_DELETE, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (Delete)"),
     ];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
