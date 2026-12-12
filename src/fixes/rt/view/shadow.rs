@@ -51,6 +51,10 @@ const CB_SIZE: usize = 4096;
 /// in its pixel shader cb0 the shadow filter mode does.
 const SHADOW_MATRIX: usize = 0xc0;
 const FILTER_MODE: usize = 0x2c;
+/// The smallest pixel shader cb0 that holds the filter mode: six registers
+/// before the lights. The 0x20- and 0x50-byte layouts of other materials
+/// hold something else at `FILTER_MODE`.
+const PS_LEAST: usize = 0x60;
 
 /// The checkerboard test, on Numpad 3, and the traced shadows, on Numpad 2;
 /// the test wins when both are on.
@@ -145,8 +149,8 @@ unsafe fn receiver(r: usize, index: i32) -> bool {
     yes
 }
 
-/// Copies a receiver's vertex shader cb0 and every pixel shader cb0 while the
-/// game records them; `Gfx_RecordSetCB`'s arguments are in `ctx`.
+/// Copies a receiver's vertex shader cb0 and every pixel shader cb0 that can
+/// hold the filter mode while the game records them; `Gfx_RecordSetCB`'s arguments are in `ctx`.
 pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
     if !on() || slot != 0 || (stage != VS && stage != PS) {
@@ -154,7 +158,7 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     }
     unsafe {
         let size = read::<u32>(ctx.rsp as usize + 0x28) as usize;
-        let least = if stage == VS { SHADOW_MATRIX + 64 } else { FILTER_MODE + 4 };
+        let least = if stage == VS { SHADOW_MATRIX + 64 } else { PS_LEAST };
         if !(least..=CB_SIZE).contains(&size) {
             return;
         }
@@ -778,7 +782,10 @@ pub fn after_main_pass() {
 /// `VSSetConstantBuffers1`, `PSSetConstantBuffers1`). `Mesh_BuildDrawConstants`
 /// (0x1403040b0) writes the pixel shader cb0: the shadow colour at +0x20 and
 /// at +0x2c the shadow filter mode, `PcSettings_GetShadowFilterParam`
-/// (0, 1.0 or 10.0) or -1.0 with the casters off. It binds the shadow map,
+/// (0, 1.0 or 10.0) or -1.0 with the casters off, in a buffer of 6 to 10
+/// registers plus two per light (0x14030511e); the 0x20- and 0x50-byte
+/// buffers of a few materials (0x1403042e7, 0x1403057e6) hold material
+/// constants there instead. It binds the shadow map,
 /// the shadow pass's square depth texture, as the pixel shader texture after
 /// the material's: t1, or t2 for materials with a second texture
 /// (0x140305396, through the record-side bind cache, so one binding serves
