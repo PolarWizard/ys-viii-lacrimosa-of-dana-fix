@@ -80,6 +80,9 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// frames it averages, 3 the points the traced scene holds, and 4 HBAO+'s
 /// occlusion alone.
 pub static SHOW_OCCLUSION: AtomicU32 = AtomicU32::new(0);
+/// For the test harness: bit 0 casts all four occlusion rays at every point,
+/// settled or not.
+pub static FULL_RAYS: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last HBAO command's raw max view depth (f32
 /// bits) and the last traced frame's instance count.
 #[cfg(feature = "autotest")]
@@ -859,6 +862,7 @@ struct Params {
     show: u32,
     frame: u32,
     hbao: u32,
+    full: u32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -1617,6 +1621,7 @@ impl Tracer {
             show: SHOW_OCCLUSION.load(Relaxed),
             frame,
             hbao: u32::from(HBAO_KEPT.load(Relaxed)),
+            full: FULL_RAYS.load(Relaxed),
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {
@@ -1749,6 +1754,19 @@ impl Tracer {
 /// through `TexMgr_WaitSlotHasAlpha` 0x1403729a0), in which case blending is
 /// off and alpha only tests against the low reference.
 ///
+/// The frame is bound by the GPU with the occlusion on (the GPU's frame time
+/// is the frame time), and the occlusion's trace is the largest part of the
+/// traced work. Timed with GPU timestamps at 7680x2160, the occlusion at
+/// 3840x1080, in a field with rocks, trees and a river: the trace takes
+/// 1.87 ms, 0.05 ms of it without any ray, 0.33 ms for the eye's ray and
+/// 1.50 ms for the four occlusion rays; with two occlusion rays it takes
+/// 1.12 ms, with one 0.75 ms. So each ray a pixel casts costs about 0.37 ms a
+/// frame, and the number of rays is what the trace's time follows: a top
+/// level built for speed makes the trace slower (1.88 to 2.39 ms), and
+/// leaving the undrawn instances out of it saves 0.01 ms. One ray where a
+/// point's average is merely old doubles the flicker in creases, and an
+/// average over more frames darkens whatever sways.
+///
 /// # Why it works
 ///
 /// The matrices are copied when the game records them, keyed by buffer and
@@ -1798,7 +1816,14 @@ impl Tracer {
 /// plus 0.05% of the distance of them. A held point is shaded from the
 /// ray's hit, with the hit triangle's normal. Each casts four short rays weighted
 /// by their nearest hit's distance, each 4x4 block of pixels covering 64
-/// directions, which turn each frame. A filter pass averages each block over
+/// directions, which turn each frame. A point casts fewer of the four where
+/// the last frame's average at it, found as the filter pass finds it, holds
+/// eight frames or more, has no skinned mesh near and is open: one ray from
+/// 0.98 open and two from 0.92, the next of the four each frame. Rays seldom
+/// hit there, so one ray's answer differs little from four rays' mean, and
+/// the same average over the block's sixteen pixels and 32 frames settles on
+/// the same value; a crease, a point near a character and a point new to the
+/// view cast all four. A filter pass averages each block over
 /// the pixels at its depth and blends that into the last frame's average at
 /// the same point, found through both frames' view and projection matrices
 /// and read from the four nearest pixels at its depth, keeping at most four

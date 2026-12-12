@@ -7,7 +7,7 @@
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
 //! `aoshow 0|1|2|3|4` (scene, occlusion alone, frames averaged, points held,
-//! HBAO+ alone), `pos <x> <y>
+//! HBAO+ alone), `aofull 0|1` (1: every occlusion ray at every point), `pos <x> <y>
 //! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
@@ -361,6 +361,7 @@ fn execute(line: &str, shots: &Path) {
             }
         }
         "aoshow" => super::rt::view::SHOW_OCCLUSION.store(arg(0, 1) as u32, Relaxed),
+        "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;
