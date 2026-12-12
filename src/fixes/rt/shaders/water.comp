@@ -6,9 +6,9 @@
 // scene colour the water's meshes cover. The eye's ray goes into the water
 // scene no farther than the depth buffer's point, so water behind a nearer
 // surface is not found; a hit on a surface facing up is water. Water mirrors
-// as if level, about world up: the sloped stretches of a river's mesh then
-// continue the level ones' reflection instead of starting their own at a
-// polygon edge. The reflected ray goes into the static scene. A hit is
+// about world up, so the slightly tilted triangles of a level stretch mirror
+// one continuous image instead of one with a seam at each polygon edge. The
+// reflected ray goes into the static scene. A hit is
 // mirrored only where the screen shows it: it lies on screen, the depth
 // buffer there is at its distance, and it is clear of the screen's edges,
 // with the copied colour there. Hidden behind a nearer surface (such as
@@ -20,7 +20,8 @@
 // regions have no hard borders. A miss takes the sky where its direction
 // lies on screen, else the frame's average sky. The reflection is blended in
 // by Schlick's Fresnel for water (F0 0.02), weak looking down and strong at
-// grazing angles, and fades out as the surface turns steep (falls). With the
+// grazing angles, and fades out as the surface turns steep (rapids, falls),
+// whose white water does not mirror. With the
 // debug view on, water is shown
 // cyan instead. Every other pixel keeps the copied colour, as the whole
 // rectangle is written back. The counts the test harness reads are kept only
@@ -142,7 +143,7 @@ void main() {
             }
             vec3 upward = normalize(up.xyz);
             // Falls, glass and other steep surfaces are not mirrors.
-            float level = smoothstep(0.3, 0.7, dot(n, upward));
+            float level = smoothstep(0.85, 0.95, dot(n, upward));
             float facing = dot(upward, -dir);
             if (level > 0.0 && facing > 0.0) {
                 if (COUNT) atomicAdd(counts[0], 1u);
