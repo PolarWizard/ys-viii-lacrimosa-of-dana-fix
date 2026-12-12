@@ -255,6 +255,16 @@ unsafe fn read_mapped<T: Copy>(at: usize) -> T {
     }
 }
 
+/// Copies `to.len()` bytes of the game's constant ring at `from` into `to`,
+/// with streaming loads when both are multiples of 16, as [`read_mapped`].
+pub(super) unsafe fn copy_mapped(from: usize, to: &mut [u8]) {
+    if from.is_multiple_of(16) && to.len().is_multiple_of(16) && std::arch::is_x86_feature_detected!("sse4.1") {
+        unsafe { stream_copy(from as *const u8, to.as_mut_ptr(), to.len()) }
+    } else {
+        to.copy_from_slice(unsafe { std::slice::from_raw_parts(from as *const u8, to.len()) });
+    }
+}
+
 /// Copies `size` bytes, a multiple of 16, from 16-aligned `from` with
 /// streaming loads.
 #[target_feature(enable = "sse4.1")]
@@ -1763,8 +1773,8 @@ impl Tracer {
 /// skinned instance has its own instance mask bit, and the rays from a point
 /// the eye's ray finds on it trace only the static instances, so a character
 /// is darkened by the world but not by its own limbs, its hair cards (traced
-/// as whole quads) or another character, which HBAO+'s depth never sees
-/// either. At
+/// as whole quads) or another character. HBAO+ sees only the depth buffer, so
+/// it misses those hidden occluders too. At
 /// full resolution the target's colour times the open share, with HBAO+'s scale and power, is
 /// blitted back over the target, so the passes after it see it as they saw
 /// HBAO+'s; with HBAO+ kept, the copied colour times the open share is mixed

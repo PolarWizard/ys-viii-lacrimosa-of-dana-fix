@@ -27,7 +27,7 @@ use windows::core::Interface;
 
 use super::super::gpu::{Res, err};
 use super::super::{INTEROP, Interop};
-use super::{Image, MeshKey, STATIC_FAMILIES, Surface, TRACER, invert, lock, multiply};
+use super::{Image, MeshKey, STATIC_FAMILIES, Surface, TRACER, copy_mapped, invert, lock, multiply};
 use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 
@@ -189,14 +189,14 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
             return;
         }
         let first = ctx.r9 as u32;
-        let source = std::slice::from_raw_parts((base + first as usize * 16) as *const u8, size);
         let mut copies = lock(&COPIES);
         if REPLAYED.swap(false, Relaxed) {
             copies.bytes.clear();
             copies.at.clear();
         }
         let at = copies.bytes.len();
-        copies.bytes.extend_from_slice(source);
+        copies.bytes.resize(at + size, 0);
+        copy_mapped(base + first as usize * 16, &mut copies.bytes[at..]);
         copies.at.insert((stage, read::<usize>(next), first), (at, size));
     }
 }
