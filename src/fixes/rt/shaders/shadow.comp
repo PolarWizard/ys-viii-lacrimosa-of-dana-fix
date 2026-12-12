@@ -14,8 +14,8 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D shadowMap;
-// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples,
-// the view depth (0 where no surface is hit), and the share the shadow map
+// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples
+// (0 where the shadow map's answer stands alone), the view depth (0 where no surface is hit), and the share the shadow map
 // leaves lit by casters the scene does not hold.
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 
@@ -127,6 +127,8 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // grazing angle to the sun or turned from it keeps the shadow map's
     // answer alone: the game lights it by its smooth vertex normal, which
     // may still face the sun, and darkens it by that normal's own N.L.
+    // Width 0 keeps such a facet out of the blur, so its open visibility
+    // does not lighten the traced shadows of the facets around it.
     vec3 p[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, p);
     vec3 n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * cross(p[1] - p[0], p[2] - p[0]));
@@ -134,7 +136,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         n = -n;
     }
     if (dot(n, light.xyz) < GRAZING) {
-        return vec4(1.0, LEAST_WIDTH, depth, lit);
+        return vec4(1.0, 0.0, depth, lit);
     }
     // Off the surface by more than the hit's error at this distance; the
     // nearest blocker, whose distance sets the penumbra's width.
@@ -167,7 +169,9 @@ vec4 trace(vec2 ndc, vec2 pixel) {
             lit = 1.0;
         }
     }
-    return vec4(1.0, LEAST_WIDTH, depth, lit);
+    // Shadowed by the map alone, the sample stays out of the blur, so its
+    // open visibility does not lighten traced shadows around it.
+    return vec4(1.0, lit < 1.0 ? 0.0 : LEAST_WIDTH, depth, lit);
 }
 
 void main() {

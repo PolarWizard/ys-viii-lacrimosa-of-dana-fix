@@ -1033,23 +1033,26 @@ pub fn after_main_pass() {
 /// camera, after DXVK's work up to it, at most twice between two HBAO+
 /// commands, so not while the game draws menus.
 ///
-/// Traced, each sample of a grid at 0.45 of the target's resolution casts a ray
-/// from the eye through its screen point into the scene the last HBAO+
-/// command built, which lies in that frame's view space, and from the
-/// surface it hits a ray toward the sun, which finds the nearest blocker. A
-/// facet within about 6 degrees of edge-on to the sun, or turned from it,
-/// casts no sun ray: the scene's meshes are low-poly and smooth-shaded, and
-/// the game lights them by their vertex normals, which near the shadow's
-/// terminator still face the sun where the facet does not, so a facet test
-/// there would cut straight-edged dark wedges into sunlit rock; the game's
-/// own N.L term darkens those points by the smooth normal. The visibility is
-/// then blurred across and down by a gaussian whose width is half the
-/// radius of the sun's disc seen from the receiver over the blocker's
-/// distance, as a disc's own spread is, on screen at the point's depth,
-/// capped at three samples, and only among samples on the same surface, so penumbrae widen
-/// away from their casters as a real sun's do: each sample takes the widest
-/// width of the samples within two of their own widths, so both sides of an
-/// edge blur alike and its profile rises evenly. Each sample also filters
+/// Traced, each sample of a grid at 0.45 of the target's resolution casts a
+/// ray from the eye through its screen point into the scene the last HBAO+
+/// command built, which lies in that frame's view space, and from the surface
+/// it hits a ray toward the sun, which finds the nearest blocker. A facet
+/// within about 6 degrees of edge-on to the sun, or turned from it, casts no
+/// sun ray: the scene's meshes are low-poly and smooth-shaded, and the game
+/// lights them by their vertex normals, which near the shadow's terminator
+/// still face the sun where the facet does not, so a facet test there would
+/// cut straight-edged dark wedges into sunlit rock; the game's own N.L term
+/// darkens those points by the smooth normal. Such a facet keeps the shadow
+/// map's answer alone and takes no part in the blur, so its open visibility
+/// does not lighten the traced shadows of the facets around it. The
+/// visibility is then blurred across and down by a gaussian whose width is
+/// half the radius of the sun's disc seen from the receiver over the
+/// blocker's distance, as a disc's own spread is, on screen at the point's
+/// depth, capped at three samples, and only among samples on the same
+/// surface, so penumbrae widen away from their casters as a real sun's do:
+/// each sample takes the widest width of the samples within two of their own
+/// widths, so both sides of an edge blur alike and its profile rises evenly.
+/// Each sample also filters
 /// the game's shadow map as the receivers' shaders do, by the filter value
 /// their cb0 holds but with the spiral's value capped at 4, and keeps that
 /// share only for casters the scene does not hold, such as trees' leaf
@@ -1066,10 +1069,11 @@ pub fn after_main_pass() {
 /// 1's gathers, at the centre and one texel along each diagonal by the
 /// mask's width, then always cover the same 4x2 texels around a pixel,
 /// weighted 2 3 3 2 across, as the vertical offset is under half a texel.
-/// The encode pass writes the lesser of the blurred visibility and the
-/// shadow map's share, upsampled from the samples on the texel's surface, as
-/// a 4x2 ordered dither, which those weights bring back within 0.09 at any
-/// phase; screen-locked and without history, it neither trails nor crawls.
+/// The encode pass takes each sample's lesser of the blurred visibility and
+/// the shadow map's share, upsamples it from the samples on the texel's
+/// surface and writes it as a 4x2 ordered dither, which those weights bring
+/// back within 0.09 at any phase; screen-locked and without history, it
+/// neither trails nor crawls.
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point

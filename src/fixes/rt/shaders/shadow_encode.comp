@@ -9,8 +9,10 @@
 // 2 3 3 2 across, so a 4x2 ordered dither of the soft visibility comes
 // back within 0.09 of it at any phase.
 //
-// The visibility at a texel is the blurred trace, upsampled from the
-// samples on the texel's surface, darkened by the shadow map's share.
+// The visibility at a texel is the lesser of each sample's blurred trace
+// and shadow map share, upsampled from the samples on the texel's surface:
+// taken per sample, as a sample the traced scene shadows and one the map
+// alone shadows each leave the other channel open.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r32f) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
@@ -43,7 +45,7 @@ float encode(ivec2 px, ivec2 size) {
         ivec2 base = ivec2(floor(at));
         vec2 f = at - vec2(base);
         float zref = imageLoad(down, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
-        vec3 sum = vec3(0.0);
+        vec2 sum = vec2(0.0);
         for (int y = 0; y < 2; y++) {
             for (int x = 0; x < 2; x++) {
                 ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
@@ -52,10 +54,10 @@ float encode(ivec2 px, ivec2 size) {
                 if (abs(t.b - zref) > 0.02 * zref + 0.05) {
                     w = 0.0;
                 }
-                sum += vec3(t.r, t.a, 1.0) * w;
+                sum += vec2(min(t.r, t.a), 1.0) * w;
             }
         }
-        v = min(sum.x, sum.y) / sum.z;
+        v = sum.x / sum.y;
     }
     float threshold = (RANKS[(px.y & 1) * 4 + (px.x & 3)] + 0.5) / 8.0;
     return v > threshold ? 1.0 : 0.0;
