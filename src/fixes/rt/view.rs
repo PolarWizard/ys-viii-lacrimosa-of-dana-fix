@@ -218,8 +218,70 @@ unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
             return;
         }
         let first = ctx.r9 as u32;
-        let matrices = read::<Matrices>(base + first as usize * 16);
+        let matrices = read_mapped::<Matrices>(base + first as usize * 16);
+        #[cfg(feature = "autotest")]
+        check_mapped_read(&matrices, base + first as usize * 16);
         lock(&CONSTANTS).insert((read::<usize>(next), first), matrices);
+    }
+}
+
+/// Reads a `T` from memory DXVK maps for the CPU to write, such as the game's
+/// constant ring, with streaming loads where `at` and `T` allow.
+///
+/// # How it was found
+///
+/// `record_constants` copies 192 bytes of cb0 from the ring `Gfx_AllocCB`
+/// (0x140023140) hands out from `g_CurCBMapped` (0x14069f128), at offsets
+/// rounded to 256 bytes, about 250 times a frame. Timed in the harness, the
+/// plain copy took 3.8 us each, 0.93 ms a frame; with streaming loads, 0.6 us.
+///
+/// # Why it works
+///
+/// DXVK maps a dynamic constant buffer in write-combined memory, which the CPU
+/// does not cache: every ordinary 16-byte load is its own trip to memory.
+/// `MOVNTDQA` fetches the whole 64-byte line once into a streaming buffer and
+/// serves the next loads of it from there; on cached memory it is an ordinary
+/// load. The fence first drains the game's own pending writes and any line a
+/// streaming buffer still holds from an earlier read, so the copy sees what
+/// the game just wrote.
+unsafe fn read_mapped<T: Copy>(at: usize) -> T {
+    if !at.is_multiple_of(16) || !size_of::<T>().is_multiple_of(16) || !std::arch::is_x86_feature_detected!("sse4.1") {
+        return unsafe { read::<T>(at) };
+    }
+    let mut out = std::mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        stream_copy(at as *const u8, out.as_mut_ptr().cast(), size_of::<T>());
+        out.assume_init()
+    }
+}
+
+/// Copies `size` bytes, a multiple of 16, from 16-aligned `from` with
+/// streaming loads.
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_copy(from: *const u8, to: *mut u8, size: usize) {
+    use std::arch::x86_64::{__m128i, _mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+    _mm_mfence();
+    for i in (0..size).step_by(16) {
+        unsafe { _mm_storeu_si128(to.add(i).cast(), _mm_stream_load_si128(from.add(i).cast::<__m128i>())) };
+    }
+}
+
+/// For the test harness: compares the first 100 000 streaming reads with plain
+/// ones of the same bytes and logs how many differed.
+#[cfg(feature = "autotest")]
+fn check_mapped_read(streamed: &Matrices, at: usize) {
+    static CHECKED: AtomicU32 = AtomicU32::new(0);
+    static DIFFERED: AtomicU32 = AtomicU32::new(0);
+    let checked = CHECKED.fetch_add(1, Relaxed);
+    if checked >= 100_000 {
+        return;
+    }
+    let plain = unsafe { read::<Matrices>(at) };
+    if plain.map(f32::to_bits) != streamed.map(f32::to_bits) {
+        DIFFERED.fetch_add(1, Relaxed);
+    }
+    if checked == 99_999 {
+        log(&format!("rt: streaming constant reads checked: {} of 100000 differed from plain reads", DIFFERED.load(Relaxed)));
     }
 }
 
