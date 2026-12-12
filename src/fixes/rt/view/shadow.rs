@@ -1,7 +1,7 @@
 //! Sun shadows on the traced scene's surfaces through the game's own pixel
 //! shaders: for each static receiver the game draws, its shadow input is
-//! swapped for a screen-space mask that Vulkan writes before the draw. Numpad
-//! 3 writes a test checkerboard.
+//! swapped for a screen-space mask that Vulkan traces before the draw (Numpad
+//! 2). Numpad 3 writes a test checkerboard instead.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,12 +21,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD3};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
 use super::super::gpu::{Res, err};
 use super::super::{INTEROP, Interop};
-use super::{MeshKey, STATIC_FAMILIES, Surface, TRACER, lock, multiply};
+use super::{MeshKey, STATIC_FAMILIES, Surface, TRACER, invert, lock, multiply};
 use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 
@@ -52,14 +52,16 @@ const CB_SIZE: usize = 4096;
 const SHADOW_MATRIX: usize = 0xc0;
 const FILTER_MODE: usize = 0x2c;
 
-/// The checkerboard test, on Numpad 3.
+/// The checkerboard test, on Numpad 3, and the traced shadows, on Numpad 2;
+/// the test wins when both are on.
 static CHECKER: AtomicBool = AtomicBool::new(false);
-static KEYS_DOWN: [AtomicBool; 1] = [const { AtomicBool::new(false) }; 1];
+static TRACED: AtomicBool = AtomicBool::new(false);
+static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 /// For the test harness, the last main pass's: draws whose shadow input was
 /// swapped, those of them with the shadow map at t2, receiver draws left
-/// vanilla, the mask's size (width << 16 | height), and the CPU time of the
-/// mask passes' flush and submit, in microseconds.
+/// vanilla, the mask's size (width << 16 | height), the mask passes, and
+/// their flush and submit's CPU time in microseconds.
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_SUBSTITUTED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -69,12 +71,14 @@ pub static LAST_SHADOW_VANILLA: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_MASK: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
+pub static LAST_SHADOW_PASSES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
 pub static LAST_SHADOW_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
 
 /// Whether a shadow mode is on, so the draws are captured and the constants
 /// copied.
 pub fn on() -> bool {
-    CHECKER.load(Relaxed)
+    CHECKER.load(Relaxed) || TRACED.load(Relaxed)
 }
 
 /// Constant buffer copies taken while the game records them, by (stage,
@@ -186,6 +190,45 @@ fn mask_size(width: u32, height: u32) -> (u32, u32) {
     (size(width), size(height))
 }
 
+/// The direction toward the sun of a shadow matrix, which takes a world
+/// position (row vector) to the shadow map's UV and depth: the direction along
+/// which both UV coordinates hold, turned against the one the depth grows
+/// along, as a point farther from the sun lies deeper in the map.
+fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
+    let column = |k: usize| [shadow[k], shadow[4 + k], shadow[8 + k]];
+    let (u, v, z) = (column(0), column(1), column(2));
+    let d = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let length = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let deeper: f64 = d.iter().zip(&z).map(|(a, b)| a * b).sum();
+    if length < 1e-12 || deeper == 0.0 {
+        return None;
+    }
+    Some(d.map(|x| -x * deeper.signum() / length))
+}
+
+/// The traced mask's push constants for a draw's `view`, `projection` and
+/// `shadow` matrices and a target of `target` pixels, with the scene built in
+/// `scene_view`'s view space. Worked out in f64, as the world's points are far
+/// from its origin.
+fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], scene_view: &[f32; 16], target: (u32, u32)) -> Option<Params> {
+    let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
+    let (view, shadow, scene_view) = (wide(view), wide(shadow), wide(scene_view));
+    let unproject = multiply(&invert(&multiply(&view, &wide(projection)))?, &scene_view);
+    let to_shadow = multiply(&invert(&scene_view)?, &shadow);
+    let camera = invert(&view)?;
+    let eye: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| camera[12 + i] * scene_view[i * 4 + j]).sum::<f64>() + scene_view[12 + j]);
+    let sun = sun_direction(&shadow)?;
+    let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
+    let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
+    Some(Params {
+        unproject: unproject.map(|x| x as f32),
+        to_shadow: to_shadow.map(|x| x as f32),
+        light: [light[0], light[1], light[2], 0.0].map(|x| (x / length) as f32),
+        eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, 1.0],
+        info: [1, target.0, target.1, 0],
+    })
+}
+
 /// Whether a pixel shader resource is the shadow map: a square depth texture.
 /// Logs each new one.
 fn is_shadow_map(view: &ID3D11ShaderResourceView) -> bool {
@@ -253,6 +296,9 @@ struct Masker {
     vs: ID3D11Buffer,
     ps: ID3D11Buffer,
     mask: Option<Mask>,
+    /// The shadow map's view for the pass in flight, freed once it is done.
+    shadow_view: Option<vk::ImageView>,
+    sampler: vk::Sampler,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -285,15 +331,20 @@ impl Masker {
             buffer.ok_or_else(|| "CreateBuffer gave no buffer".into())
         };
         let (vs, ps) = (cb()?, cb()?);
+        let static_fn = ash::StaticFn { get_instance_proc_addr: super::super::vulkan::get_instance_proc_addr() };
+        let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
+        let limit = unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.max_push_constants_size;
+        if limit < size_of::<Params>() as u32 {
+            return Err(format!("the GPU takes only {limit} bytes of push constants"));
+        }
         let stage = vk::ShaderStageFlags::COMPUTE;
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(1)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(1)
-            .stage_flags(stage)];
+        // Binding 0 the scene, 1 the mask, 2 the shadow map.
+        use vk::DescriptorType as T;
+        let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
+        let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::COMBINED_IMAGE_SAMPLER)];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
-        let pool_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 }];
+        let pool_sizes = [T::ACCELERATION_STRUCTURE_KHR, T::STORAGE_IMAGE, T::COMBINED_IMAGE_SAMPLER].map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 1 });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
         let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
@@ -321,7 +372,8 @@ impl Masker {
         let cmd = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(1)) }
             .map_err(err("shadow command buffer"))?[0];
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("shadow fence"))?;
-        Ok(Masker { device: d.clone(), vs, ps, mask: None, set, layout, pipeline, cmd, fence, in_flight: false })
+        let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("shadow sampler"))?;
+        Ok(Masker { device: d.clone(), vs, ps, mask: None, shadow_view: None, sampler, set, layout, pipeline, cmd, fence, in_flight: false })
     }
 
     /// The mask for a target of `target` pixels, made again when the size
@@ -370,23 +422,50 @@ impl Masker {
         Ok(self.mask.insert(Mask { _texture: texture, srv, surface, view, width, height, target }))
     }
 
-    /// Writes the mask in `mode` (0 the checkerboard) in a submission of its
-    /// own, after DXVK's work so far and before the draws after it. Returns the
-    /// CPU time of the flush and submit.
-    fn pass(&mut self, vk_: &Interop, mode: u32) -> Res<Duration> {
+    /// Writes the mask by `params` in a submission of its own, after DXVK's
+    /// work so far and before the draws after it, tracing `scene` and reading
+    /// `shadow_map`. Returns the CPU time of the flush and submit.
+    fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, shadow_map: &ID3D11Texture2D) -> Res<Duration> {
         let d = &self.device;
         if self.in_flight {
             unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("shadow wait"))?;
             unsafe { d.reset_fences(&[self.fence]) }.map_err(err("shadow reset fence"))?;
             self.in_flight = false;
         }
+        if let Some(view) = self.shadow_view.take() {
+            unsafe { d.destroy_image_view(view, None) };
+        }
+        let shadow = unsafe { Surface::of(shadow_map) }?;
+        if !shadow.usage.contains(vk::ImageUsageFlags::SAMPLED) {
+            return Err("the shadow map's image cannot be sampled".into());
+        }
+        // The depth aspect alone, as the game's shaders read it.
+        let aspect = shadow.aspects() & !vk::ImageAspectFlags::STENCIL;
+        let shadow_view = unsafe {
+            d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(shadow.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(shadow.format)
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)),
+                None,
+            )
+        }
+        .map_err(err("shadow map view"))?;
+        self.shadow_view = Some(shadow_view);
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
         let general = vk::ImageLayout::GENERAL;
+        let tlases = [scene];
+        let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
         let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: mask.view, image_layout: general }];
-        let writes =
-            [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image)];
-        let params = Params { info: [mode, mask.target.0, mask.target.1, 0] };
-        let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
+        let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: shadow_view, image_layout: general }];
+        use vk::DescriptorType as T;
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut scene),
+            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(T::STORAGE_IMAGE).image_info(&image),
+            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(2).descriptor_type(T::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
+        ];
+        let params = unsafe { std::slice::from_raw_parts(params as *const Params as *const u8, size_of::<Params>()) };
         let cmd = self.cmd;
         let barrier = |src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags| unsafe {
             d.cmd_pipeline_barrier(
@@ -422,9 +501,11 @@ impl Masker {
         if layout != general {
             vk_.transition(mask.surface.this, colour, layout, general);
         }
+        vk_.transition(shadow.this, shadow.aspects(), shadow.layout, general);
         vk_.flush();
         let cmds = [cmd];
         let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        vk_.transition(shadow.this, shadow.aspects(), general, shadow.layout);
         if layout != general {
             vk_.transition(mask.surface.this, colour, general, layout);
         }
@@ -436,8 +517,17 @@ impl Masker {
 
 /// The mask shader's push constants.
 #[repr(C)]
+#[derive(Default)]
 struct Params {
-    /// The mode, and the target's width and height in pixels.
+    /// NDC and depth of the drawing camera to the scene's space.
+    unproject: [f32; 16],
+    /// The scene's space to the shadow map's UV and depth.
+    to_shadow: [f32; 16],
+    /// Toward the sun, and the eye, in the scene's space.
+    light: [f32; 4],
+    eye: [f32; 4],
+    /// The mode (0 the checkerboard, 1 traced), and the target's width and
+    /// height in pixels.
     info: [u32; 4],
 }
 
@@ -514,8 +604,13 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         let written = MASKER.with(|slot| -> Res<bool> {
             let mut slot = slot.borrow_mut();
             let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
+            // The scene the HBAO+ command built last, and the view space it is in.
+            let Some((d, tlas, scene_view)) =
+                TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (t.device.clone(), t.tlas, t.camera.map(|c| c.0)))))
+            else {
+                return Ok(false);
+            };
             if slot.is_none() {
-                let Some(d) = TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.device.clone()))) else { return Ok(false) };
                 *slot = Some(Masker::new(&d, vk_, &device)?);
             }
             let masker = slot.as_mut().unwrap();
@@ -536,8 +631,16 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                 if !w.open || w.tally.passes >= 2 {
                     return Ok(false);
                 }
+                let params = if CHECKER.load(Relaxed) {
+                    Params { info: [0, target.0, target.1, 0], ..Default::default() }
+                } else {
+                    let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], &v, target)) else { return Ok(false) };
+                    params
+                };
+                let shadow_map: ID3D11Texture2D =
+                    views[0].1.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
                 masker.ensure_mask(&device, target)?;
-                w.tally.submit += masker.pass(vk_, 0)?;
+                w.tally.submit += masker.pass(vk_, &params, tlas, &shadow_map)?;
                 w.tally.passes += 1;
                 w.camera = Some(camera);
                 Ok(true)
@@ -549,6 +652,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             Err(e) => {
                 log_error(&format!("rt: shadows off: {e}"));
                 CHECKER.store(false, Relaxed);
+                TRACED.store(false, Relaxed);
                 // shortcut: drops the masker without freeing its Vulkan objects, a one-off leak after an error.
                 MASKER.with(|m| *m.borrow_mut() = None);
                 return Ok(());
@@ -602,7 +706,7 @@ unsafe fn after_draw(r: usize) {
 /// shadow modes on their keys, publishes the tallies and lets the next frame
 /// write its mask.
 pub fn after_main_pass() {
-    let keys = [(VK_NUMPAD3, &CHECKER, "shadow checkerboard test (Numpad 3)")];
+    let keys = [(VK_NUMPAD3, &CHECKER, "shadow checkerboard test (Numpad 3)"), (VK_NUMPAD2, &TRACED, "ray-traced sun shadows (Numpad 2)")];
     let mut switched = false;
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
@@ -623,6 +727,7 @@ pub fn after_main_pass() {
             LAST_SHADOW_SUBSTITUTED.store(tally.swapped, Relaxed);
             LAST_SHADOW_AT_T2.store(tally.at_t2, Relaxed);
             LAST_SHADOW_VANILLA.store(tally.vanilla, Relaxed);
+            LAST_SHADOW_PASSES.store(tally.passes, Relaxed);
             LAST_SHADOW_SUBMIT_US.store(tally.submit.as_micros() as u32, Relaxed);
             let size = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|m| m.width << 16 | m.height)));
             LAST_SHADOW_MASK.store(size.unwrap_or(0), Relaxed);
@@ -695,7 +800,17 @@ pub fn after_main_pass() {
 /// bound, so its state caches still hold. The mask is written by a Vulkan
 /// submission of its own before the first such draw for each camera, after
 /// DXVK's work up to it, at most twice between two HBAO+ commands, so not
-/// while the game draws menus. Everything else keeps the real shadow map.
+/// while the game draws menus. Traced, each mask texel casts a ray from the
+/// eye through its screen point into the scene the last HBAO+ command built,
+/// which lies in that frame's view space, and from the surface it hits a ray
+/// toward the sun; the texel is lit when that ray is open, the surface faces
+/// the sun and the game's shadow map, tested as its shaders test it, does not
+/// shadow the point, so casters the scene does not hold keep their shadows.
+/// The sun's direction comes from the shadow matrix itself, so it matches the
+/// shadow map: the direction along which both of its UV coordinates hold,
+/// turned against the one its depth grows along, as the shaders count a point
+/// deeper in the map as farther from the sun. Everything else keeps the real
+/// shadow map.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 36    83 BB F8 48 06 00 00    76 2D    44 8B 83 FC 48 06 00    45 85 C0    7E 21";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";
@@ -717,7 +832,7 @@ pub(super) fn install(module: &ModuleInfo) {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_matrix, mask_size, receives};
+    use super::{mask_matrix, mask_size, multiply, receives, sun_direction, trace_params};
 
     fn apply(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
         std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i * 4 + j]).sum())
@@ -736,6 +851,60 @@ mod tests {
         // The top left of the screen, at w = 2: the inset's corner, v down.
         assert!(close(uv([-2., 2., 0.7, 2.]), [0.05, 0.05, 0.5]));
         assert!(close(uv([2., -2., 0.1, 2.]), [0.95, 0.95, 0.5]));
+    }
+
+    #[test]
+    fn sun_from_shadow_matrix() {
+        // A light looking along -toward from 100 m out, its view basis right,
+        // up and forward as columns (row-vector), then an orthographic box
+        // 40 m wide and 200 m deep, then the shadow map's UV with v down.
+        let length = 14f64.sqrt();
+        let toward = [1. / length, 2. / length, 3. / length];
+        let forward = toward.map(|x| -x);
+        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let unit = |a: [f64; 3]| {
+            let n = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+            a.map(|x| x / n)
+        };
+        let right = unit(cross([0., 1., 0.], forward));
+        let up = cross(forward, right);
+        let eye = toward.map(|x| x * 100.);
+        let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(&b).map(|(a, b)| a * b).sum::<f64>();
+        let view = [
+            right[0], up[0], forward[0], 0.,
+            right[1], up[1], forward[1], 0.,
+            right[2], up[2], forward[2], 0.,
+            -dot(right, eye), -dot(up, eye), -dot(forward, eye), 1.,
+        ];
+        let ortho = [2. / 40., 0., 0., 0., 0., 2. / 40., 0., 0., 0., 0., 1. / 200., 0., 0., 0., 0., 1.];
+        let close = |sun: [f64; 3]| (0..3).all(|i| (sun[i] - toward[i]).abs() < 1e-9);
+        let uv = [0.5, 0., 0., 0., 0., -0.5, 0., 0., 0., 0., 1., 0., 0.5, 0.5, 0., 1.];
+        let sun = sun_direction(&multiply(&multiply(&view, &ortho), &uv)).unwrap();
+        assert!(close(sun), "{sun:?}");
+        // Mirroring a UV axis does not change it.
+        let flipped = [-0.5, 0., 0., 0., 0., -0.5, 0., 0., 0., 0., 1., 0., 0.5, 0.5, 0., 1.];
+        let sun = sun_direction(&multiply(&multiply(&view, &ortho), &flipped)).unwrap();
+        assert!(close(sun), "{sun:?}");
+    }
+
+    #[test]
+    fn rays_from_the_drawing_camera() {
+        // The scene built in a view 3 m left of the drawing camera's, both
+        // looking down +z; D3D depth from 1 to 100.
+        let q = 100.0 / 99.0;
+        let projection = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., q, 1., 0., 0., -q, 0.];
+        let view = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -10., 0., 0., 1.];
+        let scene_view = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -7., 0., 0., 1.];
+        // Light from straight above: u by x, v by z, depth down -y.
+        let shadow = [0.01, 0., 0., 0., 0., 0., -0.01, 0., 0., 0.01, 0., 0., 0.5, 0.5, 0.5, 1.];
+        let p = trace_params(&view, &projection, &shadow, &scene_view, (64, 32)).unwrap();
+        assert_eq!(p.eye, [3., 0., 0., 1.]);
+        assert_eq!(p.light, [0., 1., 0., 0.]);
+        // The screen's centre, at any depth, lies straight ahead of the eye.
+        let u = p.unproject;
+        let ahead: [f32; 4] = std::array::from_fn(|j| 0.5 * u[8 + j] + u[12 + j]);
+        let ahead = ahead.map(|x| x / ahead[3]);
+        assert!((ahead[0] - 3.).abs() < 1e-4 && ahead[1].abs() < 1e-4 && ahead[2] > 1., "{ahead:?}");
     }
 
     #[test]

@@ -1,18 +1,89 @@
 #version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
 
 // The shadow mask the game's model pixel shaders read in place of the shadow
 // map, one texel per point of the screen: 0 in shadow, 1 lit. The game's
 // shader looks a point up at u = 0.05 + 0.45 (x + 1), v = 0.05 + 0.45 (1 - y)
 // of its NDC, inside the band its edge fade leaves whole; texels outside
 // that band are lit.
+//
+// Mode 1 traces it: a ray from the eye through the texel finds the scene's
+// surface there, and a ray from that point toward the sun finds whether the
+// scene shadows it. The point is also in shadow where the game's shadow map
+// shadows it, so casters the scene does not hold, such as characters and
+// trees, keep their shadows.
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1, r32f) uniform writeonly image2D mask;
+layout(binding = 2) uniform sampler2D shadowMap;
 
+// Matrices are the game's row-vector ones, which GLSL's column-major mat4
+// reads as their transposes, so a point p maps as m * p here.
 layout(push_constant) uniform Params {
-    // The mode (0 a checkerboard of 32-pixel squares), and the width and
-    // height of the game's target in pixels.
+    // NDC and depth of the camera drawing to the scene's space, the view
+    // space the scene was built in.
+    mat4 unproject;
+    // The scene's space to the shadow map's UV and depth.
+    mat4 toShadow;
+    // Toward the sun, in the scene's space.
+    vec4 light;
+    // The eye, in the scene's space.
+    vec4 eye;
+    // The mode (0 a checkerboard of 32-pixel squares, 1 traced), and the
+    // width and height of the game's target in pixels.
     uvec4 info;
 };
+
+float traced(vec2 ndc) {
+    vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
+    vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
+    // From the near plane, at whichever end of the depth range it is: nearer,
+    // the scene holds what the game's near plane clips away.
+    float near = 1.0e30;
+    for (int i = 0; i < 2; i++) {
+        vec4 p = unproject * vec4(ndc, float(i), 1.0);
+        if (abs(p.w) > 1.0e-6) {
+            near = min(near, length(p.xyz / p.w - eye.xyz));
+        }
+    }
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xFF, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return 1.0;
+    }
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    vec3 hit = eye.xyz + dir * t;
+
+    // The game's shadow map, as its shaders test it.
+    vec4 shadow = toShadow * vec4(hit, 1.0);
+    vec3 s = shadow.xyz / shadow.w;
+    if (all(greaterThanEqual(s.xy, vec2(0.05))) && all(lessThanEqual(s.xy, vec2(0.95)))) {
+        ivec2 size = textureSize(shadowMap, 0);
+        if (s.z - 0.0005 >= texelFetch(shadowMap, clamp(ivec2(s.xy * vec2(size)), ivec2(0), size - 1), 0).r) {
+            return 0.0;
+        }
+    }
+
+    // The surface's normal, turned to face the eye; a face turned from the
+    // sun is in its own shadow.
+    vec3 p[3];
+    rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, p);
+    vec3 n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * cross(p[1] - p[0], p[2] - p[0]));
+    if (dot(n, dir) > 0.0) {
+        n = -n;
+    }
+    if (dot(n, light.xyz) <= 0.0) {
+        return 0.0;
+    }
+    // Off the surface by more than the hit's error at this distance.
+    rayQueryEXT sun;
+    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, hit + n * (0.02 + 0.002 * t), 0.0,
+        light.xyz, 1.0e4);
+    while (rayQueryProceedEXT(sun)) {}
+    return rayQueryGetIntersectionTypeEXT(sun, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
 
 void main() {
     ivec2 size = imageSize(mask);
@@ -26,7 +97,13 @@ void main() {
         imageStore(mask, px, vec4(1.0));
         return;
     }
-    vec2 pixel = (ndc * vec2(0.5, -0.5) + 0.5) * vec2(info.yz);
-    ivec2 cell = ivec2(floor(pixel / 32.0));
-    imageStore(mask, px, vec4(float((cell.x + cell.y) & 1)));
+    float lit;
+    if (info.x == 0u) {
+        vec2 pixel = (ndc * vec2(0.5, -0.5) + 0.5) * vec2(info.yz);
+        ivec2 cell = ivec2(floor(pixel / 32.0));
+        lit = float((cell.x + cell.y) & 1);
+    } else {
+        lit = traced(ndc);
+    }
+    imageStore(mask, px, vec4(lit));
 }
