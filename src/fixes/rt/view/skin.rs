@@ -1,7 +1,8 @@
 //! Skinned meshes, such as characters, in the traced scene: the bone
 //! palettes the game uploads for them are copied as it records them, and
 //! each frame a compute shader skins every captured skinned draw from its
-//! palette into one bottom-level acceleration structure, built anew.
+//! palette into one bottom-level acceleration structure, which is updated in
+//! place while the same meshes are drawn.
 //!
 //! # How it was found
 //!
@@ -59,9 +60,26 @@
 //! [`SKINNED_INDEX`], so the occlusion knows its hits move. The copies of the
 //! game's buffers are held until the frame that reads them is done.
 //!
-//! shortcut: the one bottom level is rebuilt whole every frame and cannot be
-//! refit; refitting would need a bottom level per draw, keyed by mesh and
-//! occurrence.
+//! While a frame lays out the same skinned draws as the last, in the same
+//! order, with the same meshes at the same places in the input buffer, the
+//! bottom level is updated in place from the new positions instead of built
+//! anew, and the rest meshes are not copied again. In the harness a fresh
+//! build took 0.5 ms of GPU time a frame, the update 0.12 ms, with the
+//! occlusion trace as fast and the same occlusion. The copies the last build
+//! made are still where the jobs read them, as the list has not changed since;
+//! the last frame's draws held the game's buffers until this frame's draws
+//! took them over, so no mesh key can name a freed and reused buffer; and
+//! every skinned vertex buffer seen has usage `DEFAULT` with no CPU access,
+//! so the CPU never maps it to rewrite the rest vertices. An update keeps the
+//! tree's shape and only widens its boxes, which grow as characters move, so
+//! it is built anew every [`REBUILD_FRAMES`] frames, and whenever the list or
+//! a buffer changes.
+//!
+//! shortcut: the positions are in the frame's view space, so a camera move
+//! moves every vertex and the updated boxes loosen faster than the poses
+//! alone would make them; skinning into a fixed reference frame and placing
+//! the instance with the view would remove that, if traces get slower between
+//! rebuilds.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -89,6 +107,10 @@ pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
 /// skipped.
 const MAX_DRAWS: usize = 1024;
 const MAX_VERTICES: u32 = 2 << 20;
+
+/// The most frames the skinned bottom level is updated in place before it is
+/// built anew.
+const REBUILD_FRAMES: u32 = 60;
 
 /// Whether skinned meshes join the traced scene, switched with Numpad 1.
 /// With NumLock off that key is End, the HUD key.
@@ -254,6 +276,13 @@ pub(super) struct Skins {
     jobs: Vec<Job>,
     /// The frame's skinned draws, holding the buffers the copies read.
     held: Vec<Draw>,
+    /// The last frame's laid-out draws: mesh, rest vertices' and indices'
+    /// offsets in `input`, and vertex count.
+    last: Vec<(MeshKey, u64, u64, u32)>,
+    /// Whether this frame updates the bottom level in place, and the updates
+    /// since it was last built.
+    update: bool,
+    updates: u32,
 }
 
 impl Skins {
@@ -283,12 +312,16 @@ impl Skins {
             copies: Vec::new(),
             jobs: Vec::new(),
             held: Vec::new(),
+            last: Vec::new(),
+            update: false,
+            updates: 0,
         })
     }
 
     /// Lets go of the last frame's draws, once it is done.
     pub(super) fn release(&mut self) {
         self.held.clear();
+        self.last.clear();
     }
 
     /// One triangle geometry per job, from its skinned positions.
@@ -343,6 +376,8 @@ impl Skins {
                     };
                     let mut desc = D3D11_BUFFER_DESC::default();
                     unsafe { draw.vb.GetDesc(&mut desc) };
+                    #[cfg(feature = "autotest")]
+                    log_usage(&desc);
                     let vertices = desc.ByteWidth / draw.stride;
                     // A copy of no bytes is invalid.
                     if vertices == 0 || draw.indices < 3 {
@@ -373,14 +408,17 @@ impl Skins {
             LAST_SKINNED.store(layout.len() as u32, Relaxed);
             LAST_SKIN_VERTICES.store(vertex_total, Relaxed);
         }
+        let laid_out: Vec<_> = layout.iter().map(|&(at, vb_at, ib_at, vertices, ..)| (self.held[at].key(), vb_at, ib_at, vertices)).collect();
+        let same = laid_out == self.last && self.updates < REBUILD_FRAMES;
+        self.last = laid_out;
         if layout.is_empty() {
             return Ok(None);
         }
         type U = vk::BufferUsageFlags;
         let built_from = U::STORAGE_BUFFER | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        grow(d, memory, &mut self.input, input_size, built_from | U::TRANSFER_DST, false)?;
-        grow(d, memory, &mut self.palettes, palette_size, U::STORAGE_BUFFER, true)?;
-        grow(d, memory, &mut self.positions, position_size, built_from, false)?;
+        let mut regrown = grow(d, memory, &mut self.input, input_size, built_from | U::TRANSFER_DST, false)?;
+        regrown |= grow(d, memory, &mut self.palettes, palette_size, U::STORAGE_BUFFER, true)?;
+        regrown |= grow(d, memory, &mut self.positions, position_size, built_from, false)?;
         let (Some(input), Some(palettes), Some(positions)) = (&self.input, &self.palettes, &self.positions) else {
             return Err("skin buffers missing".into());
         };
@@ -410,8 +448,9 @@ impl Skins {
         let counts: Vec<u32> = self.jobs.iter().map(|job| job.indices / 3).collect();
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &counts, &mut sizes) };
-        grow(d, memory, &mut self.scratch, sizes.build_scratch_size + 256, U::STORAGE_BUFFER, false)?;
+        grow(d, memory, &mut self.scratch, sizes.build_scratch_size.max(sizes.update_scratch_size) + 256, U::STORAGE_BUFFER, false)?;
         if self.storage.as_ref().is_none_or(|g| g.size < sizes.acceleration_structure_size) {
+            regrown = true;
             if self.bottom != vk::AccelerationStructureKHR::null() {
                 unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
                 self.bottom = vk::AccelerationStructureKHR::null();
@@ -432,6 +471,11 @@ impl Skins {
                 accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(self.bottom))
             };
             log(&format!("rt: skinned bottom level of {} KB for {} draws, {vertex_total} vertices", storage.size >> 10, self.jobs.len()));
+        }
+        self.update = same && !regrown;
+        self.updates = if self.update { self.updates + 1 } else { 0 };
+        if self.update {
+            self.copies.clear();
         }
         Ok(Some(self.address))
     }
@@ -463,9 +507,12 @@ impl Skins {
         }
         barrier(Stage::COMPUTE_SHADER, build);
         let geometries = self.geometries();
-        let info = build_info(&geometries)
+        let mut info = build_info(&geometries)
             .dst_acceleration_structure(self.bottom)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch.buffer.address.next_multiple_of(256) });
+        if self.update {
+            info = info.mode(vk::BuildAccelerationStructureModeKHR::UPDATE).src_acceleration_structure(self.bottom);
+        }
         let ranges: Vec<_> = self.jobs.iter().map(|job| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(job.indices / 3)).collect();
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[info], &[&ranges]) };
         barrier(build, build);
@@ -473,13 +520,27 @@ impl Skins {
 }
 
 /// The skinned bottom level's build: built anew, fast to trace, its hit
-/// triangles' positions readable by the debug view.
+/// triangles' positions readable by the debug view, updatable in place.
 fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
+    type F = vk::BuildAccelerationStructureFlagsKHR;
     vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE | vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS)
+        .flags(F::PREFER_FAST_TRACE | F::ALLOW_DATA_ACCESS | F::ALLOW_UPDATE)
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
         .geometries(geometries)
+}
+
+/// For the test harness: logs each new usage and CPU access a skinned vertex
+/// buffer has, which says whether its rest vertices can change.
+#[cfg(feature = "autotest")]
+fn log_usage(desc: &D3D11_BUFFER_DESC) {
+    static SEEN: Mutex<Vec<(i32, u32)>> = Mutex::new(Vec::new());
+    let kind = (desc.Usage.0, desc.CPUAccessFlags);
+    let mut seen = lock(&SEEN);
+    if !seen.contains(&kind) {
+        seen.push(kind);
+        log(&format!("rt: skinned vertex buffer usage {} CPU access {:#x}", kind.0, kind.1));
+    }
 }
 
 #[cfg(test)]
