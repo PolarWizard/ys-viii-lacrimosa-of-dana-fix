@@ -74,11 +74,13 @@ void main() {
     // The traced scene must have a surface at the point, or the point is not
     // in it. Only the stretch of the eye's ray around the point is searched:
     // nearer, the scene holds faces the depth buffer never got, such as back
-    // faces and parts before the near plane.
+    // faces and parts before the near plane. The nearest surface in that
+    // stretch is the one the depth buffer saw, so a hem or foot just above
+    // the ground behind it is taken as the character's.
     float distance = length(p);
     float tolerance = 0.02 * distance + 0.05;
     rayQueryEXT eye;
-    rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, vec3(0.0),
+    rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0),
         max(distance - tolerance, 0.0), p / distance, distance + tolerance);
     while (rayQueryProceedEXT(eye)) {}
     bool held = rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
