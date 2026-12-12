@@ -12,11 +12,13 @@
 // frames covers the hemisphere evenly and a surface's occlusion no longer
 // depends on which pixels it lands on. A point the traced scene does not
 // hold, such as on grass, is marked so, and gets HBAO+'s if it is kept.
+// A point on a skinned mesh, or one with a ray that hits one, is marked as
+// moving, so the filter keeps only a short history there.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D depth;
-// The open share of the hemisphere, the point's view depth, and 1 if the
-// traced scene holds the point.
+// The open share of the hemisphere, the point's view depth, 1 if the
+// traced scene holds the point, and 1 if a skinned mesh is on or near it.
 layout(binding = 4, rgba16f) uniform writeonly image2D occlusion;
 
 layout(push_constant) uniform Params {
@@ -36,6 +38,8 @@ layout(push_constant) uniform Params {
 };
 
 const uint RAYS = 4u;
+// The custom index bit of the skinned meshes' instance.
+const uint SKINNED = 0x800000u;
 
 vec3 at(ivec2 p, ivec2 size, mat4 unproject) {
     p = clamp(p, ivec2(0), size - 1);
@@ -76,6 +80,7 @@ void main() {
         imageStore(occlusion, h, vec4(1.0, abs(p.z), 0.0, 0.0));
         return;
     }
+    bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED) != 0u;
 
     // The surface's normal from the neighbour nearer in depth on each axis,
     // so a pixel on an edge keeps its own surface, or the one inside the
@@ -116,6 +121,7 @@ void main() {
         while (rayQueryProceedEXT(q)) {}
         bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         open += hit ? rayQueryGetIntersectionTEXT(q, true) / radius : 1.0;
+        moving = moving || (hit && (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED) != 0u);
     }
-    imageStore(occlusion, h, vec4(open / float(RAYS), abs(p.z), 1.0, 0.0));
+    imageStore(occlusion, h, vec4(open / float(RAYS), abs(p.z), 1.0, float(moving)));
 }

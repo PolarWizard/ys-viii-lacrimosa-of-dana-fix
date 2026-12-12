@@ -1650,8 +1650,10 @@ impl Tracer {
 /// directions, which turn each frame. A filter pass averages each block over
 /// the pixels at its depth and blends that into the last frame's average at
 /// the same point, found through both frames' view and projection matrices
-/// and read from the four nearest pixels at its depth. At full resolution the
-/// target's colour times the open share, with HBAO+'s scale and power, is
+/// and read from the four nearest pixels at its depth, keeping at most four
+/// frames where a point or ray of the block meets a skinned mesh (its
+/// instance's custom index bit), so a moving character leaves no trail. At
+/// full resolution the target's colour times the open share, with HBAO+'s scale and power, is
 /// blitted back over the target, so the passes after it see it as they saw
 /// HBAO+'s; with HBAO+ kept, the copied colour times the open share is mixed
 /// with the colour HBAO+ darkened by the share of the four nearest points at

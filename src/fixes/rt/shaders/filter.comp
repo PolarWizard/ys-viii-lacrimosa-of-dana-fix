@@ -7,6 +7,8 @@
 // into the previous frame's view, and its average there, blended from the
 // four nearest pixels at its depth, is kept. Points the traced scene does
 // not hold are written with no frames, and get HBAO+'s occlusion if it is kept.
+// A block with a point on or near a skinned mesh keeps at most a few frames,
+// so a character that moves leaves no trail of old occlusion.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 5) uniform sampler2D traced;
@@ -27,6 +29,8 @@ layout(push_constant) uniform Params {
 
 // Frames past which the average stops weighting the newest less.
 const float FRAMES = 32.0;
+// The same where a skinned mesh is on or near the block.
+const float MOVING_FRAMES = 4.0;
 
 void main() {
     ivec2 size = imageSize(accumulated);
@@ -49,9 +53,11 @@ void main() {
     float sum = 0.0;
     float squares = 0.0;
     float weight = 0.0;
+    float moving = 0.0;
     for (int y = -2; y < 2; y++) {
         for (int x = -2; x < 2; x++) {
             vec4 o = texelFetch(traced, clamp(h + ivec2(x, y), ivec2(0), size - 1), 0);
+            moving = max(moving, o.a);
             // A neighbour off the surface's plane is on another surface.
             float expected = c.g + dot(vec2(x, y), slope);
             float w = o.b * max(0.0, 1.0 - abs(o.g - expected) / (0.02 * c.g + 0.05));
@@ -97,7 +103,7 @@ void main() {
             }
         }
         if (kept.z > 0.01) {
-            frames = min(kept.y / kept.z + 1.0, FRAMES);
+            frames = min(kept.y / kept.z + 1.0, moving > 0.0 ? MOVING_FRAMES : FRAMES);
             open = mix(clamp(kept.x / kept.z, open - spread, open + spread), open, 1.0 / frames);
         }
     }
