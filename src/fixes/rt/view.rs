@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NEXT, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_END, VK_NEXT, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
@@ -48,6 +48,9 @@ const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b
 static VIEW: AtomicBool = AtomicBool::new(false);
 /// Ray-traced ambient occlusion in place of HBAO+, switched with Page Down.
 static AO: AtomicBool = AtomicBool::new(false);
+/// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
+/// the traced scene does not hold; a debug switch on End.
+static HBAO_KEPT: AtomicBool = AtomicBool::new(true);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
@@ -62,7 +65,7 @@ pub static LAST_MAX_DEPTH: AtomicU32 = AtomicU32::new(0);
 pub static LAST_INSTANCES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_DROPPED: AtomicU32 = AtomicU32::new(0);
-static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static KEYS_DOWN: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
@@ -118,7 +121,11 @@ unsafe fn release(this: *mut c_void) {
 }
 
 fn poll_keys() {
-    let keys = [(VK_PRIOR, &VIEW, "debug view (Page Up)"), (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)")];
+    let keys = [
+        (VK_PRIOR, &VIEW, "debug view (Page Up)"),
+        (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)"),
+        (VK_END, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (End)"),
+    ];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
         let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
         #[cfg(feature = "autotest")]
@@ -307,7 +314,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             let tracer = slot.as_mut().unwrap();
             // HBAO+ still darkens the target, for the points the traced scene
             // does not hold; the colour before it is kept for those it does.
-            if let (Pass::Occlusion { .. }, Some(hbao)) = (&work, pass.take()) {
+            if let (Pass::Occlusion { .. }, true, Some(hbao)) = (&work, HBAO_KEPT.load(Relaxed), pass.take()) {
                 tracer.save_colour(interop, &target)?;
                 result = hbao();
             }
@@ -528,6 +535,7 @@ struct Params {
     history: u32,
     show: u32,
     frame: u32,
+    hbao: u32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -1109,6 +1117,7 @@ impl Tracer {
             history: u32::from(reproject.is_some()),
             show: SHOW_OCCLUSION.load(Relaxed),
             frame,
+            hbao: u32::from(HBAO_KEPT.load(Relaxed)),
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {

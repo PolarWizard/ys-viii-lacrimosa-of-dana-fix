@@ -26,6 +26,10 @@ layout(push_constant) uniform Params {
     // 1 shows the occlusion alone, 2 how many frames it averages, 3 the points
     // the traced scene holds, 4 HBAO+'s occlusion alone; for the test harness.
     uint show;
+    uint frame;
+    // 1 if HBAO+ ran on the target, for the points the traced scene does not
+    // hold; 0 if the target is as before it.
+    uint hbao;
 };
 
 void main() {
@@ -73,8 +77,8 @@ void main() {
     float share = held / max(weight, 1e-4) * clamp(weight / 0.05, 0.0, 1.0);
     float open = held > 0.0 ? sum / held : 1.0;
     float traced = pow(clamp(1.0 - (1.0 - open) * strength, 0.0, 1.0), 1.5);
-    vec3 plain = texelFetch(before, px, 0).rgb;
-    vec3 lit = mix(c.rgb, plain * traced, share);
+    vec3 plain = hbao != 0u ? texelFetch(before, px, 0).rgb : c.rgb;
+    vec3 lit = mix(c.rgb, plain * traced, hbao != 0u ? share : 1.0);
     // For the harness's views, occlusion as the share of the colour left.
     float bright = max(dot(plain, vec3(1.0)), 1e-3);
     float ao = dot(lit, vec3(1.0)) / bright;
