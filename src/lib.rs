@@ -89,6 +89,7 @@ fn main(this_module: HMODULE) {
         report("prompts", fixes::prompts::match_controller(&module));
         report("shadows (blobs)", fixes::shadows::remove_blob_shadows(&module));
         report("characters (near fade)", fixes::characters::keep_near_characters(&module));
+        report("grass shadows", fixes::grass_shadows::cast_grass_shadows(&module));
         report("window (background pause)", fixes::window::keep_running_unfocused(&module));
         report("window (background input)", fixes::window::ignore_input_unfocused(&module));
         report("fixed step", fixes::fixed_step::install(&module));

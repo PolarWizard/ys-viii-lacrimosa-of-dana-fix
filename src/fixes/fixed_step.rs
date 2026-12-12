@@ -384,6 +384,7 @@ pub fn idle_frame() -> bool {
 fn at_limiter(ctx: &mut Context) {
     super::gpu::poll_key();
     super::characters::poll_key();
+    super::grass_shadows::poll_key();
     super::hud::poll_key();
     super::scene::poll_key();
     let cglobal = ctx.rdi as usize;

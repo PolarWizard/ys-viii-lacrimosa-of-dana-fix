@@ -52,6 +52,7 @@ pub mod display;
 pub mod events;
 pub mod fixed_step;
 pub mod gpu;
+pub mod grass_shadows;
 pub mod heap;
 pub mod hud;
 pub mod loading;
