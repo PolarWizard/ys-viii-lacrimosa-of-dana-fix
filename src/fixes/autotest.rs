@@ -422,6 +422,8 @@ fn execute(line: &str, shots: &Path) {
                 line += &format!(
                     ", rt gpu ms: measure {measure:.3} blas {blas:.3} tlas {tlas:.3} ao {ao:.3} filter {filter:.3} composite {composite:.3} save {save:.3}, rt cpu {cpu:.3} ms (DXVK sync {sync:.3})"
                 );
+                use super::rt::view::skin;
+                line += &format!(", {} bone palettes (largest {} B)", skin::LAST_PALETTES.load(Relaxed), skin::LAST_PALETTE_BYTES.load(Relaxed));
             }
             log(&line);
         }

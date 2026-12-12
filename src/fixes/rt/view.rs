@@ -30,6 +30,7 @@ use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
 mod cutout;
+pub mod skin;
 
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
@@ -354,6 +355,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     }
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     let frame = FRAMES.fetch_add(1, Relaxed);
+    skin::next_frame();
     poll_keys();
     let payload = unsafe { read::<usize>(entry + 8) };
     let scene = SCENE.with(|s| s.borrow_mut().take());
@@ -1628,6 +1630,10 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
             }
         });
     CAPTURING.store(hooked, Relaxed);
+    // Without it static meshes still trace, and skinned draws find no palette.
+    if hooked {
+        skin::hook(module);
+    }
     hooked
 }
 
