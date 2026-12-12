@@ -2,7 +2,8 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 
-// Reflections on water, one invocation per pixel of the scene colour. The
+// Reflections on water, one invocation per pixel of the rectangle of the
+// scene colour the water's meshes cover. The
 // eye's ray goes into the water scene no farther than the depth buffer's
 // point, so water behind a nearer surface is not found; a hit on a surface
 // facing up is water. Its reflected ray goes into the static scene: a hit
@@ -11,7 +12,7 @@
 // the frame's average sky. The reflection is blended in by Schlick's Fresnel
 // for water (F0 0.02), weak looking down and strong at grazing angles. With
 // the debug view on, water is shown cyan instead. Every other pixel keeps the
-// copied colour, as the whole image is written back. The counts the test
+// copied colour, as the whole rectangle is written back. The counts the test
 // harness reads are kept only when COUNT is set.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
@@ -33,8 +34,12 @@ layout(push_constant) uniform Params {
     // The game's projection, row-vector, which GLSL's column-major mat4
     // reads as its transpose, so clip = proj * view position here.
     mat4 proj;
+    // Its inverse, read the same way.
+    mat4 unproject;
     // World up in view space.
     vec4 up;
+    // The pixels traced: origin and size.
+    ivec4 rect;
     uint show;
 };
 
@@ -62,10 +67,9 @@ void main() {
         barrier();
     }
     ivec2 size = imageSize(target);
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (all(lessThan(px, size))) {
+    ivec2 px = rect.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(ivec2(gl_GlobalInvocationID.xy), rect.zw))) {
         vec4 c = texelFetch(before, px, 0);
-        mat4 unproject = inverse(proj);
         vec2 ndc = (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);
         vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
         vec3 dir = normalize(ahead.xyz / ahead.w);

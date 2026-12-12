@@ -17,7 +17,7 @@ use windows::core::Interface;
 use super::super::gpu::{Buffer, Res, err};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
-use super::{Draw, Surface, TRACER, Tracer, VIEW, instances_geometry, multiply, tracing};
+use super::{Draw, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply, tracing};
 use crate::fixes::commands;
 use crate::fixes::window::game_in_front;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
@@ -199,7 +199,9 @@ fn after_flush(ctx: &Context, first: bool) {
 /// a command of type 0x14 whose payload starts with a non-canonical value; at
 /// replay the HBAO+ detour sees that value and runs the water pass in place of
 /// HBAO+, right after the water draws. The pass copies the scene colour and
-/// casts one ray per pixel from the eye into the water scene, no farther than
+/// casts one ray per pixel of the rectangle the water meshes' boxes cover on
+/// screen (the whole screen when one reaches behind the eye, or its mesh's
+/// box is not read back yet) from the eye into the water scene, no farther than
 /// the depth buffer's point, so water behind a nearer surface is not found;
 /// a hit on a surface facing up in the world is water. From the hit a mirrored
 /// ray goes into the traced frame's static scene, which holds no water, so
@@ -211,7 +213,7 @@ fn after_flush(ctx: &Context, first: bool) {
 /// sky pixels in the top of the frame. It is mixed into the water's colour by
 /// Schlick's Fresnel with water's reflectance of 0.02 head on, so looking
 /// down the water keeps the game's look and at grazing angles it mirrors. The
-/// result is blitted back over the scene colour, so the effects and
+/// rectangle is blitted back over the scene colour, so the effects and
 /// post-processing after it draw on top.
 pub(super) fn install(module: &ModuleInfo) {
     const AFTER_LAYER_1_SIG: &str = "C7 44 24 20 01 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
@@ -279,11 +281,38 @@ fn up_in_view(view: &[f32; 16]) -> [f32; 4] {
     [view[8], view[9], view[10], 0.0]
 }
 
+/// The pixels of a `width` x `height` target that a box, its least and
+/// greatest corners in model space, can cover through `to_clip`, the
+/// row-vector matrix from model space to D3D clip space: least x and y,
+/// greatest x and y (exclusive), padded by 2 pixels against rounding and
+/// clamped to the target. None when a corner lies at or behind the eye, as
+/// the box can then cover any pixel.
+fn screen_rect(bounds: &[f32; 6], to_clip: &[f64; 16], width: u32, height: u32) -> Option<[u32; 4]> {
+    let (mut least, mut most) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for corner in 0..8 {
+        let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
+        let [x, y, _, w]: [f64; 4] = std::array::from_fn(|j| p[0] * to_clip[j] + p[1] * to_clip[4 + j] + p[2] * to_clip[8 + j] + to_clip[12 + j]);
+        if w <= 1e-4 {
+            return None;
+        }
+        let at = [(x / w * 0.5 + 0.5) * f64::from(width), (0.5 - y / w * 0.5) * f64::from(height)];
+        for axis in 0..2 {
+            least[axis] = least[axis].min(at[axis]);
+            most[axis] = most[axis].max(at[axis]);
+        }
+    }
+    let clamp = |v: f64, size: u32| v.clamp(0.0, f64::from(size)) as u32;
+    Some([clamp(least[0].floor() - 2.0, width), clamp(least[1].floor() - 2.0, height), clamp(most[0].ceil() + 2.0, width), clamp(most[1].ceil() + 2.0, height)])
+}
+
 /// The water shader's push constants.
 #[repr(C)]
 struct Params {
     projection: [f32; 16],
+    unproject: [f32; 16],
     up: [f32; 4],
+    /// The pixels traced: origin and size.
+    rect: [i32; 4],
     show: u32,
 }
 
@@ -476,6 +505,9 @@ impl Water {
         let tracer = &*tracer;
         let d = &tracer.device;
         let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { colour.GetDesc(&mut desc) };
+        let (width, height) = (desc.Width, desc.Height);
 
         // One instance per water draw, placed as the traced frame's are.
         let wide_view = view.map(f64::from);
@@ -483,6 +515,8 @@ impl Water {
         let total = batch.draws.len();
         let (mut placed, mut stale, mut unbuilt) = (0u32, 0u32, 0u32);
         let mut projection = None;
+        // The pixels the placed water can cover, least and greatest corners.
+        let mut covered: Option<[u32; 4]> = None;
         for draw in batch.draws {
             if !views_close(&draw.matrices[16..32], &view) {
                 stale += 1;
@@ -494,7 +528,11 @@ impl Water {
                 continue;
             };
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
-            let w = multiply(&world, &wide_view).map(|x| x as f32);
+            let world_view = multiply(&world, &wide_view);
+            let to_clip = multiply(&world_view, &std::array::from_fn(|i| f64::from(draw.matrices[32 + i])));
+            let r = mesh.bounds.and_then(|bounds| screen_rect(&bounds, &to_clip, width, height)).unwrap_or([0, 0, width, height]);
+            covered = Some(covered.map_or(r, |c| [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])]));
+            let w = world_view.map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, 0xff),
@@ -514,11 +552,11 @@ impl Water {
             RUNNING[2].fetch_add(unbuilt, Relaxed);
             RUNNING[3].fetch_add(stale, Relaxed);
         }
-        let Some(projection) = projection else { return Ok(()) };
-
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { colour.GetDesc(&mut desc) };
-        let (width, height) = (desc.Width, desc.Height);
+        let (Some(projection), Some([left, top, right, bottom])) = (projection, covered) else { return Ok(()) };
+        let Some(unproject) = invert(&projection.map(f64::from)) else { return Ok(()) };
+        if left >= right || top >= bottom {
+            return Ok(());
+        }
         let dest = unsafe { Surface::of(&colour) }?;
         let depth = unsafe { Surface::of(&depth) }?;
         if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST) || !depth.usage.contains(vk::ImageUsageFlags::SAMPLED) {
@@ -583,7 +621,8 @@ impl Water {
         };
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let copy = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width, height, depth: 1 }, ..Default::default() };
-        let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
+        // Only the rectangle traced is written back.
+        let corners = [vk::Offset3D { x: left as i32, y: top as i32, z: 0 }, vk::Offset3D { x: right as i32, y: bottom as i32, z: 1 }];
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
         let geometry = [instances_geometry(slot.instances.address)];
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
@@ -593,7 +632,13 @@ impl Water {
             .dst_acceleration_structure(self.tlas)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(placed)];
-        let params = Params { projection, up: up_in_view(&view), show: u32::from(VIEW.load(Relaxed)) };
+        let params = Params {
+            projection,
+            unproject: unproject.map(|x| x as f32),
+            up: up_in_view(&view),
+            rect: [left, top, right - left, bottom - top].map(|x| x as i32),
+            show: u32::from(VIEW.load(Relaxed)),
+        };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let all = Stage::ALL_COMMANDS;
         unsafe {
@@ -615,7 +660,7 @@ impl Water {
             d.cmd_dispatch(cmd, 1, 1, 1);
             barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
-            d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
+            d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);
             barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
             d.cmd_blit_image(cmd, o.colour.surface.image, general, dest.image, general, &[blit], vk::Filter::NEAREST);
             d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
@@ -652,7 +697,26 @@ impl Water {
 
 #[cfg(test)]
 mod tests {
-    use super::{up_in_view, views_close};
+    use super::{screen_rect, up_in_view, views_close};
+
+    /// Row-vector model to clip: x and y as they are, w = z.
+    const PERSPECTIVE: [f64; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.];
+
+    #[test]
+    fn rect_of_a_box_in_front() {
+        // x and y in [-0.5, 0.5] at w 1..2: NDC within [-0.5, 0.5], pixels 25..75 of 100.
+        let bounds = [-0.5, -0.5, 1.0, 0.5, 0.5, 2.0];
+        assert_eq!(screen_rect(&bounds, &PERSPECTIVE, 100, 100), Some([23, 23, 77, 77]));
+        // Past the right edge: clamped to the target.
+        let right = [0.5, -0.5, 1.0, 3.0, 0.5, 1.0];
+        assert_eq!(screen_rect(&right, &PERSPECTIVE, 100, 100), Some([73, 23, 100, 77]));
+    }
+
+    #[test]
+    fn rect_of_a_box_behind_the_eye_is_none() {
+        let bounds = [-0.5, -0.5, -1.0, 0.5, 0.5, 2.0];
+        assert_eq!(screen_rect(&bounds, &PERSPECTIVE, 100, 100), None);
+    }
 
     #[test]
     fn up_is_the_third_row() {
