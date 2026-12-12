@@ -11,7 +11,11 @@
 //! for its frame's fence before recording the next one, so the results are
 //! read then, without waiting. Every 5 s the means are logged as one
 //! `rt gpu:` line with the CPU time `around_hbao` spends on the tracer's
-//! build, record and submit.
+//! build, record and submit, and the share of it spent handing over to DXVK:
+//! `FlushRenderingCommands` waits for DXVK's CS thread to run all recorded
+//! D3D11 work and `LockSubmissionQueue` for its submission thread to drain,
+//! so that share is the game thread waiting out DXVK's backlog, not the
+//! tracer's own work.
 
 use std::time::{Duration, Instant};
 
@@ -39,9 +43,9 @@ const SUMMARY: Duration = Duration::from_secs(5);
 const GAP: Duration = Duration::from_secs(1);
 
 /// For the test harness: the current summary window's means in ms, as f32
-/// bits: the parts, the colour copy, and the CPU time.
+/// bits: the parts, the colour copy, the CPU time and its DXVK hand-over.
 #[cfg(feature = "autotest")]
-pub static LAST_MS: [std::sync::atomic::AtomicU32; PARTS.len() + 2] = [const { std::sync::atomic::AtomicU32::new(0) }; PARTS.len() + 2];
+pub static LAST_MS: [std::sync::atomic::AtomicU32; PARTS.len() + 3] = [const { std::sync::atomic::AtomicU32::new(0) }; PARTS.len() + 3];
 
 pub struct Timing {
     pool: vk::QueryPool,
@@ -50,8 +54,9 @@ pub struct Timing {
     mask: u64,
     /// Whether the colour copy wrote its timestamps since the last read.
     saved: bool,
-    /// Sums over the window: the parts, the colour copy, the CPU time.
-    sums: [f64; PARTS.len() + 2],
+    /// Sums over the window: the parts, the colour copy, the CPU time, its
+    /// DXVK hand-over.
+    sums: [f64; PARTS.len() + 3],
     frames: u32,
     saves: u32,
     cpu_frames: u32,
@@ -123,6 +128,12 @@ impl Timing {
         self.cpu_frames += 1;
     }
 
+    /// Adds the CPU time of one hand-over to DXVK: its flush, the queue lock
+    /// and the submit.
+    pub fn sync(&mut self, time: Duration) {
+        self.sums[PARTS.len() + 2] += time.as_secs_f64() * 1e3;
+    }
+
     fn ms(&self, from: u64, to: u64) -> f64 {
         ticks(from, to, self.mask) as f64 * self.tick_ms
     }
@@ -150,7 +161,7 @@ impl Timing {
             self.sums[PARTS.len()] += self.ms(save[0], save[1]);
             self.saves += 1;
         }
-        // The parts are per frame read, the colour copy per copy, the CPU time per frame traced.
+        // The parts are per frame read, the colour copy per copy, the CPU times per frame traced.
         let mean = |i: usize| {
             let n = if i < PARTS.len() { self.frames } else if i == PARTS.len() { self.saves } else { self.cpu_frames };
             if n == 0 { 0.0 } else { self.sums[i] / f64::from(n) }
@@ -166,10 +177,11 @@ impl Timing {
         let sum: f64 = (0..PARTS.len()).map(mean).sum();
         let save = if self.saves == 0 { String::new() } else { format!(", HBAO+ colour save {:.3} ms ({} frames)", mean(PARTS.len()), self.saves) };
         log(&format!(
-            "rt gpu: {} ms ({} frames), sum {sum:.3} ms{save}; cpu {:.3} ms per frame ({} frames)",
+            "rt gpu: {} ms ({} frames), sum {sum:.3} ms{save}; cpu {:.3} ms per frame, of which DXVK sync {:.3} ms ({} frames)",
             parts.join(", "),
             self.frames,
             mean(PARTS.len() + 1),
+            mean(PARTS.len() + 2),
             self.cpu_frames
         ));
         self.sums = Default::default();

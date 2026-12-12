@@ -1002,9 +1002,13 @@ impl Tracer {
         if before_layout != general {
             vk_.transition(before, colour, before_layout, general);
         }
+        let synced = Instant::now();
         vk_.flush();
         let cmds = [cmd];
         let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null()) });
+        if let Some(timing) = &mut self.timing {
+            timing.sync(synced.elapsed());
+        }
         if before_layout != general {
             vk_.transition(before, colour, general, before_layout);
         }
@@ -1454,9 +1458,13 @@ impl Tracer {
         if let Some(depth) = &depth {
             vk_.transition(depth.this, depth.aspects(), depth.layout, general);
         }
+        let synced = Instant::now();
         vk_.flush();
         let cmds = [cmd];
         let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        if let Some(timing) = &mut self.timing {
+            timing.sync(synced.elapsed());
+        }
         if let Some(depth) = &depth {
             vk_.transition(depth.this, depth.aspects(), general, depth.layout);
         }
