@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use grapnel::Context;
@@ -43,8 +44,16 @@ const AO_RADIUS: f32 = 2.0;
 const INTEROP_BUFFER: GUID = GUID::from_u128(0x0493ad63_b9db_40d6_a5fa_33629de9d66b);
 const INTEROP_SURFACE: GUID = GUID::from_u128(0x5546cf8c_77e7_4341_b05d_8d4d5000e77d);
 
-/// The most draws one frame's scene holds.
+/// The most instances one frame's scene holds, drawn and kept.
 const MAX_INSTANCES: u32 = 16384;
+
+/// How many frames an instance stays in the scene after the game last drew it.
+const KEEP_FRAMES: u32 = 600;
+/// A camera move between traced frames longer than this, in meters, or a
+/// pause in them longer than [`CUT_GAP`], empties the kept instances: past
+/// either the game has moved to another place or map.
+const CUT_DISTANCE: f64 = 50.0;
+const CUT_GAP: Duration = Duration::from_millis(250);
 
 /// Vertex shader families, the digits that start their file names, whose
 /// vertices only the world matrix moves: no bones, no instance stream.
@@ -73,11 +82,22 @@ pub static LAST_DROPPED: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last traced frame's draws left out as cut out.
 #[cfg(feature = "autotest")]
 pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
+/// For the test harness: how many of the last traced frame's instances the
+/// game did not draw that frame.
+#[cfg(feature = "autotest")]
+pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
 static KEYS_DOWN: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
 type Matrices = [f32; 48];
+
+/// A mesh, by its vertex and index buffers and index count.
+type MeshKey = (usize, usize, u32);
+
+/// An instance, by its mesh and world matrix: the same mesh placed twice is
+/// two instances, and a mesh that moves is a new one where it moved to.
+type Instance = (MeshKey, [u32; 16]);
 
 /// cb0 as recorded for each vertex shader constant binding, by (buffer,
 /// first constant).
@@ -97,8 +117,12 @@ struct Draw {
 }
 
 impl Draw {
-    fn key(&self) -> (usize, usize, u32) {
+    fn key(&self) -> MeshKey {
         (self.vb.as_raw() as usize, self.ib.as_raw() as usize, self.indices)
+    }
+
+    fn instance(&self) -> Instance {
+        (self.key(), std::array::from_fn(|i| self.matrices[i].to_bits()))
     }
 }
 
@@ -129,6 +153,16 @@ unsafe fn method<F: Copy>(this: *mut c_void, index: usize) -> F {
 
 unsafe fn release(this: *mut c_void) {
     unsafe { method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 2)(this) };
+}
+
+/// How many references a COM object has: `Release` returns the count left
+/// after the `AddRef` before it.
+unsafe fn references(object: &ID3D11Buffer) -> u32 {
+    let this = object.as_raw();
+    unsafe {
+        method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 1)(this);
+        method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 2)(this)
+    }
 }
 
 fn poll_keys() {
@@ -326,7 +360,17 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     } else {
         None
     };
-    let Some((target, work)) = work else { return pass() };
+    let Some((target, work)) = work else {
+        // Untraced, the kept instances would hold buffers the game frees.
+        TRACER.with(|slot| {
+            if let Some(tracer) = slot.borrow_mut().as_mut().filter(|t| !t.kept.is_empty())
+                && tracer.wait().is_ok()
+            {
+                tracer.kept.clear();
+            }
+        });
+        return pass();
+    };
     let projection = unsafe { read::<[f32; 16]>(payload + 0x18) };
     let mut pass = Some(pass);
     let mut result = 0;
@@ -364,7 +408,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
                 tracer.save_colour(interop, &target)?;
                 result = hbao();
             }
-            tracer.frame(interop, frame, &draws, &projection, &target, &work)
+            tracer.frame(interop, frame, draws, &projection, &target, &work)
         })();
         if let Err(e) = traced {
             log_error(&format!("rt: ray tracing off: {e}"));
@@ -432,6 +476,17 @@ fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
     Some(inverse)
 }
 
+/// Whether a box, its least and greatest corners in model space, lies wholly
+/// inside the view frustum of `to_clip`, the row-vector matrix from model
+/// space to D3D clip space.
+fn inside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
+    (0..8).all(|corner| {
+        let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
+        let [x, y, z, w]: [f64; 4] = std::array::from_fn(|j| p[0] * to_clip[j] + p[1] * to_clip[4 + j] + p[2] * to_clip[8 + j] + to_clip[12 + j]);
+        w > 0.0 && x.abs() <= w && y.abs() <= w && (0.0..=w).contains(&z)
+    })
+}
+
 /// The view matrix most of the frame's draws were recorded with.
 fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
     let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
@@ -454,11 +509,13 @@ fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], 
 struct Mesh {
     index: u32,
     address: vk::DeviceAddress,
+    /// The least and greatest corners of its vertices, once read back.
+    bounds: Option<[f32; 6]>,
 }
 
 /// A mesh seen for the first time this frame, on its way into the cache.
 struct Fresh {
-    key: (usize, usize, u32),
+    key: MeshKey,
     stride: u32,
     copies: [(vk::Buffer, vk::BufferCopy); 2],
     vertices: u64,
@@ -546,7 +603,17 @@ struct Tracer {
     device: ash::Device,
     accel: ash::khr::acceleration_structure::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
-    meshes: HashMap<(usize, usize, u32), Mesh>,
+    meshes: HashMap<MeshKey, Mesh>,
+    /// The instances traced, with the frame each was last drawn in: the
+    /// frame's draws and the ones drawn before that are not known to be gone,
+    /// so occluders the game culls outside the view still cast occlusion.
+    kept: HashMap<Instance, (Draw, u32)>,
+    /// The meshes built by the frame in flight, whose bounds are read from
+    /// its build input once it is done: mesh, host address of the first
+    /// vertex, stride and vertex count.
+    pending: Vec<(MeshKey, usize, u32, u64)>,
+    /// The camera's world position at the last traced frame, and when.
+    camera: Option<([f64; 3], Instant)>,
     blocks: Vec<Block>,
     tlas: vk::AccelerationStructureKHR,
     tlas_scratch: Buffer,
@@ -722,6 +789,9 @@ impl Tracer {
             accel,
             memory,
             meshes: HashMap::new(),
+            kept: HashMap::new(),
+            pending: Vec::new(),
+            camera: None,
             blocks: Vec::new(),
             tlas,
             tlas_scratch,
@@ -750,6 +820,19 @@ impl Tracer {
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
             self.cutouts.read(&self.device);
+        }
+        for (key, at, stride, vertices) in self.pending.drain(..) {
+            let mut bounds = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+            for i in 0..vertices as usize {
+                let p = unsafe { ((at + i * stride as usize) as *const [f32; 3]).read_unaligned() };
+                for axis in 0..3 {
+                    bounds[axis] = bounds[axis].min(p[axis]);
+                    bounds[axis + 3] = bounds[axis + 3].max(p[axis]);
+                }
+            }
+            if let Some(mesh) = self.meshes.get_mut(&key).filter(|_| vertices > 0) {
+                mesh.bounds = Some(bounds);
+            }
         }
         for b in self.temp.drain(..) {
             unsafe { b.destroy(&self.device) };
@@ -885,10 +968,78 @@ impl Tracer {
         submitted.map_err(err("submit"))
     }
 
-    /// Builds the frame's scene from `draws` and traces `work` into `target`.
-    fn frame(&mut self, vk_: &Interop, frame: u32, draws: &[Draw], projection: &[f32; 16], target: &ID3D11Texture2D, work: &Pass) -> Res<()> {
+    /// Merges the frame's `draws`, seen with `view` and `projection`, into the
+    /// kept instances, and drops the kept ones the frame shows are gone: those
+    /// wholly inside the view that the game did not draw, those it has not
+    /// drawn for [`KEEP_FRAMES`], those whose buffers only the kept instances
+    /// still hold, all of them after a camera cut, and past
+    /// [`MAX_INSTANCES`] the least recently drawn.
+    fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
+        let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
+        let camera = invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
+        let now = Instant::now();
+        let cut = match (camera, self.camera) {
+            (Some(c), Some((old, then))) => {
+                now - then > CUT_GAP || (0..3).map(|i| (c[i] - old[i]).powi(2)).sum::<f64>() > CUT_DISTANCE * CUT_DISTANCE
+            }
+            _ => true,
+        };
+        if cut {
+            self.kept.clear();
+        }
+        self.camera = camera.map(|c| (c, now));
+        for draw in draws {
+            self.kept.insert(draw.instance(), (draw, frame));
+        }
+        // The kept instances' own references to each buffer: a buffer with no
+        // others is one the game has freed.
+        let mut ours: HashMap<usize, u32> = HashMap::new();
+        for (draw, _) in self.kept.values() {
+            for buffer in [&draw.vb, &draw.ib] {
+                *ours.entry(buffer.as_raw() as usize).or_default() += 1;
+            }
+        }
+        let freed = |buffer: &ID3D11Buffer| unsafe { references(buffer) } <= ours.get(&(buffer.as_raw() as usize)).copied().unwrap_or(0);
+        let to_clip = multiply(&wide(view), &wide(projection));
+        let meshes = &self.meshes;
+        let mut gone = Vec::new();
+        self.kept.retain(|_, (draw, last)| {
+            if *last == frame {
+                return true;
+            }
+            if frame.wrapping_sub(*last) > KEEP_FRAMES {
+                return false;
+            }
+            if freed(&draw.vb) || freed(&draw.ib) {
+                gone.push(draw.key());
+                return false;
+            }
+            match meshes.get(&draw.key()) {
+                Some(Mesh { bounds: Some(bounds), .. }) => !inside(bounds, &multiply(&wide(&draw.matrices[..16]), &to_clip)),
+                Some(_) => true,
+                None => false,
+            }
+        });
+        // A freed buffer's address can be given to a new one.
+        for key in gone {
+            self.meshes.remove(&key);
+        }
+        let excess = self.kept.len().saturating_sub(MAX_INSTANCES as usize);
+        if excess > 0 {
+            let mut oldest: Vec<_> =
+                self.kept.iter().filter(|(_, (_, last))| *last != frame).map(|(instance, (_, last))| (frame.wrapping_sub(*last), *instance)).collect();
+            oldest.sort_unstable_by_key(|&(age, _)| std::cmp::Reverse(age));
+            for (_, instance) in oldest.into_iter().take(excess) {
+                self.kept.remove(&instance);
+            }
+        }
+    }
+
+    /// Builds the frame's scene from `draws` and the instances kept from
+    /// earlier frames, and traces `work` into `target`.
+    fn frame(&mut self, vk_: &Interop, frame: u32, draws: Vec<Draw>, projection: &[f32; 16], target: &ID3D11Texture2D, work: &Pass) -> Res<()> {
         self.wait()?;
-        log_projection_match(draws, projection);
+        log_projection_match(&draws, projection);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
@@ -938,11 +1089,11 @@ impl Tracer {
         let accel = self.accel.clone();
 
         // Meshes seen for the first time: DXVK's vertex and index buffers are
-        // copied into one input buffer, built from it, and the copy is freed
-        // once built.
+        // copied into one host-visible input buffer, built from it, and the
+        // copy is freed once built, after the host reads the vertices' bounds.
         let mut fresh: Vec<Fresh> = Vec::new();
         let mut input_size = 0u64;
-        for draw in draws {
+        for draw in &draws {
             let key = draw.key();
             if self.meshes.contains_key(&key) || fresh.iter().any(|f| f.key == key) {
                 continue;
@@ -971,8 +1122,11 @@ impl Tracer {
             });
         }
         let transfer_input = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        let input = if fresh.is_empty() { None } else { Some(Buffer::new(&d, &self.memory, input_size, transfer_input, false)?) };
+        let input = if fresh.is_empty() { None } else { Some(Buffer::new(&d, &self.memory, input_size, transfer_input, true)?) };
         let input_address = input.as_ref().map_or(0, |b| b.address);
+        let input_mapped = input.as_ref().map_or(0, |b| b.mapped);
+        let pending: Vec<_> =
+            fresh.iter().map(|f| (f.key, input_mapped + f.copies[0].1.dst_offset as usize, f.stride, f.vertices)).collect();
         let geometries: Vec<_> = fresh
             .iter()
             .map(|f| {
@@ -1031,22 +1185,34 @@ impl Tracer {
         }
         for f in &fresh {
             let index = self.meshes.len() as u32;
-            self.meshes.insert(f.key, Mesh { index, address: f.address });
+            self.meshes.insert(f.key, Mesh { index, address: f.address, bounds: None });
+        }
+        let camera_view = shared_view(&draws);
+        match &camera_view {
+            Some(view) => self.keep(frame, draws, view, projection),
+            None => self.kept.clear(),
         }
 
-        // One instance per draw, placed in view space by its own world and
-        // view matrices, where the GPU drew it. The game's matrices are
-        // row-vector (translation in row 3); Vulkan's 3x4 acts on column
-        // vectors, so it is the transpose without its last row.
+        // One instance per kept draw, placed in view space by its world matrix
+        // and the frame's view matrix, where the GPU drew it. The game's
+        // matrices are row-vector (translation in row 3); Vulkan's 3x4 acts on
+        // column vectors, so it is the transpose without its last row.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
-        for draw in draws {
+        #[cfg(feature = "autotest")]
+        let mut kept = 0u32;
+        let wide_view = camera_view.map(|v| v.map(f64::from)).unwrap_or_default();
+        for (draw, _last) in self.kept.values() {
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
             if count == MAX_INSTANCES {
                 break;
             }
-            let wide = |at: usize| -> [f64; 16] { std::array::from_fn(|i| f64::from(draw.matrices[at + i])) };
-            let w = multiply(&wide(0), &wide(16)).map(|x| x as f32);
+            #[cfg(feature = "autotest")]
+            if *_last != frame {
+                kept += 1;
+            }
+            let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
+            let w = multiply(&world, &wide_view).map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, 0xff),
@@ -1061,7 +1227,10 @@ impl Tracer {
         }
 
         #[cfg(feature = "autotest")]
-        LAST_INSTANCES.store(count, Relaxed);
+        {
+            LAST_INSTANCES.store(count, Relaxed);
+            LAST_KEPT.store(kept, Relaxed);
+        }
         let tlases = [self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
         let general = vk::ImageLayout::GENERAL;
@@ -1130,7 +1299,8 @@ impl Tracer {
                     unsafe { d.cmd_copy_buffer(cmd, *source, input.buffer, std::slice::from_ref(region)) };
                 }
             }
-            barrier(Stage::TRANSFER, build);
+            // The host reads the vertices back once the frame is done.
+            barrier(Stage::TRANSFER, build | Stage::HOST);
             let ranges: Vec<_> = fresh.iter().map(|f| [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(f.key.2 / 3)]).collect();
             let ranges: Vec<&[_]> = ranges.iter().map(|r| &r[..]).collect();
             unsafe { accel.cmd_build_acceleration_structures(cmd, &infos, &ranges) };
@@ -1150,7 +1320,7 @@ impl Tracer {
             Pass::View => (0.0, 0.0, None),
             Pass::Occlusion { strength, max_depth, .. } => {
                 // The last frame's average is only of use if it is of the frame just before.
-                let now = shared_view(draws).map(|view| (frame, view, *projection));
+                let now = camera_view.map(|view| (frame, view, *projection));
                 let reproject = match (now, std::mem::replace(&mut self.previous, now)) {
                     (Some((_, view, projection)), Some((then, old_view, old_projection))) if then.wrapping_add(1) == frame => {
                         reprojection(&view, &projection, &old_view, &old_projection)
@@ -1223,6 +1393,7 @@ impl Tracer {
         self.in_flight = true;
         self.temp.extend(input);
         self.temp.extend(scratch);
+        self.pending = pending;
         if !fresh.is_empty() {
             log(&format!("rt: built {} meshes ({} in the scene), {count} instances", fresh.len(), self.meshes.len()));
         }
@@ -1293,10 +1464,22 @@ impl Tracer {
 /// cb0. Each mesh is built once into a bottom-level acceleration structure
 /// from copies of DXVK's buffers, so DXVK's own buffers are never changed;
 /// each frame's top level places one instance per draw in view space, by that
-/// draw's own world and view matrices, so each mesh lies where it was drawn;
-/// draws of the late passes after HBAO+ land in the next frame's list with the
-/// camera of the frame before, so only the draws with the frame's most common
-/// view matrix are traced. Skinned, instanced,
+/// draw's own world matrix and the frame's view matrix, so each mesh lies
+/// where it was drawn; draws of the late passes after HBAO+ land in the next
+/// frame's list with the camera of the frame before, so only the draws with
+/// the frame's most common view matrix are traced. The game draws only what
+/// its view frustum holds, so the instances, by mesh and world matrix, are
+/// kept after their last draw and placed by the current view: an occluder
+/// just outside the view still darkens the points near it as the camera
+/// turns. The host reads each new mesh's vertex bounds from the build input
+/// once the build is done. A kept instance is dropped when its bounds lie
+/// wholly inside the frustum and the game did not draw it, as the game draws
+/// every mesh with a part in view, so it is gone or moved; when it was not
+/// drawn for 600 frames; when the game has released its buffers, which the
+/// kept instances hold so their addresses stay theirs; and, all of them, when
+/// the camera jumps 50 m or the traced frames pause for a quarter second, as
+/// on a map change. Past the top level's 16384 instances the least recently
+/// drawn go first. Skinned, instanced,
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
 /// colour's size, which a Vulkan blit then writes over the scene colour,
@@ -1362,7 +1545,20 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{invert, multiply};
+    use super::{inside, invert, multiply};
+
+    #[test]
+    fn box_inside_frustum() {
+        // Row-vector projection: x and y over z, D3D depth from near 1 to far 100.
+        let (near, far) = (1.0, 100.0);
+        let q = far / (far - near);
+        let projection = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., q, 1., 0., 0., -q * near, 0.];
+        assert!(inside(&[-1., -1., 5., 1., 1., 6.], &projection));
+        // Straddling the right edge, behind the eye, past the far plane.
+        assert!(!inside(&[4., -1., 5., 6., 1., 6.], &projection));
+        assert!(!inside(&[-1., -1., -6., 1., 1., -5.], &projection));
+        assert!(!inside(&[-1., -1., 50., 1., 1., 150.], &projection));
+    }
 
     #[test]
     fn world_then_view() {

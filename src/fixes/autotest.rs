@@ -411,9 +411,10 @@ fn execute(line: &str, shots: &Path) {
                 line += &format!(", yaw goal {}", unsafe { read::<f32>(game_main + YAW_GOAL) });
                 let view = &super::rt::view::LAST_MAX_DEPTH;
                 line += &format!(
-                    ", AO max depth {}, {} instances, {} stale draws dropped, {} cut-out draws left out",
+                    ", AO max depth {}, {} instances ({} kept undrawn), {} stale draws dropped, {} cut-out draws left out",
                     f32::from_bits(view.load(Relaxed)),
                     super::rt::view::LAST_INSTANCES.load(Relaxed),
+                    super::rt::view::LAST_KEPT.load(Relaxed),
                     super::rt::view::LAST_DROPPED.load(Relaxed),
                     super::rt::view::LAST_CUT_OUT.load(Relaxed)
                 );
