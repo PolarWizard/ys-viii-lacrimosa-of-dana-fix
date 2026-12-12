@@ -1,0 +1,67 @@
+#version 460
+
+// Writes the shadow mask the game's model pixel shaders read in place of
+// the shadow map: one texel per pixel of its target, 0 in shadow, 1 lit.
+// The mask is padded on each side so that, by the mapping the receivers
+// are given, every pixel's centre falls on a texel corner and inside the
+// band the shaders' edge fade leaves whole. Their filter mode 1 then takes
+// its 20 binary taps from the same 4x2 texels around each pixel, weighted
+// 2 3 3 2 across, so a 4x2 ordered dither of the soft visibility comes
+// back within 0.09 of it at any phase.
+//
+// The visibility at a texel is the blurred trace, upsampled from the
+// samples on the texel's surface, darkened by the shadow map's share.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1, r32f) uniform writeonly image2D mask;
+layout(binding = 3, rgba16f) uniform readonly image2D traced;
+layout(binding = 5, rgba16f) uniform readonly image2D down;
+
+layout(push_constant) uniform Params {
+    // The mode (0 a checkerboard of 32-pixel squares, 1 traced), and the
+    // width and height of the game's target in pixels.
+    layout(offset = 160) uvec4 info;
+};
+
+// The dither's thresholds' ranks, by row then column modulo 4.
+const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
+
+void main() {
+    ivec2 size = imageSize(mask);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, size))) {
+        return;
+    }
+    vec2 target = vec2(info.yz);
+    // The texel's centre in the target's pixels, whose centres are at k + 0.5.
+    vec2 pixel = vec2(px - (size - ivec2(info.yz)) / 2);
+    if (any(lessThan(pixel, vec2(0.0))) || any(greaterThan(pixel, target))) {
+        imageStore(mask, px, vec4(1.0));
+        return;
+    }
+    float v;
+    if (info.x == 0u) {
+        ivec2 cell = ivec2(floor(pixel / 32.0));
+        v = float((cell.x + cell.y) & 1);
+    } else {
+        ivec2 tsize = imageSize(traced);
+        vec2 at = pixel / target * vec2(tsize) - 0.5;
+        ivec2 base = ivec2(floor(at));
+        vec2 f = at - vec2(base);
+        float zref = imageLoad(traced, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
+        vec3 sum = vec3(0.0);
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
+                vec4 t = imageLoad(traced, q);
+                float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
+                if (abs(t.b - zref) > 0.02 * zref + 0.05) {
+                    w = 0.0;
+                }
+                sum += vec3(imageLoad(down, q).r, t.a, 1.0) * w;
+            }
+        }
+        v = min(sum.x, sum.y) / sum.z;
+    }
+    float threshold = (RANKS[(px.y & 1) * 4 + (px.x & 3)] + 0.5) / 8.0;
+    imageStore(mask, px, vec4(v > threshold ? 1.0 : 0.0));
+}

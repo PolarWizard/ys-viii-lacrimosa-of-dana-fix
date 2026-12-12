@@ -2,21 +2,21 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 
-// The shadow mask the game's model pixel shaders read in place of the shadow
-// map, one texel per point of the screen: 0 in shadow, 1 lit. The game's
-// shader looks a point up at u = 0.05 + 0.45 (x + 1), v = 0.05 + 0.45 (1 - y)
-// of its NDC, inside the band its edge fade leaves whole; texels outside
-// that band are lit.
-//
-// Mode 1 traces it: a ray from the eye through the texel finds the scene's
-// surface there, and a ray from that point toward the sun finds whether the
-// scene shadows it. The point is also in shadow where the game's shadow map
-// shadows it, so casters the scene does not hold, such as characters and
-// trees, keep their shadows.
+// Traces the sun's visibility on a grid over the game's target, at a share
+// of its pixels, for the blur and the encode passes that turn it into the
+// shadow mask. Per sample: a ray from the eye through it finds the scene's
+// surface there, and a ray from that point toward the sun whether the scene
+// shadows it and, if so, how far away the blocker is, which sets how wide
+// its penumbra spreads. The game's shadow map is filtered at the point as
+// the receivers' shaders filter it, so casters the scene does not hold,
+// such as characters and trees, keep their shadows.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
-layout(binding = 1, r32f) uniform writeonly image2D mask;
 layout(binding = 2) uniform sampler2D shadowMap;
+// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples,
+// the view depth (0 where no surface is hit), and the share the shadow map
+// leaves lit.
+layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 
 // Matrices are the game's row-vector ones, which GLSL's column-major mat4
 // reads as their transposes, so a point p maps as m * p here.
@@ -26,21 +26,63 @@ layout(push_constant) uniform Params {
     mat4 unproject;
     // The scene's space to the shadow map's UV and depth.
     mat4 toShadow;
-    // Toward the sun, in the scene's space.
+    // Toward the sun, in the scene's space; w the penumbra's width in
+    // samples per unit of blocker distance at unit view depth.
     vec4 light;
     // The eye, in the scene's space.
     vec4 eye;
-    // The mode (0 a checkerboard of 32-pixel squares, 1 traced), and the
-    // width and height of the game's target in pixels.
+    // The mode (0 a checkerboard of 32-pixel squares, 1 traced), the width
+    // and height of the game's target in pixels, and the receivers' shadow
+    // filter value (float bits).
     uvec4 info;
 };
 
 // The least cosine between a facet's normal and the sun for its own ray.
 const float GRAZING = 0.1;
+// The penumbra's gaussian width bounds, in samples.
+const float LEAST_WIDTH = 1.0;
+const float MOST_WIDTH = 8.0;
 
-float traced(vec2 ndc) {
+// How many of the four texels around uv occlude depth z.
+float occluding(vec2 uv, float z) {
+    return dot(vec4(greaterThanEqual(vec4(z), textureGather(shadowMap, uv, 0))), vec4(1.0));
+}
+
+// The share of the point the game's shadow map leaves lit, as the
+// receivers' pixel shaders work it out: occluded where z - 0.0005 >= texel,
+// faded out within 0.05 of the map's edges; filter 0 gathers once, 1 five
+// times a texel apart, larger values 16 times on a spiral that widens with
+// the value, turned per pixel by interleaved gradient noise.
+float mapLit(vec3 hit, vec2 pixel) {
+    vec4 shadow = toShadow * vec4(hit, 1.0);
+    vec3 s = shadow.xyz / shadow.w;
+    vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
+    float z = s.z - 0.0005;
+    float filterValue = uintBitsToFloat(info.w);
+    float occluded = 0.0;
+    if (filterValue == 0.0) {
+        occluded = occluding(s.xy, z);
+    } else if (filterValue == 1.0) {
+        float d = 1.0 / float(textureSize(shadowMap, 0).x);
+        occluded = 0.2 * (occluding(s.xy, z) + occluding(s.xy + vec2(-d, -d), z) + occluding(s.xy + vec2(-d, d), z)
+            + occluding(s.xy + vec2(d, -d), z) + occluding(s.xy + vec2(d, d), z));
+    } else {
+        float radius = 0.000033 * filterValue;
+        float turn = 6.283185 * fract(52.982918 * fract(dot(pixel, vec2(0.067111, 0.005837))));
+        for (int i = 0; i < 16; i++) {
+            float a = float(i) * 2.4 + turn;
+            occluded += occluding(s.xy + radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a)), z);
+        }
+        occluded *= 0.0625;
+    }
+    return 1.0 - occluded * fade.x * fade.y;
+}
+
+vec4 trace(vec2 ndc, vec2 pixel) {
     vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
     vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
+    vec4 centre = unproject * vec4(0.0, 0.0, 0.5, 1.0);
+    vec3 forward = normalize(centre.xyz / centre.w - eye.xyz);
     // From the near plane, at whichever end of the depth range it is: nearer,
     // the scene holds what the game's near plane clips away.
     float near = 1.0e30;
@@ -54,20 +96,12 @@ float traced(vec2 ndc) {
     rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xFF, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        return 1.0;
+        return vec4(1.0, LEAST_WIDTH, 0.0, 1.0);
     }
     float t = rayQueryGetIntersectionTEXT(q, true);
     vec3 hit = eye.xyz + dir * t;
-
-    // The game's shadow map, as its shaders test it.
-    vec4 shadow = toShadow * vec4(hit, 1.0);
-    vec3 s = shadow.xyz / shadow.w;
-    if (all(greaterThanEqual(s.xy, vec2(0.05))) && all(lessThanEqual(s.xy, vec2(0.95)))) {
-        ivec2 size = textureSize(shadowMap, 0);
-        if (s.z - 0.0005 >= texelFetch(shadowMap, clamp(ivec2(s.xy * vec2(size)), ivec2(0), size - 1), 0).r) {
-            return 0.0;
-        }
-    }
+    float depth = t * dot(dir, forward);
+    float lit = mapLit(hit, pixel);
 
     // The surface's facet normal, turned to face the eye. A facet at a
     // grazing angle to the sun or turned from it keeps the shadow map's
@@ -80,35 +114,27 @@ float traced(vec2 ndc) {
         n = -n;
     }
     if (dot(n, light.xyz) < GRAZING) {
-        return 1.0;
+        return vec4(1.0, LEAST_WIDTH, depth, lit);
     }
-    // Off the surface by more than the hit's error at this distance.
+    // Off the surface by more than the hit's error at this distance; the
+    // nearest blocker, whose distance sets the penumbra's width.
     rayQueryEXT sun;
-    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, hit + n * (0.02 + 0.002 * t), 0.0,
-        light.xyz, 1.0e4);
+    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT, 0xFF, hit + n * (0.02 + 0.002 * t), 0.0, light.xyz, 1.0e4);
     while (rayQueryProceedEXT(sun)) {}
-    return rayQueryGetIntersectionTypeEXT(sun, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    if (rayQueryGetIntersectionTypeEXT(sun, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return vec4(1.0, LEAST_WIDTH, depth, lit);
+    }
+    float width = clamp(rayQueryGetIntersectionTEXT(sun, true) * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
+    return vec4(0.0, width, depth, lit);
 }
 
 void main() {
-    ivec2 size = imageSize(mask);
+    ivec2 size = imageSize(traced);
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(px, size))) {
         return;
     }
     vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    vec2 ndc = ((uv - 0.05) / 0.9 * 2.0 - 1.0) * vec2(1.0, -1.0);
-    if (any(greaterThan(abs(ndc), vec2(1.0)))) {
-        imageStore(mask, px, vec4(1.0));
-        return;
-    }
-    float lit;
-    if (info.x == 0u) {
-        vec2 pixel = (ndc * vec2(0.5, -0.5) + 0.5) * vec2(info.yz);
-        ivec2 cell = ivec2(floor(pixel / 32.0));
-        lit = float((cell.x + cell.y) & 1);
-    } else {
-        lit = traced(ndc);
-    }
-    imageStore(mask, px, vec4(lit));
+    vec2 ndc = (uv * 2.0 - 1.0) * vec2(1.0, -1.0);
+    imageStore(traced, px, trace(ndc, uv * vec2(info.yz)));
 }

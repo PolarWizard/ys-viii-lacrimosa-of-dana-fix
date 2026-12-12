@@ -447,14 +447,15 @@ fn execute(line: &str, shots: &Path) {
                 use super::rt::view::shadow as s;
                 let mask = s::LAST_SHADOW_MASK.load(Relaxed);
                 line += &format!(
-                    ", shadows: {} swapped ({} at t2), {} vanilla, mask {}x{}, {} mask passes, submit {}us",
+                    ", shadows: {} swapped ({} at t2), {} vanilla, mask {}x{}, {} mask passes, submit {}us, gpu {}us",
                     s::LAST_SHADOW_SUBSTITUTED.load(Relaxed),
                     s::LAST_SHADOW_AT_T2.load(Relaxed),
                     s::LAST_SHADOW_VANILLA.load(Relaxed),
                     mask >> 16,
                     mask & 0xffff,
                     s::LAST_SHADOW_PASSES.load(Relaxed),
-                    s::LAST_SHADOW_SUBMIT_US.load(Relaxed)
+                    s::LAST_SHADOW_SUBMIT_US.load(Relaxed),
+                    s::LAST_SHADOW_GPU_US.load(Relaxed)
                 );
             }
             log(&line);

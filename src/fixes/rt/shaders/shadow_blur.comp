@@ -1,0 +1,78 @@
+#version 460
+
+// Spreads the traced sun visibility into penumbrae along one axis, across
+// (AXIS 0, from the trace) then down (AXIS 1, from the pass across): a
+// gaussian whose width per pair of samples is the wider of the two's, so a
+// shadowed sample's penumbra, as wide as its blocker is far, reaches both
+// into the light and into its own shadow, and the light's sharp default
+// holds elsewhere. Only samples on the same surface take part: those whose
+// depth is what the surface's slope predicts there. Each sample passes on
+// the widest width that reached it, for the pass down.
+layout(constant_id = 0) const int AXIS = 0;
+layout(local_size_x = 8, local_size_y = 8) in;
+// Visibility, width, view depth (0 where no surface), the shadow map's share.
+layout(binding = 3, rgba16f) uniform readonly image2D traced;
+// Visibility and width after the pass across.
+layout(binding = 4, rgba16f) uniform image2D across;
+// Visibility after both passes.
+layout(binding = 5, rgba16f) uniform writeonly image2D down;
+
+// Samples each way: two of the widest gaussian width.
+const int REACH = 16;
+
+vec2 source(ivec2 p) {
+    return AXIS == 0 ? imageLoad(traced, p).rg : imageLoad(across, p).rg;
+}
+
+void main() {
+    ivec2 size = imageSize(traced);
+    ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(h, size))) {
+        return;
+    }
+    ivec2 step = AXIS == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    vec2 self = source(h);
+    float z = imageLoad(traced, h).b;
+    float open = self.x;
+    float widest = self.y;
+    if (z > 0.0) {
+        // The slope of 1/depth, which is linear across a plane on screen,
+        // from the neighbour nearer in depth, so a sample on an edge keeps
+        // its own surface's.
+        float zb = imageLoad(traced, clamp(h - step, ivec2(0), size - 1)).b;
+        float za = imageLoad(traced, clamp(h + step, ivec2(0), size - 1)).b;
+        float inv = 1.0 / z;
+        float slope = abs(za - z) < abs(z - zb) ? (za > 0.0 ? 1.0 / za - inv : 0.0) : (zb > 0.0 ? inv - 1.0 / zb : 0.0);
+        float tolerance = 0.02 * z + 0.05;
+        float sum = 0.0;
+        float weight = 0.0;
+        for (int j = -REACH; j <= REACH; j++) {
+            ivec2 p = h + j * step;
+            if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
+                continue;
+            }
+            vec2 o = source(p);
+            float zj = imageLoad(traced, p).b;
+            float expected = inv + float(j) * slope;
+            float w = 0.0;
+            if (zj > 0.0 && expected > 0.0) {
+                float s = max(self.y, o.y);
+                w = exp(-0.5 * float(j * j) / (s * s)) * max(0.0, 1.0 - abs(zj - 1.0 / expected) / tolerance);
+            }
+            if (j == 0) {
+                w = 1.0;
+            }
+            sum += o.x * w;
+            weight += w;
+            if (w > 0.05) {
+                widest = max(widest, o.y);
+            }
+        }
+        open = sum / weight;
+    }
+    if (AXIS == 0) {
+        imageStore(across, h, vec4(open, widest, 0.0, 0.0));
+    } else {
+        imageStore(down, h, vec4(open));
+    }
+}
