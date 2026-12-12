@@ -844,9 +844,15 @@ pub fn after_main_pass() {
 /// while the game draws menus. Traced, each mask texel casts a ray from the
 /// eye through its screen point into the scene the last HBAO+ command built,
 /// which lies in that frame's view space, and from the surface it hits a ray
-/// toward the sun; the texel is lit when that ray is open, the surface faces
-/// the sun and the game's shadow map, tested as its shaders test it, does not
-/// shadow the point, so casters the scene does not hold keep their shadows.
+/// toward the sun; the texel is lit when that ray is open and the game's
+/// shadow map, tested as its shaders test it, does not shadow the point, so
+/// casters the scene does not hold keep their shadows. A facet within about
+/// 6 degrees of edge-on to the sun, or turned from it, casts no ray and keeps
+/// the shadow map's answer alone: the scene's meshes are low-poly and
+/// smooth-shaded, and the game lights them by their vertex normals, which
+/// near the shadow's terminator still face the sun where the facet does not,
+/// so a facet test there would cut straight-edged dark wedges into sunlit
+/// rock. The game's own N.L term darkens those points by the smooth normal.
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point

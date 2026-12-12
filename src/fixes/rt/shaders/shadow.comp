@@ -35,6 +35,9 @@ layout(push_constant) uniform Params {
     uvec4 info;
 };
 
+// The least cosine between a facet's normal and the sun for its own ray.
+const float GRAZING = 0.1;
+
 float traced(vec2 ndc) {
     vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
     vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
@@ -66,16 +69,18 @@ float traced(vec2 ndc) {
         }
     }
 
-    // The surface's normal, turned to face the eye; a face turned from the
-    // sun is in its own shadow.
+    // The surface's facet normal, turned to face the eye. A facet at a
+    // grazing angle to the sun or turned from it keeps the shadow map's
+    // answer alone: the game lights it by its smooth vertex normal, which
+    // may still face the sun, and darkens it by that normal's own N.L.
     vec3 p[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, p);
     vec3 n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * cross(p[1] - p[0], p[2] - p[0]));
     if (dot(n, dir) > 0.0) {
         n = -n;
     }
-    if (dot(n, light.xyz) <= 0.0) {
-        return 0.0;
+    if (dot(n, light.xyz) < GRAZING) {
+        return 1.0;
     }
     // Off the surface by more than the hit's error at this distance.
     rayQueryEXT sun;
