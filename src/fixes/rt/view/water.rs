@@ -113,6 +113,12 @@ pub(super) fn to_build() -> Vec<Draw> {
     UNBUILT.with(|u| std::mem::take(&mut *u.borrow_mut()))
 }
 
+/// Waits for the water passes in flight, which read and write the tracer's
+/// traced images, before those are freed.
+pub(super) fn settle(device: &ash::Device) -> Res<()> {
+    WATER.with(|water| water.borrow_mut().as_mut().map_or(Ok(()), |water| water.settle(device)))
+}
+
 /// Whether command `entry`, of the HBAO+ type, is a water marker.
 pub(super) fn is_marker(entry: usize) -> bool {
     unsafe { read::<u64>(read::<usize>(entry + 8)) == MAGIC }
@@ -250,6 +256,11 @@ pub(super) fn run() {
             if let Err(e) = result {
                 log_error(&format!("rt: water reflections off: {e}"));
                 REFLECT.store(false, Relaxed);
+                // Its passes in flight use the traced images, which no
+                // settle could wait for once it is gone.
+                if let Some(water) = water.as_mut() {
+                    let _ = water.settle(&tracer.device);
+                }
                 // shortcut: drops the water pass without freeing its Vulkan objects, a one-off leak after an error.
                 *water = None;
             }
@@ -415,6 +426,11 @@ impl Water {
         let slot = |i: usize, instances, stats| Slot { set: sets[i], cmd: cmds[i], fence: fences[i], in_flight: false, instances, stats, views: Vec::new() };
         let slots = [slot(0, first, first_stats), slot(1, second, second_stats)];
         Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, logged: false })
+    }
+
+    /// Waits for both slots' passes.
+    fn settle(&mut self, d: &ash::Device) -> Res<()> {
+        self.slots.iter_mut().try_for_each(|slot| slot.settle(d))
     }
 
     /// Places `batch`'s water in the water scene and traces it into its scene

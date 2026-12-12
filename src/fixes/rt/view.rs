@@ -491,6 +491,9 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             log_error(&format!("rt: ray tracing off: {e}"));
             VIEW.store(false, Relaxed);
             AO.store(false, Relaxed);
+            if let Some(tracer) = slot.as_ref() {
+                let _ = water::settle(&tracer.device);
+            }
             // shortcut: drops the tracer without freeing its Vulkan objects, a one-off leak after an error.
             *slot = None;
         }
@@ -985,6 +988,9 @@ impl Tracer {
     fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32) -> Res<&Output> {
         if self.output.as_ref().is_some_and(|o| (o.width, o.height) == (width, height)) {
             return Ok(self.output.as_ref().unwrap());
+        }
+        if self.output.is_some() {
+            water::settle(&self.device)?;
         }
         if let Some(old) = self.output.take() {
             let [first, second] = old.history;
