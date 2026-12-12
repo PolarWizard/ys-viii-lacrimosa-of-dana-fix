@@ -47,8 +47,10 @@ const INTEROP_SURFACE: GUID = GUID::from_u128(0x5546cf8c_77e7_4341_b05d_8d4d5000
 /// The most instances one frame's scene holds, drawn and kept.
 const MAX_INSTANCES: u32 = 16384;
 
-/// How many frames an instance stays in the scene after the game last drew it.
-const KEEP_FRAMES: u32 = 600;
+/// How long the camera may move, after the game last drew an instance, before
+/// the instance leaves the scene: while the camera holds still nothing kept
+/// is seen again, so a still camera ages nothing.
+const KEEP_MOVING: Duration = Duration::from_secs(60);
 /// A camera move between traced frames longer than this, in meters, or a
 /// pause in them longer than [`CUT_GAP`], empties the kept instances: past
 /// either the game has moved to another place or map.
@@ -614,16 +616,19 @@ struct Tracer {
     accel: ash::khr::acceleration_structure::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
     meshes: HashMap<MeshKey, Mesh>,
-    /// The instances traced, with the frame each was last drawn in: the
-    /// frame's draws and the ones drawn before that are not known to be gone,
-    /// so occluders the game culls outside the view still cast occlusion.
-    kept: HashMap<Instance, (Draw, u32)>,
+    /// The instances traced, with the frame each was last drawn in and
+    /// [`Tracer::moving`] then: the frame's draws and the ones drawn before
+    /// that are not known to be gone, so occluders the game culls outside the
+    /// view still cast occlusion.
+    kept: HashMap<Instance, (Draw, u32, Duration)>,
     /// The meshes built by the frame in flight, whose bounds are read from
     /// its build input once it is done: mesh, host address of the first
     /// vertex, stride and vertex count.
     pending: Vec<(MeshKey, usize, u32, u64)>,
-    /// The camera's world position at the last traced frame, and when.
-    camera: Option<([f64; 3], Instant)>,
+    /// The camera's view matrix at the last traced frame, and when.
+    camera: Option<([f32; 16], Instant)>,
+    /// How long the camera has moved over the traced frames.
+    moving: Duration,
     blocks: Vec<Block>,
     tlas: vk::AccelerationStructureKHR,
     tlas_scratch: Buffer,
@@ -802,6 +807,7 @@ impl Tracer {
             kept: HashMap::new(),
             pending: Vec::new(),
             camera: None,
+            moving: Duration::ZERO,
             blocks: Vec::new(),
             tlas,
             tlas_scratch,
@@ -981,15 +987,16 @@ impl Tracer {
     /// Merges the frame's `draws`, seen with `view` and `projection`, into the
     /// kept instances, and drops the kept ones the frame shows are gone: those
     /// wholly inside the view that the game did not draw, the old poses of a
-    /// mesh the game drew this frame close by, those it has not
-    /// drawn for [`KEEP_FRAMES`], those whose buffers only the kept instances
+    /// mesh the game drew this frame close by, those it has not drawn for
+    /// [`KEEP_MOVING`] of camera motion, those whose buffers only the kept instances
     /// still hold, all of them after a camera cut, and past
     /// [`MAX_INSTANCES`] the least recently drawn.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
-        let camera = invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
+        let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
         let now = Instant::now();
-        let cut = match (camera, self.camera) {
+        let last = self.camera.replace((*view, now));
+        let cut = match (position(view), last.and_then(|(old, then)| Some((position(&old)?, then)))) {
             (Some(c), Some((old, then))) => {
                 now - then > CUT_GAP || (0..3).map(|i| (c[i] - old[i]).powi(2)).sum::<f64>() > CUT_DISTANCE * CUT_DISTANCE
             }
@@ -997,19 +1004,22 @@ impl Tracer {
         };
         if cut {
             self.kept.clear();
+        } else if let Some((old, then)) = last
+            && old != *view
+        {
+            self.moving += now - then;
         }
-        self.camera = camera.map(|c| (c, now));
         // Where the frame drew each mesh, so a mesh that moves leaves no
         // trail of its earlier poses.
         let mut drawn: HashMap<MeshKey, Vec<[f64; 3]>> = HashMap::new();
         for draw in draws {
             drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
-            self.kept.insert(draw.instance(), (draw, frame));
+            self.kept.insert(draw.instance(), (draw, frame, self.moving));
         }
         // The kept instances' own references to each buffer: a buffer with no
         // others is one the game has freed.
         let mut ours: HashMap<usize, u32> = HashMap::new();
-        for (draw, _) in self.kept.values() {
+        for (draw, ..) in self.kept.values() {
             for buffer in [&draw.vb, &draw.ib] {
                 *ours.entry(buffer.as_raw() as usize).or_default() += 1;
             }
@@ -1018,11 +1028,12 @@ impl Tracer {
         let to_clip = multiply(&wide(view), &wide(projection));
         let meshes = &self.meshes;
         let mut gone = Vec::new();
-        self.kept.retain(|_, (draw, last)| {
+        let moving = self.moving;
+        self.kept.retain(|_, (draw, last, moved)| {
             if *last == frame {
                 return true;
             }
-            if frame.wrapping_sub(*last) > KEEP_FRAMES {
+            if moving - *moved > KEEP_MOVING {
                 return false;
             }
             if freed(&draw.vb) || freed(&draw.ib) {
@@ -1046,7 +1057,7 @@ impl Tracer {
         let excess = self.kept.len().saturating_sub(MAX_INSTANCES as usize);
         if excess > 0 {
             let mut oldest: Vec<_> =
-                self.kept.iter().filter(|(_, (_, last))| *last != frame).map(|(instance, (_, last))| (frame.wrapping_sub(*last), *instance)).collect();
+                self.kept.iter().filter(|(_, (_, last, _))| *last != frame).map(|(instance, (_, last, _))| (frame.wrapping_sub(*last), *instance)).collect();
             oldest.sort_unstable_by_key(|&(age, _)| std::cmp::Reverse(age));
             for (_, instance) in oldest.into_iter().take(excess) {
                 self.kept.remove(&instance);
@@ -1221,7 +1232,7 @@ impl Tracer {
         #[cfg(feature = "autotest")]
         let mut kept = 0u32;
         let wide_view = camera_view.map(|v| v.map(f64::from)).unwrap_or_default();
-        for (draw, _last) in self.kept.values() {
+        for (draw, _last, _) in self.kept.values() {
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
             if count == MAX_INSTANCES {
                 break;
@@ -1495,8 +1506,9 @@ impl Tracer {
 /// wholly inside the frustum and the game did not draw it, as the game draws
 /// every mesh with a part in view, so it is gone or moved; when the game drew
 /// its mesh this frame within half the mesh's diagonal of it, as the same
-/// object moved, so a door or lift leaves no trail of poses; when it was not
-/// drawn for 600 frames; when the game has released its buffers, which the
+/// object moved, so a door or lift leaves no trail of poses; when the camera
+/// has moved for a minute in all since its last draw, as a still camera sees
+/// nothing kept again; when the game has released its buffers, which the
 /// kept instances hold so their addresses stay theirs; and, all of them, when
 /// the camera jumps 50 m or the traced frames pause for a quarter second, as
 /// on a map change. Past the top level's 16384 instances the least recently
