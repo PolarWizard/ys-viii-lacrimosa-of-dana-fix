@@ -323,10 +323,10 @@ struct Swapped {
 struct Mask {
     mask: Image,
     srv: ID3D11ShaderResourceView,
-    /// The trace: visibility, penumbra width, view depth, the shadow map's
-    /// share lit.
+    /// The trace: visibility, penumbra width (0 where the shadow map leaves
+    /// no light), view depth, the shadow map's share lit.
     traced: Image,
-    /// The visibility blurred across, with the widest width met, then down.
+    /// The visibility blurred across, with the width chosen, then down.
     across: Image,
     down: Image,
     width: u32,
@@ -1000,7 +1000,12 @@ pub fn after_main_pass() {
 /// then blurred across and down by a gaussian as wide as the sun's disc seen
 /// from the receiver over the blocker's distance, on screen at the point's
 /// depth, and only among samples on the same surface, so penumbrae widen
-/// away from their casters as a real sun's do. Each sample also filters the
+/// away from their casters as a real sun's do: each sample takes the widest
+/// width of the samples within two of their own widths, so both sides of an
+/// edge blur alike and its profile rises evenly. Samples the shadow map
+/// leaves dark take no part, so a caster only the map holds does not spread
+/// into the light; there the penumbra keeps to the light side of the map's
+/// own soft edge, which the encode's minimum keeps. Each sample also filters the
 /// game's shadow map as the receivers' shaders filter it, by the filter
 /// value their cb0 holds, so casters the scene does not hold, such as
 /// characters and trees, keep their shadows as soft as the game draws them.

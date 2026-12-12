@@ -1,26 +1,26 @@
 #version 460
 
 // Spreads the traced sun visibility into penumbrae along one axis, across
-// (AXIS 0, from the trace) then down (AXIS 1, from the pass across): a
-// gaussian whose width per pair of samples is the wider of the two's, so a
-// shadowed sample's penumbra, as wide as its blocker is far, reaches both
-// into the light and into its own shadow, and the light's sharp default
-// holds elsewhere. Only samples on the same surface take part: those whose
-// depth is what the surface's slope predicts there. Each sample passes on
-// the widest width that reached it, for the pass down.
+// (AXIS 0, from the trace) then down (AXIS 1, from the pass across). Each
+// sample takes one gaussian width, the widest among the samples on its
+// surface whose penumbra reaches it (within two of their widths), so a
+// shadow edge blurs evenly on both sides, as wide as its blocker is far,
+// and the light's sharp default holds elsewhere. Only samples on the same
+// surface take part: those whose depth is what the surface's slope
+// predicts there; samples the shadow map leaves dark (width 0) are left
+// out, as the encode's minimum with the map darkens them anyway. The pass
+// across hands its widths on to the pass down.
 layout(constant_id = 0) const int AXIS = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
-// Visibility, width, view depth (0 where no surface), the shadow map's
-// share; after the pass across the width is the widest met, and after the
-// pass down it is unused.
+// Visibility, width (0 where the map is dark), view depth (0 where no
+// surface), the shadow map's share; after the pass across the width is the
+// one chosen, and after the pass down it is unused.
 layout(binding = 3, rgba16f) uniform readonly image2D traced;
 layout(binding = 4, rgba16f) uniform image2D across;
 layout(binding = 5, rgba16f) uniform writeonly image2D down;
 
-// Taps each way: every sample out to 4, then every other one, which stands
-// for the one skipped too, out to 16, two of the widest gaussian width.
-const int TAPS = 10;
-const int OFFSETS[TAPS + 1] = int[](0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16);
+// Taps each way, every sample: two of the widest gaussian width.
+const int TAPS = 16;
 
 vec4 source(ivec2 p) {
     return AXIS == 0 ? imageLoad(traced, p) : imageLoad(across, p);
@@ -36,8 +36,8 @@ void main() {
     vec4 self = source(h);
     float z = self.b;
     float open = self.x;
-    float widest = self.y;
-    if (z > 0.0) {
+    float width = self.y;
+    if (z > 0.0 && width > 0.0) {
         // The slope of 1/depth, which is linear across a plane on screen,
         // from the neighbour nearer in depth, so a sample on an edge keeps
         // its own surface's.
@@ -46,35 +46,36 @@ void main() {
         float inv = 1.0 / z;
         float slope = abs(za - z) < abs(z - zb) ? (za > 0.0 ? 1.0 / za - inv : 0.0) : (zb > 0.0 ? inv - 1.0 / zb : 0.0);
         float tolerance = 0.02 * z + 0.05;
-        float sum = 0.0;
-        float weight = 0.0;
-        for (int k = -TAPS; k <= TAPS; k++) {
-            int j = k < 0 ? -OFFSETS[-k] : OFFSETS[k];
+        // Each tap's visibility and how far it lies on this surface.
+        vec2 taps[2 * TAPS + 1];
+        for (int j = -TAPS; j <= TAPS; j++) {
             ivec2 p = h + j * step;
-            if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
-                continue;
+            vec2 tap = vec2(0.0);
+            if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size))) {
+                vec4 o = source(p);
+                float expected = inv + float(j) * slope;
+                if (o.b > 0.0 && o.y > 0.0 && expected > 0.0) {
+                    tap = vec2(o.x, max(0.0, 1.0 - abs(o.b - 1.0 / expected) / tolerance));
+                    if (tap.y > 0.0 && float(abs(j)) <= 2.0 * o.y) {
+                        width = max(width, o.y);
+                    }
+                }
             }
-            vec4 o = source(p);
-            float zj = o.b;
-            float expected = inv + float(j) * slope;
-            float w = 0.0;
-            if (zj > 0.0 && expected > 0.0) {
-                float s = max(self.y, o.y);
-                w = (abs(j) > 4 ? 2.0 : 1.0) * exp(-0.5 * float(j * j) / (s * s)) * max(0.0, 1.0 - abs(zj - 1.0 / expected) / tolerance);
-            }
-            if (j == 0) {
-                w = 1.0;
-            }
-            sum += o.x * w;
-            weight += w;
-            if (w > 0.05) {
-                widest = max(widest, o.y);
+            taps[j + TAPS] = tap;
+        }
+        float sum = open;
+        float weight = 1.0;
+        for (int j = -TAPS; j <= TAPS; j++) {
+            if (j != 0) {
+                float w = taps[j + TAPS].y * exp(-0.5 * float(j * j) / (width * width));
+                sum += taps[j + TAPS].x * w;
+                weight += w;
             }
         }
         open = sum / weight;
     }
     if (AXIS == 0) {
-        imageStore(across, h, vec4(open, widest, self.ba));
+        imageStore(across, h, vec4(open, width, self.ba));
     } else {
         imageStore(down, h, vec4(open, 0.0, self.ba));
     }

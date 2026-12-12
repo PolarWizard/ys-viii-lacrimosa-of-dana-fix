@@ -13,8 +13,8 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D shadowMap;
-// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples,
-// the view depth (0 where no surface is hit), and the share the shadow map
+// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples
+// (0 where the shadow map leaves no light), the view depth (0 where no surface is hit), and the share the shadow map
 // leaves lit.
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 
@@ -103,10 +103,11 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     float depth = t * dot(dir, forward);
     float lit = mapLit(hit, pixel);
     // Where the shadow map leaves no light the point is dark whatever the
-    // sun ray finds, and a sample one blur width out is still within the
-    // map's own soft edge.
+    // sun ray finds; width 0 keeps it out of the blur, so a caster only the
+    // map holds does not spread into the light, and a traced penumbra keeps
+    // to the light side of the map's own soft edge.
     if (lit == 0.0) {
-        return vec4(0.0, LEAST_WIDTH, depth, lit);
+        return vec4(0.0, 0.0, depth, lit);
     }
 
     // The surface's facet normal, turned to face the eye. A facet at a
