@@ -391,11 +391,14 @@ unsafe fn capture(r: usize, entry: usize) {
             }
         }
         // Two-sided draws, such as leaf cards, are cut out by their textures,
-        // which the traced scene does not have.
+        // which the traced scene does not have. Skinned ones are a
+        // character's cloth and some of its skin (4 of a party of three's 31
+        // draws), solid like the rest of it; left out, the occlusion would
+        // not hold those parts.
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
-            if desc.CullMode == D3D11_CULL_NONE && !is_water {
+            if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned {
                 return;
             }
         }
@@ -1766,12 +1769,8 @@ impl Tracer {
 /// above the ground are not the ground's (rays cast from them would start in
 /// the air, hit the ground at once and darken a ring round every plant). In
 /// the harness the points of the surfaces the scene holds lay within 2 mm
-/// plus 0.05% of the distance of them. A point without such a surface but
-/// with a skinned mesh within 5 cm plus 2% of the distance on the eye's ray
-/// is on a character's two-sided part, left out like the leaf cards, and is
-/// shaded from the point itself with the normal of the neighbouring depths.
-/// Every other held point is shaded from the ray's hit, with the hit
-/// triangle's normal. Each casts four short rays weighted
+/// plus 0.05% of the distance of them. A held point is shaded from the
+/// ray's hit, with the hit triangle's normal. Each casts four short rays weighted
 /// by their nearest hit's distance, each 4x4 block of pixels covering 64
 /// directions, which turn each frame. A filter pass averages each block over
 /// the pixels at its depth and blends that into the last frame's average at
@@ -1790,7 +1789,8 @@ impl Tracer {
 /// with the colour HBAO+ darkened by the share of the four nearest points at
 /// the pixel's depth that the traced scene holds. Water draws go to a scene
 /// of their own, for the reflections; other draws that write no depth, and
-/// two-sided ones, such as leaf cards, are left out of the scene, so points
+/// two-sided static ones, such as leaf cards, are left out of the scene (a
+/// character's two-sided parts, cloth and some skin, are in it), so points
 /// on them, as on grass, get no occlusion
 /// unless HBAO+ is kept. So are draws with a colour texture more than a
 /// twentieth of whose texels are see-through, below half alpha if the draw
