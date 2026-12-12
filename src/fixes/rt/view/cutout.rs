@@ -10,16 +10,18 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D
 use windows::core::{GUID, Interface};
 
 use super::super::gpu::{Buffer, Res, err};
-use super::{Surface, log};
+use super::{Draw, Surface, log};
 
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
 
-/// The private data each measured texture carries: [`SOLID`] or [`CUT_OUT`].
+/// The private data each measured texture carries: [`SOLID`], [`CUT_OUT`],
+/// or [`REPORTED`] for a cut-out texture whose draws left out are logged.
 /// It goes with the texture, so a texture freed and another made at its
 /// address starts unmeasured.
 const MEASURED: GUID = GUID::from_u128(0x6c1f4e7a_29b3_4d0e_9a51_c8d27f30b6e4);
 const SOLID: u8 = 1;
 const CUT_OUT: u8 = 2;
+const REPORTED: u8 = 3;
 
 /// The most textures measured in one frame; the rest wait for the next.
 const MAX_MEASURED: u32 = 256;
@@ -115,23 +117,38 @@ impl Cutouts {
         Ok(Cutouts { pipeline, layout, set_layout, pool, counts, queued: Vec::new(), measuring: Vec::new(), left_out: 0 })
     }
 
-    /// Whether a draw whose colour texture and reference alpha are `texture`
-    /// goes into the scene: not if its texture is cut out, nor before it is
-    /// measured, which this queues.
-    pub(super) fn keep(&mut self, texture: Option<&(ID3D11Texture2D, f32)>) -> bool {
-        let Some((texture, reference)) = texture else { return true };
-        match measured(texture) {
-            Some(SOLID) => true,
-            Some(_) => {
-                self.left_out += 1;
-                false
-            }
-            None => {
-                if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
-                    self.queued.push((texture.clone(), *reference));
+    /// Leaves out of `draws` those whose colour texture is cut out, and those
+    /// whose texture is not measured yet, which this queues. The first frame
+    /// a cut-out texture leaves draws out, it logs how many and their index
+    /// total, which shows a texture shared with large solid geometry.
+    pub(super) fn leave_out(&mut self, draws: &mut Vec<Draw>) {
+        self.left_out = 0;
+        // Cut-out textures not reported yet, with their draws and indices.
+        let mut first: Vec<(ID3D11Texture2D, u32, u32)> = Vec::new();
+        draws.retain(|d| {
+            let Some((texture, reference)) = &d.texture else { return true };
+            match measured(texture) {
+                Some(SOLID) => return true,
+                Some(CUT_OUT) => match first.iter_mut().find(|f| f.0.as_raw() == texture.as_raw()) {
+                    Some(f) => (f.1, f.2) = (f.1 + 1, f.2 + d.indices),
+                    None => first.push((texture.clone(), 1, d.indices)),
+                },
+                Some(_) => {}
+                None => {
+                    if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
+                        self.queued.push((texture.clone(), *reference));
+                    }
+                    return false;
                 }
-                false
             }
+            self.left_out += 1;
+            false
+        });
+        for (texture, count, indices) in first {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            log(&format!("rt: cut-out texture {}x{} (format {}) leaves out {count} draws, {indices} indices", desc.Width, desc.Height, desc.Format.0));
+            mark(&texture, REPORTED);
         }
     }
 

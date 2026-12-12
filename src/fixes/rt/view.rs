@@ -355,8 +355,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             // out, as their whole quads would occlude; so are draws whose
             // texture is not measured yet, which this frame measures.
             tracer.wait()?;
-            tracer.cutouts.left_out = 0;
-            draws.retain(|d| tracer.cutouts.keep(d.texture.as_ref()));
+            tracer.cutouts.leave_out(&mut draws);
             #[cfg(feature = "autotest")]
             LAST_CUT_OUT.store(tracer.cutouts.left_out, Relaxed);
             // HBAO+ still darkens the target, for the points the traced scene
