@@ -53,9 +53,10 @@ const MAX_INSTANCES: u32 = 16384;
 const KEEP_MOVING: Duration = Duration::from_secs(60);
 /// A camera move between traced frames longer than this, in meters, or a
 /// pause in them longer than [`CUT_GAP`], empties the kept instances: past
-/// either the game has moved to another place or map.
+/// either the game has moved to another place or map. The gap is a loading
+/// screen's, longer than the hitches of shader compiles and autosaves.
 const CUT_DISTANCE: f64 = 50.0;
-const CUT_GAP: Duration = Duration::from_millis(250);
+const CUT_GAP: Duration = Duration::from_secs(2);
 
 /// Vertex shader families, the digits that start their file names, whose
 /// vertices only the world matrix moves: no bones, no instance stream.
@@ -1510,8 +1511,8 @@ impl Tracer {
 /// has moved for a minute in all since its last draw, as a still camera sees
 /// nothing kept again; when the game has released its buffers, which the
 /// kept instances hold so their addresses stay theirs; and, all of them, when
-/// the camera jumps 50 m or the traced frames pause for a quarter second, as
-/// on a map change. Past the top level's 16384 instances the least recently
+/// the camera jumps 50 m or the traced frames pause for two seconds, as on a
+/// map change. Past the top level's 16384 instances the least recently
 /// drawn go first. Skinned, instanced,
 /// shadow and 2D shaders are skipped. After HBAO+, a compute shader traces
 /// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
