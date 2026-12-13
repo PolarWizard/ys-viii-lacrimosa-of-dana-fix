@@ -699,7 +699,8 @@ fn execute(line: &str, shots: &Path) {
             let [meshes, blas, blocks, block_bytes, block_used, dead] = super::rt::view::LAST_POOL.each_ref().map(|v| v.load(Relaxed));
             let map = in_game(CGLOBAL.load(Relaxed)).map(|(_, game_main)| narrow((game_main + MAP_PATH) as *const u8)).unwrap_or_default();
             log(&format!(
-                "autotest: mem map {map}, vram {:.1} MB of {:.1}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB),                  bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}",
+                "autotest: mem map {map}, vram {:.1} MB of {:.1}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB), \
+                 bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}",
                 mb(vram),
                 mb(budget),
                 mb(process.PrivateUsage as u64),
