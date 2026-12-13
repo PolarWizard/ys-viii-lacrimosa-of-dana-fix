@@ -817,9 +817,13 @@ fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
 /// object moved, so while its point lay outside the view every frame's pose
 /// would stay in the scene.
 fn vanishing(world: &[f32]) -> bool {
-    let w = world;
-    let volume = w[0] * (w[5] * w[10] - w[6] * w[9]) - w[1] * (w[4] * w[10] - w[6] * w[8]) + w[2] * (w[4] * w[9] - w[5] * w[8]);
-    volume.abs() < 1e-18
+    volume(world).abs() < 1e-18
+}
+
+/// The determinant of a 4x4 row-major matrix's upper 3x3: how it scales a
+/// volume, negative where it mirrors.
+fn volume(m: &[f32]) -> f32 {
+    m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
 }
 
 /// The view matrix most of the frame's draws were recorded with.
@@ -1662,9 +1666,18 @@ impl Tracer {
         // and the frame's view matrix, where the GPU drew it. The game's
         // matrices are row-vector (translation in row 3); Vulkan's 3x4 acts on
         // column vectors, so it is the transpose without its last row.
+        // Vulkan judges a triangle's facing in its mesh's own space, so an
+        // instance whose matrix mirrors, as the game's view matrix does (its
+        // world is right-handed, its view space left-handed), has its facing
+        // flipped back to the game's: a ray that culls back faces then passes
+        // the faces the game's rasterizer culls.
+        // shortcut: takes every static draw's culled side to be the default, back faces with
+        // clockwise fronts, as all of them set (CullMode back, FrontCounterClockwise off);
+        // flip by the draw's rasterizer state if a draw culls its front faces.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
-        // The skinned meshes, already in view space; without a view there are no draws.
+        // The skinned meshes, already in view space; without a view there are no
+        // draws. Two-sided, as some of them, such as cloth, show both faces.
         if let Some(address) = self.skins.prepare(&d, &accel, &self.memory, skinned, &camera_view.unwrap_or_default())? {
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
@@ -1692,13 +1705,11 @@ impl Tracer {
             }
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
             let w = multiply(&world, &wide_view).map(|x| x as f32);
+            let facing = if volume(&w) < 0.0 { vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { vk::GeometryInstanceFlagsKHR::empty() };
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, skin::STATIC_MASK),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-                    0,
-                    vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
-                ),
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, facing.as_raw() as u8),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
             };
             unsafe { out.add(count as usize).write(instance) };
