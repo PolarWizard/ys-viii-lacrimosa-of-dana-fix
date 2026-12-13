@@ -19,6 +19,7 @@ pub struct Config {
     pub super_enable: bool,
     pub resolution: ResolutionConfig,
     pub hud: HudConfig,
+    pub run_in_background: RunInBackgroundConfig,
     pub quick_start: QuickStartConfig,
 }
 
@@ -28,6 +29,7 @@ impl Default for Config {
             super_enable: true,
             resolution: ResolutionConfig::default(),
             hud: HudConfig::default(),
+            run_in_background: RunInBackgroundConfig::default(),
             quick_start: QuickStartConfig::default(),
         }
     }
@@ -57,6 +59,20 @@ pub struct HudConfig {
 }
 
 impl Default for HudConfig {
+    fn default() -> Self {
+        Self { enable: true }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default)]
+pub struct RunInBackgroundConfig {
+    /// Keeps the game running and audible while its window is in the
+    /// background ([`crate::fixes::window::keep_running_unfocused`]).
+    pub enable: bool,
+}
+
+impl Default for RunInBackgroundConfig {
     fn default() -> Self {
         Self { enable: true }
     }

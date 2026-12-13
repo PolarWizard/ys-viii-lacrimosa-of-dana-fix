@@ -12,6 +12,11 @@ height = 0
 [hud]
 enable = true
 
+# If enabled the game keeps running and playing sound while its window is in
+# the background, instead of pausing.
+[run_in_background]
+enable = true
+
 # If enabled the game skips the "Checking downloadable content" screen, the
 # logos and the title menu at launch and loads the autosave. Without an
 # autosave the title menu stays.
