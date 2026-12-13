@@ -12,6 +12,17 @@ height = 0
 [hud]
 enable = true
 
+# If enabled game logic is decoupled from rendering: the game always updates
+# 60 times a second, and frames render up to cap in gameplay, menus and
+# climbing alike (videos stay at 60). If disabled the game runs as it does
+# by default: its logic tied to the frame rate, and the frame rate locked to
+# what is happening, 60 in menus and videos, 72 while climbing, up to 200 in
+# gameplay, with bugs above 60.
+# cap - the most frames a second; 0 - uncapped
+[decoupled_rendering]
+enable = true
+cap = 0
+
 # If enabled the game keeps running and playing sound while its window is in
 # the background, instead of pausing.
 [run_in_background]

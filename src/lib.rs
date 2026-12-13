@@ -95,7 +95,7 @@ fn main(this_module: HMODULE) {
             report("window (background pause)", fixes::window::keep_running_unfocused(&module));
         }
         report("window (background input)", fixes::window::ignore_input_unfocused(&module));
-        report("fixed step", fixes::fixed_step::install(&module));
+        report("fixed step", fixes::fixed_step::install(&module, config.decoupled_rendering.enable, config.decoupled_rendering.cap));
         report("window (debug keys)", fixes::window::ignore_debug_keys(&module));
         report("pad (rumble strength)", fixes::pad::fix_rumble_strength(&module));
         report("pad (trigger threshold)", fixes::pad::apply_trigger_threshold(&module));

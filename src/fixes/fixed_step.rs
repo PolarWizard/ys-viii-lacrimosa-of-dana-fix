@@ -1,20 +1,16 @@
-//! A fixed 60 Hz simulation step under a free draw rate, on by default,
-//! with development keys to switch it and its parts.
+//! A fixed 60 Hz simulation step under a free draw rate, on unless the
+//! config's `[decoupled_rendering]` is off, with development keys to switch it and its
+//! parts.
 
 mod draw_side;
 mod interp;
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use grapnel::Context;
-use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromWindow,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::PCWSTR;
 
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
@@ -50,6 +46,12 @@ const MAX_STEPS: f32 = 4.0;
 /// A measured frame this close to one 60 FPS frame counts as exactly one.
 const SNAP: f32 = 0.05;
 const VANILLA_RATE: f64 = 60.0;
+/// The limiter target with no cap: a frame period of a microsecond, which no
+/// frame waits for.
+const UNCAPPED: f64 = 1.0e6;
+/// From the config: whether the step starts on, and the frame cap (0: none).
+static START_ON: AtomicBool = AtomicBool::new(true);
+static CAP: AtomicU32 = AtomicU32::new(0);
 /// The frame caps F6 steps through, in order, before it turns the cap off.
 const CAPS: [f64; 3] = [60.0, 40.0, 30.0];
 const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
@@ -190,12 +192,16 @@ impl State {
             self.hud = true;
             // The frame before ran the game's own steps: one draw's worth for K.
             self.paid = 1;
-            self.target = display_rate().unwrap_or(VANILLA_RATE);
+            self.target = match CAP.load(Relaxed) {
+                0 => UNCAPPED,
+                cap => f64::from(cap),
+            };
             self.stats = Stats::new(Some(Instant::now()));
+            let limit = self.limit();
             log(&format!(
-                "fixed step: on (F8), 60 Hz steps, frames limited to {} Hz, \
+                "fixed step: on (F8), 60 Hz steps, frames {}, \
                  interpolation on (F5), models on (F9), effects on (F4), hud on (F3)",
-                self.limit()
+                if limit < UNCAPPED { format!("limited to {limit} Hz") } else { "uncapped".to_string() }
             ));
         } else {
             log("fixed step: off (F8)");
@@ -267,9 +273,6 @@ impl State {
             interp::take_summary(),
         ));
         self.stats = Stats::new(Some(Instant::now()));
-        if game_in_front() {
-            self.target = display_rate().unwrap_or(self.target);
-        }
     }
 }
 
@@ -295,29 +298,6 @@ impl Stats {
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The refresh rate of the monitor that holds the foreground window, or
-/// `None` if Windows reports the hardware default (0 or 1).
-///
-/// Windows reports whole hertz, and a 1000/1001 mode as the integer below it
-/// (59 for 59.94 Hz). Those rates count as the next integer, as vanilla's 60
-/// does on a 59.94 Hz display: a limit just below the refresh rate leaves
-/// about one refresh a second without a new frame.
-fn display_rate() -> Option<f64> {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    let ok = unsafe {
-        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
-            && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
-    };
-    let hz = match mode.dmDisplayFrequency {
-        hz @ (23 | 29 | 47 | 59 | 119 | 143 | 239) => hz + 1,
-        hz => hz,
-    };
-    (ok && hz > 1).then_some(f64::from(hz))
 }
 
 /// The engine functions the hooks call, read from the `CALL rel32`s inside
@@ -390,7 +370,9 @@ fn at_limiter(ctx: &mut Context) {
     let mut s = state();
     if !s.started {
         s.started = true;
-        s.toggle();
+        if START_ON.load(Relaxed) {
+            s.toggle();
+        }
     }
     if game_in_front() {
         let pressed = |key: VIRTUAL_KEY| dev_key(key);
@@ -685,16 +667,18 @@ where
 }
 
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
-/// frame, while frames are drawn at the refresh rate of the monitor that
-/// holds the game window. On from the first frame; F8 switches it off and on
-/// while the game window is in front. The camera, the models and the actors are drawn between the
-/// last two steps (`interp`), which F5 switches off and on while the step
-/// runs, F9 the models and actors alone, F4 the effects alone, and F3 the
-/// popups, the billboard matrix, debris, damage numbers, bubble tails, the
-/// map clock and menu tweens alone. Trail ribbons move in 60 Hz steps. The
-/// draw's own clocks and state changes follow the steps too (`draw_side`).
-/// F6 caps the frame rate at 60, 40 or 30 FPS, or not at all, with the step
-/// on or off.
+/// frame, while frames are drawn at up to `cap` a second, or as fast as they
+/// can be with `cap` 0. On from the first frame if `on`; off, the game's own
+/// loop runs as it does without the fix, and the hooks still go in, as the
+/// frame hook also runs quick start. F8 switches it off and on while the game
+/// window is in front. The camera, the models and the actors are drawn
+/// between the last two steps (`interp`), which F5 switches off and on while
+/// the step runs, F9 the models and actors alone, F4 the effects alone, and
+/// F3 the popups, the billboard matrix, debris, damage numbers, bubble tails,
+/// the map clock and menu tweens alone. Trail ribbons move in 60 Hz steps.
+/// The draw's own clocks and state changes follow the steps too
+/// (`draw_side`). F6 caps the frame rate at 60, 40 or 30 FPS, or not at all,
+/// with the step on or off.
 ///
 /// # How it was found
 ///
@@ -775,10 +759,11 @@ where
 ///
 /// # Why it works
 ///
-/// - Limiter: the target is the monitor's refresh rate, and the one-shot
-///   override is cleared. While a movie plays the target stays 60: the movie
-///   branch runs no step and counts Presents. F6's cap lowers the target, and
-///   with the step off the override too, so the limiter waits for the cap.
+/// - Limiter: the target is the config's cap, or with none a rate no frame
+///   reaches, and the one-shot override is cleared. While a movie plays the target
+///   stays 60: the movie branch runs no step and counts Presents. F6's cap
+///   lowers the target, and with the step off the override too, so the
+///   limiter waits for the cap.
 /// - C: an accumulator in 60 FPS frames takes the wall time since the last
 ///   C, read from the performance counter as the game reads it, so the
 ///   frame times add up to the time played. R+0x64510 read once per frame
@@ -846,7 +831,9 @@ where
 /// the reset at once, and the other sites change nothing. Every hook is in
 /// before the limiter hook goes in last, so a failed install leaves the key
 /// unread.
-pub fn install(module: &ModuleInfo) -> bool {
+pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
+    START_ON.store(on, Relaxed);
+    CAP.store(cap, Relaxed);
     const LIMITER_SIG: &str = "0F 28 CE    48 8B C8    E8 ?? ?? ?? ??    48 8B CF    E8 ?? ?? ?? ??    85 C0    75 E4";
     const RESET_SIG: &str = "F6 85 68 57 18 00 20    75 25    48 83 BD 10 1E 00 00 00    74 13    8B 85 08 1E 00 00    \
          83 F8 03    74 10    83 C0 F7    83 F8 02    76 08    48 8B CD    E8 ?? ?? ?? ??";

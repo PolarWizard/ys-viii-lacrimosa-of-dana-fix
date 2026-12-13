@@ -19,6 +19,7 @@ pub struct Config {
     pub super_enable: bool,
     pub resolution: ResolutionConfig,
     pub hud: HudConfig,
+    pub decoupled_rendering: DecoupledRenderingConfig,
     pub run_in_background: RunInBackgroundConfig,
     pub quick_start: QuickStartConfig,
 }
@@ -29,6 +30,7 @@ impl Default for Config {
             super_enable: true,
             resolution: ResolutionConfig::default(),
             hud: HudConfig::default(),
+            decoupled_rendering: DecoupledRenderingConfig::default(),
             run_in_background: RunInBackgroundConfig::default(),
             quick_start: QuickStartConfig::default(),
         }
@@ -61,6 +63,23 @@ pub struct HudConfig {
 impl Default for HudConfig {
     fn default() -> Self {
         Self { enable: true }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default)]
+pub struct DecoupledRenderingConfig {
+    /// Draws frames past 60 a second while the game runs in fixed 60 Hz
+    /// steps ([`crate::fixes::fixed_step::install`]); off, the game's own
+    /// loop runs as it does without the fix.
+    pub enable: bool,
+    /// The most frames drawn a second; 0 is uncapped.
+    pub cap: u32,
+}
+
+impl Default for DecoupledRenderingConfig {
+    fn default() -> Self {
+        Self { enable: true, cap: 0 }
     }
 }
 
