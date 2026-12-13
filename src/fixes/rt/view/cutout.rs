@@ -329,6 +329,7 @@ impl Cutouts {
             let entry = free as u16;
             mark(texture, Mark { entry, generation, ..old });
             self.copying.push(Copying { texture: texture.clone(), view, layout, entry, size });
+            #[cfg(feature = "autotest")]
             log(&format!(
                 "rt: cut-out texture {}x{} (format {}) is traced by its alpha at {}x{}, entry {free} (generation {generation})",
                 desc.Width, desc.Height, desc.Format.0, size[0], size[1]

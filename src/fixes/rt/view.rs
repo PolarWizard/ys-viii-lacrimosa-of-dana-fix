@@ -1433,6 +1433,7 @@ impl Tracer {
             }
             if let Some(mesh) = self.meshes.get_mut(&key).filter(|_| vertices > 0) {
                 mesh.bounds = Some(bounds);
+                #[cfg(feature = "autotest")]
                 if mesh.leaf.is_some() {
                     log(&format!("rt: a mesh of {} triangles is traced as a leaf, its vertices within {bounds:?}", key.2 / 3));
                 }
