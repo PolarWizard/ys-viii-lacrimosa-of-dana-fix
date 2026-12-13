@@ -225,8 +225,9 @@ fn after_flush(ctx: &Context, first: bool) {
 /// what the camera last saw in its direction: each pass first stores, for
 /// every cell of a grid of world directions (azimuth about world up by
 /// elevation) that lies on screen, the scene colour and world position of
-/// the surface shown there, and empties the cells that show sky, so the cells
-/// off screen keep what was seen while they were on. Looking down at water
+/// the surface shown there, or for a cell that shows sky its colour and the
+/// camera's position, so the cells off screen keep what was seen while they
+/// were on. Looking down at water
 /// puts most of what it mirrors (trees, cliffs, the far shore) above the
 /// screen's top edge; without the grid those reflections vanish as the camera
 /// tilts. The cell's colour counts only where its surface lies at the hit,
@@ -244,7 +245,15 @@ fn after_flush(ctx: &Context, first: bool) {
 /// mirror copies upright trunks and posts into sharp stripes over the moving
 /// water. A
 /// ray that hits nothing takes the sky where its direction projects on
-/// screen, or a running average of the sky pixels in the top of the frame.
+/// screen. The far scenery (the hills, a lone tree out at sea) is not in the
+/// traced scene and the depth buffer holds it as sky, so its reflection is
+/// this lookup, and it lies where the mirrored direction points, above the
+/// screen's top once the camera tilts down to the water. Off screen the ray
+/// takes the grid's sky cells around its direction, which count less as the
+/// camera moves 10 to 20 m from where it saw them, as that scenery is not
+/// infinitely far; toward the screen's edges the screen gives way to them.
+/// Where neither holds sky, it takes a running average of the sky pixels in
+/// the top of the frame.
 /// It is mixed into the water's colour by Schlick's Fresnel with water's
 /// reflectance of 0.02 head on, so looking down the water keeps the game's
 /// look and at grazing angles it mirrors, and faded out as the surface turns

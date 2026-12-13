@@ -4,15 +4,17 @@
 // off screen now: one cell per direction of a grid over all world
 // directions, azimuth about world up by elevation, holding the scene colour
 // and the world position of the surface the screen showed in that direction
-// the last time it was on screen. A cell the screen shows the sky in is
-// emptied; one off screen keeps what it holds.
+// the last time it was on screen. A cell the screen shows the sky in holds
+// the sky's colour, with the far scenery the depth buffer holds as sky, and
+// where the camera stood. A cell off screen keeps what it holds.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 1) const int RECALL_WIDTH = 2048;
 layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 3) uniform sampler2D before;
-// Per cell: the colour, alpha 1 where the cell holds a surface, then the
-// surface's world position.
+// Per cell: the colour, alpha 1 where the cell holds a surface and 0.5 where
+// it holds the sky, then the surface's world position, or the camera's for
+// the sky.
 layout(binding = 6) buffer Recall {
     uvec4 cells[];
 };
@@ -45,7 +47,8 @@ void main() {
     float z = texelFetch(depth, px, 0).r;
     int i = cell.y * RECALL_WIDTH + cell.x;
     if (z <= 0.0 || z >= 1.0) {
-        cells[i] = uvec4(0u);
+        vec3 eye = transpose(mat3(view)) * -view[3].xyz;
+        cells[i] = uvec4(packUnorm4x8(vec4(texelFetch(before, px, 0).rgb, 0.5)), floatBitsToUint(eye));
         return;
     }
     vec2 ndc = (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);

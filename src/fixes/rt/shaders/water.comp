@@ -21,12 +21,16 @@
 // lies at the hit, and else its pixel keeps the water's own; toward the
 // screen's edges the screen's colour gives way to the recall's, and the
 // weight fades at the depth tolerance, so those regions have no hard
-// borders. A miss takes the sky
-// where its direction lies on screen, else the frame's average sky, unless
-// the eye cannot see the ray's start: at the foot of a rock face rising from
-// the water, the start lifted off the water can be inside the rock, and the
-// ray leaves the scene through its back; such a pixel keeps the water's own
-// colour, not a pale line of sky along the shore. The
+// borders. A miss takes the sky where its direction lies on screen, with the
+// far scenery the depth buffer holds as sky (the trees and hills past the
+// traced scene); else the sky the camera last saw in that direction, kept in
+// the recall too; else the frame's average sky. Toward the screen's edges
+// one gives way to the next, so the reflection of what the camera tilts off
+// stays. A miss whose start the eye cannot see takes none: at the foot of a
+// rock face rising from the water, the start lifted off the water can be
+// inside the rock, and the ray leaves the scene through its back; such a
+// pixel keeps the water's own colour, not a pale line of sky along the
+// shore. The
 // water's ripples, read as the slope of its own colour, tilt the mirror a
 // little, so it is not a sharp copy of upright things over moving water. The
 // reflection is blended in by Schlick's Fresnel for water (F0 0.02), weak
@@ -54,7 +58,8 @@ layout(binding = 5) buffer Stats {
     uint misses;
 };
 // What the camera has seen in each world direction, per cell: the colour,
-// alpha 1 where the cell holds a surface, then the surface's world position.
+// alpha 1 where the cell holds a surface and 0.5 where it holds the sky, then
+// the surface's world position, or the camera's for the sky.
 layout(binding = 6) readonly buffer Recall {
     uvec4 cells[];
 };
@@ -159,7 +164,40 @@ vec4 recall(vec3 p, float tol) {
     uvec4 kept = cells[cell.y * RECALL_WIDTH + cell.x];
     vec4 colour = unpackUnorm4x8(kept.x);
     float apart = distance(uintBitsToFloat(kept.yzw), toWorld * (p - view[3].xyz));
-    return vec4(colour.rgb, colour.a * (1.0 - smoothstep(2.0 * tol, 4.0 * tol, apart)));
+    return vec4(colour.rgb, step(0.75, colour.a) * (1.0 - smoothstep(2.0 * tol, 4.0 * tol, apart)));
+}
+
+// The sky the camera last saw in view-space direction d, from the four
+// recall cells around it, and how much of it they cover. The far scenery in
+// it is not infinitely far, so a cell counts less as the camera moves away
+// from where it saw it: fully within 10 m, not at all past 20.
+vec4 recallSky(vec3 d) {
+    mat3 toWorld = transpose(mat3(view));
+    vec3 w = toWorld * d;
+    vec3 eye = toWorld * -view[3].xyz;
+    vec2 at = vec2(fract(atan(w.y, w.x) / 6.2831853), asin(clamp(w.z, -1.0, 1.0)) / 3.1415927 + 0.5)
+            * vec2(RECALL_WIDTH, RECALL_HEIGHT) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 cell = ivec2((base.x + o.x + RECALL_WIDTH) % RECALL_WIDTH, clamp(base.y + o.y, 0, RECALL_HEIGHT - 1));
+        uvec4 kept = cells[cell.y * RECALL_WIDTH + cell.x];
+        vec4 colour = unpackUnorm4x8(kept.x);
+        vec2 share = mix(1.0 - f, f, vec2(o));
+        float weight = share.x * share.y * step(abs(colour.a - 0.5), 0.1)
+                     * (1.0 - smoothstep(10.0, 20.0, distance(uintBitsToFloat(kept.yzw), eye)));
+        sum += vec4(colour.rgb * weight, weight);
+    }
+    return sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a) : vec4(0.0);
+}
+
+// 0 at the screen's edges, 1 past a band in units of the height in from
+// them, so the sides of a wide screen fade over as narrow a band.
+float inside(vec2 uv, ivec2 size) {
+    vec2 margin = min(uv, 1.0 - uv) * vec2(float(size.x) / float(size.y), 1.0);
+    return smoothstep(0.0, 0.03, min(margin.x, margin.y));
 }
 
 float luma(ivec2 p, ivec2 size) {
@@ -257,11 +295,8 @@ void main() {
                                 vec3 sum = texelFetch(before, at, 0).rgb * match + seen.rgb * (1.0 - match) * seen.a;
                                 vec3 screen = (sum + (stand > 0.0 ? blurred(at, size) * stand : vec3(0.0))) / (sure + stand);
                                 // Toward the edges the screen gives way to the
-                                // recall, over a band in units of the height,
-                                // so the sides of a wide screen fade over as
-                                // narrow a band.
-                                vec2 margin = min(uv, 1.0 - uv) * vec2(float(size.x) / float(size.y), 1.0);
-                                float edge = smoothstep(0.0, 0.03, min(margin.x, margin.y));
+                                // recall.
+                                float edge = inside(uv, size);
                                 float onScreen = (sure + stand) * edge;
                                 float earlier = weight * (1.0 - edge);
                                 weight = onScreen + earlier;
@@ -272,10 +307,12 @@ void main() {
                         }
                     } else {
                         if (COUNT) atomicAdd(counts[3], 1u);
+                        vec4 earlier = recallSky(r);
+                        mirrored = mix(mirrored, earlier.rgb, earlier.a);
                         if (project(vec4(r, 0.0), uv)) {
                             ivec2 at = ivec2(uv * vec2(size));
                             if (isSky(texelFetch(depth, at, 0).r)) {
-                                mirrored = texelFetch(before, at, 0).rgb;
+                                mirrored = mix(mirrored, texelFetch(before, at, 0).rgb, inside(uv, size));
                             }
                         }
                         float reach = length(origin);
