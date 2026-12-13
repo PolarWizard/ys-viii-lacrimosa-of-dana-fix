@@ -382,11 +382,12 @@ fn fog_into_normals(module: &ModuleInfo) -> bool {
 /// * `Mesh_BuildDrawConstants` (0x1403040b0), which [`fog_into_normals`]
 ///   handles.
 ///
-/// `Game_Draw3DPass` (0x14028e4b0) calls the first three in that order
-/// under the profiler marker `DRAWSSAOBUF`, and the composite later under
-/// `DRAWSSAO`. After each check the next instruction on either path writes
-/// RAX or returns. The SSAO checks share their first ten bytes; the
-/// instruction after the `JNZ` tells them apart.
+/// `Game_Draw3DPass` (0x14028e4b0) calls generate, filter and
+/// `Post_HbaoPlus` in that order under the profiler marker `DRAWSSAOBUF`,
+/// and the composite later under `DRAWSSAO`. After each check, on either
+/// path, RAX is written before it is read again, or the function returns.
+/// The three SSAO checks match the same six bytes; the instruction after the
+/// `JNZ` tells them apart.
 ///
 /// # Why it works
 ///
