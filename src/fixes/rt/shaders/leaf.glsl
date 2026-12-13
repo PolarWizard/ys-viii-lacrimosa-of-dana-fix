@@ -48,9 +48,10 @@ float leafAlpha(uvec2 records, int instance, int triangle, vec2 b) {
         uv += weight[k] * uintBitsToFloat(uvec2(Words(leaf.vertices).w[at + 12u], Words(leaf.vertices).w[at + 13u]));
         alpha += weight[k] * float(Words(leaf.vertices).w[at + 10u] >> 24u);
     }
-    // The nearest point of the grid, the texture repeating.
+    // The nearest point of the grid, the texture repeating; the clamp also
+    // holds a coordinate that is not a number inside the entry.
     ivec2 size = ivec2(leaf.size & 0xffffu, leaf.size >> 16u);
-    ivec2 p = min(ivec2(fract(uv) * vec2(size)), size - 1);
+    ivec2 p = clamp(ivec2(fract(uv) * vec2(size)), ivec2(0), size - 1);
     uint word = Words(leaf.alpha).w[p.y * ((size.x + 3) / 4) + p.x / 4];
     return alpha * float((word >> (8 * (p.x & 3))) & 0xffu) / (255.0 * 255.0);
 }
