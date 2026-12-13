@@ -26,7 +26,7 @@ void main() {
     vec3 dir = normalize(ahead.xyz / ahead.w);
 
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, dir, 1.0e7);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0x03, vec3(0.0), 0.0, dir, 1.0e7);
     while (rayQueryProceedEXT(q)) {}
 
     vec3 color = vec3(0.10, 0.12, 0.20);

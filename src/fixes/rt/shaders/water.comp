@@ -95,6 +95,9 @@ shared uint counts[4];
 
 // The instance mask bit of the static meshes; the skinned instance has 0x02.
 const uint STATIC_INSTANCES = 0x01u;
+// The static and the skinned instances: every instance whose whole triangles
+// block a ray.
+const uint SOLID_INSTANCES = 0x03u;
 // The water scene's instance mask bits: the main pass's water, the
 // backdrop's sea.
 const uint NEAR_WATER = 0x01u;
@@ -286,7 +289,7 @@ void main() {
                         r = reflect(dir, upward);
                     }
                     rayQueryEXT s;
-                    rayQueryInitializeEXT(s, scene, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, r, 1.0e4);
+                    rayQueryInitializeEXT(s, scene, gl_RayFlagsOpaqueEXT, SOLID_INSTANCES, origin, 0.0, r, 1.0e4);
                     while (rayQueryProceedEXT(s)) {}
                     // A daylight blue until the sky is seen.
                     vec3 mirrored = sky.a == 0.0 ? vec3(0.55, 0.65, 0.80) : sky.rgb;

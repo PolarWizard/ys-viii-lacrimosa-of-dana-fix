@@ -125,7 +125,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         }
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0x03, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return vec4(1.0, LEAST_WIDTH, 0.0, 1.0);
@@ -156,7 +156,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // nearest blocker, whose distance sets the penumbra's width.
     rayQueryEXT sun;
     vec3 origin = hit + n * (0.02 + 0.002 * t);
-    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, light.xyz, 1.0e4);
+    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT, 0x03, origin, 0.0, light.xyz, 1.0e4);
     while (rayQueryProceedEXT(sun)) {}
     if (rayQueryGetIntersectionTypeEXT(sun, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
         // The scene's own shadow: the map's edge of the same caster would
@@ -180,7 +180,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
         vec3 aside = inverse(m) * vec3(held.xy, 0.0);
         rayQueryEXT beside;
-        rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
+        rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x03,
             origin + aside + n * max(-dot(aside, n), 0.0), max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
         while (rayQueryProceedEXT(beside)) {}
         if (rayQueryGetIntersectionTypeEXT(beside, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
