@@ -167,10 +167,9 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
     // Only a leaf's triangles are candidates: the ray takes the other
     // instances' hits itself. A candidate blocks where the leaf's alpha at
-    // the hit is solid. One the ray passes through
-    // at the map's occluders' distance, or nearer by the push the map holds
-    // grass with, is their caster: the map's shadow
-    // there is the leaf's own, which the scene now casts.
+    // the hit is solid. One the ray passes through at the map's occluders'
+    // distance, or nearer by the push the map holds grass with, is their
+    // caster: the map's shadow there is the leaf's own, which the scene casts.
     bool leaves = records != uvec2(0u);
     bool owned = false;
     // Off the surface by more than the hit's error at this distance; the

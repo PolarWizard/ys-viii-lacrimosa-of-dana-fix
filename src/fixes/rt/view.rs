@@ -121,7 +121,7 @@ pub static LAST_DROPPED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: how many of the last traced frame's instances the
-/// game did not draw that frame, and how many are leaves.
+/// game did not draw that frame, and how many leaf draws (records) it holds.
 #[cfg(feature = "autotest")]
 pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -1017,7 +1017,7 @@ struct Mesh {
 /// What a ray reads at a leaf instance, whose custom index is its record's
 /// place in the scene's records: the device addresses of the mesh's vertices
 /// and indices and of its texture's alpha, and the alpha grid's width and
-/// height. `shadow.comp` holds the same layout.
+/// height. `Leaf` in `leaf.glsl` holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 struct LeafRecord {
@@ -2308,6 +2308,16 @@ impl Tracer {
 /// point's average is merely old doubles the flicker in creases, and an
 /// average over more frames darkens whatever sways.
 ///
+/// The grass shaders' vertex shaders read a per-instance 4x3 from stream 1
+/// (`45_vv`: TEXCOORD5..7 times the vertex, then the world matrix); the
+/// replayed draw binds `R+0x648f0` (buffer), `+0x648f8` (stride, 0x34) and
+/// `+0x648fc` (instance count) for it, and map nodes bind
+/// `g_IdentityInstanceVB` 0x1406cb620 there. The records reach the buffer
+/// through `GpuBuffer_UpdateHolder` 0x14002faa0, whose three callers pass
+/// the identity stream's one record and the group objects' batches of at
+/// most 300 records (`GroupObj_DrawMap` 0x1404a83d0, right before it binds
+/// each holder).
+///
 /// # Why it works
 ///
 /// The matrices are copied when the game records them, keyed by buffer and
@@ -2390,8 +2400,8 @@ impl Tracer {
 /// points on them, as on grass, get no occlusion
 /// unless HBAO+ is kept. So are draws with a colour texture more than a
 /// twentieth of whose texels are see-through, below half alpha if the draw
-/// blends and below the alpha-test reference if it does not, such as grass
-/// clumps and flower patches: their alpha cuts the quads the scene would hold
+/// blends and below the alpha-test reference if it does not, and that are
+/// not leaves (below): their alpha cuts the quads the scene would hold
 /// whole, which would darken the ground around them. Each such texture is
 /// measured once on the GPU, a count over one of its small mip levels, and
 /// carries the result as D3D11 private data, which dies with it; until then
@@ -2400,10 +2410,10 @@ impl Tracer {
 /// A cut-out draw of the `04`, `19` and `23` shaders and their `r` variants
 /// (not their `u` variants, which move the texture coordinates by a
 /// constant) with the 88-byte vertex, two-sided or not, joins the scene as a
-/// leaf instead: an instance with its
-/// own mask bit, 0x04, and `FORCE_NO_OPAQUE`, so a ray whose mask holds the
-/// bit gets each of its triangles as a candidate, and its shader decides by
-/// the texture's alpha there whether the triangle blocks it. The sun's rays
+/// leaf instead: an instance with its own mask bit, 0x04, and
+/// `FORCE_NO_OPAQUE`, so a ray whose mask holds the bit gets each of its
+/// triangles as a candidate, and its shader decides by the texture's alpha
+/// there whether the triangle blocks it. The sun's rays
 /// do (see [`shadow`]) and the reflections' (see [`water`]); the occlusion's
 /// and the eye's rays have mask 0x03 and pass the leaves, as leaves that
 /// occlude darken the ground round every plant (0.3 to 0.6 ms more at
@@ -2427,22 +2437,16 @@ impl Tracer {
 /// grass into its shadow map ([`grass_shadows::casting`]), and `45r`'s never,
 /// as the game casts no shadow from them otherwise.
 ///
-/// How it was found: the grass shaders' vertex shaders read a per-instance
-/// 4x3 from stream 1 (`45_vv`: TEXCOORD5..7 times the vertex, then the
-/// world matrix); the replayed draw binds `R+0x648f0` (buffer), `+0x648f8`
-/// (stride, 0x34) and `+0x648fc` (instance count) for it, and map nodes
-/// bind `g_IdentityInstanceVB` 0x1406cb620 there. The buffer's writer is
-/// the only caller that passes a size of count x 0x34.
-///
-/// Why it works: the copy is taken at the write the draw reads, so an
-/// instance's box in the scene is where its triangles are drawn; one
-/// bottom-level structure serves every instance of a group. A ray's shader never reads the game's textures or
-/// buffers. The alpha of a leaf's texture is copied once, from its first mip
-/// level no larger than 512, into an entry of a 64 MB table in device
-/// memory, one byte per texel; the texture's private data names the entry
-/// and the entry's generation, so a texture whose entry went to another
-/// finds the generation changed and takes a new one. A new texture takes
-/// the entry no leaf of the last two scenes used, least recently used first;
+/// The copy is taken at the write the draw reads, so an instance's box in
+/// the scene is where its triangles are drawn; one bottom-level structure
+/// serves every instance of a group. A ray's shader never reads the game's
+/// textures or buffers. The alpha of a leaf's texture is copied once, from
+/// its first mip level no larger than 512, into an entry of a 64 MB table
+/// in device memory, one byte per texel; the texture's private data names
+/// the entry and the entry's generation, so a texture whose entry went to
+/// another finds the generation changed and takes a new one, and a kept
+/// leaf whose entry went waits for its next draw. A new texture takes the
+/// entry no leaf of the last two scenes used, least recently used first;
 /// with none free, its draws are left out. The leaf's vertices and indices
 /// are copied once from DXVK's buffers into blocks of device memory, freed
 /// with the mesh. Each scene's leaf instances carry as custom index their
@@ -2450,9 +2454,10 @@ impl Tracer {
 /// indices and the alpha entry and the alpha's size, which the frame's
 /// command buffer writes, when it differs from the last, before it builds
 /// the top level: the passes submitted before it trace the last top level
-/// with the last records, and those after it the new ones. Numpad 6, a debug switch, traces and averages the
-/// occlusion at a third of the resolution instead of half, for less than
-/// half the rays: creases come out softer and lighter, as each occlusion
+/// with the last records, and those after it the new ones.
+///
+/// Numpad 6, a debug switch, traces and averages the occlusion at a third
+/// of the resolution instead of half, for less than half the rays: creases come out softer and lighter, as each occlusion
 /// pixel and each averaged block then covers one and a half times the
 /// screen in each direction.
 pub fn capture_scene(module: &ModuleInfo) -> bool {

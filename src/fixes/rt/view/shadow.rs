@@ -1112,8 +1112,8 @@ pub fn after_main_pass() {
 /// Each sample also filters
 /// the game's shadow map as the receivers' shaders do, by the filter value
 /// their cb0 holds but with the spiral's value capped at 4, and keeps that
-/// share only for casters the scene does not hold, such as trees' leaf
-/// cards, which are cut-outs: where the sun ray hits, the share is 1, as
+/// share only for casters the scene does not hold, such as see-through
+/// surfaces and cut-outs that are not leaves: where the sun ray hits, the share is 1, as
 /// the map's own soft edge of the same caster would only widen the traced
 /// one; where it misses and the map's occluding taps lie off to one side of
 /// the point, a second ray toward the sun from under their mean offset, over
@@ -1127,16 +1127,22 @@ pub fn after_main_pass() {
 /// and its vertices' texture coordinates and colour alpha from the leaf's
 /// record, and the texture's alpha at the hit from the alpha table, at the
 /// nearest stored texel with the texture repeating; the triangle blocks
-/// where their product is a half or more, the median of the 4x4 dither
-/// (0.062 to 0.994) the game's shadow pass discards its casters' pixels by,
-/// so the traced shadow covers what the map's does. The map still holds
-/// the leaves' shadows, so its share must not count for them: a leaf
-/// triangle the sun ray passes through, where the alpha is clear, within
-/// the same stretch around the map's occluders' distance marks them as the
-/// leaf's, and the ray from beside the point takes the leaves as whole
-/// triangles, as the map's filter spreads a leaf's shadow over its gaps.
-/// A leaf's own surface keeps the game's shadow map: the eye's ray passes
-/// it, so the mask at its pixels is of the surface behind.
+/// where their product is 0.9 or more, which puts the traced outline just
+/// inside the drawn leaf (at a half it lies one to two texels outside, and
+/// a canopy's gaps close). The map still holds the leaves' shadows, so its
+/// share must not count for them. A leaf triangle the sun ray passes
+/// through where the alpha is clear marks the map's occluders as the
+/// leaf's when the crossing lies within the margin of their distance, or
+/// up to 0.2 m nearer the sun, where the game's shadow pass pushes grass.
+/// The ray from beside the point takes the leaves as whole triangles, as
+/// the map's filter spreads a leaf's shadow over its gaps; where it finds
+/// nothing, a third ray tests the leaves alone over the 0.2 m before its
+/// stretch, for the pushed grass. The traced leaves keep their rest pose,
+/// while the grass shaders, the shadow pass's included, sway the vertices
+/// with the wind: where a swayed leaf's map shadow falls outside the traced
+/// one, the map's share stays. A leaf's own surface keeps the game's shadow
+/// map: the eye's ray passes it, so the mask at its pixels is of the
+/// surface behind.
 /// The mask has a texel per pixel, padded so every pixel's centre falls on a
 /// texel corner within the band the shaders' edge fade leaves whole; mode
 /// 1's gathers, at the centre and one texel along each diagonal by the
