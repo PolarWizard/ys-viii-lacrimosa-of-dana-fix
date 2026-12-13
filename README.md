@@ -13,6 +13,7 @@
 - Removes the round blob shadow under characters
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Runs the game's SSAO at the render resolution instead of a fixed 1920x1080
+- Ray traces ambient occlusion, sun shadows and water reflections on a GPU with ray tracing, through DXVK (included)
 - Keeps characters, enemies and party members drawn when the camera comes near them
 - Keeps the game running and audible when its window loses focus
 - Ignores the keyboard, pads and mouse buttons while another window is in front
