@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::fixes::commands;
-use crate::fixes::scene::WIDE_MAP;
 use crate::utils::{
     ModuleInfo, SignatureHook, detour_at, find, hook_at, log_error, pattern_scan_all, read, rip_target, write,
 };
@@ -101,10 +100,9 @@ fn close() {
     unsafe { write(renderer + CANVAS_SCALE, f32::from_bits(SAVED_SCALE.load(Relaxed))) };
 }
 
-/// Whether the world map spans the screen: its hooks are in and Insert's
-/// wide-map switch, shared with the area map, is on.
+/// Whether the world map spans the screen: every hook is in.
 fn wide() -> bool {
-    INSTALLED.load(Relaxed) && WIDE_MAP.load(Relaxed)
+    INSTALLED.load(Relaxed)
 }
 
 unsafe extern "system" fn draw(menu: usize) {
@@ -141,8 +139,7 @@ unsafe extern "system" fn soft_rect(
 
 /// Shows the world map's 3D map across the whole screen, so that a wider
 /// screen sees more of the island at the sides, and keeps its panels, text
-/// and buttons in the fit rect. Insert, the area map's wide-map switch,
-/// turns it off and on, at once with the map open; off, the whole menu is
+/// and buttons in the fit rect. Until every hook is in, the whole menu stays
 /// boxed to the fit rect.
 ///
 /// # How it was found

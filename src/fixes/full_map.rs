@@ -4,7 +4,7 @@
 //! buttons stay in the fit rect, where the mouse is accepted.
 //!
 //! [`crate::fixes::scene::fix_full_map`] installs these after its backdrop
-//! hooks; they follow its Insert switch through [`wide`].
+//! hooks; [`wide`] says whether all of them are in.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -26,8 +26,8 @@ const CANVAS_SCALE: usize = 0x644e8;
 /// vertices, under the 1 MB dynamic vertex buffer.
 const FOG_CHUNK: i32 = 32768;
 
-/// Whether the map is drawn across the whole screen: every hook is in and
-/// Insert has not switched the wide map off.
+/// Whether the map is drawn across the whole screen: every hook, the
+/// backdrop's included, is in.
 pub fn wide() -> bool {
     INSTALLED.load(Relaxed) && WIDE_MAP.load(Relaxed)
 }

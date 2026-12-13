@@ -386,7 +386,6 @@ fn at_limiter(ctx: &mut Context) {
     super::characters::poll_key();
     super::grass_shadows::poll_key();
     super::hud::poll_key();
-    super::scene::poll_key();
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if !s.started {

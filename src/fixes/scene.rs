@@ -14,35 +14,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_INSERT};
-
 use crate::fixes::{commands, full_map};
-use crate::fixes::window::game_in_front;
 use crate::utils::{
     ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target,
     write_code,
 };
 
 /// Whether the full-screen map shows the live scene and its backdrop across
-/// the screen: set once its hooks are in; Insert turns it off to compare with
-/// the map boxed to 16:9. The world map follows the same switch.
+/// the screen: set once its hooks are in.
 pub(super) static WIDE_MAP: AtomicBool = AtomicBool::new(false);
-static WIDE_MAP_KEY_DOWN: AtomicBool = AtomicBool::new(false);
-
-/// Called once per drawn frame from the main loop: Insert, edge-triggered with
-/// the game window in front, switches the wide maps on or off. The area map's
-/// capture is taken when it opens, so reopen it after switching; the world
-/// map switches at once.
-pub fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_INSERT.0)) } as u16 & 0x8000 != 0;
-    #[cfg(feature = "autotest")]
-    let down = down || crate::fixes::autotest::key_down(i32::from(VK_INSERT.0));
-    if down && !WIDE_MAP_KEY_DOWN.swap(down, Relaxed) && game_in_front() {
-        let on = !WIDE_MAP.fetch_xor(true, Relaxed);
-        log(&format!("scene: wide area and world maps {} (Insert)", if on { "on" } else { "off" }));
-    }
-    WIDE_MAP_KEY_DOWN.store(down, Relaxed);
-}
 
 /// The title backdrop's projection setup in `FUN_14035b470`: the aspect load
 /// `MOVSS XMM2,[rip+disp32]` 14 bytes in, then the FOV load and the call to
