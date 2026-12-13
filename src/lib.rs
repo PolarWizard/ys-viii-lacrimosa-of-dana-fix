@@ -67,8 +67,13 @@ fn main(this_module: HMODULE) {
         let module = ModuleInfo::new(handle);
         log_open(this_module, &module);
 
+        // An autotest build without its save guard must not reach the game's autosave.
         #[cfg(feature = "autotest")]
-        report("autotest", fixes::autotest::install(&module));
+        if !fixes::autotest::install(&module) {
+            log_error("main: autotest not applied, ending the process -- see the lines above");
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+        }
 
         let config = config::load(this_module);
         if !config.super_enable {

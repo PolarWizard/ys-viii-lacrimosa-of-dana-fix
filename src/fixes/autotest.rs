@@ -3,7 +3,8 @@
 //! virtual pad and keys, the ray-traced modes and screenshots, one command
 //! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
 //! after. The game never saves: `Game_SaveData` returns at once, and every
-//! write under the save folders is refused.
+//! write under the save folders is refused; a build that cannot put both in
+//! place ends the process before the game starts.
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
