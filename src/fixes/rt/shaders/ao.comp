@@ -29,7 +29,11 @@
 // skinned mesh casts its rays past the skinned meshes, so a character's arms,
 // hair cards and clothes do not darken each other; the ground and other
 // static occluders still darken it, and rays from other points still hit
-// characters and mark the point moving.
+// characters and mark the point moving. Its rays leave over the normal the
+// game drew there, not the hit triangle's: a character's triangles are
+// coarse and shaded smooth by its vertex normals, and over each flat
+// triangle's own hemisphere the static occluders' share changes from one
+// triangle to the next, which shades the character triangle by triangle.
 // A point whose average over the previous frames has settled casts fewer of
 // its four rays, by how open that average is: one of them where next to
 // nothing is hit, two where little is, each frame the next of them in turn.
@@ -47,6 +51,10 @@ layout(binding = 4, rgba16f) uniform writeonly image2D occlusion;
 // depth, how many frames it holds (none where the traced scene did not hold
 // the point), and 1 if a skinned mesh was on or near the block.
 layout(binding = 6) uniform sampler2D previous;
+// The main pass's normals target: the drawn surface's view-space normal,
+// its vertex normals interpolated, as N.xy * 0.5 + 0.5 in red and green,
+// and 1 in alpha where a model wrote it.
+layout(binding = 10) uniform sampler2D normals;
 
 layout(push_constant) uniform Params {
     // The game's projection, row-vector, which GLSL's column-major mat4
@@ -143,6 +151,15 @@ void main() {
         n = -n;
     }
     bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED) != 0u;
+    // On a skinned mesh, the drawn normal; its z, which the target leaves
+    // out, points along the view axis toward the eye.
+    if (moving) {
+        vec4 drawn = texelFetch(normals, dp * textureSize(normals, 0) / dsize, 0);
+        if (drawn.a > 0.5) {
+            vec2 xy = drawn.xy * 2.0 - 1.0;
+            n = normalize(vec3(xy, -sign(p.z) * sqrt(max(1.0 - dot(xy, xy), 0.0))));
+        }
+    }
     uint cull = moving ? STATIC_INSTANCES : SOLID_INSTANCES;
     vec3 t = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 b = cross(n, t);

@@ -2397,6 +2397,21 @@ impl Tracer {
 /// positions. Within one frame the draws' cb0 copies hold more than one
 /// view matrix, so no single one of them is the frame's camera.
 ///
+/// The skinned vertex shaders write the view-space vertex normal for the
+/// pixel shaders: in `15b_vv`, TEXCOORD3 is the skinned normal turned by the
+/// world matrix (cb0 rows 0-2), normalized, turned by the view matrix (rows
+/// 4-6), normalized again. The view rows are the ones that take the world
+/// position to the point the projection (rows 8-11) places, so the normal is
+/// in the space the depth buffer's points are rebuilt in. The character pixel
+/// shaders (`15_p`, `17_p`, `166_p`, `00_p`, `32_p`) write it to the normals
+/// target as `(N.xy * 0.5 + 0.5, ..., 1)` where `zwrite` is above 0, and
+/// `(N * 0.5 + 0.5, 1)` where it is 8. Characters are coarse meshes that
+/// those normals shade smooth. In the harness, a character stood by a wall,
+/// barrels and a ship's deck. Traced over the hit triangle's normal, the
+/// occlusion showed each triangle of the arms, legs and face as a flat patch.
+/// Traced over the drawn normal, it showed smooth gradients with the same
+/// mean darkening.
+///
 /// Every model pixel shader samples its colour texture at slot 0 and discards
 /// the pixel when that alpha times the vertex alpha is below `altest`, the
 /// first float of its cb0 (DXBC of the `usershd` pixel shaders: `mad` of
@@ -2483,7 +2498,10 @@ impl Tracer {
 /// the air, hit the ground at once and darken a ring round every plant). In
 /// the harness the points of the surfaces the scene holds lay within 2 mm
 /// plus 0.05% of the distance of them. A held point is shaded from the
-/// ray's hit, with the hit triangle's normal. Each casts four short rays weighted
+/// ray's hit, with the hit triangle's normal, or on a skinned mesh with the
+/// normal the game drew there, read from the normals target (its z, left
+/// out there, points toward the eye), so a character shades smooth as it is
+/// drawn. Each casts four short rays weighted
 /// by their nearest hit's distance, each 4x4 block of pixels covering 64
 /// directions, which turn each frame. A point casts fewer of the four where
 /// the last frame's average at it, found as the filter pass finds it, holds
