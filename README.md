@@ -8,8 +8,11 @@
 - Constrains the HUD, menus and dialogue to a centered 16:9 region
 - Places speech bubbles, damage numbers and enemy gauges over their characters, and shows enemy gauges, damage numbers and lock-on sights over characters in the side areas too
 - Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade and the scene behind the full-screen map across the whole screen
+- Shows the area map and the world map across the whole screen, with their panels and buttons in the 16:9 region
 - Renders at the resolution set in the config
 - Removes the round blob shadow under characters
+- Lets grass cast shadows and draws the sun's shadows sharper
+- Runs the game's SSAO at the render resolution instead of a fixed 1920x1080
 - Keeps characters, enemies and party members drawn when the camera comes near them
 - Keeps the game running and audible when its window loses focus
 - Ignores the keyboard, pads and mouse buttons while another window is in front
@@ -28,7 +31,8 @@
 - Saves options with every system save, so changes survive a crash
 - Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
 - Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
-- Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch and an event queue overflow
+- Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch, an event queue overflow and a crash a few seconds after launch
+- Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison
 - Logs the engine's warnings and writes fuller crash dumps
 - Shows Xbox or PlayStation button prompts to match the connected controller
 - Fixes the world map being squeezed horizontally
