@@ -36,18 +36,19 @@ pub fn get_instance_proc_addr() -> vk::PFN_vkGetInstanceProcAddr {
     *GET_INSTANCE_PROC_ADDR.get().unwrap()
 }
 
-/// Whether `device` offers every extension ray tracing needs.
-fn supports_ray_tracing(device: vk::PhysicalDevice) -> bool {
+/// The first extension ray tracing needs that `device` does not offer, or
+/// `None` if it offers them all. A failed enumeration counts as none offered.
+fn missing_extension(device: vk::PhysicalDevice) -> Option<&'static CStr> {
     let enumerate = ENUMERATE_EXTENSIONS.get().unwrap();
     let mut count = 0;
-    if unsafe { enumerate(device, std::ptr::null(), &mut count, std::ptr::null_mut()) } != vk::Result::SUCCESS {
-        return false;
+    let mut props = Vec::new();
+    if unsafe { enumerate(device, std::ptr::null(), &mut count, std::ptr::null_mut()) } == vk::Result::SUCCESS {
+        props = vec![vk::ExtensionProperties::default(); count as usize];
+        if unsafe { enumerate(device, std::ptr::null(), &mut count, props.as_mut_ptr()) } != vk::Result::SUCCESS {
+            props.clear();
+        }
     }
-    let mut props = vec![vk::ExtensionProperties::default(); count as usize];
-    if unsafe { enumerate(device, std::ptr::null(), &mut count, props.as_mut_ptr()) } != vk::Result::SUCCESS {
-        return false;
-    }
-    EXTENSIONS.iter().all(|want| props.iter().any(|p| p.extension_name_as_c_str() == Ok(*want)))
+    EXTENSIONS.into_iter().find(|want| !props.iter().any(|p| p.extension_name_as_c_str() == Ok(*want)))
 }
 
 /// Whether the create info's feature chain enables buffer device addresses,
@@ -83,8 +84,17 @@ unsafe extern "system" fn create_device(
 ) -> vk::Result {
     let original = CREATE_DEVICE.get().unwrap();
     let base = unsafe { &*info };
-    if RT_DEVICE.load(Relaxed) != 0 || !supports_ray_tracing(physical_device) || !unsafe { enables_device_addresses(base) } {
-        log_warn("rt: creating the Vulkan device without ray tracing (unsupported, or no buffer device addresses)");
+    let without = if RT_DEVICE.load(Relaxed) != 0 {
+        Some("ray tracing is already on another device".to_string())
+    } else if let Some(missing) = missing_extension(physical_device) {
+        Some(format!("the GPU's Vulkan driver lacks {}", missing.to_string_lossy()))
+    } else if !unsafe { enables_device_addresses(base) } {
+        Some("DXVK does not enable buffer device addresses".to_string())
+    } else {
+        None
+    };
+    if let Some(why) = without {
+        log_warn(&format!("rt: creating the Vulkan device without ray tracing: {why}"));
         return unsafe { original(physical_device, info, allocator, device) };
     }
     let given = unsafe { std::slice::from_raw_parts(base.pp_enabled_extension_names, base.enabled_extension_count as usize) };
