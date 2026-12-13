@@ -549,7 +549,18 @@ struct Params {
     /// Elements 10 and 14 of the backdrop's projection, which turn its depth
     /// into view-space z; 0 when no backdrop sea is placed.
     backdrop: [f32; 2],
+    unused: u32,
+    /// The device address of the scene's leaf records, at a multiple of 8
+    /// bytes as the shader's `uvec2` is; 0 keeps the leaves out of the
+    /// reflected rays.
+    records: [u32; 2],
 }
+
+const _: () = assert!(std::mem::offset_of!(Params, records) == 224, "water.comp's std430 places `records` at 224");
+
+/// For the test harness, whether the reflected rays leave the leaves out.
+#[cfg(feature = "autotest")]
+pub static TEST_NO_LEAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What one water pass writes from the host or reads while it runs. A frame
 /// can run two passes, one per late-pass layer, so two of these take turns,
@@ -946,6 +957,9 @@ impl Water {
             .dst_acceleration_structure(self.tlas)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(placed)];
+        let records = tracer.records.address;
+        #[cfg(feature = "autotest")]
+        let records = if TEST_NO_LEAVES.load(Relaxed) { 0 } else { records };
         let params = Params {
             projection,
             unproject: unproject.map(|x| x as f32),
@@ -953,6 +967,8 @@ impl Water {
             rect: [left, top, right - left, bottom - top].map(|x| x as i32),
             show: u32::from(VIEW.load(Relaxed)),
             backdrop,
+            unused: 0,
+            records: [records as u32, (records >> 32) as u32],
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let all = Stage::ALL_COMMANDS;
