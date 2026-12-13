@@ -17,7 +17,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{GUID, w};
 
-use crate::utils::{ModuleInfo, log, log_error};
+use crate::utils::{ModuleInfo, log, log_error, log_warn};
 
 /// `IDXGIVkInteropDevice`: DXVK's interface for running Vulkan work on the
 /// device behind a D3D11 device.
@@ -125,8 +125,18 @@ pub fn before_device_creation() {
 
 /// Called by the device-creation hook with the new D3D11 device: when DXVK's
 /// device has ray tracing, takes its Vulkan handles and runs the self-test.
+/// With ray tracing enabled and no such device (the system's d3d11.dll,
+/// another wrapper, or a GPU without the extensions), logs once that the
+/// game's own effects stay.
 pub fn after_device_creation(device: *mut c_void) {
-    if device.is_null() || !vulkan::ray_tracing_enabled() || INTEROP.get().is_some() {
+    if device.is_null() || INTEROP.get().is_some() {
+        return;
+    }
+    if !vulkan::ray_tracing_enabled() {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if ENABLED.load(Relaxed) && !WARNED.swap(true, Relaxed) {
+            log_warn("rt: the D3D11 device is not DXVK's with ray tracing, so the game draws its own occlusion, shadows and water");
+        }
         return;
     }
     let mut this: *mut c_void = std::ptr::null_mut();
