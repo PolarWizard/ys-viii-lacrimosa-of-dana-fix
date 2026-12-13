@@ -9,9 +9,14 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, write};
 /// game's own `_ssao` size until then.
 static RENDER_SIZE: [AtomicI32; 2] = [AtomicI32::new(1920), AtomicI32::new(1080)];
 
+/// The tallest `_ssao`: a taller render size (a render scale above 100 %)
+/// keeps its aspect at this height.
+const MAX_HEIGHT: i32 = 2160;
+
 /// The size of `_ssao`, and that of `_ssao2`/`_ssao3`.
 fn buffer_sizes() -> ([i32; 2], [i32; 2]) {
-    let full = [RENDER_SIZE[0].load(Relaxed), RENDER_SIZE[1].load(Relaxed)];
+    let [w, h] = [RENDER_SIZE[0].load(Relaxed), RENDER_SIZE[1].load(Relaxed)];
+    let full = if h > MAX_HEIGHT { [(i64::from(w) * i64::from(MAX_HEIGHT) / i64::from(h)) as i32, MAX_HEIGHT] } else { [w, h] };
     (full, full.map(|side| side / 2))
 }
 
@@ -63,8 +68,8 @@ fn buffer_sizes() -> ([i32; 2], [i32; 2]) {
 /// # Why it works
 ///
 /// One hook after the last immediate is stored overwrites the three
-/// descriptions with the render size and half of it, before the creation
-/// loop reads them. Four hooks give the passes the same numbers: the
+/// descriptions with the render size (at most 2160 high) and half of it,
+/// before the creation loop reads them. Four hooks give the passes the same numbers: the
 /// viewport arguments (R9D and the stack slot at RSP+0x20) and the quad
 /// floats of the first two passes, the blur's source areas, and the
 /// composite's texture coordinates. Viewport, quad and target then agree
@@ -74,7 +79,9 @@ fn buffer_sizes() -> ([i32; 2], [i32; 2]) {
 /// covers the same share of the screen in both directions at every aspect
 /// ratio, and the blur's two-texel offsets shrink with the texel. The game
 /// creates the three targets whatever the ambient occlusion setting, so they
-/// hold 1.5 times the render size's pixels instead of 3.1 million.
+/// hold 1.5 times the pixels of the render size, or of its aspect at 2160
+/// high, instead of 3.1 million. The composite stretches `_ssao3` over the
+/// render size whatever its size, as it stretched 960x540 before.
 ///
 /// Nothing is hooked unless all five sites are found. The pass hooks are
 /// installed first and write the game's own numbers until the targets hook,
@@ -147,4 +154,21 @@ pub fn match_render_size(module: &ModuleInfo) -> bool {
             write(desc + 2 * DESC_STRIDE, half);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffers_follow_the_render_size_up_to_2160_high() {
+        let sizes = |w, h| {
+            RENDER_SIZE[0].store(w, Relaxed);
+            RENDER_SIZE[1].store(h, Relaxed);
+            buffer_sizes()
+        };
+        assert_eq!(sizes(7680, 2160), ([7680, 2160], [3840, 1080]));
+        assert_eq!(sizes(15360, 4320), ([7680, 2160], [3840, 1080]));
+        assert_eq!(sizes(1920, 1080), ([1920, 1080], [960, 540]));
+    }
 }
