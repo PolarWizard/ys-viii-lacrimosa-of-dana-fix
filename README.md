@@ -10,6 +10,7 @@
 - Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade and the scene behind the full-screen map across the whole screen
 - Shows the area map and the world map across the whole screen, with their panels and buttons in the 16:9 region
 - Renders at the resolution set in the config
+- Caps the render size at D3D11's 16384 pixels a side, so a high render scale works on very wide screens
 - Removes the round blob shadow under characters
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Runs the game's SSAO at the render resolution instead of a fixed 1920x1080
@@ -30,7 +31,9 @@
 - Keeps an action bound to a mouse button down while the button is held, as with a key
 - Stops a button that was already held when a map change, load or save began from counting as pressed again afterwards
 - Saves options with every system save, so changes survive a crash
+- Keeps settings.ini beside the game's exe when a launcher or shortcut starts the game from another folder
 - Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
+- Falls back to windowed mode instead of crashing, then and at every later start, when a switch to fullscreen or borderless fails
 - Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
 - Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch, an event queue overflow and a crash a few seconds after launch
 - Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison
