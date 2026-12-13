@@ -436,7 +436,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
     /// Whether the area's occlusion strength, as the hook last read it, is 0
     /// or below.
     static NO_STRENGTH: AtomicBool = AtomicBool::new(false);
-    // shortcut: with a signature missing its check is not hooked, so at SSAO or Off, or in an area of strength 0, no HBAO+ command runs and the shadow swap reuses an old mask; gate tracing() on both if a game update ever breaks one.
+    // shortcut: with a signature missing its check is not hooked, so at SSAO or Off, or in an area of strength 0, no HBAO+ command runs: the shadows stay the game's, but the water reflects the last traced scene; gate tracing() on both if a game update ever breaks one.
     let tag = "rt (HBAO+ strength check)";
     // The JNC, after the MOVSS and the COMISS.
     if let Some(at) = find(module, &SignatureHook { tag, signature: STRENGTH_CHECK_SIG, offset: 11 }) {
@@ -870,7 +870,7 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// ([`follow_switches_over_ao_option`]), so `pass` runs only while that
 /// option is HBAO+ and the strength is above 0, and the occlusion is traced
 /// only while the strength is above 0.
-pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
+pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if water::is_marker(entry) {
         water::run_marker(entry);
         return 0;
@@ -885,7 +885,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     let frame = FRAMES.fetch_add(1, Relaxed);
     skin::next_frame();
     poll_keys();
-    shadow::after_main_pass();
+    shadow::after_main_pass(renderer);
     let scene = SCENE.with(|s| s.borrow_mut().take());
     let work = if VIEW.load(Relaxed) {
         scene.map(|target| (target, Pass::View))

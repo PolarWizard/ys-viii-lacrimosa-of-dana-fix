@@ -912,7 +912,7 @@ unsafe extern "system" fn hbao(a: usize, b: usize, c: usize, d: usize) -> usize 
     if on {
         with(|p| p.mark((HBAO_LABEL, HBAO)));
     }
-    let result = super::rt::around_hbao(b, || unsafe { original(HBAO_FN)(a, b, c, d) });
+    let result = super::rt::around_hbao(a, b, || unsafe { original(HBAO_FN)(a, b, c, d) });
     if on {
         with(|p| p.mark(p.tag));
     }

@@ -56,6 +56,9 @@ const SUN_RADIUS: f64 = 0.1;
 /// hard edges of `SUN_RADIUS`.
 const SOFT_RADIUS: f64 = 0.5;
 
+/// The renderer's Present count.
+const PRESENTS: usize = 0x644fc;
+
 /// `Gfx_RecordSetCB`'s stage numbers for the vertex and pixel shaders.
 const VS: u32 = 5;
 const PS: u32 = 6;
@@ -416,12 +419,12 @@ struct Tally {
     submit: Duration,
 }
 
-/// The state between two HBAO+ commands: whether one has run, so the game
-/// draws its 3D frame; the view and projection the mask was last written for;
-/// and the tallies.
+/// The state between two HBAO+ commands: the renderer's Present count at
+/// the last, which opens the window; the view and projection the mask was
+/// last written for; and the tallies.
 #[derive(Default)]
 struct Window {
-    open: bool,
+    opened: Option<u32>,
     camera: Option<[u32; 32]>,
     tally: Tally,
     /// Windows since a mode was switched on, for the periodic log line.
@@ -903,6 +906,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         }
 
         let camera: [u32; 32] = std::array::from_fn(|i| m[16 + i].to_bits());
+        let presents = read::<u32>(r + PRESENTS);
         let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
         let written = MASKER.with(|slot| -> Res<bool> {
             let mut slot = slot.borrow_mut();
@@ -925,6 +929,11 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             };
             WINDOW.with(|w| -> Res<bool> {
                 let w = &mut *w.borrow_mut();
+                // Past the frame after the HBAO+ command, a frame drew without
+                // one: the scene and the mask are of an older frame.
+                if !w.opened.is_some_and(|at| presents.wrapping_sub(at) <= 1) {
+                    return Ok(false);
+                }
                 if w.camera == Some(camera) && masker.mask.as_ref().is_some_and(|m| m.target == target && (m.width, m.height) == mask_size(target.0, target.1)) {
                     return Ok(true);
                 }
@@ -937,7 +946,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                 // Once the frame's HBAO+ command has run, at most two passes
                 // until the next: the main pass's camera, and the late
                 // passes' of the frame before.
-                if !w.open || w.tally.passes >= 2 {
+                if w.tally.passes >= 2 {
                     return Ok(false);
                 }
                 let params = if CHECKER.load(Relaxed) {
@@ -1013,10 +1022,10 @@ unsafe fn after_draw(r: usize) {
     }
 }
 
-/// Called at the HBAO+ command, once the main pass is drawn: switches the
-/// shadow modes on their keys, publishes the tallies and lets the next frame
-/// write its mask.
-pub fn after_main_pass() {
+/// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
+/// switches the shadow modes on their keys, publishes the tallies and lets
+/// the next frame write its mask.
+pub fn after_main_pass(renderer: usize) {
     let keys = [(VK_NUMPAD3, &CHECKER, "shadow checkerboard test (Numpad 3)"), (VK_NUMPAD2, &TRACED, "ray-traced sun shadows (Numpad 2)")];
     let mut switched = false;
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
@@ -1052,7 +1061,7 @@ pub fn after_main_pass() {
                 tally.submit.as_micros()
             ));
         }
-        w.open = true;
+        w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         w.camera = None;
     });
 }
@@ -1070,7 +1079,13 @@ pub fn after_main_pass() {
 /// test at 0x140017511 before and join at 0x1400175b4 after. The commands are
 /// recorded on the main thread and replayed on it by `CmdCue_Execute`
 /// (0x14001dd70) before the next frame is recorded, so the constant copies
-/// taken at record time are still the frame's at replay. At record time the
+/// taken at record time are still the frame's at replay. The Present
+/// function (0x14002f060) records the Present command, type 0x26, whose
+/// recording closes the command list and replays the rest of the frame
+/// (`CmdCue_Close` 0x14002e770, from `Gfx_SetRenderState` 0x14002d430). Only
+/// then does it add 1 to the renderer's Present count `R+0x644fc`
+/// (0x14002f2f1), so every command of a frame, replayed then or earlier in
+/// the frame, sees one count, and the next frame's one more. At record time the
 /// bound vertex program slot is `R+0x1ee8` (`Mesh_RecordDraw` sets it at
 /// 0x14001cf3a, before it uploads the vertex constants), whose shader index is
 /// `*(R+0x1f58 + slot*0x20)`; at replay the bound vertex shader is `R+0x1ec8`
@@ -1118,7 +1133,11 @@ pub fn after_main_pass() {
 /// the game had bound, so its state caches still hold. The mask is written
 /// by a Vulkan submission of its own before the first such draw for each
 /// camera, after DXVK's work up to it, at most twice between two HBAO+
-/// commands, so not while the game draws menus.
+/// commands, so not while the game draws menus. The swap and the mask pass
+/// run only in the frame of the last HBAO+ command or the frame after, by
+/// the Present count it saw: a frame without that command, such as the
+/// first after a menu or a loading screen, would trace a scene of an older
+/// frame or reuse its mask, so its receivers keep the game's shadow map.
 ///
 /// Traced, each sample of a grid at 0.45 of the target's resolution casts a
 /// ray from the eye through its screen point into the scene the last HBAO+
