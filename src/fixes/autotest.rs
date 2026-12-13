@@ -2,13 +2,16 @@
 //! never shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a
 //! virtual pad and keys, the ray-traced modes and screenshots, one command
 //! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
-//! after. The game cannot write anything under its save folders.
+//! after. The game never saves: `Game_SaveData` returns at once, and every
+//! write under the save folders is refused.
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
 //! `aoshow 0|1|2|3|4` (scene, occlusion alone, frames averaged, points held,
 //! HBAO+ alone), `aofull 0|1` (1: every occlusion ray at every point), `pos <x> <y>
-//! <z>` (moves Adol within the map), `map` and `worldmap` (ask the field to open the
+//! <z>` (moves Adol within the map), `warp list` (the fast-travel table, each row
+//! marked when this save has touched its crystal), `warp <id>` (fast travel to a
+//! touched crystal, on any map; returns once the party stands there), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
 //! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
@@ -40,7 +43,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, 
 use windows::core::{s, w};
 use windows::core::Interface;
 
-use crate::utils::{ModuleInfo, find_import, log, log_error, read, write, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, find, find_import, log, log_error, read, rip_target, write, write_code};
 
 /// `XINPUT_STATE`.
 #[repr(C)]
@@ -77,6 +80,144 @@ const LEADER: usize = 0x2e61f8;
 /// the world map.
 const AREA_MAP_REQUEST: usize = 0x181600;
 const WORLD_MAP_REQUEST: usize = 0x181610;
+/// GameMain's fast-travel request (the `"warpinfo"` block) and the path of
+/// the map loaded now.
+const WARP_INFO: usize = 0x19a410;
+const MAP_PATH: usize = 0x22920;
+/// Flag 0x196, SF_ENTRY (`CGame+0x2c6a10 + 4 * 0x196`): 0 in play, 0x65 and
+/// 0x66 during fast travel, 1 to 3 during a door's map change.
+const SF_ENTRY: usize = 0x2c7068;
+
+/// The game's fast-travel table and allocator, found by [`install`].
+struct Warps {
+    /// `Mem_AllocNamed(size, tag, mode, hint, 1, 0)`.
+    alloc: unsafe extern "system" fn(usize, *const u8, i32, usize, i32, usize) -> usize,
+    /// The globals holding the row count (`i32`), the rows and the string pool.
+    count: usize,
+    rows: usize,
+    pool: usize,
+}
+
+/// One fast-travel destination: a 0x50-byte row of the table loaded from
+/// `text/mapwarp.csv`. `[0]` is the warp id, `[5..8]` x, y, z, `[9]` the yaw
+/// in radians, and `[10]` and `[11]` the pool offsets of the display name and
+/// the map path (`map/mp1105/mp1105.arg`).
+#[derive(Clone)]
+struct Row {
+    id: i32,
+    place: [f32; 4],
+    name: String,
+    path: String,
+}
+
+static WARPS: OnceLock<Warps> = OnceLock::new();
+/// The destination the next frame starts fast travel to, once the game allows it.
+static WARP_TO: Mutex<Option<Row>> = Mutex::new(None);
+/// What the pending fast travel waits for, as last logged.
+static WARP_WAITS: Mutex<&str> = Mutex::new("");
+/// Whether the last request got its block from the game's allocator.
+static WARP_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn warp_rows() -> Vec<Row> {
+    let Some(w) = WARPS.get() else { return Vec::new() };
+    let (count, rows, pool) = unsafe { (read::<i32>(w.count), read::<usize>(w.rows), read::<usize>(w.pool)) };
+    if rows == 0 || pool == 0 {
+        return Vec::new();
+    }
+    let text = |offset: i32| narrow(pool.wrapping_add_signed(offset as isize) as *const u8);
+    (0..count.max(0) as usize)
+        .map(|i| {
+            let r = unsafe { read::<[i32; 20]>(rows + i * 0x50) };
+            Row { id: r[0], place: [5, 6, 7, 9].map(|j| f32::from_bits(r[j] as u32)), name: text(r[10]), path: text(r[11]) }
+        })
+        .collect()
+}
+
+/// The warp ids of the crystals this save has touched. GameMain+0x22f84
+/// holds 0x640 map icons of 0x24 bytes: the kind (`i16`) at +0, the warp id
+/// at +0x20. Kind 0xd, SMI_CHECKED_WARPPT, is a touched crystal, and the
+/// warp menu offers fast travel only from such icons.
+fn touched_crystals(game_main: usize) -> Vec<i32> {
+    (0..0x640)
+        .map(|i| game_main + 0x22f84 + i * 0x24)
+        .filter(|&icon| unsafe { read::<i16>(icon) } == 0xd)
+        .map(|icon| unsafe { read::<i32>(icon + 0x20) })
+        .collect()
+}
+
+/// Why fast travel to `id` cannot start now, or `None`.
+///
+/// How it was found: `GameMain_Update` (0x140288610) runs the fast-travel
+/// steps only inside `CGame+0x2c7070 == 0`, no menu at GameMain+0x1e10,
+/// `CGame+0x2c7100 != 1`, GameMain+0x185768 and +0x18576c both 0 with stop
+/// flags `CGame+0x2ebbb0 & 0x208` clear, and GameMain+0x19a9c1 and +0x19a9c5
+/// both 0. The warp menu (`WarpMenu_RequestWarpToIcon`, 0x140310cb0) refuses
+/// when SF_CANUSE_MAPWARP (CGame+0x2c726c) is below 0, and
+/// `Warp_IsDestinationDisabled` (0x1402ef8c0) when SF_WARP_DISABLED
+/// (CGame+0x2c7274) or SF_CANTSAVE (+0x2c7080) is set or the id is in the
+/// 0xff-ended list of 0x80 signed bytes at GameMain+0x19afa8. The loading
+/// and saving flags are CGame+0x2c7064 and +0x2c705c; the queued events run
+/// from read index CGame+0x2ebba8 to write index +0x2ebbac.
+fn warp_blocker(cgame: usize, game_main: usize, id: i32) -> Option<&'static str> {
+    let int = |at: usize| unsafe { read::<i32>(at) };
+    let byte = |at: usize| unsafe { read::<u8>(at) };
+    let ptr = |at: usize| unsafe { read::<usize>(at) };
+    let disabled = (0..0x80).map(|i| byte(game_main + 0x19afa8 + i) as i8).take_while(|&v| v != -1).any(|v| v as i32 == id);
+    [
+        ("no leader", ptr(cgame + LEADER) == 0),
+        ("a map change runs", int(cgame + SF_ENTRY) != 0 || ptr(game_main + WARP_INFO) != 0),
+        ("loading", int(cgame + 0x2c7064) != 0),
+        ("saving", int(cgame + 0x2c705c) != 0),
+        ("a menu is open", ptr(game_main + 0x1e10) != 0),
+        ("CGame+0x2c7070 is set", int(cgame + 0x2c7070) != 0),
+        ("CGame+0x2c7100 is 1", int(cgame + 0x2c7100) == 1),
+        ("GameMain+0x185768 or +0x18576c is set", int(game_main + 0x185768) != 0 || int(game_main + 0x18576c) != 0),
+        ("GameMain+0x19a9c1 or +0x19a9c5 is set", byte(game_main + 0x19a9c1) != 0 || byte(game_main + 0x19a9c5) != 0),
+        ("stop flags 0x208 are set", int(cgame + 0x2ebbb0) & 0x208 != 0),
+        ("events are queued", int(cgame + 0x2ebba8) != int(cgame + 0x2ebbac)),
+        ("fast travel is off (SF_CANUSE_MAPWARP)", int(cgame + 0x2c726c) < 0),
+        ("fast travel is disabled (SF_WARP_DISABLED or SF_CANTSAVE)", int(cgame + 0x2c7274) != 0 || int(cgame + 0x2c7080) != 0),
+        ("this destination is disabled", disabled),
+    ]
+    .into_iter()
+    .find_map(|(why, blocked)| blocked.then_some(why))
+}
+
+/// Starts fast travel to `row` the way the warp menu does after its Yes.
+///
+/// How it was found: `WarpMenu_RequestWarpToIcon` (0x140310cb0) allocates
+/// `Mem_AllocNamed(0x118, "warpinfo", 0, 0, 1, 0)` into GameMain+0x19a410,
+/// copies the row's map path to +0, `Vec4_Set`s x, y, z and yaw at +0x104,
+/// zeroes the step count at +0x114, then sets SF_ENTRY to 0x65 and CGame+0x2c6a5c
+/// to the warp id. `GameMain_Update` then counts +0x114 each step: in 0x65 it
+/// fades out, copies the path to GameMain+0x22920, queues the map load
+/// (`Deferred_Push(0xc)`) and moves to 0x66; in 0x66 the first step places
+/// the leader on the ground below the row's position and turns him to its
+/// yaw, the party behind him, and snaps the camera; step 5 fades in and step
+/// 0xf frees the block with `Mem_Free` and clears GameMain+0x19a410, after
+/// which the next step sets SF_ENTRY back to 0.
+///
+/// Why it works: these are the menu's own writes, made on the main thread
+/// between two frames, into a block from the allocator `Mem_Free` takes back.
+/// The menu also drops the queued events under the event lock; starting only
+/// with no events queued leaves that lock alone.
+fn start_warp(cgame: usize, game_main: usize, row: &Row) -> bool {
+    let w = WARPS.get().unwrap();
+    let block = unsafe { (w.alloc)(0x118, c"warpinfo".as_ptr() as *const u8, 0, 0, 1, 0) };
+    if block == 0 {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(row.path.as_ptr(), block as *mut u8, row.path.len());
+        write(block + row.path.len(), 0u8);
+        write(block + 0x104, row.place);
+        write(block + 0x114, 0i32);
+        write(game_main + WARP_INFO, block);
+        write(cgame + 0x2c6a5c, row.id);
+        write(cgame + SF_ENTRY, 0x65i32);
+    }
+    true
+}
 
 /// CGame and GameMain while in gameplay; none before the first frame
 /// publishes CGlobal.
@@ -92,9 +233,32 @@ fn in_game(cglobal: usize) -> Option<(usize, usize)> {
     (game_main != 0).then_some((cgame, game_main))
 }
 
-/// On the main thread before every frame: turns the camera by the pan.
+/// On the main thread before every frame: starts a requested fast travel
+/// once the game allows it, moves Adol, turns the camera by the pan.
 pub fn frame(cglobal: usize) {
     CGLOBAL.store(cglobal, Relaxed);
+    let mut warp_to = WARP_TO.lock().unwrap();
+    if let Some(row) = warp_to.as_ref() {
+        let why = match in_game(cglobal) {
+            None => Some("not in gameplay"),
+            Some((cgame, game_main)) => {
+                let why = warp_blocker(cgame, game_main, row.id);
+                if why.is_none() {
+                    WARP_STARTED.store(start_warp(cgame, game_main, row), Relaxed);
+                    *warp_to = None;
+                }
+                why
+            }
+        };
+        let mut waits = WARP_WAITS.lock().unwrap();
+        if let Some(why) = why
+            && *waits != why
+        {
+            log(&format!("autotest: warp waits: {why}"));
+        }
+        *waits = why.unwrap_or("");
+    }
+    drop(warp_to);
     if let Some(at) = MOVE_TO.lock().unwrap().take()
         && let Some((cgame, _)) = in_game(cglobal)
     {
@@ -237,12 +401,43 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) 
     unsafe { original::<unsafe extern "system" fn(*const u16, u32) -> i32>(7)(p, attributes) }
 }
 
-/// Puts the virtual pad and the save guard in the game's import table and
-/// starts reading commands from `%TEMP%\ys8-autotest\autotest.in`, emptied
-/// first; screenshots go beside it. Fails, leaving nothing hooked, unless
-/// every guarded import is found.
+/// Puts the virtual pad and the save guard in the game's import table, makes
+/// `Game_SaveData` return at once, finds the fast-travel table and starts
+/// reading commands from `%TEMP%\ys8-autotest\autotest.in`, emptied first;
+/// screenshots go beside it. Fails, leaving nothing hooked, unless every
+/// signature and guarded import is found.
+///
+/// # Saves
+///
+/// How it was found: `Game_SaveData` (0x1401c01d0) writes every save, the
+/// autosave `SaveSystem_Tick` (0x1401b6920) makes after a map load and the
+/// save menu's. It builds the file image and starts the save worker; both
+/// callers ignore its result. Its prologue, through the moves of its
+/// arguments, is unique.
+///
+/// Why it works: a `RET` over the first byte starts no save worker, so the
+/// save-in-progress flag CGame+0x2c705c stays 0 and no file is opened.
+/// `SaveSystem_Tick` still clears the autosave request and its timer. The
+/// import hooks refuse any write under the save folders that does not come
+/// through here.
+///
+/// # Fast-travel table
+///
+/// How it was found: the table loader (0x140323c90, called from
+/// `CGame_InitSystems`) reads `text/mapwarp.csv` once at startup and stores
+/// the row count, the rows and the string pool in three globals with three
+/// adjacent moves; the signature is the `ADD` before them and the moves.
+/// `Mem_AllocNamed` (0x1403c9110) has a unique prologue through its
+/// `CMP` of the allocator's lock state.
 pub fn install(module: &ModuleInfo) -> bool {
     let tag = "autotest";
+    const SAVE_SIG: &str = "48 89 5C 24 10 55 57 41 56 48 83 EC 40 41 0F B6 F9 41 8B E8 4C 8B F2";
+    const TABLE_SIG: &str = "48 03 D0 89 0D ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 89 15 ?? ?? ?? ??";
+    const ALLOC_SIG: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 83 3D ?? ?? ?? ?? 00 49 8B F1";
+    let site = |signature| find(module, &SignatureHook { tag, signature, offset: 0 });
+    let (Some(save), Some(table), Some(alloc)) = (site(SAVE_SIG), site(TABLE_SIG), site(ALLOC_SIG)) else {
+        return false;
+    };
     let hooks: [(&str, &str, usize); 8] = [
         ("XINPUT9_1_0.dll", "XInputGetState", xinput_get_state as *const () as usize),
         ("KERNEL32.dll", "CreateFileW", create_file_w as *const () as usize),
@@ -263,6 +458,14 @@ pub fn install(module: &ModuleInfo) -> bool {
         write_code(slot, &hook.to_le_bytes());
         log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
     }
+    write_code(save, &[0xC3]);
+    log(&format!("{tag} : Game_SaveData returns at once @ {}+{:x}", module.name, module.rva(save)));
+    let _ = WARPS.set(Warps {
+        alloc: unsafe { std::mem::transmute::<usize, _>(alloc) },
+        count: rip_target(table + 3, 2, 6),
+        rows: rip_target(table + 9, 3, 7),
+        pool: rip_target(table + 0x10, 3, 7),
+    });
     let dir = std::env::temp_dir().join("ys8-autotest");
     let _ = std::fs::create_dir_all(&dir);
     let commands = dir.join("autotest.in");
@@ -398,6 +601,7 @@ fn execute(line: &str, shots: &Path) {
                 *MOVE_TO.lock().unwrap() = Some([x, y, z]);
             }
         }
+        "warp" => warp(args.first().copied().unwrap_or("list")),
         "map" | "worldmap" => {
             let request = if command == "map" { AREA_MAP_REQUEST } else { WORLD_MAP_REQUEST };
             match in_game(CGLOBAL.load(Relaxed)) {
@@ -426,7 +630,12 @@ fn execute(line: &str, shots: &Path) {
                     let at = unsafe { read::<[f32; 3]>(leader + 0x400) };
                     line += &format!(", Adol at {at:?}");
                 }
-                line += &format!(", yaw goal {}", unsafe { read::<f32>(game_main + YAW_GOAL) });
+                line += &format!(
+                    ", map {}, SF_ENTRY {:#x}, yaw goal {}",
+                    narrow((game_main + MAP_PATH) as *const u8),
+                    unsafe { read::<i32>(cgame + SF_ENTRY) },
+                    unsafe { read::<f32>(game_main + YAW_GOAL) }
+                );
                 let view = &super::rt::view::LAST_MAX_DEPTH;
                 line += &format!(
                     ", AO max depth {}, {} instances ({} kept undrawn), {} stale draws dropped, {} cut-out draws left out",
@@ -492,6 +701,69 @@ fn execute(line: &str, shots: &Path) {
         },
         _ => log_error(&format!("autotest: unknown command {line}")),
     }
+}
+
+/// `warp list` logs the fast-travel table. `warp <id>` travels to a crystal
+/// this save has touched and returns once the party stands there and
+/// SF_ENTRY is back to 0, or after 90 s.
+fn warp(arg: &str) {
+    let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) else {
+        return log_error("autotest: warp: not in gameplay");
+    };
+    let rows = warp_rows();
+    let touched = touched_crystals(game_main);
+    if arg == "list" {
+        let here = narrow((game_main + MAP_PATH) as *const u8);
+        for (i, r) in rows.iter().enumerate() {
+            let marks = [(touched.contains(&r.id), ", touched"), (r.path == here, ", here")].map(|(on, mark)| if on { mark } else { "" });
+            log(&format!("autotest: warp row {i} id {} {} \"{}\" at {:?}{}{}", r.id, r.path, r.name, r.place, marks[0], marks[1]));
+        }
+        return;
+    }
+    let id = number(Some(arg), -1) as i32;
+    let Some(row) = rows.into_iter().find(|r| r.id == id) else {
+        return log_error(&format!("autotest: warp: no row has id {arg}"));
+    };
+    if !touched.contains(&id) {
+        return log_error(&format!("autotest: warp {id}: this save has not touched that crystal"));
+    }
+    let start = std::time::Instant::now();
+    let late = || start.elapsed() > Duration::from_secs(90);
+    WARP_STARTED.store(false, Relaxed);
+    *WARP_TO.lock().unwrap() = Some(row.clone());
+    while WARP_TO.lock().unwrap().is_some() {
+        if late() && WARP_TO.lock().unwrap().take().is_some() {
+            return log_error(&format!("autotest: warp {id} never started: {}", WARP_WAITS.lock().unwrap()));
+        }
+        sleep(20);
+    }
+    if !WARP_STARTED.load(Relaxed) {
+        return log_error(&format!("autotest: warp {id}: the game's allocator returned nothing"));
+    }
+    let arrived = loop {
+        sleep(20);
+        if let Some((cgame, game_main)) = in_game(CGLOBAL.load(Relaxed))
+            && unsafe { read::<usize>(game_main + WARP_INFO) == 0 && read::<i32>(cgame + SF_ENTRY) == 0 }
+        {
+            break Some((cgame, game_main));
+        }
+        if late() {
+            break None;
+        }
+    };
+    let Some((cgame, game_main)) = arrived else {
+        let cgame = in_game(CGLOBAL.load(Relaxed)).map_or(0, |(cgame, _)| cgame);
+        let entry = if cgame == 0 { -1 } else { unsafe { read::<i32>(cgame + SF_ENTRY) } };
+        return log_error(&format!("autotest: warp {id} did not finish in 90 s (SF_ENTRY {entry:#x})"));
+    };
+    let leader = unsafe { read::<usize>(cgame + LEADER) };
+    let at = if leader == 0 { [f32::NAN; 3] } else { unsafe { read::<[f32; 3]>(leader + 0x400) } };
+    log(&format!(
+        "autotest: warp {id} done in {} ms: map {}, Adol at {at:?}, row at {:?}",
+        start.elapsed().as_millis(),
+        narrow((game_main + MAP_PATH) as *const u8),
+        &row.place[..3]
+    ));
 }
 
 /// Writes a minidump of this process, every thread's stack included.
