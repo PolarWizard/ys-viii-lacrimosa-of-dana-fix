@@ -11,12 +11,18 @@
 // narrower than the receivers' shaders filter it, and counts only where its
 // caster is one the scene does not hold, such as a tree's leaf cards, so
 // those keep their shadows while the scene's casters cast traced ones.
+// With soft edges (mode 2) the map's share joins the traced visibility
+// before the blur, with a width set by its occluders' distance the same
+// way, so the shadows of the casters only the map holds soften alike.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D shadowMap;
-// Visibility of the sun (0 or 1), the penumbra's gaussian width in samples
-// (0 where the shadow map's answer stands alone), the view depth (0 where no surface is hit), and the share the shadow map
-// leaves lit by casters the scene does not hold.
+// Visibility of the sun (0 or 1; with soft edges, also the share the
+// shadow map leaves lit by casters the scene does not hold), the penumbra's
+// gaussian width in samples (0 where the shadow map's answer stands alone),
+// the view depth (0 where no surface is hit), and the share the shadow map
+// leaves lit by casters the scene does not hold (1 with soft edges, where it
+// is in the visibility instead).
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 
 // Matrices are the game's row-vector ones, which GLSL's column-major mat4
@@ -32,15 +38,17 @@ layout(push_constant) uniform Params {
     vec4 light;
     // The eye, in the scene's space.
     vec4 eye;
-    // The mode (0 a checkerboard of 32-pixel squares, 1 traced), the width
-    // and height of the game's target in pixels, and the receivers' shadow
-    // filter value (float bits).
+    // The mode (0 a checkerboard of 32-pixel squares, 1 traced with hard
+    // edges, 2 with soft), the width and height of the game's target in
+    // pixels, and the receivers' shadow filter value (float bits).
     uvec4 info;
 };
 
 // The least cosine between a facet's normal and the sun for its own ray.
 const float GRAZING = 0.1;
-// The penumbra's gaussian width bounds, in samples.
+// The penumbra's gaussian width bounds, in samples. The widest keeps the
+// softest penumbrae, of the farthest blockers, narrower than the receivers'
+// own filtering of the shadow map at the game's soft setting.
 const float LEAST_WIDTH = 1.0;
 const float MOST_WIDTH = 3.0;
 // The widest spiral filter value the shadow map is read with, for the
@@ -63,8 +71,9 @@ float occluding(vec2 uv, float z, vec2 offset, inout vec4 held) {
 // faded out within 0.05 of the map's edges; filter 0 gathers once, 1 five
 // times a texel apart, larger values 16 times on a spiral that widens with
 // the value, capped at FOREIGN, turned per pixel by interleaved gradient
-// noise. s is the point in the map; held the occluding texels' mean offset
-// from it and mean depth, and their count.
+// noise, or not turned with soft edges, so the share is smooth across the
+// screen for the blur. s is the point in the map; held the occluding
+// texels' mean offset from it and mean depth, and their count.
 float mapLit(vec3 hit, vec2 pixel, out vec3 s, out vec4 held) {
     vec4 shadow = toShadow * vec4(hit, 1.0);
     s = shadow.xyz / shadow.w;
@@ -82,7 +91,7 @@ float mapLit(vec3 hit, vec2 pixel, out vec3 s, out vec4 held) {
             + occluding(s.xy + vec2(d, d), z, vec2(d, d), held));
     } else {
         float radius = 0.000033 * min(filterValue, FOREIGN);
-        float turn = 6.283185 * fract(52.982918 * fract(dot(pixel, vec2(0.067111, 0.005837))));
+        float turn = info.x == 2u ? 0.0 : 6.283185 * fract(52.982918 * fract(dot(pixel, vec2(0.067111, 0.005837))));
         for (int i = 0; i < 16; i++) {
             float a = float(i) * 2.4 + turn;
             vec2 offset = radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a));
@@ -150,6 +159,10 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         float width = clamp(rayQueryGetIntersectionTEXT(sun, true) * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
         return vec4(0.0, width, depth, 1.0);
     }
+    // The map's occluders' distance toward the sun, from their mean depth.
+    mat3 m = mat3(toShadow);
+    float deeper = (m * light.xyz).z;
+    float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
     // Lit by the scene, yet the map's filter finds occluders. Centred on
     // the point, they cover it, and the sun ray just missed them: a caster
     // the scene lacks. Off to one side, they may be the soft edge of a
@@ -159,9 +172,6 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // The step aside keeps the map's depth, so it may dip into the receiver;
     // lifted back to the receiver's plane, the ray cannot hit it from below.
     if (lit < 1.0 && length(held.xy) * float(textureSize(shadowMap, 0).x) >= 0.5) {
-        mat3 m = mat3(toShadow);
-        float deeper = (m * light.xyz).z;
-        float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
         float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
         vec3 aside = inverse(m) * vec3(held.xy, 0.0);
         rayQueryEXT beside;
@@ -173,7 +183,12 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         }
     }
     // Shadowed by the map alone, the sample stays out of the blur, so its
-    // open visibility does not lighten traced shadows around it.
+    // open visibility does not lighten traced shadows around it; with soft
+    // edges its visibility is the map's share, blurred as wide as its
+    // occluders are far.
+    if (info.x == 2u) {
+        return vec4(lit, lit < 1.0 ? clamp(tOcc * light.w / depth, LEAST_WIDTH, MOST_WIDTH) : LEAST_WIDTH, depth, 1.0);
+    }
     return vec4(1.0, lit < 1.0 ? 0.0 : LEAST_WIDTH, depth, lit);
 }
 

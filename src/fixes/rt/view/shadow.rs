@@ -50,6 +50,12 @@ const TRACE_SCALE: f64 = 0.45;
 /// shadows.
 const SUN_RADIUS: f64 = 0.1;
 
+/// The sun's apparent angular radius, in degrees, for soft edges: penumbrae
+/// widen with the blocker's distance, sharp where a caster meets the
+/// ground, and the mask carries them as a dither. 0 keeps the hard edges
+/// of `SUN_RADIUS`.
+const SOFT_RADIUS: f64 = 0.5;
+
 /// `Gfx_RecordSetCB`'s stage numbers for the vertex and pixel shaders.
 const VS: u32 = 5;
 const PS: u32 = 6;
@@ -104,6 +110,10 @@ pub static LAST_SHADOW_GPU_US: AtomicU32 = AtomicU32::new(0);
 pub static TEST_SCALE: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static TEST_RADIUS: AtomicU32 = AtomicU32::new(0);
+/// For the test harness, `SOFT_RADIUS`'s stand-in (f32 bits), 0 included;
+/// NaN keeps `SOFT_RADIUS`.
+#[cfg(feature = "autotest")]
+pub static TEST_SOFT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The harness's value in `test`, if it set one.
 #[cfg(feature = "autotest")]
@@ -119,12 +129,20 @@ fn trace_scale() -> f64 {
     TRACE_SCALE
 }
 
+fn soft_radius() -> f64 {
+    #[cfg(feature = "autotest")]
+    if let Some(radius) = Some(f32::from_bits(TEST_SOFT.load(Relaxed))).filter(|r| !r.is_nan()) {
+        return f64::from(radius);
+    }
+    SOFT_RADIUS
+}
+
 fn sun_radius() -> f64 {
     #[cfg(feature = "autotest")]
     if let Some(radius) = tested(&TEST_RADIUS) {
         return radius;
     }
-    SUN_RADIUS
+    if soft_radius() > 0.0 { soft_radius() } else { SUN_RADIUS }
 }
 
 /// Waits for every mask pass in flight: they trace the top level the HBAO+
@@ -317,7 +335,7 @@ fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, s
         to_shadow: to_shadow.map(|x| x as f32),
         light: [light[0] / length, light[1] / length, light[2] / length, spread].map(|x| x as f32),
         eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, 1.0],
-        info: [1, target.0, target.1, filter.to_bits()],
+        info: [if soft_radius() > 0.0 { 2 } else { 1 }, target.0, target.1, filter.to_bits()],
     })
 }
 
@@ -637,7 +655,7 @@ impl Masker {
     /// `shadow_map`. Returns the CPU time of the wait for the slot, the flush
     /// and the submit.
     fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, shadow_map: &ID3D11Texture2D) -> Res<Duration> {
-        let traced = params.info[0] == 1;
+        let traced = params.info[0] != 0;
         let started = Instant::now();
         let i = self.next;
         self.next ^= 1;
@@ -753,8 +771,9 @@ struct Params {
     /// blocker distance at unit view depth, and the eye, in the scene's space.
     light: [f32; 4],
     eye: [f32; 4],
-    /// The mode (0 the checkerboard, 1 traced), the target's width and
-    /// height in pixels, and the receivers' shadow filter value (f32 bits).
+    /// The mode (0 the checkerboard, 1 traced with hard edges, 2 with soft),
+    /// the target's width and height in pixels, and the receivers' shadow
+    /// filter value (f32 bits).
     info: [u32; 4],
 }
 
@@ -1085,8 +1104,21 @@ pub fn after_main_pass() {
 /// weights smoothing the edge over a few pixels. A dither of the in-between
 /// values would come back from the taps only where the visibility is even
 /// over the 4x2 texels; the map's mottled share of leaves' shadows is not,
-/// and there a dither leaves a speckle of 4x2 blocks. Screen-locked and
-/// without history, the mask neither trails nor crawls.
+/// and there a dither leaves a speckle of 4x2 blocks. With soft edges
+/// (`SOFT_RADIUS` above 0) the sun is that wide, so penumbrae widen with
+/// their blocker's distance up to the same three samples, below the
+/// receivers' own filtering of the map at the game's soft setting, and stay
+/// sharp where a caster meets its receiver. The map's share is read on a
+/// spiral the noise does not turn, so it is smooth from sample to sample,
+/// and joins the traced visibility before the blur with a width set the
+/// same way by its occluders' distance, from the depth their texels hold:
+/// leaf and grass shadows soften as far as their casters are, and the map's
+/// edge fade becomes a ramp instead of a straight cut. The encode then
+/// writes the blurred visibility as a 4x2 ordered dither, whose ranks put
+/// each pair of consecutive levels two columns apart, so mode 1's 2 3 3 2
+/// weights bring it back within 0.09 at any phase where it is even over the
+/// texels, as it now is across every penumbra. Screen-locked and without
+/// history, the mask neither trails nor crawls.
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point

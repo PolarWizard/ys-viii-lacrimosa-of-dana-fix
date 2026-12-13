@@ -16,17 +16,27 @@
 // blurred visibility's half-way line: a dither of the in-between values
 // would come back from those taps only where the visibility is even over
 // the 4x2 texels, and the map's mottled share of leaves' shadows is not,
-// so there it would leave a speckle of 4x2 blocks.
+// so there it would leave a speckle of 4x2 blocks. With soft edges (mode 2)
+// the map's share is in the blurred visibility, smooth, and the visibility
+// is written as a 4x2 ordered dither, which those weights bring back within
+// 0.09 of it at any phase where it is even over the texels, as across a
+// penumbra.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r32f) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
 layout(binding = 5, rgba16f) uniform readonly image2D down;
 
 layout(push_constant) uniform Params {
-    // The mode (0 a checkerboard of 32-pixel squares, 1 traced), and the
-    // width and height of the game's target in pixels.
+    // The mode (0 a checkerboard of 32-pixel squares, 1 traced with hard
+    // edges, 2 with soft), and the width and height of the game's target in
+    // pixels.
     layout(offset = 160) uvec4 info;
 };
+
+// The dither's thresholds' ranks, by row then column modulo 4: ranks 2k
+// and 2k + 1 lie two columns apart, so the 2 3 3 2 weights give each such
+// pair 5 of 20 at every phase.
+const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
 
 // The mask texel at px: 1 lit, 0 in shadow.
 float encode(ivec2 px, ivec2 size) {
@@ -60,7 +70,8 @@ float encode(ivec2 px, ivec2 size) {
         }
         v = sum.x / sum.y;
     }
-    return v > 0.5 ? 1.0 : 0.0;
+    float threshold = info.x == 2u ? (RANKS[(px.y & 1) * 4 + (px.x & 3)] + 0.5) / 8.0 : 0.5;
+    return v > threshold ? 1.0 : 0.0;
 }
 
 // Four texels across per invocation.
