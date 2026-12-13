@@ -802,9 +802,10 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             return vanilla();
         };
         let m: [f32; 64] = std::array::from_fn(|i| f32::from_le_bytes(vs_copy[i * 4..i * 4 + 4].try_into().unwrap()));
-        // PcSettings_GetShadowFilterParam's values; below zero the casters are off.
+        // PcSettings_GetShadowFilterParam's values, its 10.0 case as the sharp
+        // grass shadows set it; below zero the casters are off.
         let filter = f32::from_le_bytes(ps_copy[FILTER_MODE..FILTER_MODE + 4].try_into().unwrap());
-        if ![0.0, 1.0, 10.0].contains(&filter) {
+        if ![0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter) {
             return vanilla();
         }
         // Only draws the traced scene holds, by mesh and world matrix: no
