@@ -12,7 +12,7 @@
 // away the blocker is, which sets how wide its penumbra spreads. The
 // game's shadow map is filtered at the point, narrower than the receivers'
 // shaders filter it, and counts only where its caster is one the scene does
-// not hold, such as a two-sided leaf card, so those keep their shadows
+// not hold, such as a see-through surface, so those keep their shadows
 // while the scene's casters cast traced ones. The scene's leaves, cards cut
 // out by their texture's alpha, block the sun ray only where that alpha is
 // solid.
@@ -168,7 +168,8 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // Only a leaf's triangles are candidates: the ray takes the other
     // instances' hits itself. A candidate blocks where the leaf's alpha at
     // the hit is solid. One the ray passes through
-    // at the map's occluders' distance is their caster: the map's shadow
+    // at the map's occluders' distance, or nearer by the push the map holds
+    // grass with, is their caster: the map's shadow
     // there is the leaf's own, which the scene now casts.
     bool leaves = records != uvec2(0u);
     bool owned = false;
@@ -182,8 +183,9 @@ vec4 trace(vec2 ndc, vec2 pixel) {
             rayQueryGetIntersectionPrimitiveIndexEXT(sun, false), rayQueryGetIntersectionBarycentricsEXT(sun, false));
         if (alpha >= LEAF_SOLID) {
             rayQueryConfirmIntersectionEXT(sun);
-        } else if (abs(rayQueryGetIntersectionTEXT(sun, false) - tOcc) < margin) {
-            owned = true;
+        } else {
+            float nearer = tOcc - rayQueryGetIntersectionTEXT(sun, false);
+            owned = owned || (nearer > -margin && nearer < margin + MAP_PUSH);
         }
     }
     if (rayQueryGetIntersectionTypeEXT(sun, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -204,7 +206,8 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // The step aside keeps the map's depth, so it may dip into the receiver;
     // lifted back to the receiver's plane, the ray cannot hit it from below.
     // It takes a leaf as its whole triangles, as the map's filter spreads a
-    // leaf's shadow over its gaps.
+    // leaf's shadow over its gaps. Where it finds nothing, a second ray looks
+    // for leaves alone over the stretch before it, where pushed grass lies.
     if (lit < 1.0 && length(held.xy) * float(textureSize(shadowMap, 0).x) >= 0.5) {
         vec3 aside = inverse(m) * vec3(held.xy, 0.0);
         rayQueryEXT beside;
@@ -214,6 +217,14 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         while (rayQueryProceedEXT(beside)) {}
         if (rayQueryGetIntersectionTypeEXT(beside, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
             lit = 1.0;
+        } else if (leaves && tOcc > margin) {
+            rayQueryEXT pushed;
+            rayQueryInitializeEXT(pushed, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, LEAF_INSTANCES,
+                origin + aside + n * max(-dot(aside, n), 0.0), max(tOcc - margin - MAP_PUSH, 0.0), light.xyz, tOcc - margin);
+            while (rayQueryProceedEXT(pushed)) {}
+            if (rayQueryGetIntersectionTypeEXT(pushed, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                lit = 1.0;
+            }
         }
     }
     // Shadowed by the map alone, the sample stays out of the blur, so its

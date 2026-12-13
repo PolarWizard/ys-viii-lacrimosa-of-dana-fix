@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_GOOGLE_include_directive : require
+#include "leaf.glsl"
 
 // Ambient occlusion by ray tracing, at half the depth buffer's resolution,
 // or a third with the debug switch. Each pixel's point is rebuilt in view space from the depth buffer,
@@ -66,6 +68,10 @@ layout(push_constant) uniform Params {
     // How many of the depth buffer's pixels each of these pixels spans, each
     // way: 2, or 3 with the debug switch.
     uint scale;
+    // For the test harness: 1 if the occlusion rays test the leaves; and the
+    // device address of the scene's leaf records.
+    layout(offset = 164) uint leaves;
+    uvec2 records;
 };
 
 const uint RAYS = 4u;
@@ -78,9 +84,6 @@ const float TWO_RAYS_OPEN = 0.92;
 const uint SKINNED = 0x800000u;
 // The instance mask bit of the static meshes; the skinned instance has 0x02.
 const uint STATIC_INSTANCES = 0x01u;
-// The static and the skinned instances: every instance whose whole triangles
-// block a ray.
-const uint SOLID_INSTANCES = 0x03u;
 
 vec3 at(ivec2 p, ivec2 size, mat4 unproject) {
     p = clamp(p, ivec2(0), size - 1);
@@ -214,8 +217,14 @@ void main() {
         vec3 dir = t * (s * cos(phi)) + b * (s * sin(phi)) + n * sqrt(1.0 - u1);
         // The nearest hit, whose distance weights it.
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, cull, origin, 0.0, dir, radius);
-        while (rayQueryProceedEXT(q)) {}
+        // Without the leaves' mask bit no triangle is a candidate.
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, leaves != 0u ? cull | LEAF_INSTANCES : cull, origin, 0.0, dir, radius);
+        while (rayQueryProceedEXT(q)) {
+            if (leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+                    rayQueryGetIntersectionBarycentricsEXT(q, false)) >= LEAF_SOLID) {
+                rayQueryConfirmIntersectionEXT(q);
+            }
+        }
         bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         open += hit ? rayQueryGetIntersectionTEXT(q, true) / radius : 1.0;
         moving = moving || (hit && (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED) != 0u);

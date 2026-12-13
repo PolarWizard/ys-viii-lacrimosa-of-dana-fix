@@ -11,7 +11,8 @@ struct Leaf {
     uvec2 vertices;
     uvec2 indices;
     // The texture's alpha: a byte per point of a grid, four to a word, each
-    // row starting a new word; and the grid's width, and height << 16.
+    // row starting a new word; and the grid's width, and height << 16. A
+    // zero address is a leaf solid all over.
     uvec2 alpha;
     uint size;
     uint unused;
@@ -22,10 +23,13 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Lea
 // triangles block a ray, and of the leaves.
 const uint SOLID_INSTANCES = 0x03u;
 const uint LEAF_INSTANCES = 0x04u;
-// The alpha from which a leaf blocks a ray: the median of the 4x4 dither the
-// game's shadow pass cuts its casters by, so a leaf's traced shadow covers
-// what its dithered one does.
-const float LEAF_SOLID = 0.5;
+// The alpha from which a leaf blocks a ray: with it a traced leaf's outline
+// lies just inside the one the game draws. At a half it lies one to two
+// texels outside it, which closes the gaps between a canopy's leaves.
+const float LEAF_SOLID = 0.9;
+// How much nearer the sun than it is the game draws grass into its shadow
+// map, at most, along a ray toward the sun.
+const float MAP_PUSH = 0.2;
 
 // A leaf's alpha, its texture's times its vertex colour's, where a ray
 // crosses `triangle` of the instance with custom index `instance` at
@@ -33,6 +37,9 @@ const float LEAF_SOLID = 0.5;
 // records, one per leaf instance at its custom index.
 float leafAlpha(uvec2 records, int instance, int triangle, vec2 b) {
     Leaf leaf = Leaves(records).l[instance];
+    if (leaf.alpha == uvec2(0u)) {
+        return 1.0;
+    }
     vec3 weight = vec3(1.0 - b.x - b.y, b.x, b.y);
     vec2 uv = vec2(0.0);
     float alpha = 0.0;

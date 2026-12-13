@@ -22,7 +22,8 @@
 //! Occlusion option in memory, PC-system +0x124: off, SSAO, HBAO+; put it
 //! back to 2 before the session ends), `shsoft <degrees>` (the traced sun
 //! shadows' soft radius, 0 hard-edged), `shleaves 0|1|2` (whether the sun's
-//! rays test the leaves; 2 also captures the leafy shaders' two-sided draws),
+//! rays test the leaves; 2 leaves the group objects' draws out of the scene),
+//! `aoleaves 0|1` (whether the occlusion's rays test the leaves),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
 
@@ -570,8 +571,9 @@ fn execute(line: &str, shots: &Path) {
         },
         "shleaves" => {
             super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
-            super::rt::view::TEST_TWO_SIDED.store(arg(0, 1) == 2, Relaxed);
+            super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);
         }
+        "aoleaves" => super::rt::view::TEST_AO_LEAVES.store(arg(0, 1) != 0, Relaxed),
         "grass" => {
             use super::grass_shadows as g;
             let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
@@ -647,13 +649,14 @@ fn execute(line: &str, shots: &Path) {
                 );
                 let view = &super::rt::view::LAST_MAX_DEPTH;
                 line += &format!(
-                    ", AO max depth {}, {} instances ({} kept undrawn), {} stale draws dropped, {} cut-out draws left out, {} leaves",
+                    ", AO max depth {}, {} instances ({} kept undrawn), {} stale draws dropped, {} cut-out draws left out, {} leaves ({} group instances)",
                     f32::from_bits(view.load(Relaxed)),
                     super::rt::view::LAST_INSTANCES.load(Relaxed),
                     super::rt::view::LAST_KEPT.load(Relaxed),
                     super::rt::view::LAST_DROPPED.load(Relaxed),
                     super::rt::view::LAST_CUT_OUT.load(Relaxed),
-                    super::rt::view::LAST_LEAVES.load(Relaxed)
+                    super::rt::view::LAST_LEAVES.load(Relaxed),
+                    super::rt::view::LAST_GROUPED.load(Relaxed)
                 );
                 let [measure, blas, tlas, ao, filter, composite, save, cpu, sync, wait] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
                 line += &format!(

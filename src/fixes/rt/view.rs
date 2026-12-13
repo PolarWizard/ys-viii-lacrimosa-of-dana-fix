@@ -28,6 +28,7 @@ use windows::core::{GUID, HRESULT, Interface};
 use super::gpu::{Buffer, Res, err};
 use super::timing::{self, Timing};
 use super::{INTEROP, Interop};
+use crate::fixes::grass_shadows;
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
@@ -68,9 +69,18 @@ const CUT_GAP: Duration = Duration::from_secs(2);
 /// vertices only the world matrix moves: no bones, no instance stream.
 const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
 /// The static families whose cut-out draws are traced as leaves, by the
-/// shaders named with the family's digits alone: the `u` variants move the
-/// texture coordinates by a constant the rays do not have.
+/// shaders named with the family's digits alone or with an `r`, which leaves
+/// out the shadow matrix: the `u` variants move the texture coordinates by a
+/// constant the rays do not have.
 const LEAFY_FAMILIES: [&[u8]; 3] = [b"04", b"19", b"23"];
+/// The family of the grass shaders, which place each vertex by an instance
+/// stream and then the world matrix, and are in the scene only as leaves.
+const FOLIAGE_FAMILY: &[u8] = b"45";
+/// An instance stream's record: three float4 columns of a 4x3 placement,
+/// then the instance's alpha.
+const GROUP_RECORD: usize = 0x34;
+/// The most group-object instances one frame's scene holds.
+const MAX_GROUPED: usize = 4096;
 /// The vertex these families draw with: the colour's alpha at byte 43 and the
 /// texture coordinates, two floats, at byte 48.
 const LEAFY_STRIDE: u32 = 88;
@@ -120,17 +130,34 @@ pub static LAST_LEAVES: AtomicU32 = AtomicU32::new(0);
 /// out from them, and the bottom levels waiting to be destroyed.
 #[cfg(feature = "autotest")]
 pub static LAST_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-/// For the test harness: two-sided draws of the leafy shaders are captured
-/// too, and traced as leaves where their texture is a cut-out.
+/// For the test harness: how many of the last traced frame's instances are
+/// group objects', and whether the group objects' draws are left out.
 #[cfg(feature = "autotest")]
-pub static TEST_TWO_SIDED: AtomicBool = AtomicBool::new(false);
+pub static LAST_GROUPED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static TEST_NO_GROUPS: AtomicBool = AtomicBool::new(false);
 
-/// Whether two-sided draws of the leafy shaders are captured.
-fn two_sided_leaves() -> bool {
+/// For the test harness: whether the occlusion's rays test the leaves.
+#[cfg(feature = "autotest")]
+pub static TEST_AO_LEAVES: AtomicBool = AtomicBool::new(false);
+
+/// 1 if the occlusion's rays test the leaves: only from the test harness, as
+/// leaves that occlude darken the ground round every plant.
+fn occlusion_tests_leaves() -> u32 {
     #[cfg(feature = "autotest")]
-    return TEST_TWO_SIDED.load(Relaxed);
+    return u32::from(TEST_AO_LEAVES.load(Relaxed));
     #[cfg(not(feature = "autotest"))]
-    false
+    0
+}
+
+/// Whether the group objects' draws are captured: while the game draws them
+/// into the shadow map, as only then do they cast shadows at all.
+fn groups_traced() -> bool {
+    #[cfg(feature = "autotest")]
+    if TEST_NO_GROUPS.load(Relaxed) {
+        return false;
+    }
+    grass_shadows::casting()
 }
 static KEYS_DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
@@ -149,6 +176,10 @@ type Instance = (MeshKey, [u32; 16]);
 /// first constant).
 static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
 
+/// The instance records the game last wrote into each instance stream's
+/// vertex buffer, by the buffer.
+static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::new(Default::default);
+
 /// A model draw, holding its buffers so the game cannot free them before the
 /// view reads them.
 struct Draw {
@@ -164,8 +195,16 @@ struct Draw {
     /// and its texture's alpha once it is.
     leafy: bool,
     leaf: Option<cutout::Leaf>,
-    /// Whether the draw is two-sided: in the scene only as a leaf.
-    two_sided: bool,
+    /// Whether the draw is in the scene only as a leaf: a two-sided one, or
+    /// one of the grass shaders.
+    leaf_only: bool,
+    /// Whether the draw is one of the grass shaders: a leaf whatever its
+    /// texture, placed by its world matrix whichever view it was recorded
+    /// with.
+    foliage: bool,
+    /// A group object's draw: the world matrix of each of its instances. It
+    /// is in the scene only for the frame that drew it.
+    group: Option<Vec<[f32; 16]>>,
     /// A skinned draw's bone palette.
     bones: Option<Arc<[[f32; 4]]>>,
     /// Whether the draw's rasterizer state takes counter-clockwise triangles
@@ -179,7 +218,8 @@ impl Draw {
     }
 
     fn instance(&self) -> Instance {
-        (self.key(), std::array::from_fn(|i| self.matrices[i].to_bits()))
+        let world = self.group.as_ref().map_or(&self.matrices[..16], |group| &group[0][..]);
+        (self.key(), std::array::from_fn(|i| world[i].to_bits()))
     }
 }
 
@@ -442,13 +482,16 @@ fn check_mapped_read(streamed: &Matrices, at: usize) {
 }
 
 /// Kinds of vertex shader: a model that only its world matrix places, a
-/// skinned model, one that draws water, the rest, and a static model of the
-/// [`LEAFY_FAMILIES`].
+/// skinned model, one that draws water, the rest, a static model of the
+/// [`LEAFY_FAMILIES`], and the two grass shaders the scene takes: `45_vv`
+/// and `45r_vv`, which casts no shadow when a group object draws with it.
 const STATIC: u8 = 1;
 const SKIPPED: u8 = 2;
 const SKINNED: u8 = 3;
 const WATER: u8 = 4;
 const LEAFY: u8 = 5;
+const FOLIAGE: u8 = 6;
+const FOLIAGE_UNLIT: u8 = 7;
 
 /// The kind of the bound vertex shader. Logs each shader the first time it is
 /// seen.
@@ -461,7 +504,16 @@ unsafe fn shader_kind(r: usize) -> u8 {
     }
     let name = unsafe { shader_name(r, index as usize) };
     let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
-    let kind = if LEAFY_FAMILIES.contains(&digits) && name[digits.len()] == b'_' {
+    let variant = &name[digits.len()..];
+    let kind = if digits == FOLIAGE_FAMILY {
+        if variant.starts_with(b"_") {
+            FOLIAGE
+        } else if variant.starts_with(b"r_") {
+            FOLIAGE_UNLIT
+        } else {
+            SKIPPED
+        }
+    } else if LEAFY_FAMILIES.contains(&digits) && (variant.starts_with(b"_") || variant.starts_with(b"r_")) {
         LEAFY
     } else if STATIC_FAMILIES.contains(&digits) {
         STATIC
@@ -474,7 +526,7 @@ unsafe fn shader_kind(r: usize) -> u8 {
     };
     seen.store(kind, Relaxed);
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    let label = ["", "shown", "skipped", "skinned", "water", "shown, its cut-outs as leaves"][kind as usize];
+    let label = ["", "shown", "skipped", "skinned", "water", "shown, its cut-outs as leaves", "traced as leaves, group objects too", "traced as leaves"][kind as usize];
     log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
     kind
 }
@@ -518,15 +570,24 @@ unsafe fn capture(r: usize, entry: usize) {
         let p = read::<usize>(entry + 8);
         let [indices, primitive, stride, offset] = read::<[u32; 4]>(p);
         let (ib, vb) = (read::<usize>(p + 0x10), read::<usize>(p + 0x18));
-        let instanced = read::<usize>(r + 0x648f0) != 0 && read::<u32>(r + 0x648f8) != 0 && read::<i32>(r + 0x648fc) >= 1;
-        if primitive & 0xff != 0 || offset != 0 || stride < 12 || vb == 0 || ib == 0 || instanced {
+        let (stream, instances) = (read::<usize>(r + 0x648f0), read::<i32>(r + 0x648fc));
+        let instanced = stream != 0 && read::<u32>(r + 0x648f8) != 0 && instances >= 1;
+        if primitive & 0xff != 0 || offset != 0 || stride < 12 || vb == 0 || ib == 0 {
             return;
         }
         let kind = shader_kind(r);
         let is_water = kind == WATER && water::reflecting();
         let skinned = kind == SKINNED;
-        let leafy = kind == LEAFY && stride == LEAFY_STRIDE;
-        if kind != STATIC && kind != LEAFY && !skinned && !is_water {
+        // The grass shaders always draw with a stream: a map node with the
+        // one-instance identity stream, a group object with its own.
+        let foliage = kind == FOLIAGE || kind == FOLIAGE_UNLIT;
+        let identity = grass_shadows::identity_buffer();
+        let grouped = instanced && stream != identity;
+        if instanced != foliage || foliage && (identity == 0 || stride != LEAFY_STRIDE || grouped && (kind != FOLIAGE || !groups_traced())) {
+            return;
+        }
+        let leafy = (kind == LEAFY || foliage) && stride == LEAFY_STRIDE;
+        if kind != STATIC && kind != LEAFY && !foliage && !skinned && !is_water {
             return;
         }
         // The backdrop's sea and its other surfaces whose texture
@@ -554,21 +615,22 @@ unsafe fn capture(r: usize, entry: usize) {
                 return;
             }
         }
-        // Two-sided draws, such as leaf cards, are cut out by their textures,
-        // which the traced scene does not have. Skinned ones are a
+        // Two-sided draws, such as leaf cards, are cut out by their textures:
+        // those of the leafy shaders are in the scene only as leaves, the
+        // rest not at all. Skinned ones are a
         // character's cloth and some of its skin (4 of a party of three's 31
         // draws), solid like the rest of it; left out, the occlusion would
         // not hold those parts.
         let mut front_ccw = false;
-        let mut two_sided = false;
+        let mut leaf_only = foliage;
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
             if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned {
-                if !(leafy && two_sided_leaves()) {
+                if !leafy {
                     return;
                 }
-                two_sided = true;
+                leaf_only = true;
             }
             front_ccw = desc.FrontCounterClockwise.as_bool();
         }
@@ -606,12 +668,18 @@ unsafe fn capture(r: usize, entry: usize) {
         if vanishing(&matrices[..16]) {
             return;
         }
+        let group = if grouped {
+            let Some(group) = group_worlds(stream, instances as usize, &matrices[..16]) else { return };
+            Some(group)
+        } else {
+            None
+        };
         let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far { None } else { colour_texture(context) };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, two_sided, bones, front_ccw };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, leaf_only, foliage, group, bones, front_ccw };
         if far {
             return water::push_far(draw, context, colour);
         }
@@ -627,6 +695,40 @@ unsafe fn capture(r: usize, entry: usize) {
             draws.push(draw);
         });
     }
+}
+
+/// Copies the instance records the game writes into an instance stream's
+/// buffer, `GpuBuffer_UpdateHolder`'s arguments in `ctx`: RDX the holder,
+/// whose first field is the buffer, R8 the records and R9 their size.
+unsafe fn record_group(ctx: &Context) {
+    let (buffer, size) = (unsafe { read::<usize>(ctx.rdx as usize) }, ctx.r9 as u32 as usize);
+    if buffer == 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) || size > GROUP_RECORD * MAX_GROUPED {
+        return;
+    }
+    let records = unsafe { std::slice::from_raw_parts(ctx.r8 as *const u8, size) };
+    let mut groups = lock(&GROUPS);
+    let kept = groups.entry(buffer).or_default();
+    kept.clear();
+    kept.extend_from_slice(records);
+}
+
+/// The world matrices of the first `count` instances in the stream buffer
+/// `stream`, each its record's placement times the draw's `world`; without
+/// those whose alpha, which fades an instance out with distance, is under a
+/// half. None if the buffer's records were not seen or none is left.
+fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 16]>> {
+    let groups = lock(&GROUPS);
+    let records = groups.get(&stream)?.get(..count * GROUP_RECORD)?;
+    let worlds: Vec<[f32; 16]> = records
+        .chunks_exact(GROUP_RECORD)
+        .filter_map(|record| {
+            let f: [f32; 13] = std::array::from_fn(|i| f32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap()));
+            // Row i of the placement is component i of the three columns.
+            let placed: [f32; 16] = std::array::from_fn(|i| if i % 4 == 3 { if i == 15 { 1.0 } else { 0.0 } } else { f[i % 4 * 4 + i / 4] });
+            (f[12] >= 0.5).then(|| std::array::from_fn(|i| (0..4).map(|k| placed[i / 4 * 4 + k] * world[k * 4 + i % 4]).sum()))
+        })
+        .collect();
+    (!worlds.is_empty()).then_some(worlds)
 }
 
 /// What a traced frame draws.
@@ -714,8 +816,10 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     // the camera of the frame before; only the frame's own camera's are kept.
     #[cfg(feature = "autotest")]
     let total = draws.len();
-    if let Some(view) = shared_view(&draws) {
-        draws.retain(|d| d.matrices[16..32] == view);
+    // The grass shaders' draws stay, placed by their world matrices.
+    let view = shared_view(&draws);
+    if let Some(view) = view {
+        draws.retain(|d| d.foliage || d.matrices[16..32] == view);
     }
     #[cfg(feature = "autotest")]
     LAST_DROPPED.store((total - draws.len()) as u32, Relaxed);
@@ -745,7 +849,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
                 result = hbao();
                 hbao_time = hbao_started.elapsed();
             }
-            tracer.frame(interop, frame, draws, &projection, &target, &work)?;
+            tracer.frame(interop, frame, draws, view, &projection, &target, &work)?;
             if let Some(timing) = &mut tracer.timing {
                 timing.cpu(started.elapsed().saturating_sub(hbao_time));
             }
@@ -870,13 +974,18 @@ fn volume(m: &[f32]) -> f32 {
     m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
 }
 
-/// The view matrix most of the frame's draws were recorded with.
+/// The view matrix most of the frame's draws were recorded with, the grass
+/// shaders' aside, many of which the late passes draw, unless there are no
+/// others.
 fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
-    let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
-    for draw in draws {
-        *counts.entry(std::array::from_fn(|i| draw.matrices[16 + i].to_bits())).or_default() += 1;
-    }
-    counts.into_iter().max_by_key(|(_, n)| *n).map(|(bits, _)| bits.map(f32::from_bits))
+    let most = |foliage: bool| {
+        let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
+        for draw in draws.iter().filter(|d| d.foliage == foliage) {
+            *counts.entry(std::array::from_fn(|i| draw.matrices[16 + i].to_bits())).or_default() += 1;
+        }
+        counts.into_iter().max_by_key(|(_, n)| *n).map(|(bits, _)| bits.map(f32::from_bits))
+    };
+    most(false).or_else(|| most(true))
 }
 
 /// The matrix taking a point's clip position (NDC and depth) in this frame to
@@ -1128,7 +1237,8 @@ struct Params {
     full: u32,
     scale: u32,
     fog: u32,
-    unused: u32,
+    /// For the test harness: 1 if the occlusion's rays test the leaves.
+    leaves: u32,
     records: [u32; 2],
 }
 
@@ -1520,7 +1630,7 @@ impl Tracer {
     /// mesh the game drew this frame close by, those it has not drawn for
     /// [`KEEP_MOVING`] of camera motion, those whose mesh is not cached, all of
     /// them after a camera cut, and past [`MAX_INSTANCES`] the least recently
-    /// drawn.
+    /// drawn. A group object's draw is dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
@@ -1545,7 +1655,9 @@ impl Tracer {
         // trail of its earlier poses.
         let mut drawn: HashMap<MeshKey, Vec<[f64; 3]>> = HashMap::new();
         for draw in draws {
-            drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
+            if draw.group.is_none() {
+                drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
+            }
             self.kept.insert(draw.instance(), (draw, frame, self.moving));
         }
         let to_clip = multiply(&wide(view), &wide(projection));
@@ -1555,7 +1667,7 @@ impl Tracer {
             if *last == frame {
                 return true;
             }
-            if moving - *moved > KEEP_MOVING {
+            if moving - *moved > KEEP_MOVING || draw.group.is_some() {
                 return false;
             }
             match meshes.get(&draw.key()) {
@@ -1579,9 +1691,19 @@ impl Tracer {
         }
     }
 
-    /// Builds the frame's scene from `draws` and the instances kept from
-    /// earlier frames, and traces `work` into `target`.
-    fn frame(&mut self, vk_: &Interop, frame: u32, draws: Vec<Draw>, projection: &[f32; 16], target: &ID3D11Texture2D, work: &Pass) -> Res<()> {
+    /// Builds the frame's scene from `draws`, seen with `camera_view`, and
+    /// the instances kept from earlier frames, and traces `work` into `target`.
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        &mut self,
+        vk_: &Interop,
+        frame: u32,
+        draws: Vec<Draw>,
+        camera_view: Option<[f32; 16]>,
+        projection: &[f32; 16],
+        target: &ID3D11Texture2D,
+        work: &Pass,
+    ) -> Res<()> {
         self.wait()?;
         self.bury()?;
         // After the wait: the last frame's build copies read the buffers.
@@ -1636,7 +1758,6 @@ impl Tracer {
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
-        let camera_view = shared_view(&draws);
         // Skinned draws are skinned and built anew each frame, and never kept.
         let (skinned, draws): (Vec<Draw>, Vec<Draw>) = draws.into_iter().partition(|d| d.bones.is_some());
 
@@ -1788,7 +1909,9 @@ impl Tracer {
         // game's cull setter 0x14002c8f0 culls back faces with clockwise
         // fronts (mode 0) or counter-clockwise ones (mode 2, which the draw
         // queue's flush 0x14037e720 sets for models of render type 2), or
-        // culls nothing (mode 1); two-sided draws are left out when captured.
+        // culls nothing (mode 1). Two-sided draws are left out when captured,
+        // but for leaves; a leaf's instances, like the skinned one, cull no
+        // face.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
         // The skinned meshes, already in view space; without a view there are no
@@ -1808,6 +1931,7 @@ impl Tracer {
         }
         #[cfg(feature = "autotest")]
         let mut kept = 0u32;
+        let mut grouped = 0usize;
         let wide_view = camera_view.map(|v| v.map(f64::from)).unwrap_or_default();
         let mut records: Vec<LeafRecord> = Vec::new();
         for (draw, _last, _) in self.kept.values() {
@@ -1831,17 +1955,31 @@ impl Tracer {
             if *_last != frame {
                 kept += 1;
             }
-            let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
-            let w = multiply(&world, &wide_view).map(|x| x as f32);
-            let flags = if draw.leaf.is_none() && (volume(&w) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
-            let instance = vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
-                instance_custom_index_and_mask: vk::Packed24_8::new(index, mask),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
-                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
-            };
-            unsafe { out.add(count as usize).write(instance) };
-            count += 1;
+            // A group object's instances share its leaf record.
+            let single = [std::array::from_fn(|i| draw.matrices[i])];
+            let mut worlds = draw.group.as_deref().unwrap_or(&single);
+            if draw.group.is_some() {
+                worlds = &worlds[..worlds.len().min(MAX_GROUPED - grouped)];
+                grouped += worlds.len();
+            }
+            for world in &worlds[..worlds.len().min((MAX_INSTANCES - count) as usize)] {
+                let w = multiply(&world.map(f64::from), &wide_view).map(|x| x as f32);
+                let flags = if draw.leaf.is_none() && (volume(&w) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
+                let instance = vk::AccelerationStructureInstanceKHR {
+                    transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
+                    instance_custom_index_and_mask: vk::Packed24_8::new(index, mask),
+                    instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
+                    acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
+                };
+                unsafe { out.add(count as usize).write(instance) };
+                count += 1;
+            }
+        }
+        if grouped == MAX_GROUPED {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                log(&format!("rt: the frame's group objects have more than {MAX_GROUPED} instances; the rest are left out"));
+            }
         }
 
         #[cfg(feature = "autotest")]
@@ -1860,6 +1998,7 @@ impl Tracer {
                 stat.store(value, Relaxed);
             }
             LAST_LEAVES.store(records.len() as u32, Relaxed);
+            LAST_GROUPED.store(grouped as u32, Relaxed);
         }
         let tlases = [self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
@@ -2005,7 +2144,7 @@ impl Tracer {
             full: FULL_RAYS.load(Relaxed),
             scale,
             fog: u32::from(fog_in_normals()),
-            unused: 0,
+            leaves: occlusion_tests_leaves(),
             records: [self.records.address as u32, (self.records.address >> 32) as u32],
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
@@ -2238,9 +2377,9 @@ impl Tracer {
 /// with the colour HBAO+ darkened by the share of the four nearest points at
 /// the pixel's depth that the traced scene holds. Water draws go to a scene
 /// of their own, for the reflections; other draws that write no depth, and
-/// two-sided static ones, such as leaf cards, are left out of the scene (a
-/// character's two-sided parts, cloth and some skin, are in it), so points
-/// on them, as on grass, get no occlusion
+/// two-sided static ones that are not leaves (below) are left out of the
+/// scene (a character's two-sided parts, cloth and some skin, are in it), so
+/// points on them, as on grass, get no occlusion
 /// unless HBAO+ is kept. So are draws with a colour texture more than a
 /// twentieth of whose texels are see-through, below half alpha if the draw
 /// blends and below the alpha-test reference if it does not, such as grass
@@ -2250,15 +2389,45 @@ impl Tracer {
 /// carries the result as D3D11 private data, which dies with it; until then
 /// its draws are left out.
 ///
-/// A cut-out draw of the `04`, `19` and `23` shaders (not their `u`
-/// variants, which move the texture coordinates by a constant) with the
-/// 88-byte vertex joins the scene as a leaf instead: an instance with its
+/// A cut-out draw of the `04`, `19` and `23` shaders and their `r` variants
+/// (not their `u` variants, which move the texture coordinates by a
+/// constant) with the 88-byte vertex, two-sided or not, joins the scene as a
+/// leaf instead: an instance with its
 /// own mask bit, 0x04, and `FORCE_NO_OPAQUE`, so a ray whose mask holds the
 /// bit gets each of its triangles as a candidate, and its shader decides by
 /// the texture's alpha there whether the triangle blocks it. The sun's rays
-/// do (see [`shadow`]); every other ray's mask is 0x03, so the occlusion,
-/// the reflections and the eye's rays pass the leaves as they did when the
-/// scene left them out. A ray's shader never reads the game's textures or
+/// do (see [`shadow`]) and the reflections' (see [`water`]); the occlusion's
+/// and the eye's rays have mask 0x03 and pass the leaves, as leaves that
+/// occlude darken the ground round every plant (0.3 to 0.6 ms more at
+/// 7680x2160 besides).
+///
+/// The grass shaders, `45` and `45r`, are leaves too, whatever the measure
+/// of their texture says, as a small mip level blurs thin blades into alpha
+/// above the reference. They always draw instanced: a map node with the
+/// one-instance identity stream ([`grass_shadows::identity_buffer`]), which
+/// is one leaf; a group object (grass clumps, blades, palms) with a stream
+/// of its own, 0x34-byte records of three float4 columns of a 4x3 placement
+/// and an alpha that fades the instance out with distance. The game writes
+/// those records through `GpuBuffer_UpdateHolder` 0x14002faa0 (RDX the
+/// holder, whose first field is the buffer, R8 the records, R9D their
+/// size), and the hook there keeps a copy per buffer, since the buffer
+/// itself is write-only. A group draw of `45` then becomes one instance per
+/// record whose alpha is at least a half, each the record's placement times
+/// the draw's world matrix, all sharing the draw's mesh and leaf record; at
+/// most 4096 a frame. Group draws are captured only while the game draws
+/// grass into its shadow map ([`grass_shadows::casting`]), and `45r`'s never,
+/// as the game casts no shadow from them otherwise.
+///
+/// How it was found: the grass shaders' vertex shaders read a per-instance
+/// 4x3 from stream 1 (`45_vv`: TEXCOORD5..7 times the vertex, then the
+/// world matrix); the replayed draw binds `R+0x648f0` (buffer), `+0x648f8`
+/// (stride, 0x34) and `+0x648fc` (instance count) for it, and map nodes
+/// bind `g_IdentityInstanceVB` 0x1406cb620 there. The buffer's writer is
+/// the only caller that passes a size of count x 0x34.
+///
+/// Why it works: the copy is taken at the write the draw reads, so an
+/// instance's box in the scene is where its triangles are drawn; one
+/// bottom-level structure serves every instance of a group. A ray's shader never reads the game's textures or
 /// buffers. The alpha of a leaf's texture is copied once, from its first mip
 /// level no larger than 512, into an entry of a 64 MB table in device
 /// memory, one byte per texel; the texture's private data names the entry
@@ -2286,6 +2455,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
          48 8B 05 ?? ?? ?? ??";
     const DRAW_SIG: &str = "48 89 5C 24 18    48 89 74 24 20    57    48 83 EC 60    48 8B 72 08    48 8B D9    0F B6 4E 04    \
          85 C9    74 26    83 E9 01    74 1A    83 E9 03    74 0E";
+    const UPDATE_HOLDER_SIG: &str = "48 8B 02    48 85 C0    74 15    83 7A 08 00    7E 0F    48 81 C1 A0 40 00 00    48 8B D0    E9";
     fn sig(tag: &'static str, signature: &'static str) -> SignatureHook {
         SignatureHook { tag, signature, offset: 0 }
     }
@@ -2308,6 +2478,16 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
     CAPTURING.store(hooked, Relaxed);
     // Without it static meshes still trace, and skinned draws find no palette.
     if hooked {
+        // Without both, the grass shaders' draws stay out of the scene.
+        if grass_shadows::find_identity(module)
+            && let Some(update) = find(module, &sig("rt (instance records)", UPDATE_HOLDER_SIG))
+        {
+            hook_at(module, "rt (instance records)", update, |ctx| {
+                if tracing() && groups_traced() {
+                    unsafe { record_group(ctx) };
+                }
+            });
+        }
         skin::hook(module);
         water::install(module);
         fog_into_normals(module);
@@ -2372,5 +2552,19 @@ mod tests {
             assert!((x - if i % 5 == 0 { 1.0 } else { 0.0 }).abs() < 1e-12, "{product:?}");
         }
         assert!(invert(&[0.0; 16]).is_none());
+    }
+
+    #[test]
+    fn group_instances_are_placed_and_faded() {
+        use super::{GROUP_RECORD, GROUPS, group_worlds, lock};
+        // Columns of a placement that moves by (5, 6, 7), then the fade.
+        let record = |fade: f32| [1., 0., 0., 5., 0., 1., 0., 6., 0., 0., 1., 7., fade].iter().flat_map(|f: &f32| f.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(record(1.0).len(), GROUP_RECORD);
+        lock(&GROUPS).insert(usize::MAX, [record(1.0), record(0.2)].concat());
+        let world = [2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 10., 20., 30., 1.];
+        let worlds = group_worlds(usize::MAX, 2, &world).unwrap();
+        assert_eq!(worlds, vec![[2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 20., 32., 44., 1.]]);
+        assert!(group_worlds(usize::MAX, 3, &world).is_none());
+        assert!(group_worlds(usize::MAX - 1, 1, &world).is_none());
     }
 }

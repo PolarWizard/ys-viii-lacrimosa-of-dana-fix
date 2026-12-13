@@ -44,6 +44,33 @@ const STREAM: usize = 0x64908;
 /// `g_IdentityInstanceVB`, the one-instance stream the game binds for a
 /// grass-shader map node drawn without instances.
 static IDENTITY: AtomicUsize = AtomicUsize::new(0);
+
+/// Finds `g_IdentityInstanceVB` by the `LEA` that hands it to
+/// `Gfx_SetInstanceStream` in `Material_SetShaderConstants` (0x140309420).
+pub fn find_identity(module: &ModuleInfo) -> bool {
+    const IDENTITY_SIG: &str = "45 8D 46 01    48 8D 15 ?? ?? ?? ??    48 8B 4E 78    E8";
+    if IDENTITY.load(Relaxed) == 0
+        && let Some(identity) = find(module, &SignatureHook { tag: "grass shadows (identity stream)", signature: IDENTITY_SIG, offset: 4 })
+    {
+        IDENTITY.store(rip_target(identity, 3, 7), Relaxed);
+    }
+    IDENTITY.load(Relaxed) != 0
+}
+
+/// The identity stream's vertex buffer, the first field of
+/// `g_IdentityInstanceVB`; 0 while it is not found or not made.
+pub fn identity_buffer() -> usize {
+    match IDENTITY.load(Relaxed) {
+        0 => 0,
+        at => unsafe { read::<usize>(at) },
+    }
+}
+
+/// Whether the group objects are drawn into the shadow map.
+pub fn casting() -> bool {
+    SKIP.load(Relaxed) != 0 && MODE.load(Relaxed) != NONE
+}
+
 /// `Material_SetShaderConstants`' copy of the draw's projection, above its
 /// frame pointer; element 14 is the z translation, 15 the w.
 const PROJ: usize = 0x90;
@@ -353,19 +380,16 @@ pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     const SKIP_SIG: &str = "83 BF 48 DD 01 00 00    75 32    48 8B 8F 00 1E 00 00";
     const MASK_SIG: &str = "83 BB 48 DD 01 00 00    B8 00 00 00 40    B9 FF FF FF FF";
     const PUSH_SIG: &str = "F3 0F 11 8D C8 00 00 00    4C 8D 45 F0    41 8B 56 40    49 8B CF    E8";
-    const IDENTITY_SIG: &str = "45 8D 46 01    48 8D 15 ?? ?? ?? ??    48 8B 4E 78    E8";
     const FILTER_SIG: &str = "8B 51 38    85 D2    74 1C    83 EA 01    74 0E    83 FA 01    75 15    F3 0F 10 05 ?? ?? ?? ??    C3";
-    let (Some(skip), Some(mask), Some(push), Some(identity), Some(filter)) = (
+    let (Some(skip), Some(mask), Some(push), Some(filter)) = (
         find(module, &SignatureHook { tag: "grass shadows (skip)", signature: SKIP_SIG, offset: 7 }),
         find(module, &SignatureHook { tag: "grass shadows (mask)", signature: MASK_SIG, offset: 8 }),
         find(module, &SignatureHook { tag: "grass shadows (push)", signature: PUSH_SIG, offset: 8 }),
-        find(module, &SignatureHook { tag: "grass shadows (identity stream)", signature: IDENTITY_SIG, offset: 4 }),
         find(module, &SignatureHook { tag: "grass shadows (filter)", signature: FILTER_SIG, offset: 12 }),
     ) else {
         return false;
     };
-    IDENTITY.store(rip_target(identity, 3, 7), Relaxed);
-    if !hook_at(module, "grass shadows (push)", push, shadow_group_draw) {
+    if !find_identity(module) || !hook_at(module, "grass shadows (push)", push, shadow_group_draw) {
         return false;
     }
     // MOV EAX,10.0f; MOVD XMM0,EAX; RET
