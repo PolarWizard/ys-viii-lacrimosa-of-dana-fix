@@ -36,8 +36,9 @@ const MAX_WATER: u32 = 256;
 /// what an HBAO+ command's payload starts with, can be non-canonical like it.
 const MAGIC: u64 = 0x8000_5741_5445_5221;
 
-/// Water reflections, switched with Numpad 4.
-static REFLECT: AtomicBool = AtomicBool::new(false);
+/// Water reflections: on from the config, switched with Numpad 4 in builds
+/// with developer keys.
+pub(super) static REFLECT: AtomicBool = AtomicBool::new(false);
 static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// For the test harness: the last water pass's draws, those placed in its

@@ -10,6 +10,7 @@ pub use view::around_hbao;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use ash::vk::{self, Handle};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -90,13 +91,27 @@ fn d3d11_is_wrapped() -> bool {
     !path.starts_with(&system)
 }
 
+/// Whether the config's `[ray_tracing]` is on; off, DXVK's device is
+/// created as DXVK asks.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Called from the config before the device-creation hook goes in: ray
+/// tracing on DXVK's device, with the occlusion, the sun shadows and the
+/// water reflections on from the first frame they can run.
+pub fn enable() {
+    ENABLED.store(true, Relaxed);
+    view::switch_on();
+    log("rt: occlusion, sun shadows and water reflections on ([ray_tracing] in the config)");
+}
+
 /// Called by the device-creation hook before the game's D3D11 device is
-/// created: with a d3d11.dll other than the system's, installs the Vulkan
-/// hooks that add ray tracing to the device DXVK is about to create.
+/// created: with ray tracing enabled and a d3d11.dll other than the system's,
+/// installs the Vulkan hooks that add ray tracing to the device DXVK is about
+/// to create.
 pub fn before_device_creation() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        if d3d11_is_wrapped() {
+        if ENABLED.load(Relaxed) && d3d11_is_wrapped() {
             vulkan::install();
         }
     });

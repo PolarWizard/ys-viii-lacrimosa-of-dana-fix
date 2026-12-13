@@ -69,7 +69,8 @@ const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b
 const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
 static VIEW: AtomicBool = AtomicBool::new(false);
-/// Ray-traced ambient occlusion in place of HBAO+, switched with Page Down.
+/// Ray-traced ambient occlusion in place of HBAO+: on from the config,
+/// switched with Page Down in builds with developer keys.
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
 /// the traced scene does not hold; a debug switch on Delete.
@@ -199,6 +200,14 @@ fn poll_keys() {
         }
         was_down.store(down, Relaxed);
     }
+}
+
+/// Turns the occlusion, the sun shadows and the water reflections on; each
+/// runs once its hooks are in.
+pub(super) fn switch_on() {
+    AO.store(true, Relaxed);
+    shadow::TRACED.store(true, Relaxed);
+    water::REFLECT.store(true, Relaxed);
 }
 
 /// Whether a ray-traced pass is on, so the draws are captured.

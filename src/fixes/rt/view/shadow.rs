@@ -67,10 +67,10 @@ const FILTER_MODE: usize = 0x2c;
 /// hold something else at `FILTER_MODE`.
 const PS_LEAST: usize = 0x60;
 
-/// The checkerboard test, on Numpad 3, and the traced shadows, on Numpad 2;
-/// the test wins when both are on.
+/// The checkerboard test, on Numpad 3, and the traced shadows, on from the
+/// config and on Numpad 2; the test wins when both are on.
 static CHECKER: AtomicBool = AtomicBool::new(false);
-static TRACED: AtomicBool = AtomicBool::new(false);
+pub(super) static TRACED: AtomicBool = AtomicBool::new(false);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 /// Set once a target too large for the mask has been logged.
 static TOO_LARGE: AtomicBool = AtomicBool::new(false);
@@ -137,10 +137,10 @@ pub(super) fn settle_all() -> Res<()> {
     })
 }
 
-/// Whether a shadow mode is on, so the draws are captured and the constants
-/// copied.
+/// Whether a shadow mode is on and its hooks are in, so the draws are
+/// captured and the constants copied.
 pub fn on() -> bool {
-    CHECKER.load(Relaxed) || TRACED.load(Relaxed)
+    INSTALLED.load(Relaxed) && (CHECKER.load(Relaxed) || TRACED.load(Relaxed))
 }
 
 /// Switches both shadow modes off, after an error.

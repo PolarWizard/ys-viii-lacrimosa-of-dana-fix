@@ -85,6 +85,9 @@ fn main(this_module: HMODULE) {
         report("resolution", fixes::resolution::force_resolution(&module, w, h));
         report("resolution (render size cap)", fixes::resolution::cap_render_size(&module));
         report("resolution (window position)", fixes::resolution::restore_window_position(&module));
+        if config.ray_tracing.enable {
+            fixes::rt::enable();
+        }
         report("display (GPU)", fixes::display::prefer_high_performance_gpu(&module));
         report("display (windowed fallback)", fixes::display::fall_back_to_windowed(&module));
         report("prompts", fixes::prompts::match_controller(&module));
