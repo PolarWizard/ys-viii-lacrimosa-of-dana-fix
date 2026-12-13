@@ -44,11 +44,15 @@ jobs:
           Copy-Item README.txt package/
           Copy-Item LICENSES package/
 
+          # A failing native command does not stop a pwsh script, so each one's exit code is checked
+
           # Download and checksum-verify Ultimate ASI Loader straight into the package, and add its license
           python scripts/loader.py package --license
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-          # Download and checksum-verify DXVK, which the ray tracing runs on, and add its license
+          # Download and checksum-verify DXVK, which the ray tracing runs on, and add its licenses
           python scripts/dxvk.py package --license
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
           Compress-Archive -Path package/* -DestinationPath "${{ github.event.repository.name }}_${{ github.ref_name }}.zip"
 
