@@ -139,6 +139,9 @@ struct Draw {
     texture: Option<(ID3D11Texture2D, f32)>,
     /// A skinned draw's bone palette.
     bones: Option<Arc<[[f32; 4]]>>,
+    /// Whether the draw's rasterizer state takes counter-clockwise triangles
+    /// as front faces.
+    front_ccw: bool,
 }
 
 impl Draw {
@@ -522,12 +525,14 @@ unsafe fn capture(r: usize, entry: usize) {
         // character's cloth and some of its skin (4 of a party of three's 31
         // draws), solid like the rest of it; left out, the occlusion would
         // not hold those parts.
+        let mut front_ccw = false;
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
             if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned {
                 return;
             }
+            front_ccw = desc.FrontCounterClockwise.as_bool();
         }
         if !far && (SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none())) {
             SCENE_VIEW.set(colour.as_raw() as usize);
@@ -568,7 +573,7 @@ unsafe fn capture(r: usize, entry: usize) {
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far { None } else { colour_texture(context) };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, bones };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, bones, front_ccw };
         if far {
             return water::push_far(draw, context, colour);
         }
@@ -1669,11 +1674,13 @@ impl Tracer {
         // Vulkan judges a triangle's facing in its mesh's own space, so an
         // instance whose matrix mirrors, as the game's view matrix does (its
         // world is right-handed, its view space left-handed), has its facing
-        // flipped back to the game's: a ray that culls back faces then passes
-        // the faces the game's rasterizer culls.
-        // shortcut: takes every static draw's culled side to be the default, back faces with
-        // clockwise fronts, as all of them set (CullMode back, FrontCounterClockwise off);
-        // flip by the draw's rasterizer state if a draw culls its front faces.
+        // flipped back to the game's, and flipped once more where the draw
+        // takes counter-clockwise triangles as front faces: a ray that culls
+        // back faces then passes the faces the game's rasterizer culls. The
+        // game's cull setter 0x14002c8f0 culls back faces with clockwise
+        // fronts (mode 0) or counter-clockwise ones (mode 2, which the draw
+        // queue's flush 0x14037e720 sets for models of render type 2), or
+        // culls nothing (mode 1); two-sided draws are left out when captured.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
         // The skinned meshes, already in view space; without a view there are no
@@ -1705,7 +1712,7 @@ impl Tracer {
             }
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
             let w = multiply(&world, &wide_view).map(|x| x as f32);
-            let facing = if volume(&w) < 0.0 { vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { vk::GeometryInstanceFlagsKHR::empty() };
+            let facing = if (volume(&w) < 0.0) != draw.front_ccw { vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { vk::GeometryInstanceFlagsKHR::empty() };
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, skin::STATIC_MASK),
