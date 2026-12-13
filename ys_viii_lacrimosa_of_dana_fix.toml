@@ -35,12 +35,13 @@ enable = true
 enable = false
 
 # If true each effect below is ray traced.
-# ambient_occlusion - traced ambient occlusion in place of the game's
+# ambient_occlusion - traced ambient occlusion in place of the game's,
+# whatever the in-game Ambient Occlusion option; if false, that option applies
 # sun_shadows - traced sun shadows in place of the game's
 # water_reflections - traced reflections of the scene on water
-# Ray tracing needs DXVK (d3d11.dll and dxgi.dll, included), a GPU whose
-# Vulkan driver offers ray queries, and the game's Ambient Occlusion option
-# on HBAO+ (its default). Without them the game draws its own effects.
+# Ray tracing needs DXVK (d3d11.dll and dxgi.dll, included) and a GPU whose
+# Vulkan driver offers ray queries. Without them the game draws its own
+# effects.
 [ray_tracing]
 ambient_occlusion = true
 sun_shadows = true

@@ -277,24 +277,23 @@ pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool) {
     water::REFLECT.store(reflections, Relaxed);
 }
 
-/// Whether the game's Ambient Occlusion option (settings +0x4c) is 2, HBAO+,
-/// as the hook of [`fog_into_normals`] last read it. Only then does
-/// `Post_HbaoPlus` (0x140282720) record the HBAO+ command that every traced
-/// pass runs from: `CMP dword [RAX+0x4c],2` at 0x140282759, then `JNZ` past
-/// the recording.
-// shortcut: while the option is not HBAO+, the tracer keeps the last traced scene's buffers; free them as around_hbao's untraced branch does if memory matters.
-static HBAO_OPTION: AtomicBool = AtomicBool::new(true);
+/// The game's Ambient Occlusion option (PC settings +0x4c: 0 off, 1 SSAO,
+/// 2 HBAO+) as [`follow_switches_over_ao_option`]'s hook last read it, 2
+/// (the game's default) until then.
+static AO_OPTION: AtomicU32 = AtomicU32::new(2);
 
-pub(super) fn hbao_option() -> bool {
-    HBAO_OPTION.load(Relaxed)
-}
+/// Stand-ins for the PC settings at the Ambient Occlusion option's checks:
+/// in entry n the option (+0x4c) is n. The checks read nothing else.
+static AO_STAND_INS: [[u32; 20]; 3] = {
+    let mut blocks = [[0; 20]; 3];
+    blocks[1][0x4c / 4] = 1;
+    blocks[2][0x4c / 4] = 2;
+    blocks
+};
 
-/// Whether a ray-traced pass is on, so the draws are captured. None is
-/// while the game's Ambient Occlusion option is not HBAO+: no HBAO+ command
-/// would take the draws, and the water markers would reflect the last
-/// traced scene.
+/// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    hbao_option() && (VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting())
+    VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting()
 }
 
 /// Whether the hook that puts the fog into the normals target is in.
@@ -340,39 +339,98 @@ fn fog_in_normals() -> bool {
 /// constants are recorded after the check, so the recorded ones are the
 /// ones changed. HBAO+ is skipped while the traced occlusion replaces it,
 /// and kept by the debug key only with the switch off, so it does not read
-/// `f` as a normal.
-///
-/// The hook also reads the option for [`HBAO_OPTION`], before it points RAX
-/// elsewhere. The check runs for every draw that writes depth, so the first
-/// such draw after the option changes stops or resumes the tracing, before
-/// its own constants are recorded.
+/// `f` as a normal. With the traced occlusion off, the check reads the
+/// player's option, so the normals target holds what that option's reader
+/// expects.
 fn fog_into_normals(module: &ModuleInfo) -> bool {
     const SETTINGS_CHECK_SIG: &str = "83 78 4C 02    75 08    41 C7 46 18 00 00 00 41";
-    /// Stands in for the settings at the check: its ambient occlusion
-    /// (+0x4c) is 1.
-    static SSAO_SETTINGS: [u32; 20] = {
-        let mut settings = [0; 20];
-        settings[0x4c / 4] = 1;
-        settings
-    };
     let tag = "rt (fog into the normals)";
     let Some(at) = find(module, &SignatureHook { tag, signature: SETTINGS_CHECK_SIG, offset: 0 }) else { return false };
     let hooked = hook_at(module, tag, at, |ctx| {
-        let hbao = unsafe { read::<u32>(ctx.rax as usize + 0x4c) } == 2;
-        if HBAO_OPTION.load(Relaxed) != hbao {
-            HBAO_OPTION.store(hbao, Relaxed);
-            log(if hbao {
-                "rt: the game's Ambient Occlusion option is HBAO+, so ray tracing runs"
-            } else {
-                "rt: the game's Ambient Occlusion option is not HBAO+, so nothing is traced: the game draws its own occlusion, shadows and water"
-            });
-        }
         if fog_in_normals() {
-            ctx.rax = SSAO_SETTINGS.as_ptr() as u64;
+            ctx.rax = AO_STAND_INS[1].as_ptr() as u64;
         }
     });
     FOG_HOOKED.store(hooked, Relaxed);
     hooked
+}
+
+/// Makes the `[ray_tracing]` switches, not the game's Ambient Occlusion
+/// option, decide whether the traced passes run. While any of them traces,
+/// the HBAO+ command they run from is recorded whatever the option; while the
+/// traced occlusion is on, the game's SSAO stays off. HBAO+ itself runs only
+/// while the option is HBAO+ ([`around_hbao`]).
+///
+/// # How it was found
+///
+/// The option is the PC settings' +0x4c, PC-system +0x124:
+/// `PcSystem_GetSettings` (0x1401af650) returns PC-system +0xd8. A scan of
+/// every function that calls `PcSystem_GetSettings` for a read of +0x4c
+/// through its result, and of every read of +0x124, finds the Options
+/// menu's getter and setter (0x1401af5f0, 0x1401b3660), settings.ini's
+/// reader and writer (0x1401afbb0, 0x1401b31d0), and five checks in the 3D
+/// pass. Each check is a `CMP dword [RAX+0x4c],n` on the settings the call
+/// before it returned, then a `JNZ` to the function's epilogue:
+///
+/// * `Post_SsaoBuf_Generate` (0x1402870c0) renders the SSAO buffer and
+///   `Post_SsaoBuf_Filter` (0x140277780) blurs it, only at 1 (checks at
+///   0x1402870d9 and 0x14027779f, `ys8.exe+0x2870d9`, `+0x27779f`).
+/// * `Post_HbaoPlus` (0x140282720) records the HBAO+ command, type 0x14,
+///   only at 2 (check at 0x140282759, `ys8.exe+0x282759`).
+/// * `Pass_CompositeSSAO` (0x140286cd0) darkens the scene by the SSAO
+///   buffer, only at 1 (check at 0x140286ce9, `ys8.exe+0x286ce9`).
+/// * `Mesh_BuildDrawConstants` (0x1403040b0), which [`fog_into_normals`]
+///   handles.
+///
+/// `Game_Draw3DPass` (0x14028e4b0) calls the first three in that order
+/// under the profiler marker `DRAWSSAOBUF`, and the composite later under
+/// `DRAWSSAO`. After each check the next instruction on either path writes
+/// RAX or returns. The SSAO checks share their first ten bytes; the
+/// instruction after the `JNZ` tells them apart.
+///
+/// # Why it works
+///
+/// The hooks sit on the checks and point RAX at a stand-in holding the
+/// option wanted, so the player's value is never written, and settings.ini
+/// and the Options menu keep it. While anything traces, `Post_HbaoPlus`
+/// sees 2. While the traced occlusion is on, the SSAO checks see 0, so the
+/// scene is darkened once whatever the option. With it off they see the
+/// player's option, and so does `Mesh_BuildDrawConstants`: SSAO gets the
+/// fog's share it reads from the normals target. The hook in
+/// `Post_HbaoPlus` keeps the player's option in [`AO_OPTION`] and logs each
+/// change. It runs every 3D frame before the command is recorded, so the
+/// command replays later in the frame under the option it was recorded
+/// with.
+fn follow_switches_over_ao_option(module: &ModuleInfo) {
+    let sites = [
+        ("rt (HBAO+ option check)", "83 78 4C 02    0F 85"),
+        ("rt (SSAO generate option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    49 63 87 F4 1D 00 00"),
+        ("rt (SSAO filter option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    48 63 83 F4 1D 00 00"),
+        ("rt (SSAO composite option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    E8"),
+    ]
+    .map(|(tag, signature)| (tag, find(module, &SignatureHook { tag, signature, offset: 0 })));
+    let [(tag, Some(hbao)), ssao @ ..] = sites else { return };
+    if ssao.iter().any(|(_, at)| at.is_none()) {
+        return;
+    }
+    hook_at(module, tag, hbao, |ctx| {
+        let option = unsafe { read::<u32>(ctx.rax as usize + 0x4c) };
+        if AO_OPTION.swap(option, Relaxed) != option {
+            let name = ["off", "SSAO", "HBAO+"].get(option as usize).unwrap_or(&"unknown");
+            let traced = if AO.load(Relaxed) { "; the traced occlusion replaces it" } else { "" };
+            log(&format!("rt: the game's Ambient Occlusion option is {name}{traced}"));
+        }
+        if tracing() {
+            ctx.rax = AO_STAND_INS[2].as_ptr() as u64;
+        }
+    });
+    for (tag, at) in ssao {
+        hook_at(module, tag, at.unwrap(), |ctx| {
+            if AO.load(Relaxed) {
+                ctx.rax = AO_STAND_INS[0].as_ptr() as u64;
+            }
+        });
+    }
 }
 
 /// Copies the matrices a vertex shader's cb0 starts with while the game
@@ -755,6 +813,9 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// with the debug view on, the frame's model draws are traced over the scene
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
 /// The profiler's detour of `Cmd14_HBAO` calls this around the original.
+/// While anything traces, the command is recorded whatever the game's
+/// Ambient Occlusion option ([`follow_switches_over_ao_option`]), so `pass`
+/// runs only while that option is HBAO+.
 pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if water::is_marker(entry) {
         water::run_marker(entry);
@@ -763,6 +824,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
+    let pass = move || if AO_OPTION.load(Relaxed) == 2 { pass() } else { 0 };
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     let frame = FRAMES.fetch_add(1, Relaxed);
     skin::next_frame();
@@ -2505,6 +2567,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
         skin::hook(module);
         water::install(module);
         fog_into_normals(module);
+        follow_switches_over_ao_option(module);
     }
     shadow::install(module);
     hooked
@@ -2513,6 +2576,13 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{inside, invert, multiply, near, vanishing};
+
+    #[test]
+    fn ao_stand_ins_hold_their_option() {
+        for (option, block) in super::AO_STAND_INS.iter().enumerate() {
+            assert_eq!(unsafe { crate::utils::read::<u32>(block.as_ptr() as usize + 0x4c) }, option as u32);
+        }
+    }
 
     #[test]
     fn mesh_scaled_to_nothing() {

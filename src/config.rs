@@ -112,7 +112,8 @@ pub struct QuickStartConfig {
 #[derive(Deserialize, Debug)]
 #[serde(default)]
 pub struct RayTracingConfig {
-    /// Traced ambient occlusion in place of the game's HBAO+.
+    /// Traced ambient occlusion in place of the game's SSAO or HBAO+,
+    /// whatever its Ambient Occlusion option.
     pub ambient_occlusion: bool,
     /// Traced sun shadows in place of the game's shadow map.
     pub sun_shadows: bool,
