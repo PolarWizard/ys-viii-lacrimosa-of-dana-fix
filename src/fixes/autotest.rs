@@ -342,6 +342,17 @@ fn execute(line: &str, shots: &Path) {
             Some(pc) => unsafe { write(pc + 0x110, arg(0, 2) as i32) },
             None => log_error("autotest: no PC system"),
         },
+        "grass" => {
+            use super::grass_shadows as g;
+            let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
+            match args.first().copied() {
+                Some("mode") => g::TEST_MODE.store(arg(1, 2) as u8, Relaxed),
+                Some("filter") => g::TEST[0].store(value.to_bits(), Relaxed),
+                Some("push") => g::TEST[1].store(value.to_bits(), Relaxed),
+                Some("recv") => g::TEST[2].store(value.to_bits(), Relaxed),
+                _ => log_error("autotest: grass mode|filter|push|recv <value>"),
+            }
+        }
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;
