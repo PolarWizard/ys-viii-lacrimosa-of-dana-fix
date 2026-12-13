@@ -730,7 +730,8 @@ fn execute(line: &str, shots: &Path) {
 
 /// `warp list` logs the fast-travel table. `warp <id>` travels to a crystal
 /// this save has touched and returns once the party stands there and
-/// SF_ENTRY is back to 0, or after 90 s.
+/// SF_ENTRY is back to 0, or after 90 s of waiting for the warp to start or
+/// 90 s of waiting for it to finish.
 fn warp(arg: &str) {
     let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) else {
         return log_error("autotest: warp: not in gameplay");
@@ -753,11 +754,11 @@ fn warp(arg: &str) {
         return log_error(&format!("autotest: warp {id}: this save has not touched that crystal"));
     }
     let start = std::time::Instant::now();
-    let late = || start.elapsed() > Duration::from_secs(90);
+    let late = |since: std::time::Instant| since.elapsed() > Duration::from_secs(90);
     WARP_STARTED.store(false, Relaxed);
     *WARP_TO.lock().unwrap() = Some(row.clone());
     while WARP_TO.lock().unwrap().is_some() {
-        if late() && WARP_TO.lock().unwrap().take().is_some() {
+        if late(start) && WARP_TO.lock().unwrap().take().is_some() {
             return log_error(&format!("autotest: warp {id} never started: {}", WARP_WAITS.lock().unwrap()));
         }
         sleep(20);
@@ -765,6 +766,7 @@ fn warp(arg: &str) {
     if !WARP_STARTED.load(Relaxed) {
         return log_error(&format!("autotest: warp {id}: the game's allocator returned nothing"));
     }
+    let begun = std::time::Instant::now();
     let arrived = loop {
         sleep(20);
         if let Some((cgame, game_main)) = in_game(CGLOBAL.load(Relaxed))
@@ -772,7 +774,7 @@ fn warp(arg: &str) {
         {
             break Some((cgame, game_main));
         }
-        if late() {
+        if late(begun) {
             break None;
         }
     };
