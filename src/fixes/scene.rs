@@ -25,20 +25,21 @@ use crate::utils::{
 
 /// Whether the full-screen map shows the live scene and its backdrop across
 /// the screen: set once its hooks are in; Insert turns it off to compare with
-/// the map boxed to 16:9.
+/// the map boxed to 16:9. The world map follows the same switch.
 pub(super) static WIDE_MAP: AtomicBool = AtomicBool::new(false);
 static WIDE_MAP_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Called once per drawn frame from the main loop: Insert, edge-triggered with
-/// the game window in front, switches the wide map on or off. The capture is
-/// taken when the map opens, so reopen the map after switching.
+/// the game window in front, switches the wide maps on or off. The area map's
+/// capture is taken when it opens, so reopen it after switching; the world
+/// map switches at once.
 pub fn poll_key() {
     let down = unsafe { GetAsyncKeyState(i32::from(VK_INSERT.0)) } as u16 & 0x8000 != 0;
     #[cfg(feature = "autotest")]
     let down = down || crate::fixes::autotest::key_down(i32::from(VK_INSERT.0));
     if down && !WIDE_MAP_KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         let on = !WIDE_MAP.fetch_xor(true, Relaxed);
-        log(&format!("scene: wide full-screen map {} (Insert)", if on { "on" } else { "off" }));
+        log(&format!("scene: wide area and world maps {} (Insert)", if on { "on" } else { "off" }));
     }
     WIDE_MAP_KEY_DOWN.store(down, Relaxed);
 }

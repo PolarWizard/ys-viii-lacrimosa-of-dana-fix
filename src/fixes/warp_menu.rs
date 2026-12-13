@@ -4,12 +4,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_PAUSE};
-
 use crate::fixes::commands;
-use crate::fixes::window::game_in_front;
+use crate::fixes::scene::WIDE_MAP;
 use crate::utils::{
-    ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, pattern_scan_all, read, rip_target, write,
+    ModuleInfo, SignatureHook, detour_at, find, hook_at, log_error, pattern_scan_all, read, rip_target, write,
 };
 
 /// `FUN_140313590(menu)`: the world map's draw.
@@ -21,11 +19,9 @@ type SoftRectFn = unsafe extern "system" fn(usize, u32, f32, f32, f32, f32, f32,
 static DRAW: OnceLock<DrawFn> = OnceLock::new();
 static SOFT_RECT: OnceLock<SoftRectFn> = OnceLock::new();
 
-/// Whether the world map spans the screen: set once every hook is in; Pause
-/// turns it off to compare with the map boxed to 16:9.
-static WIDE: AtomicBool = AtomicBool::new(false);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
-/// The menu object while its draw runs with [`WIDE`] on, else 0.
+/// Whether every hook is in.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// The menu object while its draw runs with [`wide`] on, else 0.
 static MENU: AtomicUsize = AtomicUsize::new(0);
 /// The renderer R, noted when the map bodies are about to be drawn.
 static RENDERER: AtomicUsize = AtomicUsize::new(0);
@@ -105,22 +101,14 @@ fn close() {
     unsafe { write(renderer + CANVAS_SCALE, f32::from_bits(SAVED_SCALE.load(Relaxed))) };
 }
 
-/// Pause, edge-triggered with the game window in front, switches the wide
-/// world map off and on. Polled from the map's draw, so only with it open.
-fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_PAUSE.0)) } as u16 & 0x8000 != 0;
-    #[cfg(feature = "autotest")]
-    let down = down || crate::fixes::autotest::key_down(i32::from(VK_PAUSE.0));
-    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
-        let on = !WIDE.fetch_xor(true, Relaxed);
-        log(&format!("warp_menu: wide world map {} (Pause)", if on { "on" } else { "off" }));
-    }
-    KEY_DOWN.store(down, Relaxed);
+/// Whether the world map spans the screen: its hooks are in and Insert's
+/// wide-map switch, shared with the area map, is on.
+fn wide() -> bool {
+    INSTALLED.load(Relaxed) && WIDE_MAP.load(Relaxed)
 }
 
 unsafe extern "system" fn draw(menu: usize) {
-    poll_key();
-    MENU.store(if WIDE.load(Relaxed) { menu } else { 0 }, Relaxed);
+    MENU.store(if wide() { menu } else { 0 }, Relaxed);
     unsafe { DRAW.get().unwrap()(menu) };
     MENU.store(0, Relaxed);
 }
@@ -153,8 +141,8 @@ unsafe extern "system" fn soft_rect(
 
 /// Shows the world map's 3D map across the whole screen, so that a wider
 /// screen sees more of the island at the sides, and keeps its panels, text
-/// and buttons in the fit rect. On until Pause switches it off and on, with
-/// the world map open and the game window in front; off, the whole menu is
+/// and buttons in the fit rect. Insert, the area map's wide-map switch,
+/// turns it off and on, at once with the map open; off, the whole menu is
 /// boxed to the fit rect.
 ///
 /// # How it was found
@@ -306,7 +294,7 @@ pub fn widen(module: &ModuleInfo) -> bool {
     }
     if !aspects.iter().all(|&at| {
         hook_at(module, tag, at + AFTER_DIVIDE, |ctx| {
-            if !WIDE.load(Relaxed) {
+            if !wide() {
                 ctx.xmm2.f32()[0] = 16.0 / 9.0;
             }
         })
@@ -349,7 +337,7 @@ pub fn widen(module: &ModuleInfo) -> bool {
             ctx.xmm6.f32()[0] = Layout::current().span;
         }
     }) && hook_at(module, tag, pick, |ctx| {
-        if WIDE.load(Relaxed) {
+        if wide() {
             let x = ctx.xmm1.f32()[0];
             ctx.xmm1.f32()[0] = Layout::current().pick_x(x);
         }
@@ -371,7 +359,7 @@ pub fn widen(module: &ModuleInfo) -> bool {
         return false;
     };
     let _ = DRAW.set(unsafe { std::mem::transmute::<usize, DrawFn>(original) });
-    WIDE.store(true, Relaxed);
+    INSTALLED.store(true, Relaxed);
     true
 }
 
