@@ -66,7 +66,6 @@ pub(super) fn begin_frame(cglobal: usize, steps: Option<(u32, f32)>) {
     CGLOBAL.store(cglobal, Relaxed);
     #[cfg(feature = "autotest")]
     crate::fixes::autotest::frame(cglobal);
-    #[cfg(feature = "quickboot")]
     crate::fixes::quickboot::frame(cglobal);
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
     STEPS.store(steps.map_or(-1, |(k, _)| k as i32), Relaxed);

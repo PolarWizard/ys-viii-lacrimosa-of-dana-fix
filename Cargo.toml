@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 dev-keys = []
 # Test-only remote control (src/fixes/autotest.rs); never in a release.
 autotest = ["dev-keys"]
-# Test-only boot straight into the autosave (src/fixes/quickboot.rs); never in a release.
+# Quick start whatever the config says, for test builds (src/fixes/quickboot.rs).
 quickboot = []
 
 [dependencies]

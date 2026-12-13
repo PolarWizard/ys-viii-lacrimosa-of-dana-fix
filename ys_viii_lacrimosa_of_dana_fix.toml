@@ -11,3 +11,9 @@ height = 0
 # If disabled they are stretched across the screen.
 [hud]
 enable = true
+
+# If enabled the game skips the "Checking downloadable content" screen, the
+# logos and the title menu at launch and loads the autosave. Without an
+# autosave the title menu stays.
+[quick_start]
+enable = false

@@ -69,13 +69,14 @@ fn main(this_module: HMODULE) {
 
         #[cfg(feature = "autotest")]
         report("autotest", fixes::autotest::install(&module));
-        #[cfg(feature = "quickboot")]
-        report("quickboot", fixes::quickboot::install(&module));
 
         let config = config::load(this_module);
         if !config.super_enable {
             log("main: super_enable is false in the config, mod not applied");
             return;
+        }
+        if config.quick_start.enable || cfg!(feature = "quickboot") {
+            report("quick start", fixes::quickboot::install(&module));
         }
         let Some((w, h)) = config::resolve_resolution(&config) else {
             log_error("main: no resolution to work with, mod not applied");

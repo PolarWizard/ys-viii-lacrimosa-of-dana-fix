@@ -19,11 +19,17 @@ pub struct Config {
     pub super_enable: bool,
     pub resolution: ResolutionConfig,
     pub hud: HudConfig,
+    pub quick_start: QuickStartConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { super_enable: true, resolution: ResolutionConfig::default(), hud: HudConfig::default() }
+        Self {
+            super_enable: true,
+            resolution: ResolutionConfig::default(),
+            hud: HudConfig::default(),
+            quick_start: QuickStartConfig::default(),
+        }
     }
 }
 
@@ -54,6 +60,14 @@ impl Default for HudConfig {
     fn default() -> Self {
         Self { enable: true }
     }
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct QuickStartConfig {
+    /// Skips the DLC check's screen, the logos and the title menu at launch
+    /// and loads the autosave ([`crate::fixes::quickboot::install`]).
+    pub enable: bool,
 }
 
 /// Reads `ys_viii_lacrimosa_of_dana_fix.toml` from the same directory as

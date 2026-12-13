@@ -1,5 +1,6 @@
-//! Test-only quick boot, built with the `quickboot` cargo feature and never
-//! shipped. On launch the logo movie and the publisher logo are skipped, and
+//! Quick start, `[quick_start]` in the config, and always in builds with the
+//! `quickboot` cargo feature. On launch the DLC check runs without its
+//! loading screen, the logo movie and the publisher logo are skipped, and
 //! the first title screen loads the autosave (slot 255) as if the player had
 //! chosen Load and picked it in the dialog, without the dialog. Saves are
 //! only read, through the game's own load path; when the autosave is missing,
@@ -57,8 +58,26 @@ static FORCE: AtomicBool = AtomicBool::new(false);
 static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Skips the logo movie and hooks the title's load request. Fails, changing
-/// nothing, unless both sites are found.
+/// Skips the DLC check's loading screen and the logo movie and hooks the
+/// title's load request. Fails, changing nothing, unless all three sites are
+/// found.
+///
+/// # DLC check screen
+///
+/// How it was found: `App_Setup_CreateGame` (0x1401c4b20) ends by setting the
+/// least loading time CGame+0x2ec580 to 45 frames and starting a loading
+/// screen, `Loading_Start(CGame, 0, 1)` (0x1401c0830), the one that shows
+/// "Checking downloadable content"; it then reads the DLC info of
+/// `YS08JPDLC00N0000` to `0199` (`Dlc_GetAddContInfo` 0x14030a310), mounts the
+/// owned packs (0x1402fed20) and calls `Loading_Stop` (0x1401c00d0). That
+/// sleeps until 45 * 100 / 3 = 1500 ms have passed since the start, then
+/// waits for the loading thread's fade-out. The signature is the store of 45
+/// and the `Loading_Start` call after it.
+///
+/// Why it works: the call becomes a NOP, so no loading thread starts and the
+/// loading flag CGame+0x2ec584 stays clear; `Loading_Stop` does nothing
+/// without that flag. The DLC info and the packs are read and mounted as
+/// before, only without the screen and its 1.5 s floor.
 ///
 /// # Logo movie
 ///
@@ -91,15 +110,19 @@ pub fn install(module: &ModuleInfo) -> bool {
          0F 29 B4 24 ?? ?? ?? ??    48 8B CF    C7 44 24 20 04 00 00 00    45 8D 41 FF    E8 ?? ?? ?? ??";
     const LOAD_SIG: &str = "4C 8D 4C 24 50    48 8B 53 08    41 B8 00 80 0C 00    C7 44 24 30 FF FF FF FF    \
          C7 44 24 28 02 00 00 00    8B 48 18    C7 44 24 20 01 00 00 00    E8 ?? ?? ?? ??";
+    const DLC_SCREEN_SIG: &str = "C7 80 80 C5 2E 00 2D 00 00 00    33 D2    44 8D 42 01    48 8B 8E 78 21 17 00    \
+         E8 ?? ?? ?? ??    48 8B 8E 78 21 17 00    48 81 C1 18 06 2F 00";
     let tag = "quickboot";
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
-    let (Some(movie), Some(load)) = (site(MOVIE_SIG, 0x2c), site(LOAD_SIG, 0x1f)) else {
+    let (Some(dlc_screen), Some(movie), Some(load)) = (site(DLC_SCREEN_SIG, 0x17), site(MOVIE_SIG, 0x2c), site(LOAD_SIG, 0x1f)) else {
         return false;
     };
     let _ = EXE_DIR.set(Path::new(&module.path).parent().map(Path::to_path_buf).unwrap_or_default());
     if !hook_at(module, tag, load, at_load_request) {
         return false;
     }
+    write_code(dlc_screen, &NOP5);
+    log(&format!("{tag} : Skipped the DLC check's loading screen @ {}+{:x}", module.name, module.rva(dlc_screen)));
     write_code(movie, &NOP5);
     log(&format!("{tag} : Skipped the logo movie @ {}+{:x}", module.name, module.rva(movie)));
     ARMED.store(true, Relaxed);
