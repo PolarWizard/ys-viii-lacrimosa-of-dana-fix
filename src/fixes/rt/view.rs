@@ -165,7 +165,7 @@ type Instance = (MeshKey, [u32; 16]);
 static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
 
 /// The instance records the game last wrote into each instance stream's
-/// vertex buffer, by the buffer.
+/// vertex buffer since the last camera cut, by the buffer.
 static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::new(Default::default);
 
 /// A model draw, holding its buffers so the game cannot free them before the
@@ -687,10 +687,12 @@ unsafe fn capture(r: usize, entry: usize) {
 
 /// Copies the instance records the game writes into an instance stream's
 /// buffer, `GpuBuffer_UpdateHolder`'s arguments in `ctx`: RDX the holder,
-/// whose first field is the buffer, R8 the records and R9 their size.
+/// whose first field is the buffer and whose int at +8 must be positive for
+/// the game to write, R8 the records and R9 their size.
 unsafe fn record_group(ctx: &Context) {
-    let (buffer, size) = (unsafe { read::<usize>(ctx.rdx as usize) }, ctx.r9 as u32 as usize);
-    if buffer == 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) || size > GROUP_RECORD * MAX_GROUPED {
+    let holder = ctx.rdx as usize;
+    let (buffer, size) = (unsafe { read::<usize>(holder) }, ctx.r9 as u32 as usize);
+    if buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
         return;
     }
     let records = unsafe { std::slice::from_raw_parts(ctx.r8 as *const u8, size) };
@@ -1633,6 +1635,9 @@ impl Tracer {
         };
         if cut {
             self.kept.clear();
+            // A map change frees the group objects' buffers; the game writes
+            // the records again before each draw.
+            lock(&GROUPS).clear();
             self.cuts = self.cuts.wrapping_add(1);
         } else if let Some((old, then)) = last
             && old != *view
