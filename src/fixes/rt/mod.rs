@@ -81,7 +81,8 @@ impl Interop {
 static INTEROP: OnceLock<Interop> = OnceLock::new();
 
 /// For the test harness: the process's use and budget of the GPU's
-/// device-local heaps in bytes, as VK_EXT_memory_budget reports them.
+/// device-local heaps in bytes, as VK_EXT_memory_budget reports them; none
+/// without the Vulkan device or when the budget reads 0.
 #[cfg(feature = "autotest")]
 pub fn vram() -> Option<(u64, u64)> {
     let interop = INTEROP.get()?;
@@ -92,7 +93,8 @@ pub fn vram() -> Option<(u64, u64)> {
     unsafe { instance.get_physical_device_memory_properties2(interop.physical_device, &mut properties) };
     let heaps = properties.memory_properties;
     let local = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
-    Some(local.fold((0, 0), |(used, total), i| (used + budget.heap_usage[i], total + budget.heap_budget[i])))
+    let (used, total) = local.fold((0, 0), |(used, total), i| (used + budget.heap_usage[i], total + budget.heap_budget[i]));
+    (total > 0).then_some((used, total))
 }
 
 /// Whether the d3d11.dll in use is not the system's, so a wrapper such as

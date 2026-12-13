@@ -14,6 +14,8 @@
 //! marked when this save has touched its crystal), `warp <id>` (fast travel to a
 //! touched crystal, on any map; returns once the party stands there), `map` and `worldmap` (ask the field to open the
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
+//! `mem` (GPU heap use and budget, private bytes and working set, the fix's
+//! Vulkan buffers, the bottom-level pool at the last traced frame),
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
 //! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
 //! setting back before the session ends), `aoopt 0|1|2` (the Ambient
@@ -695,15 +697,13 @@ fn execute(line: &str, shots: &Path) {
             let mut process = PROCESS_MEMORY_COUNTERS_EX::default();
             let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
             let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size) };
-            let (vram, budget) = super::rt::vram().unwrap_or_default();
+            let vram = super::rt::vram().map_or("n/a".into(), |(used, budget)| format!("{:.1} MB of {:.1}", mb(used), mb(budget)));
             let buffers = super::rt::LIVE.each_ref().map(|v| v.load(Relaxed));
             let [meshes, blas, blocks, block_bytes, block_used, dead] = super::rt::view::LAST_POOL.each_ref().map(|v| v.load(Relaxed));
             let map = in_game(CGLOBAL.load(Relaxed)).map(|(_, game_main)| narrow((game_main + MAP_PATH) as *const u8)).unwrap_or_default();
             log(&format!(
-                "autotest: mem map {map}, vram {:.1} MB of {:.1}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB), \
+                "autotest: mem map {map}, vram {vram}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB), \
                  bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}",
-                mb(vram),
-                mb(budget),
                 mb(process.PrivateUsage as u64),
                 mb(process.WorkingSetSize as u64),
                 buffers[0],
