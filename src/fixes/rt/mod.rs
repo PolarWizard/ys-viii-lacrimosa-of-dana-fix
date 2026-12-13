@@ -6,6 +6,8 @@ pub mod timing;
 pub mod view;
 mod vulkan;
 
+#[cfg(feature = "autotest")]
+pub use gpu::LIVE;
 pub use view::around_hbao;
 
 use std::ffi::c_void;
@@ -77,6 +79,21 @@ impl Interop {
 }
 
 static INTEROP: OnceLock<Interop> = OnceLock::new();
+
+/// For the test harness: the process's use and budget of the GPU's
+/// device-local heaps in bytes, as VK_EXT_memory_budget reports them.
+#[cfg(feature = "autotest")]
+pub fn vram() -> Option<(u64, u64)> {
+    let interop = INTEROP.get()?;
+    let static_fn = ash::StaticFn { get_instance_proc_addr: vulkan::get_instance_proc_addr() };
+    let instance = unsafe { ash::Instance::load(&static_fn, interop.instance) };
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    unsafe { instance.get_physical_device_memory_properties2(interop.physical_device, &mut properties) };
+    let heaps = properties.memory_properties;
+    let local = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+    Some(local.fold((0, 0), |(used, total), i| (used + budget.heap_usage[i], total + budget.heap_budget[i])))
+}
 
 /// Whether the d3d11.dll in use is not the system's, so a wrapper such as
 /// DXVK is in place.

@@ -39,6 +39,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
 use windows::core::{s, w};
 use windows::core::Interface;
@@ -687,6 +688,28 @@ fn execute(line: &str, shots: &Path) {
                 );
             }
             log(&line);
+        }
+        "mem" => {
+            let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+            let mut process = PROCESS_MEMORY_COUNTERS_EX::default();
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size) };
+            let (vram, budget) = super::rt::vram().unwrap_or_default();
+            let buffers = super::rt::LIVE.each_ref().map(|v| v.load(Relaxed));
+            let [meshes, blas, blocks, block_bytes, block_used, dead] = super::rt::view::LAST_POOL.each_ref().map(|v| v.load(Relaxed));
+            let map = in_game(CGLOBAL.load(Relaxed)).map(|(_, game_main)| narrow((game_main + MAP_PATH) as *const u8)).unwrap_or_default();
+            log(&format!(
+                "autotest: mem map {map}, vram {:.1} MB of {:.1}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB),                  bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}",
+                mb(vram),
+                mb(budget),
+                mb(process.PrivateUsage as u64),
+                mb(process.WorkingSetSize as u64),
+                buffers[0],
+                mb(buffers[1]),
+                mb(blas),
+                mb(block_bytes),
+                mb(block_used)
+            ));
         }
         "dump" => {
             let path = shots.join(format!("{}.dmp", args.first().copied().unwrap_or("hang")));

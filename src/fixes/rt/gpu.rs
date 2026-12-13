@@ -4,6 +4,10 @@ use ash::vk;
 
 pub type Res<T> = Result<T, String>;
 
+/// For the test harness: how many buffers are live, and their bytes.
+#[cfg(feature = "autotest")]
+pub static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e:?}")
 }
@@ -53,6 +57,11 @@ impl Buffer {
                 return Err(format!("allocate {size} bytes: {e:?}"));
             }
         };
+        #[cfg(feature = "autotest")]
+        {
+            LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LIVE[1].fetch_add(req.size, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut this = Buffer { buffer, memory, address: 0, mapped: 0 };
         let ready = (|| {
             unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(err("bind memory"))?;
@@ -73,6 +82,11 @@ impl Buffer {
 
     /// Frees the buffer and its memory; the GPU must be done with them.
     pub unsafe fn destroy(&self, d: &ash::Device) {
+        #[cfg(feature = "autotest")]
+        {
+            LIVE[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            LIVE[1].fetch_sub(unsafe { d.get_buffer_memory_requirements(self.buffer) }.size, std::sync::atomic::Ordering::Relaxed);
+        }
         unsafe {
             d.destroy_buffer(self.buffer, None);
             d.free_memory(self.memory, None);

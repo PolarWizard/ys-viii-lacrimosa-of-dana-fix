@@ -102,6 +102,11 @@ pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
 /// game did not draw that frame.
 #[cfg(feature = "autotest")]
 pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
+/// For the test harness, at the last traced frame: the cached meshes and
+/// their bottom levels' bytes, the blocks, their bytes and the bytes handed
+/// out from them, and the bottom levels waiting to be destroyed.
+#[cfg(feature = "autotest")]
+pub static LAST_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 static KEYS_DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -852,6 +857,8 @@ struct Mesh {
     /// Its vertex and index buffers, held so their addresses, the cache's
     /// key, cannot pass to new buffers while the mesh is cached.
     buffers: [ID3D11Buffer; 2],
+    #[cfg(feature = "autotest")]
+    size: u64,
 }
 
 /// A mesh seen for the first time this frame, on its way into the cache.
@@ -865,6 +872,8 @@ struct Fresh {
     block: usize,
     address: vk::DeviceAddress,
     scratch_at: u64,
+    #[cfg(feature = "autotest")]
+    size: u64,
 }
 
 /// DXVK's Vulkan image behind a D3D11 texture, through its
@@ -1571,6 +1580,8 @@ impl Tracer {
                 block: 0,
                 address: 0,
                 scratch_at: 0,
+                #[cfg(feature = "autotest")]
+                size: 0,
             });
         }
         let transfer_input = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
@@ -1606,6 +1617,10 @@ impl Tracer {
             unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[f.key.2 / 3], &mut sizes) };
             let (buffer, offset, block) = self.storage(sizes.acceleration_structure_size)?;
             f.block = block;
+            #[cfg(feature = "autotest")]
+            {
+                f.size = sizes.acceleration_structure_size;
+            }
             f.structure = unsafe {
                 accel.create_acceleration_structure(
                     &vk::AccelerationStructureCreateInfoKHR::default()
@@ -1638,7 +1653,7 @@ impl Tracer {
         }
         for f in &fresh {
             let index = self.meshes.len() as u32;
-            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, address: f.address, bounds: None, buffers: f.buffers.clone() });
+            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, address: f.address, bounds: None, buffers: f.buffers.clone(), #[cfg(feature = "autotest")] size: f.size });
         }
         match &camera_view {
             Some(view) => self.keep(frame, draws, view, projection),
@@ -1696,6 +1711,17 @@ impl Tracer {
         {
             LAST_INSTANCES.store(count, Relaxed);
             LAST_KEPT.store(kept, Relaxed);
+            let pool = [
+                self.meshes.len() as u64,
+                self.meshes.values().map(|m| m.size).sum(),
+                self.blocks.len() as u64,
+                self.blocks.iter().map(|b| b.size).sum(),
+                self.blocks.iter().map(|b| b.used).sum(),
+                self.dead.len() as u64,
+            ];
+            for (stat, value) in LAST_POOL.iter().zip(pool) {
+                stat.store(value, Relaxed);
+            }
         }
         let tlases = [self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
