@@ -12,7 +12,8 @@
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
 //! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
-//! setting back before the session ends),
+//! setting back before the session ends), `shsoft <degrees>` (the traced sun
+//! shadows' soft radius, 0 hard-edged),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
 
@@ -349,6 +350,10 @@ fn execute(line: &str, shots: &Path) {
             s::TEST_SCALE.store(f(0), Relaxed);
             s::TEST_RADIUS.store(f(1), Relaxed);
         }
+        "shsoft" => match args.first().and_then(|x| x.parse::<f32>().ok()) {
+            Some(radius) => super::rt::view::shadow::TEST_SOFT.store(radius.to_bits(), Relaxed),
+            None => log_error("autotest: shsoft <sun radius in degrees, 0 hard>"),
+        },
         "grass" => {
             use super::grass_shadows as g;
             let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
