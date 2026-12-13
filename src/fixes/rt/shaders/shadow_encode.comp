@@ -1,28 +1,40 @@
 #version 460
 
 // Writes the shadow mask the game's model pixel shaders read in place of
-// the shadow map: one texel per pixel of its target, 0 in shadow, 1 lit.
-// The mask is padded on each side so that, by the mapping the receivers
-// are given, every pixel's centre falls on a texel corner and inside the
-// band the shaders' edge fade leaves whole. Their filter mode 1 then takes
-// its 20 binary taps from the same 4x2 texels around each pixel, weighted
-// 2 3 3 2 across, which smooths a hard edge in the mask over a few pixels.
+// the shadow map: 0 in shadow, 1 lit, a texel per pixel across and one or
+// four texel rows per pixel row. The mask is padded on each side so that,
+// by the mapping the receivers are given, every pixel's centre falls on a
+// texel corner inside the band the shaders' edge fade leaves whole. Their
+// filter mode 1 gathers 2x2 texels five times, at the centre and one texel
+// along each diagonal by the mask's width, and counts the 20 taps.
 //
 // The visibility at a texel is the lesser of each sample's blurred trace
 // and shadow map share, upsampled from the samples on the texel's surface:
 // taken per sample, as a sample the traced scene shadows and one the map
-// alone shadows each leave the other channel open. The texel is lit where
-// that visibility is over a half, so shadows come out hard-edged along the
-// blurred visibility's half-way line: a dither of the in-between values
-// would come back from those taps only where the visibility is even over
-// the 4x2 texels, and the map's mottled share of leaves' shadows is not,
-// so there it would leave a speckle of 4x2 blocks. With soft edges (mode 2)
-// the map's share is in the blurred visibility, smooth, and the visibility
-// is written as a 4x2 ordered dither, which those weights bring back within
-// 0.09 of it at any phase where it is even over the texels, as across a
-// penumbra.
+// alone shadows each leave the other channel open.
+//
+// With one row, the mask is about a quarter as tall as wide, so the
+// diagonal taps stay in the two rows around the centre: a pixel reads 4x2
+// texels, weighted 2 3 3 2 across. Hard edges (mode 1) are lit where the
+// visibility is over a half, which those weights smooth over a few pixels.
+// Soft edges (mode 2) are a 4x2 ordered dither, which the weights bring
+// back within 0.09 of the visibility where it is even over the texels.
+//
+// With four rows, the mask is about as tall as wide, so the diagonal taps
+// lie a texel row or less above and below the centre: a pixel reads 4x4
+// texels, all in its own four rows, weighted 1 1 1 1 in the first and last
+// row and 1 2 2 1 in the middle two. No other pixel row reads them, so each
+// pixel row's band is written on its own. Across, a pixel reads four
+// columns: an outer and an inner one of each parity. The soft encode turns
+// the visibility into a level, the lit taps out of 20, and writes it as a
+// pair of lit-row sets, one per column parity, whose taps as an outer plus
+// an inner column add up to the level. Where the level is the same across
+// a pixel's four columns, the pixel reads exactly it, with no pattern;
+// where it changes, the error alternates from pixel to pixel. The parity
+// flips from one pixel row to the next. Hard edges and the checkerboard
+// light all four rows or none.
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(binding = 1, r32f) uniform writeonly image2D mask;
+layout(binding = 1, r8) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
 layout(binding = 5, rgba16f) uniform readonly image2D down;
 
@@ -33,56 +45,77 @@ layout(push_constant) uniform Params {
     layout(offset = 160) uvec4 info;
 };
 
-// The dither's thresholds' ranks, by row then column modulo 4: ranks 2k
-// and 2k + 1 lie two columns apart, so the 2 3 3 2 weights give each such
-// pair 5 of 20 at every phase.
+// The one-row dither's thresholds' ranks, by row then column modulo 4:
+// ranks 2k and 2k + 1 lie two columns apart, so the 2 3 3 2 weights give
+// each such pair 5 of 20 at every phase.
 const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
 
-// The mask texel at px: 1 lit, 0 in shadow.
-float encode(ivec2 px, ivec2 size) {
+// The four-row lit-row sets by level, bit k for row k: the low nibble for
+// one column parity, the high nibble for the other. A set's taps as an
+// outer plus an inner column: none 0, row 0 2, row 1 3, rows 0 and 3 4,
+// rows 0 and 1 5, rows 1 and 2 6, rows 0, 1 and 3 7, rows 0 to 2 8, all
+// 10. Levels 1 and 19 have no pair.
+const uint SETS[21] = uint[](
+    0x00u, 0x00u, 0x10u, 0x20u, 0x11u, 0x21u, 0x22u, 0x92u, 0x99u, 0x93u, 0x33u,
+    0x63u, 0x66u, 0xb6u, 0xbbu, 0xb7u, 0x77u, 0xfbu, 0xf7u, 0xffu, 0xffu);
+
+// The visibility at a point of the target, in its pixels.
+float visibility(vec2 pixel) {
     vec2 target = vec2(info.yz);
-    // The texel's centre in the target's pixels, whose centres are at k + 0.5.
-    vec2 pixel = vec2(px - (size - ivec2(info.yz)) / 2);
     if (any(lessThan(pixel, vec2(0.0))) || any(greaterThan(pixel, target))) {
         return 1.0;
     }
-    float v;
     if (info.x == 0u) {
         ivec2 cell = ivec2(floor(pixel / 32.0));
-        v = float((cell.x + cell.y) & 1);
-    } else {
-        ivec2 tsize = imageSize(down);
-        vec2 at = pixel / target * vec2(tsize) - 0.5;
-        ivec2 base = ivec2(floor(at));
-        vec2 f = at - vec2(base);
-        float zref = imageLoad(down, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
-        vec2 sum = vec2(0.0);
-        for (int y = 0; y < 2; y++) {
-            for (int x = 0; x < 2; x++) {
-                ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
-                vec4 t = imageLoad(down, q);
-                float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
-                if (abs(t.b - zref) > 0.02 * zref + 0.05) {
-                    w = 0.0;
-                }
-                sum += vec2(min(t.r, t.a), 1.0) * w;
-            }
-        }
-        v = sum.x / sum.y;
+        return float((cell.x + cell.y) & 1);
     }
-    float threshold = info.x == 2u ? (RANKS[(px.y & 1) * 4 + (px.x & 3)] + 0.5) / 8.0 : 0.5;
-    return v > threshold ? 1.0 : 0.0;
+    ivec2 tsize = imageSize(down);
+    vec2 at = pixel / target * vec2(tsize) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    float zref = imageLoad(down, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
+    vec2 sum = vec2(0.0);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
+            vec4 t = imageLoad(down, q);
+            float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
+            if (abs(t.b - zref) > 0.02 * zref + 0.05) {
+                w = 0.0;
+            }
+            sum += vec2(min(t.r, t.a), 1.0) * w;
+        }
+    }
+    return sum.x / sum.y;
 }
 
-// Four texels across per invocation.
+// One column of one pixel row's band of texel rows per invocation.
 void main() {
     ivec2 size = imageSize(mask);
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 1);
-    if (px.y >= size.y) {
+    int rows = size.y > 2 * int(info.z) ? 4 : 1;
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y / rows) {
         return;
     }
-    for (int i = 0; i < 4 && px.x + i < size.x; i++) {
-        ivec2 p = px + ivec2(i, 0);
-        imageStore(mask, p, vec4(encode(p, size)));
+    ivec2 pad = (ivec2(size.x, size.y / rows) - ivec2(info.yz)) / 2;
+    // The column's centre in the target's pixels, whose centres are at
+    // k + 0.5; down, the boundary between the two pixel rows that read a
+    // one-row texel, or the centre of the pixel row that reads a band.
+    float v = visibility(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0));
+    uint lit;
+    if (info.x != 2u) {
+        lit = v > 0.5 ? 15u : 0u;
+    } else if (rows == 1) {
+        lit = v > (RANKS[(at.y & 1) * 4 + (at.x & 3)] + 0.5) / 8.0 ? 1u : 0u;
+    } else {
+        float taps = 20.0 * v;
+        int level = int(round(taps));
+        if (level == 1 || level == 19) {
+            level += taps < float(level) ? -1 : 1;
+        }
+        lit = SETS[level] >> (((at.x + at.y) & 1) * 4);
+    }
+    for (int k = 0; k < rows; k++) {
+        imageStore(mask, ivec2(at.x, at.y * rows + k), vec4(float((lit >> k) & 1u)));
     }
 }

@@ -21,7 +21,8 @@
 //! setting back before the session ends), `aoopt 0|1|2` (the Ambient
 //! Occlusion option in memory, PC-system +0x124: off, SSAO, HBAO+; put it
 //! back to 2 before the session ends), `shsoft <degrees>` (the traced sun
-//! shadows' soft radius, 0 hard-edged), `shleaves 0|1|2` (whether the sun's
+//! shadows' soft radius, 0 hard-edged), `shrows 1|4` (1 forces one shadow mask
+//! texel row per pixel row, 4 keeps the default), `shleaves 0|1|2` (whether the sun's
 //! rays test the leaves; 2 leaves the group objects' draws out of the scene),
 //! `waterleaves 0|1` (whether the reflections' rays test the leaves),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
@@ -569,6 +570,7 @@ fn execute(line: &str, shots: &Path) {
             Some(radius) => super::rt::view::shadow::TEST_SOFT.store(radius.to_bits(), Relaxed),
             None => log_error("autotest: shsoft <sun radius in degrees, 0 hard>"),
         },
+        "shrows" => super::rt::view::shadow::TEST_ONE_ROW.store(arg(0, 4) == 1, Relaxed),
         "shleaves" => {
             super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
             super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);

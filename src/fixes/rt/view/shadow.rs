@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
@@ -52,8 +52,8 @@ const SUN_RADIUS: f64 = 0.1;
 
 /// The sun's apparent angular radius, in degrees, for soft edges: penumbrae
 /// widen with the blocker's distance, sharp where a caster meets the
-/// ground, and the mask carries them as a dither. 0 keeps the hard edges
-/// of `SUN_RADIUS`.
+/// ground, and the mask carries them in steps of a twentieth. 0 keeps the
+/// hard edges of `SUN_RADIUS`.
 const SOFT_RADIUS: f64 = 0.5;
 
 /// `Gfx_RecordSetCB`'s stage numbers for the vertex and pixel shaders.
@@ -114,6 +114,11 @@ pub static TEST_RADIUS: AtomicU32 = AtomicU32::new(0);
 /// NaN keeps `SOFT_RADIUS`.
 #[cfg(feature = "autotest")]
 pub static TEST_SOFT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// For the test harness, whether the mask keeps one texel row per pixel row
+/// at any size.
+#[cfg(feature = "autotest")]
+pub static TEST_ONE_ROW: AtomicBool = AtomicBool::new(false);
 
 /// For the test harness, whether the sun's rays leave the leaves out, so
 /// their shadows are the shadow map's.
@@ -275,26 +280,55 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
 
 /// The matrix taking a world position, as a row vector, to the mask's UV and
 /// a depth of one half, as the game's pixel shader reads its shadow
-/// coordinate, for a target of `target` pixels: clip space by `view` and
-/// `projection`, then the pixel position, then the mask's texel position,
-/// offset by the mask's padding and half a texel so pixel centres land on
-/// texel corners, over the mask's size; z/w = 0.5.
-fn mask_matrix(view: &[f32], projection: &[f32], target: (u32, u32)) -> [f32; 16] {
+/// coordinate, for a target of `target` pixels and a mask of `size` texels:
+/// clip space by `view` and `projection`, then the pixel position, then the
+/// mask's texel position, so that pixel centres land on texel corners, over
+/// the mask's size; z/w = 0.5. With one texel row per pixel row the corners
+/// are the padding plus half a texel past the centres; with four, a pixel
+/// row's centre lands on the middle corner of its four rows.
+fn mask_matrix(view: &[f32], projection: &[f32], target: (u32, u32), size: (u32, u32)) -> [f32; 16] {
     let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
-    let (width, height) = mask_size(target.0, target.1);
-    let axis = |n: u32, size: u32| (f64::from(n) / 2.0 / f64::from(size), (f64::from(size - n) / 2.0 + 0.5) / f64::from(size));
-    let ((sx, ox), (sy, oy)) = (axis(target.0, width), axis(target.1, height));
+    let rows = size.1 / padded(target.1);
+    let axis = |n: u32, size: u32, rows: u32| {
+        let half = if rows == 1 { 0.5 } else { 0.0 };
+        (f64::from(rows * n) / 2.0 / f64::from(size), (f64::from(size - rows * n) / 2.0 + half) / f64::from(size))
+    };
+    let ((sx, ox), (sy, oy)) = (axis(target.0, size.0, 1), axis(target.1, size.1, rows));
     let screen = [sx, 0., 0., 0., 0., -sy, 0., 0., 0., 0., 0., 0., ox + sx, oy + sy, 0.5, 1.];
     multiply(&multiply(&wide(view), &wide(projection)), &screen).map(|x| x as f32)
 }
 
-/// The mask's size for a target of `width` x `height`: a texel per pixel,
-/// padded on each side by an eighteenth, so the first and last pixel
-/// centres stay within the band the game's edge fade leaves whole, 0.05 to
-/// 0.95 of the UV range.
+/// `n` texels padded on each side by an eighteenth, so the first and last
+/// pixel centres stay within the band the game's edge fade leaves whole,
+/// 0.05 to 0.95 of the UV range.
+fn padded(n: u32) -> u32 {
+    n + 2 * n.div_ceil(18)
+}
+
+/// The mask's texel rows per pixel row for a target of `width` x `height`:
+/// four while the mask then stays within D3D11's largest 2D texture and at
+/// most half again as wide as tall, which keeps the receivers' diagonal taps
+/// between two thirds of a row and a row above and below their centre;
+/// else one.
+fn mask_rows(width: u32, height: u32) -> u32 {
+    #[cfg(feature = "autotest")]
+    if TEST_ONE_ROW.load(Relaxed) {
+        return 1;
+    }
+    let tall = 4 * padded(height);
+    if tall <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && 2 * padded(width) <= 3 * tall { 4 } else { 1 }
+}
+
+/// The mask's size for a target of `width` x `height`: a texel per pixel
+/// across and [`mask_rows`] per pixel row, padded. With four rows it is at
+/// least as wide as tall, so the receivers' diagonal taps, a texel apart by
+/// the mask's width, stay within a texel row of their centre; its width
+/// keeps the target's parity, so the padding splits evenly.
 fn mask_size(width: u32, height: u32) -> (u32, u32) {
-    let size = |n: u32| n + 2 * n.div_ceil(18);
-    (size(width), size(height))
+    let rows = mask_rows(width, height);
+    let tall = rows * padded(height);
+    let wide = if rows == 4 { padded(width).max(tall + (tall + width) % 2) } else { padded(width) };
+    (wide, tall)
 }
 
 /// Whether the mask for a target of `width` x `height` is within D3D11's
@@ -640,7 +674,7 @@ impl Masker {
     /// The mask for a target of `target` pixels, made again when the size
     /// changes.
     fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32)) -> Res<&Mask> {
-        if self.mask.as_ref().is_some_and(|m| m.target == target && m.trace == trace_size(target.0, target.1)) {
+        if self.mask.as_ref().is_some_and(|m| m.target == target && (m.width, m.height) == mask_size(target.0, target.1) && m.trace == trace_size(target.0, target.1)) {
             return Ok(self.mask.as_ref().unwrap());
         }
         // DXVK does not see the mask passes, so they must be done before the
@@ -654,7 +688,7 @@ impl Masker {
         }
         let d = &self.device;
         let (width, height) = mask_size(target.0, target.1);
-        let mask = image(d, device, width, height, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT)?;
+        let mask = image(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
         let mut srv = None;
         unsafe { device.CreateShaderResourceView(&mask._texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
         let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
@@ -740,9 +774,10 @@ impl Masker {
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             let (tw, th) = mask.trace;
-            // The trace, the blurs and the encode, four texels across per
-            // invocation, each part timed; the checkerboard is encoded alone.
-            let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width.div_ceil(4), mask.height)]];
+            // The trace, the blurs and the encode, one column of a pixel row's
+            // texel rows per invocation, each part timed; the checkerboard is
+            // encoded alone.
+            let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width, padded(mask.target.1))]];
             for (part, passes) in parts.into_iter().enumerate() {
                 for &(pipeline, width, height) in passes.iter().filter(|p| traced || p.0 == 3) {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);
@@ -890,7 +925,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             };
             WINDOW.with(|w| -> Res<bool> {
                 let w = &mut *w.borrow_mut();
-                if w.camera == Some(camera) && masker.mask.as_ref().is_some_and(|m| m.target == target) {
+                if w.camera == Some(camera) && masker.mask.as_ref().is_some_and(|m| m.target == target && (m.width, m.height) == mask_size(target.0, target.1)) {
                     return Ok(true);
                 }
                 if !mask_fits(target.0, target.1) {
@@ -939,7 +974,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             let slot = slot.borrow();
             let masker = slot.as_ref().unwrap();
             let mask = masker.mask.as_ref().unwrap();
-            let s = mask_matrix(&m[16..32], &m[32..48], mask.target);
+            let s = mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height));
             upload(context, &masker.vs, vs_copy, |cb| {
                 for (i, x) in s.iter().enumerate() {
                     cb[SHADOW_MATRIX + i * 4..SHADOW_MATRIX + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -1057,8 +1092,10 @@ pub fn after_main_pass() {
 /// times the shadow matrix to the pixel shader; the `r` variants hold three.
 /// Every model pixel shader divides that coordinate by its w, fades it out
 /// within 0.05 of the UV edges, and counts a gathered texel as occluding when
-/// `z - 0.0005 >= texel`; in mode 1 it gathers five times, one texel apart
-/// by the texture's width (the shader DXBC: `ge`, `gather4`, `resinfo`);
+/// `z - 0.0005 >= texel`; in mode 1 it gathers five times, at the centre
+/// and at the four diagonal offsets of one over the texture's width on both
+/// axes (the shader DXBC: `ge`, `gather4`, `resinfo` of the width `.x`, then
+/// `div` and `mov r.xz, -r.yyyy`, in all 15 that read the map);
 /// with any other value v it gathers 16 times on a golden-angle spiral of
 /// radius 0.000033 v sqrt(i + 0.5) 0.75, turned by 2 pi times the
 /// interleaved gradient noise of the pixel position, and averages; the
@@ -1141,33 +1178,42 @@ pub fn after_main_pass() {
 /// one, the map's share stays. A leaf's own surface keeps the game's shadow
 /// map: the eye's ray passes it, so the mask at its pixels is of the
 /// surface behind.
-/// The mask has a texel per pixel, padded so every pixel's centre falls on a
-/// texel corner within the band the shaders' edge fade leaves whole; mode
-/// 1's gathers, at the centre and one texel along each diagonal by the
-/// mask's width, then always cover the same 4x2 texels around a pixel,
-/// weighted 2 3 3 2 across, as the vertical offset is under half a texel.
-/// The encode pass takes each sample's lesser of the blurred visibility and
-/// the shadow map's share, upsamples it from the samples on the texel's
-/// surface and writes the texel lit where it is over a half: shadows come
-/// out hard-edged along the blurred visibility's half-way line, with those
-/// weights smoothing the edge over a few pixels. A dither of the in-between
-/// values would come back from the taps only where the visibility is even
-/// over the 4x2 texels; the map's mottled share of leaves' shadows is not,
-/// and there a dither leaves a speckle of 4x2 blocks. With soft edges
-/// (`SOFT_RADIUS` above 0) the sun is that wide, so penumbrae widen with
-/// their blocker's distance up to the same three samples, below the
-/// receivers' own filtering of the map at the game's soft setting, and stay
-/// sharp where a caster meets its receiver. The map's share is read on a
-/// spiral the noise does not turn, so it is smooth from sample to sample,
-/// and joins the traced visibility before the blur with a width set the
-/// same way by its occluders' distance, from the depth their texels hold:
-/// leaf and grass shadows soften as far as their casters are, and the map's
-/// edge fade becomes a ramp instead of a straight cut. The encode then
-/// writes the blurred visibility as a 4x2 ordered dither, whose ranks put
-/// each pair of consecutive levels two columns apart, so mode 1's 2 3 3 2
-/// weights bring it back within 0.09 at any phase where it is even over the
-/// texels, as it now is across every penumbra. Screen-locked and without
-/// history, the mask neither trails nor crawls.
+/// The mask has a texel per pixel across and, where it then fits in D3D11's
+/// largest texture, four texel rows per pixel row, padded so every pixel's
+/// centre falls on a texel corner within the band the shaders' edge fade
+/// leaves whole. Mode 1 gathers at the centre and one texel along each
+/// diagonal, with one over the mask's width as the offset on both axes, so
+/// on a mask about as tall as wide the diagonal gathers land a texel row or
+/// less above and below the centre: a pixel's 20 taps cover 4x4 texels, all
+/// in its own four rows, weighted 1 1 1 1 in the outer two rows and 1 2 2 1
+/// in the middle two. The encode pass takes each sample's lesser of the
+/// blurred visibility and the shadow map's share, upsamples it from the
+/// samples on the texel's surface, and writes each pixel row's four rows on
+/// their own. Hard-edged, a column is lit in all four rows where that
+/// visibility is over a half: shadows come out along the blurred
+/// visibility's half-way line, and the four columns a pixel reads smooth
+/// the edge across. With soft edges (`SOFT_RADIUS` above 0) the sun is that
+/// wide, so penumbrae widen with their blocker's distance up to the same
+/// three samples, below the receivers' own filtering of the map at the
+/// game's soft setting, and stay sharp where a caster meets its receiver.
+/// The map's share is read on a spiral the noise does not turn, so it is
+/// smooth from sample to sample, and joins the traced visibility before the
+/// blur with a width set the same way by its occluders' distance, from the
+/// depth their texels hold: leaf and grass shadows soften as far as their
+/// casters are, and the map's edge fade becomes a ramp instead of a
+/// straight cut. The encode then writes the blurred visibility as a level,
+/// the lit taps out of 20, by a pair of lit-row sets for the two column
+/// parities whose taps add up to it. A pixel reads an outer and an inner
+/// column of each parity, so where the level holds across its four columns
+/// it reads exactly that level, and where the level changes the error
+/// alternates from pixel to pixel: penumbrae are ramps of 21 levels with no
+/// pattern at the scale of a few pixels. With one row per pixel row, the
+/// mask is about a quarter as tall as wide, the taps cover 4x2 texels
+/// weighted 2 3 3 2 across and shared with the next pixel row, and the
+/// encode writes the soft visibility as a 4x2 ordered dither, whose ranks
+/// put each pair of consecutive levels two columns apart, so the weights
+/// bring it back within 0.09 where it is even over the texels. Screen-locked
+/// and without history, the mask neither trails nor crawls.
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point
@@ -1195,7 +1241,7 @@ pub(super) fn install(module: &ModuleInfo) {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_fits, mask_matrix, mask_size, multiply, receives, sun_direction, trace_params, trace_size};
+    use super::{mask_fits, mask_matrix, mask_size, multiply, padded, receives, sun_direction, trace_params, trace_size};
 
     fn apply(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
         std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i * 4 + j]).sum())
@@ -1205,10 +1251,11 @@ mod tests {
     fn pixel_centres_on_texel_corners() {
         let identity: Vec<f32> = (0..16).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
         let target = (7680, 2160);
-        let m = mask_matrix(&identity, &identity, target);
         let (width, height) = mask_size(target.0, target.1);
+        let m = mask_matrix(&identity, &identity, target, (width, height));
         // Pixel (x, y)'s centre, at w = 2, in mask texels: a whole number,
-        // v down, and the depth one half.
+        // v down, the middle of the pixel row's four rows, and the depth one
+        // half.
         let texel = |x: u32, y: u32| {
             let ndc = [(f64::from(x) + 0.5) / f64::from(target.0) * 2.0 - 1.0, 1.0 - (f64::from(y) + 0.5) / f64::from(target.1) * 2.0];
             let [u, v, z, w] = apply(&m, [ndc[0] as f32 * 2.0, ndc[1] as f32 * 2.0, 0.3, 2.0]);
@@ -1216,11 +1263,33 @@ mod tests {
         };
         for (x, y) in [(0, 0), (1, 0), (3839, 1079), (7679, 2159), (5000, 17)] {
             let (u, v, z) = texel(x, y);
-            assert!((u - (f64::from(x) + 428.0)).abs() < 0.02 && (v - (f64::from(y) + 121.0)).abs() < 0.02, "{x} {y}: {u} {v}");
+            assert!((u - (f64::from(x) + 961.0)).abs() < 0.02 && (v - (4.0 * f64::from(y) + 482.0)).abs() < 0.02, "{x} {y}: {u} {v}");
             assert!((z - 0.5).abs() < 1e-6);
             // Inside the band the shaders' edge fade leaves whole.
             let (u, v) = (u / f64::from(width), v / f64::from(height));
             assert!((0.05..=0.95).contains(&u) && (0.05..=0.95).contains(&v), "{u} {v}");
+        }
+    }
+
+    #[test]
+    fn taps_stay_in_their_pixel_rows() {
+        let identity: Vec<f32> = (0..16).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
+        for target in [(7680, 2160), (1920, 1080), (11520, 2160), (3840, 3240)] {
+            let (width, height) = mask_size(target.0, target.1);
+            assert_eq!(height, 4 * padded(target.1), "{target:?}");
+            let m = mask_matrix(&identity, &identity, target, (width, height));
+            for y in [0, 1, target.1 / 2, target.1 - 1] {
+                let ndc = 1.0 - (f64::from(y) + 0.5) / f64::from(target.1) * 2.0;
+                let [_, v, _, w] = apply(&m, [0.0, ndc as f32, 0.3, 1.0]);
+                let centre = f64::from(v / w) * f64::from(height);
+                let band = 4.0 * f64::from(y + target.1.div_ceil(18));
+                // Each gather takes the two rows around its point: the centre's,
+                // and those a texel apart by the width above and below it.
+                for offset in [0.0, -1.0, 1.0] {
+                    let first = (centre + offset * f64::from(height) / f64::from(width) - 0.5).floor();
+                    assert!(first >= band && first + 1.0 <= band + 3.0, "{target:?} {y} {offset}: {centre}");
+                }
+            }
         }
     }
 
@@ -1281,7 +1350,10 @@ mod tests {
 
     #[test]
     fn mask_covers_the_inset() {
-        assert_eq!(mask_size(7680, 2160), (8534, 2400));
+        assert_eq!(mask_size(7680, 2160), (9600, 9600));
+        assert_eq!(mask_size(1920, 1080), (4800, 4800));
+        // Four rows would pass D3D11's largest texture: one row.
+        assert_eq!(mask_size(3840, 4320), (4268, 4800));
         assert_eq!(trace_size(7680, 2160), (3456, 972));
         assert!(mask_fits(7680, 2160) && mask_fits(14744, 4320));
         assert!(!mask_fits(15360, 4320));
