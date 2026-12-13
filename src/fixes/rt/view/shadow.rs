@@ -155,10 +155,12 @@ pub(super) fn settle_all() -> Res<()> {
     })
 }
 
-/// Whether a shadow mode is on and its hooks are in, so the draws are
-/// captured and the constants copied.
+/// Whether a shadow mode is on, its hooks are in and the game's Ambient
+/// Occlusion option is HBAO+, so the draws are captured and the constants
+/// copied. Without the HBAO+ command, no mask is written, and a swap would
+/// reuse the last one.
 pub fn on() -> bool {
-    INSTALLED.load(Relaxed) && (CHECKER.load(Relaxed) || TRACED.load(Relaxed))
+    INSTALLED.load(Relaxed) && super::hbao_option() && (CHECKER.load(Relaxed) || TRACED.load(Relaxed))
 }
 
 /// Switches both shadow modes off, after an error.

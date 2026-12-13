@@ -12,7 +12,9 @@
 //! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
 //! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
-//! setting back before the session ends), `shsoft <degrees>` (the traced sun
+//! setting back before the session ends), `aoopt 0|1|2` (the Ambient
+//! Occlusion option in memory, PC-system +0x124: off, SSAO, HBAO+; put it
+//! back to 2 before the session ends), `shsoft <degrees>` (the traced sun
 //! shadows' soft radius, 0 hard-edged),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
@@ -342,6 +344,10 @@ fn execute(line: &str, shots: &Path) {
         }
         "filter" => match super::settings::pc_system() {
             Some(pc) => unsafe { write(pc + 0x110, arg(0, 2) as i32) },
+            None => log_error("autotest: no PC system"),
+        },
+        "aoopt" => match super::settings::pc_system() {
+            Some(pc) => unsafe { write(pc + 0x124, arg(0, 2) as i32) },
             None => log_error("autotest: no PC system"),
         },
         "shscale" => {

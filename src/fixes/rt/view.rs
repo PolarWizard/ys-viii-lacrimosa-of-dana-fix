@@ -210,9 +210,24 @@ pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool) {
     water::REFLECT.store(reflections, Relaxed);
 }
 
-/// Whether a ray-traced pass is on, so the draws are captured.
+/// Whether the game's Ambient Occlusion option (settings +0x4c) is 2, HBAO+,
+/// as the hook of [`fog_into_normals`] last read it. Only then does
+/// `Post_HbaoPlus` (0x140282720) record the HBAO+ command that every traced
+/// pass runs from: `CMP dword [RAX+0x4c],2` at 0x140282759, then `JNZ` past
+/// the recording.
+// shortcut: while the option is not HBAO+, the tracer keeps the last traced scene's buffers; free them as around_hbao's untraced branch does if memory matters.
+static HBAO_OPTION: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn hbao_option() -> bool {
+    HBAO_OPTION.load(Relaxed)
+}
+
+/// Whether a ray-traced pass is on, so the draws are captured. None is
+/// while the game's Ambient Occlusion option is not HBAO+: no HBAO+ command
+/// would take the draws, and the water markers would reflect the last
+/// traced scene.
 fn tracing() -> bool {
-    VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting()
+    hbao_option() && (VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting())
 }
 
 /// Whether the hook that puts the fog into the normals target is in.
@@ -259,6 +274,11 @@ fn fog_in_normals() -> bool {
 /// ones changed. HBAO+ is skipped while the traced occlusion replaces it,
 /// and kept by the debug key only with the switch off, so it does not read
 /// `f` as a normal.
+///
+/// The hook also reads the option for [`HBAO_OPTION`], before it points RAX
+/// elsewhere. The check runs for every draw that writes depth, so the first
+/// such draw after the option changes stops or resumes the tracing, before
+/// its own constants are recorded.
 fn fog_into_normals(module: &ModuleInfo) -> bool {
     const SETTINGS_CHECK_SIG: &str = "83 78 4C 02    75 08    41 C7 46 18 00 00 00 41";
     /// Stands in for the settings at the check: its ambient occlusion
@@ -271,6 +291,15 @@ fn fog_into_normals(module: &ModuleInfo) -> bool {
     let tag = "rt (fog into the normals)";
     let Some(at) = find(module, &SignatureHook { tag, signature: SETTINGS_CHECK_SIG, offset: 0 }) else { return false };
     let hooked = hook_at(module, tag, at, |ctx| {
+        let hbao = unsafe { read::<u32>(ctx.rax as usize + 0x4c) } == 2;
+        if HBAO_OPTION.load(Relaxed) != hbao {
+            HBAO_OPTION.store(hbao, Relaxed);
+            log(if hbao {
+                "rt: the game's Ambient Occlusion option is HBAO+, so ray tracing runs"
+            } else {
+                "rt: the game's Ambient Occlusion option is not HBAO+, so nothing is traced: the game draws its own occlusion, shadows and water"
+            });
+        }
         if fog_in_normals() {
             ctx.rax = SSAO_SETTINGS.as_ptr() as u64;
         }
