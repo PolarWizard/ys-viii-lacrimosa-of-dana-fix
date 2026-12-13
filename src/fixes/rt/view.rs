@@ -5,12 +5,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
 use grapnel::Context;
+use range_alloc::RangeAllocator;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
     D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE2D_DESC,
@@ -849,16 +851,16 @@ fn settle_tracing(d: &ash::Device) -> Res<()> {
 struct Mesh {
     index: u32,
     structure: vk::AccelerationStructureKHR,
-    /// The block its bottom level is in.
+    /// The block its bottom level is in, and the bytes of it the bottom
+    /// level takes.
     block: usize,
+    range: Range<u64>,
     address: vk::DeviceAddress,
     /// The least and greatest corners of its vertices, once read back.
     bounds: Option<[f32; 6]>,
     /// Its vertex and index buffers, held so their addresses, the cache's
     /// key, cannot pass to new buffers while the mesh is cached.
     buffers: [ID3D11Buffer; 2],
-    #[cfg(feature = "autotest")]
-    size: u64,
 }
 
 /// A mesh seen for the first time this frame, on its way into the cache.
@@ -870,10 +872,9 @@ struct Fresh {
     vertices: u64,
     structure: vk::AccelerationStructureKHR,
     block: usize,
+    range: Range<u64>,
     address: vk::DeviceAddress,
     scratch_at: u64,
-    #[cfg(feature = "autotest")]
-    size: u64,
 }
 
 /// DXVK's Vulkan image behind a D3D11 texture, through its
@@ -945,15 +946,14 @@ struct Output {
     scale: u32,
 }
 
-/// Bottom levels live in 64 MB blocks of one buffer each. A block is
-/// filled from the start and used again from the start once none of its
-/// bottom levels is left.
+/// Bottom levels live in 64 MB blocks of one buffer each. Each bottom level
+/// takes the smallest free range of a block that fits it, and its range is
+/// free again once it is destroyed, joined to any free neighbour. A mesh the
+/// game keeps across map loads then holds only its own bytes, and a map's
+/// bottom levels reuse the bytes of the map unloaded before it.
 struct Block {
     buffer: Buffer,
-    size: u64,
-    used: u64,
-    /// Its bottom levels not destroyed yet.
-    live: u32,
+    free: RangeAllocator<u64>,
 }
 
 struct Tracer {
@@ -979,10 +979,10 @@ struct Tracer {
     /// How many camera cuts the traced frames have seen.
     cuts: u32,
     blocks: Vec<Block>,
-    /// The bottom levels of the meshes evicted, with their block, destroyed
-    /// at the next traced frame, after its wait for the last one: work
-    /// submitted before that frame's may still reach them.
-    dead: Vec<(vk::AccelerationStructureKHR, usize)>,
+    /// The bottom levels of the meshes evicted, with their block and range,
+    /// destroyed at the next traced frame, after its wait for the last one:
+    /// work submitted before that frame's may still reach them.
+    dead: Vec<(vk::AccelerationStructureKHR, usize, Range<u64>)>,
     /// Whether `dead` holds bottom levels evicted on an untraced frame. The
     /// top level, not built again then, still holds them, and the water's
     /// passes since may still trace it.
@@ -1252,24 +1252,28 @@ impl Tracer {
         Ok(view)
     }
 
-    /// Room for a bottom level of `size` bytes: its buffer, offset and block.
-    fn storage(&mut self, size: u64) -> Res<(vk::Buffer, u64, usize)> {
+    /// Room for a bottom level of `size` bytes: its buffer, block and range.
+    /// Every range's length is a multiple of 256 and every block starts at 0,
+    /// so every offset is aligned as a bottom level's must be.
+    fn storage(&mut self, size: u64) -> Res<(vk::Buffer, usize, Range<u64>)> {
         let size = size.next_multiple_of(256);
-        if let Some((i, block)) = self.blocks.iter_mut().enumerate().find(|(_, b)| b.size - b.used >= size) {
-            block.used += size;
-            block.live += 1;
-            return Ok((block.buffer.buffer, block.used - size, i));
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            if let Ok(range) = block.free.allocate_range(size) {
+                return Ok((block.buffer.buffer, i, range));
+            }
         }
         let block_size = size.max(64 << 20);
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
         let buffer = Buffer::new(&self.device, &self.memory, block_size, usage, false)?;
         let handle = buffer.buffer;
-        self.blocks.push(Block { buffer, size: block_size, used: size, live: 1 });
-        Ok((handle, 0, self.blocks.len() - 1))
+        let mut free = RangeAllocator::new(0..block_size);
+        let range = free.allocate_range(size).expect("a new block holds its first bottom level");
+        self.blocks.push(Block { buffer, free });
+        Ok((handle, self.blocks.len() - 1, range))
     }
 
     /// Destroys the bottom levels of the meshes evicted before this frame,
-    /// once nothing may trace them, and empties the blocks left without any.
+    /// once nothing may trace them, and frees their ranges.
     /// Called after [`Tracer::wait`]: its fence covers all work submitted
     /// before the last traced frame's, so only evictions on untraced frames
     /// need the mask and water passes waited for too.
@@ -1280,13 +1284,9 @@ impl Tracer {
         if std::mem::take(&mut self.dead_untraced) {
             settle_tracing(&self.device)?;
         }
-        for (structure, block) in self.dead.drain(..) {
+        for (structure, block, range) in self.dead.drain(..) {
             unsafe { self.accel.destroy_acceleration_structure(structure, None) };
-            let block = &mut self.blocks[block];
-            block.live -= 1;
-            if block.live == 0 {
-                block.used = 0;
-            }
+            self.blocks[block].free.free_range(range);
         }
         Ok(())
     }
@@ -1412,7 +1412,7 @@ impl Tracer {
         self.meshes.retain(|_, mesh| {
             let held = mesh.buffers.iter().all(|b| unsafe { references(b) } > ours[&(b.as_raw() as usize)]);
             if !held {
-                dead.push((mesh.structure, mesh.block));
+                dead.push((mesh.structure, mesh.block, mesh.range.clone()));
             }
             held
         });
@@ -1578,10 +1578,9 @@ impl Tracer {
                 vertices: vb_size / u64::from(draw.stride),
                 structure: vk::AccelerationStructureKHR::null(),
                 block: 0,
+                range: 0..0,
                 address: 0,
                 scratch_at: 0,
-                #[cfg(feature = "autotest")]
-                size: 0,
             });
         }
         let transfer_input = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
@@ -1615,12 +1614,9 @@ impl Tracer {
                 .geometries(std::slice::from_ref(geometry));
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[f.key.2 / 3], &mut sizes) };
-            let (buffer, offset, block) = self.storage(sizes.acceleration_structure_size)?;
-            f.block = block;
-            #[cfg(feature = "autotest")]
-            {
-                f.size = sizes.acceleration_structure_size;
-            }
+            let (buffer, block, range) = self.storage(sizes.acceleration_structure_size)?;
+            let offset = range.start;
+            (f.block, f.range) = (block, range);
             f.structure = unsafe {
                 accel.create_acceleration_structure(
                     &vk::AccelerationStructureCreateInfoKHR::default()
@@ -1653,7 +1649,7 @@ impl Tracer {
         }
         for f in &fresh {
             let index = self.meshes.len() as u32;
-            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, address: f.address, bounds: None, buffers: f.buffers.clone(), #[cfg(feature = "autotest")] size: f.size });
+            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, range: f.range.clone(), address: f.address, bounds: None, buffers: f.buffers.clone() });
         }
         match &camera_view {
             Some(view) => self.keep(frame, draws, view, projection),
@@ -1713,10 +1709,10 @@ impl Tracer {
             LAST_KEPT.store(kept, Relaxed);
             let pool = [
                 self.meshes.len() as u64,
-                self.meshes.values().map(|m| m.size).sum(),
+                self.meshes.values().map(|m| m.range.end - m.range.start).sum(),
                 self.blocks.len() as u64,
-                self.blocks.iter().map(|b| b.size).sum(),
-                self.blocks.iter().map(|b| b.used).sum(),
+                self.blocks.iter().map(|b| b.free.initial_range().end).sum(),
+                self.blocks.iter().map(|b| b.free.initial_range().end - b.free.total_available()).sum(),
                 self.dead.len() as u64,
             ];
             for (stat, value) in LAST_POOL.iter().zip(pool) {
