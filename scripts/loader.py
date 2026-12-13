@@ -1,7 +1,9 @@
 """Download and install Ultimate ASI Loader beside the game's executable.
 
+With --license, the loader's license is appended to the LICENSES file in the folder.
+
 Usage:
-    python scripts/loader.py <path to 'Ys VIII Lacrimosa of Dana' folder>
+    python scripts/loader.py <path to 'Ys VIII Lacrimosa of Dana' folder> [--license]
 """
 import argparse
 import hashlib
@@ -14,9 +16,11 @@ from pathlib import Path
 LOADER_URL = "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/x64-latest/dinput8-x64.zip"
 LOADER_DLL_NAME = "dinput8.dll"
 LOADER_HASH_NAME = "dinput8-x64.SHA512"
+LICENSE_URL = "https://raw.githubusercontent.com/ThirteenAG/Ultimate-ASI-Loader/717f4f12a4bd226cdb0dc50b6d1634038f82a329/license"
+LICENSE_SHA256 = "ceca73c504e39084b0b80d2a437aea9988313d1915418d3c629c3e4a8313f5a1"
 
 
-def install_loader(game_folder: str) -> None:
+def install_loader(game_folder: str, license: bool) -> None:
     game_folder = Path(game_folder)
     if not game_folder.is_dir():
         sys.exit(f"Error: '{game_folder}' does not exist or is not a directory.")
@@ -47,14 +51,26 @@ def install_loader(game_folder: str) -> None:
     dest = game_folder / LOADER_DLL_NAME
     dest.write_bytes(dll_bytes)
     print(f"Installed loader -> {dest}")
+
+    if license:
+        with urllib.request.urlopen(LICENSE_URL) as response:
+            text = response.read()
+        actual = hashlib.sha256(text).hexdigest()
+        if actual != LICENSE_SHA256:
+            sys.exit(f"Error: checksum mismatch for {LICENSE_URL} (expected {LICENSE_SHA256}, got {actual})")
+        banner = "=" * 80
+        with (game_folder / "LICENSES").open("a", encoding="utf-8") as f:
+            f.write(f"{banner}\nUltimate ASI Loader (https://github.com/ThirteenAG/Ultimate-ASI-Loader)\n{banner}\n{text.decode()}\n")
+        print(f"Appended the loader's license -> {game_folder / 'LICENSES'}")
     print("Done!")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game_folder", help="path to the 'Ys VIII Lacrimosa of Dana' folder")
+    parser.add_argument("--license", action="store_true", help="append the loader's license to LICENSES in the folder")
     args = parser.parse_args()
-    install_loader(args.game_folder)
+    install_loader(args.game_folder, args.license)
 
 
 if __name__ == "__main__":

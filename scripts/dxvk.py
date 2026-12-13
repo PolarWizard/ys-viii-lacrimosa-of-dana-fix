@@ -46,8 +46,9 @@ def install_dxvk(game_folder: str, license: bool) -> None:
 
     if license:
         text = download(LICENSE_URL, LICENSE_SHA256).decode()
+        banner = "=" * 80
         with (game_folder / "LICENSES").open("a", encoding="utf-8") as f:
-            f.write(f"\n\nDXVK {VERSION} (https://github.com/doitsujin/dxvk)\n\n{text}")
+            f.write(f"{banner}\nDXVK {VERSION} (https://github.com/doitsujin/dxvk)\n{banner}\n{text}\n")
         print(f"Appended DXVK's license -> {game_folder / 'LICENSES'}")
     print("Done!")
 
