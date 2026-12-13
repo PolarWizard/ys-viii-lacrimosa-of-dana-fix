@@ -20,13 +20,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_SAMPLE_DESC,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_NUMPAD6, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_NUMPAD6, VK_PRIOR};
 use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
 use super::timing::{self, Timing};
 use super::{INTEROP, Interop};
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
 mod cutout;
@@ -191,9 +191,7 @@ fn poll_keys() {
         (VK_NUMPAD6, &THIRD, "occlusion at a third of the resolution (Numpad 6, with NumLock on)"),
     ];
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
-        let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
-        #[cfg(feature = "autotest")]
-        let down = down || crate::fixes::autotest::key_down(i32::from(key.0));
+        let down = dev_key(key);
         if down && !was_down.load(Relaxed) && game_in_front() {
             let on = !state.fetch_xor(true, Relaxed);
             DRAWS.with(|d| d.borrow_mut().clear());

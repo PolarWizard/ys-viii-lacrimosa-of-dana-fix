@@ -22,13 +22,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD2, VK_NUMPAD3};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
 use super::super::gpu::{Res, err};
 use super::super::{INTEROP, Interop};
 use super::{Image, MeshKey, STATIC_FAMILIES, Surface, TRACER, copy_mapped, invert, lock, multiply};
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
@@ -943,9 +943,7 @@ pub fn after_main_pass() {
     let keys = [(VK_NUMPAD3, &CHECKER, "shadow checkerboard test (Numpad 3)"), (VK_NUMPAD2, &TRACED, "ray-traced sun shadows (Numpad 2)")];
     let mut switched = false;
     for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
-        let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
-        #[cfg(feature = "autotest")]
-        let down = down || crate::fixes::autotest::key_down(i32::from(key.0));
+        let down = dev_key(key);
         if down && !was_down.load(Relaxed) && game_in_front() && INSTALLED.load(Relaxed) {
             let on = !state.fetch_xor(true, Relaxed);
             switched = true;

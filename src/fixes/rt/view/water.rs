@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU32;
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Texture2D};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD4};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
 use super::super::gpu::{Buffer, Res, err};
@@ -19,7 +19,7 @@ use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::{Draw, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply, tracing};
 use crate::fixes::commands;
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 
 const WATER_SHADER: &[u8] = include_bytes!("../shaders/water.spv");
@@ -126,10 +126,7 @@ pub(super) fn is_marker(entry: usize) -> bool {
 }
 
 fn poll_key() {
-    let key = i32::from(VK_NUMPAD4.0);
-    let down = unsafe { GetAsyncKeyState(key) } as u16 & 0x8000 != 0;
-    #[cfg(feature = "autotest")]
-    let down = down || crate::fixes::autotest::key_down(key);
+    let down = dev_key(VK_NUMPAD4);
     if down && !KEY_DOWN.load(Relaxed) && game_in_front() {
         let on = !REFLECT.fetch_xor(true, Relaxed);
         log(&format!("rt: water reflections (Numpad 4) {}", if on { "on" } else { "off" }));
