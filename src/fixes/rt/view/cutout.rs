@@ -63,17 +63,19 @@ const ALPHA_SIZE: u32 = 512;
 const ENTRIES: usize = 256;
 const ENTRY_BYTES: u64 = (ALPHA_SIZE * ALPHA_SIZE) as u64;
 
-/// A draw traced as a leaf: its texture's alpha table entry and the width
-/// and height of the grid stored there.
+/// A draw traced as a leaf: its texture's alpha table entry, the entry's
+/// generation when the draw was sorted, and the width and height of the grid
+/// stored there.
 #[derive(Clone, Copy)]
 pub(super) struct Leaf {
     entry: u16,
+    generation: u32,
     pub(super) size: [u16; 2],
 }
 
 /// A leaf solid all over: one of the grass shaders' draws whose texture has
 /// no alpha.
-const SOLID_LEAF: Leaf = Leaf { entry: NO_ENTRY, size: [0; 2] };
+const SOLID_LEAF: Leaf = Leaf { entry: NO_ENTRY, generation: 0, size: [0; 2] };
 
 /// An alpha table entry: how many textures it has held, and the last frame
 /// a leaf used it.
@@ -303,8 +305,8 @@ impl Cutouts {
         let level = fitting_level(desc.Width, desc.Height, desc.MipLevels, ALPHA_SIZE);
         let size = [desc.Width, desc.Height].map(|n| (n >> level).clamp(1, ALPHA_SIZE) as u16);
         let held = self.entries.get(old.entry as usize).is_some_and(|e| e.generation == old.generation);
-        let entry = if held {
-            old.entry
+        let (entry, generation) = if held {
+            (old.entry, old.generation)
         } else {
             let free = (0..ENTRIES).filter(|&i| self.entries[i].last_used + 1 < self.frame).min_by_key(|&i| self.entries[i].last_used);
             let Some(free) = free else {
@@ -331,21 +333,26 @@ impl Cutouts {
                 "rt: cut-out texture {}x{} (format {}) is traced by its alpha at {}x{}, entry {free} (generation {generation})",
                 desc.Width, desc.Height, desc.Format.0, size[0], size[1]
             ));
-            entry
+            (entry, generation)
         };
         self.entries[entry as usize].last_used = self.frame;
-        Some(Leaf { entry, size })
+        Some(Leaf { entry, generation, size })
     }
 
     /// The device address of `leaf`'s alpha, for an instance of this frame's
-    /// scene, which keeps its entry from other textures.
-    pub(super) fn alpha(&mut self, leaf: &Leaf) -> vk::DeviceAddress {
+    /// scene, which keeps its entry from other textures; None if the entry
+    /// went to another texture while the leaf's draw was out of the scene.
+    pub(super) fn alpha(&mut self, leaf: &Leaf) -> Option<vk::DeviceAddress> {
         // Zero tells the shaders the leaf is solid all over.
         if leaf.entry == NO_ENTRY {
-            return 0;
+            return Some(0);
         }
-        self.entries[leaf.entry as usize].last_used = self.frame;
-        self.alphas.address + u64::from(leaf.entry) * ENTRY_BYTES
+        let entry = &mut self.entries[leaf.entry as usize];
+        if entry.generation != leaf.generation {
+            return None;
+        }
+        entry.last_used = self.frame;
+        Some(self.alphas.address + u64::from(leaf.entry) * ENTRY_BYTES)
     }
 
     /// Records into `cmd` a count of each queued texture's see-through

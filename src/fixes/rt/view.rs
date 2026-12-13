@@ -1934,7 +1934,9 @@ impl Tracer {
             let (index, mask, flags) = match (&draw.leaf, mesh.leaf.clone()) {
                 (None, _) => (mesh.index, skin::STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty()),
                 (Some(leaf), Some((_, _, vertices, indices))) => {
-                    records.push(LeafRecord { vertices, indices, alpha: self.cutouts.alpha(leaf), size: leaf.size, unused: 0 });
+                    // Its alpha entry went to another texture: it waits for its next draw.
+                    let Some(alpha) = self.cutouts.alpha(leaf) else { continue };
+                    records.push(LeafRecord { vertices, indices, alpha, size: leaf.size, unused: 0 });
                     (records.len() as u32 - 1, LEAF_MASK, facing | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE)
                 }
                 // Its vertices could not be copied.
