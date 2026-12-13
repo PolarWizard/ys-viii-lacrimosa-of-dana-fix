@@ -950,7 +950,9 @@ struct Output {
 /// takes the smallest free range of a block that fits it, and its range is
 /// free again once it is destroyed, joined to any free neighbour. A mesh the
 /// game keeps across map loads then holds only its own bytes, and a map's
-/// bottom levels reuse the bytes of the map unloaded before it.
+/// bottom levels reuse the ranges of maps unloaded before it. Those of the
+/// map it replaces are destroyed one traced frame after it is built, so at a
+/// map change a block holds both.
 struct Block {
     buffer: Buffer,
     free: RangeAllocator<u64>,
@@ -1253,10 +1255,10 @@ impl Tracer {
     }
 
     /// Room for a bottom level of `size` bytes: its buffer, block and range.
-    /// Every range's length is a multiple of 256 and every block starts at 0,
-    /// so every offset is aligned as a bottom level's must be.
+    /// Every range's length is a nonzero multiple of 256 and every block
+    /// starts at 0, so every offset is aligned as a bottom level's must be.
     fn storage(&mut self, size: u64) -> Res<(vk::Buffer, usize, Range<u64>)> {
-        let size = size.next_multiple_of(256);
+        let size = size.max(1).next_multiple_of(256);
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Ok(range) = block.free.allocate_range(size) {
                 return Ok((block.buffer.buffer, i, range));
