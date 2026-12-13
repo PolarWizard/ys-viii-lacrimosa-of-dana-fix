@@ -15,7 +15,7 @@
             "command": "python",
             "args": [
                 "${workspaceFolder}\\scripts\\install.py",
-                "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Boltgun\\Boltgun\\Binaries\\Win64"
+                "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Ys VIII Lacrimosa of Dana"
             ],
             "group": "build",
             "problemMatcher": ["$rustc"]
@@ -34,7 +34,7 @@
             "command": "python",
             "args": [
                 "${workspaceFolder}\\scripts\\loader.py",
-                "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Boltgun\\Boltgun\\Binaries\\Win64"
+                "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Ys VIII Lacrimosa of Dana"
             ],
             "group": "build",
             "problemMatcher": []
