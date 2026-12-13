@@ -5,12 +5,13 @@
 // Traces the sun's visibility on a grid over the game's target, at a share
 // of its pixels, for the blur and the encode passes that turn it into the
 // shadow mask. Per sample: a ray from the eye through it finds the scene's
-// surface there, and a ray from that point toward the sun whether the scene
-// shadows it and, if so, how far away the blocker is, which sets how wide
-// its penumbra spreads. The game's shadow map is filtered at the point,
-// narrower than the receivers' shaders filter it, and counts only where its
-// caster is one the scene does not hold, such as a tree's leaf cards, so
-// those keep their shadows while the scene's casters cast traced ones.
+// surface there, past the back faces the game culls, and a ray from that
+// point toward the sun whether the scene shadows it and, if so, how far
+// away the blocker is, which sets how wide its penumbra spreads. The
+// game's shadow map is filtered at the point, narrower than the receivers'
+// shaders filter it, and counts only where its caster is one the scene does
+// not hold, such as a tree's leaf cards, so those keep their shadows while
+// the scene's casters cast traced ones.
 // With soft edges (mode 2) the map's share joins the traced visibility
 // before the blur, with a width set by its occluders' distance the same
 // way, so the shadows of the casters only the map holds soften alike.
@@ -111,7 +112,11 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     vec4 centre = unproject * vec4(0.0, 0.0, 0.5, 1.0);
     vec3 forward = normalize(centre.xyz / centre.w - eye.xyz);
     // From the near plane, at whichever end of the depth range it is: nearer,
-    // the scene holds what the game's near plane clips away.
+    // the scene holds what the game's near plane clips away. Past the back
+    // faces, as the game's rasterizer culls them: where the camera is behind
+    // a mesh's shell, such as a cliff's around it, the game shows what lies
+    // beyond, and the ray would stop on the shell's inside and take its
+    // shadow.
     float near = 1.0e30;
     for (int i = 0; i < 2; i++) {
         vec4 p = unproject * vec4(ndc, float(i), 1.0);
@@ -120,7 +125,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         }
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0xFF, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return vec4(1.0, LEAST_WIDTH, 0.0, 1.0);
