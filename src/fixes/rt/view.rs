@@ -410,6 +410,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
         ("rt (SSAO composite option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    E8"),
     ]
     .map(|(tag, signature)| (tag, find(module, &SignatureHook { tag, signature, offset: 0 })));
+    // shortcut: with a signature missing nothing here is hooked, so at SSAO or Off no HBAO+ command runs and the shadow swap reuses an old mask; gate tracing() on the option if a game update ever breaks one.
     let [(tag, Some(hbao)), ssao @ ..] = sites else { return };
     if ssao.iter().any(|(_, at)| at.is_none()) {
         return;
