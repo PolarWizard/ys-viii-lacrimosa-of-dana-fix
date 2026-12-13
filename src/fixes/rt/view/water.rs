@@ -161,8 +161,9 @@ fn after_flush(ctx: &Context, first: bool) {
     }
 }
 
-/// Reflects the static scene in the water the game draws, while Numpad 4 and
-/// a traced pass (Page Down's occlusion or Page Up's view) are on.
+/// Reflects the static scene in the water the game draws, while [`REFLECT`]
+/// is on: the traced frame builds the scene with or without the occlusion
+/// and the shadows.
 ///
 /// # How it was found
 ///
@@ -251,7 +252,7 @@ pub(super) fn install(module: &ModuleInfo) {
     if hook_at(module, "rt (water, layer 1)", first, |ctx| after_flush(ctx, true))
         && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false))
     {
-        log("rt: water reflections ready (Numpad 4, with Page Down or Page Up on)");
+        log("rt: water reflections ready (Numpad 4)");
     }
 }
 

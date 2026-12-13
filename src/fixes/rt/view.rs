@@ -212,7 +212,7 @@ pub(super) fn switch_on() {
 
 /// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on()
+    VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting()
 }
 
 /// Copies the matrices a vertex shader's cb0 starts with while the game
@@ -477,7 +477,8 @@ enum Pass {
     /// Ambient occlusion from the `depth` texture, multiplied into the target
     /// in place of HBAO+'s, with HBAO+'s `strength`.
     Occlusion { depth: ID3D11Texture2D, strength: f32 },
-    /// The scene alone, for the shadow mask; HBAO+ runs as the game runs it.
+    /// The scene alone, for the shadow mask and the water reflections; HBAO+
+    /// runs as the game runs it.
     // shortcut: still allocates the traced images of the other passes (about 230 MB at 7680x2160); skip them if memory matters.
     Scene,
 }
@@ -519,7 +520,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
         scene.map(|target| (target, Pass::View))
     } else if AO.load(Relaxed) {
         unsafe { occlusion(payload) }
-    } else if shadow::on() {
+    } else if shadow::on() || water::reflecting() {
         scene.map(|target| (target, Pass::Scene))
     } else {
         None
@@ -592,6 +593,7 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
             VIEW.store(false, Relaxed);
             AO.store(false, Relaxed);
             shadow::off();
+            water::REFLECT.store(false, Relaxed);
             if let Some(tracer) = slot.as_ref() {
                 let _ = water::settle(&tracer.device);
             }
