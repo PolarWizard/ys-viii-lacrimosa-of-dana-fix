@@ -107,18 +107,22 @@ pub struct QuickStartConfig {
     pub enable: bool,
 }
 
+/// Effects traced on DXVK's Vulkan device ([`crate::fixes::rt::enable`]);
+/// without DXVK or a GPU with ray queries nothing changes.
 #[derive(Deserialize, Debug)]
 #[serde(default)]
 pub struct RayTracingConfig {
-    /// Traces ambient occlusion, sun shadows and water reflections on DXVK's
-    /// Vulkan device ([`crate::fixes::rt::enable`]). Without DXVK or a GPU
-    /// with ray queries nothing changes.
-    pub enable: bool,
+    /// Traced ambient occlusion in place of the game's HBAO+.
+    pub ambient_occlusion: bool,
+    /// Traced sun shadows in place of the game's shadow map.
+    pub sun_shadows: bool,
+    /// Traced reflections of the scene on water.
+    pub water_reflections: bool,
 }
 
 impl Default for RayTracingConfig {
     fn default() -> Self {
-        Self { enable: true }
+        Self { ambient_occlusion: true, sun_shadows: true, water_reflections: true }
     }
 }
 

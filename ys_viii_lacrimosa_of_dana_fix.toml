@@ -34,8 +34,11 @@ enable = true
 [quick_start]
 enable = false
 
-# If enabled traces ambient occlusion, sun shadows and water reflections with
-# ray tracing. Needs DXVK (d3d11.dll and dxgi.dll, included) and a GPU with
-# ray tracing; without them the game looks as it does with this disabled.
+# If true each effect below is ray traced.
+# ambient_occlusion - traced ambient occlusion in place of the game's
+# sun_shadows - traced sun shadows in place of the game's
+# water_reflections - traced reflections of the scene on water
 [ray_tracing]
-enable = true
+ambient_occlusion = true
+sun_shadows = true
+water_reflections = true

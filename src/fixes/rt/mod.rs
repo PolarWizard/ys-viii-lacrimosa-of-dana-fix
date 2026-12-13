@@ -91,17 +91,23 @@ fn d3d11_is_wrapped() -> bool {
     !path.starts_with(&system)
 }
 
-/// Whether the config's `[ray_tracing]` is on; off, DXVK's device is
-/// created as DXVK asks.
+/// Whether the config's `[ray_tracing]` traces anything; if not, DXVK's
+/// device is created as DXVK asks.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Called from the config before the device-creation hook goes in: ray
-/// tracing on DXVK's device, with the occlusion, the sun shadows and the
-/// water reflections on from the first frame they can run.
-pub fn enable() {
+/// tracing on DXVK's device, with those of the occlusion, the sun shadows
+/// and the water reflections asked for on from the first frame they can run.
+pub fn enable(occlusion: bool, shadows: bool, reflections: bool) {
     ENABLED.store(true, Relaxed);
-    view::switch_on();
-    log("rt: occlusion, sun shadows and water reflections on ([ray_tracing] in the config)");
+    view::switch_on(occlusion, shadows, reflections);
+    let on = |b: bool| if b { "on" } else { "off" };
+    log(&format!(
+        "rt: occlusion {}, sun shadows {}, water reflections {} ([ray_tracing] in the config)",
+        on(occlusion),
+        on(shadows),
+        on(reflections)
+    ));
 }
 
 /// Called by the device-creation hook before the game's D3D11 device is

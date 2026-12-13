@@ -202,12 +202,12 @@ fn poll_keys() {
     }
 }
 
-/// Turns the occlusion, the sun shadows and the water reflections on; each
-/// runs once its hooks are in.
-pub(super) fn switch_on() {
-    AO.store(true, Relaxed);
-    shadow::TRACED.store(true, Relaxed);
-    water::REFLECT.store(true, Relaxed);
+/// Turns on those of the occlusion, the sun shadows and the water
+/// reflections asked for; each runs once its hooks are in.
+pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool) {
+    AO.store(occlusion, Relaxed);
+    shadow::TRACED.store(shadows, Relaxed);
+    water::REFLECT.store(reflections, Relaxed);
 }
 
 /// Whether a ray-traced pass is on, so the draws are captured.
