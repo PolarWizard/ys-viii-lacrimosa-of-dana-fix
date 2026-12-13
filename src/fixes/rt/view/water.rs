@@ -24,6 +24,11 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, rea
 
 const WATER_SHADER: &[u8] = include_bytes!("../shaders/water.spv");
 const SKY_SHADER: &[u8] = include_bytes!("../shaders/water_sky.spv");
+const RECALL_SHADER: &[u8] = include_bytes!("../shaders/water_recall.spv");
+
+/// The recall's grid of world directions, azimuth by elevation: a cell
+/// spans about 0.18 degrees.
+const RECALL: [u32; 2] = [2048, 1024];
 
 /// Vertex shader families that draw water: 155 the refracting map surfaces,
 /// 156 the ones that blend in the refraction drawn small.
@@ -216,9 +221,21 @@ fn after_flush(ctx: &Context, first: bool) {
 /// its own that show a surface at its distance, the hidden surface seen past
 /// leaves or a trunk; what that leaves unsure takes the blurred screen around
 /// the hit at half weight, as the water's own colour there would outline the
-/// occluder in light streaks. Off screen or behind the eye, the pixel keeps
-/// the water's own colour, the weight fading over a band at the edges and at
-/// the depth tolerance so the regions have no hard borders. Water
+/// occluder in light streaks. Off screen or behind the eye, the hit takes
+/// what the camera last saw in its direction: each pass first stores, for
+/// every cell of a grid of world directions (azimuth about world up by
+/// elevation) that lies on screen, the scene colour and world position of
+/// the surface shown there, and empties the cells that show sky, so the cells
+/// off screen keep what was seen while they were on. Looking down at water
+/// puts most of what it mirrors (trees, cliffs, the far shore) above the
+/// screen's top edge; without the grid those reflections vanish as the camera
+/// tilts. The cell's colour counts only where its surface lies at the hit,
+/// within a tolerance wide enough for the few meters the camera moves as it
+/// swings round the party; else, or where the camera never looked, the pixel
+/// keeps the water's own colour. Toward the screen's edges the screen's
+/// colour gives way to the grid's, and the weight fades at the depth
+/// tolerance, so the regions have no hard borders. A camera cut empties the
+/// grid, as it then holds another place. Water
 /// mirrors about world up, so the slightly tilted triangles of a level
 /// stretch mirror one continuous image, with no seam at each polygon edge.
 /// The water's ripples, read as the slope of its own colour around the pixel,
@@ -296,11 +313,6 @@ fn views_close(a: &[f32], b: &[f32; 16]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-3 * y.abs().max(1.0))
 }
 
-/// World up (+Z) in the view space of row-vector `view`: its third row.
-fn up_in_view(view: &[f32; 16]) -> [f32; 4] {
-    [view[8], view[9], view[10], 0.0]
-}
-
 /// The pixels of a `width` x `height` target that a box, its least and
 /// greatest corners in model space, can cover through `to_clip`, the
 /// row-vector matrix from model space to D3D clip space: least x and y,
@@ -330,7 +342,9 @@ fn screen_rect(bounds: &[f32; 6], to_clip: &[f64; 16], width: u32, height: u32) 
 struct Params {
     projection: [f32; 16],
     unproject: [f32; 16],
-    up: [f32; 4],
+    /// The row-vector view matrix: its rows are the world axes in view
+    /// space, world up (+Z) the third, then the translation.
+    view: [f32; 16],
     /// The pixels traced: origin and size.
     rect: [i32; 4],
     show: u32,
@@ -387,8 +401,8 @@ impl Slot {
 /// pass's barriers order it after the one before on the queue.
 struct Water {
     layout: vk::PipelineLayout,
-    /// The sky average's, then the water's.
-    pipelines: [vk::Pipeline; 2],
+    /// The sky average's, the recall's, then the water's.
+    pipelines: [vk::Pipeline; 3],
     slots: [Slot; 2],
     /// The slot the next pass takes.
     next: usize,
@@ -400,6 +414,13 @@ struct Water {
     stats: Buffer,
     /// Whether a pass has cleared the sky average yet.
     sky_cleared: bool,
+    /// What the camera has seen in each direction, for the reflections of
+    /// what is off screen: per cell of [`RECALL`], 16 bytes of colour and
+    /// world position, written and read by the GPU only.
+    recall: Buffer,
+    /// The tracer's count of camera cuts when the recall was last emptied:
+    /// past a cut it holds another place.
+    recall_cuts: Option<u32>,
     logged: bool,
 }
 
@@ -433,16 +454,27 @@ impl Water {
         .map_err(err("create water top level"))?;
         let transfer = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
+        let cells = u64::from(RECALL[0]) * u64::from(RECALL[1]);
+        let recall = Buffer::new(d, &t.memory, cells * 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         let counts = [
             Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
             Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
         ];
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
-        // copied, 4 the colour written, 5 the sky average and counts.
+        // copied, 4 the colour written, 5 the sky average and counts, 6 the
+        // recall.
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
-        let types = [T::ACCELERATION_STRUCTURE_KHR, T::ACCELERATION_STRUCTURE_KHR, T::COMBINED_IMAGE_SAMPLER, T::COMBINED_IMAGE_SAMPLER, T::STORAGE_IMAGE, T::STORAGE_BUFFER];
+        let types = [
+            T::ACCELERATION_STRUCTURE_KHR,
+            T::ACCELERATION_STRUCTURE_KHR,
+            T::COMBINED_IMAGE_SAMPLER,
+            T::COMBINED_IMAGE_SAMPLER,
+            T::STORAGE_IMAGE,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
+        ];
         let bindings: Vec<_> = (0..)
             .zip(types)
             .map(|(binding, ty)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage))
@@ -461,10 +493,12 @@ impl Water {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("water pipeline layout"))?;
-        // The water shader counts only for the test harness.
-        let count = vk::Bool32::from(cfg!(feature = "autotest")).to_ne_bytes();
-        let entries = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: count.len() }];
-        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&count);
+        // The water shader counts only for the test harness; then the
+        // recall's grid.
+        let constants = [vk::Bool32::from(cfg!(feature = "autotest")), RECALL[0], RECALL[1]];
+        let entries: [_; 3] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: 4 * i as u32, size: 4 });
+        let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
+        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
             let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
             let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
@@ -475,7 +509,7 @@ impl Water {
             unsafe { d.destroy_shader_module(module, None) };
             Ok(pipeline.map_err(|(_, e)| format!("water pipeline: {e:?}"))?[0])
         };
-        let pipelines = [pipeline(SKY_SHADER)?, pipeline(WATER_SHADER)?];
+        let pipelines = [pipeline(SKY_SHADER)?, pipeline(RECALL_SHADER)?, pipeline(WATER_SHADER)?];
 
         let pool = unsafe {
             d.create_command_pool(
@@ -507,7 +541,7 @@ impl Water {
             stamps: stamps[i],
         };
         let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, stats, sky_cleared: false, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, stats, sky_cleared: false, recall, recall_cuts: None, logged: false })
     }
 
     /// Waits for both slots' passes.
@@ -629,6 +663,7 @@ impl Water {
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, source), image(vk::Sampler::null(), o.colour.view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
+        let recall = [vk::DescriptorBufferInfo { buffer: self.recall.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
         let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(slot.set).dst_binding(binding).descriptor_type(ty);
         let writes = [
@@ -638,10 +673,12 @@ impl Water {
             write(3, T::COMBINED_IMAGE_SAMPLER).image_info(&before_info),
             write(4, T::STORAGE_IMAGE).image_info(&colour_info),
             write(5, T::STORAGE_BUFFER).buffer_info(&stats),
+            write(6, T::STORAGE_BUFFER).buffer_info(&recall),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
         // The counts start again; the sky average carries over once cleared.
         let cleared = if std::mem::replace(&mut self.sky_cleared, true) { 16 } else { 0 };
+        let forget = self.recall_cuts.replace(tracer.cuts) != Some(tracer.cuts);
 
         // Record: copy the colour, build the water scene, trace, blit back.
         let cmd = slot.cmd;
@@ -683,7 +720,7 @@ impl Water {
         let params = Params {
             projection,
             unproject: unproject.map(|x| x as f32),
-            up: up_in_view(&view),
+            view,
             rect: [left, top, right - left, bottom - top].map(|x| x as i32),
             show: u32::from(VIEW.load(Relaxed)),
         };
@@ -702,6 +739,9 @@ impl Water {
             }
             d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 32 - cleared, 0);
+            if forget {
+                d.cmd_fill_buffer(cmd, self.recall.buffer, 0, vk::WHOLE_SIZE, 0);
+            }
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
             tracer.accel.cmd_build_acceleration_structures(cmd, &[build], &[&range]);
             barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
@@ -709,8 +749,10 @@ impl Water {
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
             d.cmd_dispatch(cmd, 1, 1, 1);
-            barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
+            d.cmd_dispatch(cmd, RECALL[0] / 8, RECALL[1] / 8, 1);
+            barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[2]);
             d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);
             barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
             d.cmd_copy_image(cmd, o.colour.surface.image, general, dest.image, general, &[traced]);
@@ -748,7 +790,7 @@ impl Water {
 
 #[cfg(test)]
 mod tests {
-    use super::{screen_rect, up_in_view, views_close};
+    use super::{screen_rect, views_close};
 
     /// Row-vector model to clip: x and y as they are, w = z.
     const PERSPECTIVE: [f64; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.];
@@ -767,15 +809,6 @@ mod tests {
     fn rect_of_a_box_behind_the_eye_is_none() {
         let bounds = [-0.5, -0.5, -1.0, 0.5, 0.5, 2.0];
         assert_eq!(screen_rect(&bounds, &PERSPECTIVE, 100, 100), None);
-    }
-
-    #[test]
-    fn up_is_the_third_row() {
-        let identity: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
-        assert_eq!(up_in_view(&identity), [0.0, 0.0, 1.0, 0.0]);
-        // Pitched 90 degrees about x: world +Z is view -Y.
-        let pitched = [1., 0., 0., 0., 0., 0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1.];
-        assert_eq!(up_in_view(&pitched), [0.0, -1.0, 0.0, 0.0]);
     }
 
     #[test]

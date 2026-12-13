@@ -1,0 +1,55 @@
+#version 460
+
+// What the camera has seen in each direction, for the reflections of what is
+// off screen now: one cell per direction of a grid over all world
+// directions, azimuth about world up by elevation, holding the scene colour
+// and the world position of the surface the screen showed in that direction
+// the last time it was on screen. A cell the screen shows the sky in is
+// emptied; one off screen keeps what it holds.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 1) const int RECALL_WIDTH = 2048;
+layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
+layout(binding = 2) uniform sampler2D depth;
+layout(binding = 3) uniform sampler2D before;
+// Per cell: the colour, alpha 1 where the cell holds a surface, then the
+// surface's world position.
+layout(binding = 6) buffer Recall {
+    uvec4 cells[];
+};
+
+layout(push_constant) uniform Params {
+    mat4 proj;
+    mat4 unproject;
+    // The view matrix, row-vector, read as its transpose: view[i].xyz is
+    // world axis i in view space and view[3].xyz the translation.
+    mat4 view;
+};
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (cell.x >= RECALL_WIDTH || cell.y >= RECALL_HEIGHT) {
+        return;
+    }
+    vec2 angle = (vec2(cell) + 0.5) / vec2(RECALL_WIDTH, RECALL_HEIGHT) * vec2(6.2831853, 3.1415927) - vec2(0.0, 1.5707963);
+    vec3 world = vec3(cos(angle.y) * vec2(cos(angle.x), sin(angle.x)), sin(angle.y));
+    vec4 clip = proj * vec4(mat3(view) * world, 0.0);
+    if (clip.w <= 0.0) {
+        return;
+    }
+    vec2 uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+        return;
+    }
+    ivec2 size = textureSize(before, 0);
+    ivec2 px = ivec2(uv * vec2(size));
+    float z = texelFetch(depth, px, 0).r;
+    int i = cell.y * RECALL_WIDTH + cell.x;
+    if (z <= 0.0 || z >= 1.0) {
+        cells[i] = uvec4(0u);
+        return;
+    }
+    vec2 ndc = (2.0 * (vec2(px) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);
+    vec4 p = unproject * vec4(ndc, z, 1.0);
+    vec3 position = transpose(mat3(view)) * (p.xyz / p.w - view[3].xyz);
+    cells[i] = uvec4(packUnorm4x8(vec4(texelFetch(before, px, 0).rgb, 1.0)), floatBitsToUint(position));
+}

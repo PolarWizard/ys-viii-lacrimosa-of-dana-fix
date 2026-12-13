@@ -920,6 +920,8 @@ struct Tracer {
     camera: Option<([f32; 16], Instant)>,
     /// How long the camera has moved over the traced frames.
     moving: Duration,
+    /// How many camera cuts the traced frames have seen.
+    cuts: u32,
     blocks: Vec<Block>,
     /// The bottom levels of the meshes evicted, with their block, destroyed
     /// at the next traced frame, after its wait for the last one: work
@@ -1114,6 +1116,7 @@ impl Tracer {
             pending: Vec::new(),
             camera: None,
             moving: Duration::ZERO,
+            cuts: 0,
             blocks: Vec::new(),
             dead: Vec::new(),
             dead_untraced: false,
@@ -1379,6 +1382,7 @@ impl Tracer {
         };
         if cut {
             self.kept.clear();
+            self.cuts = self.cuts.wrapping_add(1);
         } else if let Some((old, then)) = last
             && old != *view
         {

@@ -16,9 +16,12 @@
 // distance, the hidden surface seen past the nearer one; what that leaves
 // unsure takes, at half weight, the blurred screen around the hit, so the
 // hidden region is not outlined in the water's own lighter colour. A hit off
-// screen or behind the eye has no colour on screen, and its pixel keeps the
-// water's own; the weight fades over a band at the edges and at the depth
-// tolerance, so those regions have no hard borders. A miss takes the sky
+// screen or behind the eye has no colour on screen: it takes what the camera
+// last saw in its direction, kept in the recall, where the surface seen there
+// lies at the hit, and else its pixel keeps the water's own; toward the
+// screen's edges the screen's colour gives way to the recall's, and the
+// weight fades at the depth tolerance, so those regions have no hard
+// borders. A miss takes the sky
 // where its direction lies on screen, else the frame's average sky, unless
 // the eye cannot see the ray's start: at the foot of a rock face rising from
 // the water, the start lifted off the water can be inside the rock, and the
@@ -35,6 +38,8 @@
 // counts the test harness reads are kept only when COUNT is set.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
+layout(constant_id = 1) const int RECALL_WIDTH = 2048;
+layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1) uniform accelerationStructureEXT water;
 layout(binding = 2) uniform sampler2D depth;
@@ -48,6 +53,11 @@ layout(binding = 5) buffer Stats {
     uint offscreen;
     uint misses;
 };
+// What the camera has seen in each world direction, per cell: the colour,
+// alpha 1 where the cell holds a surface, then the surface's world position.
+layout(binding = 6) readonly buffer Recall {
+    uvec4 cells[];
+};
 
 layout(push_constant) uniform Params {
     // The game's projection, row-vector, which GLSL's column-major mat4
@@ -55,8 +65,9 @@ layout(push_constant) uniform Params {
     mat4 proj;
     // Its inverse, read the same way.
     mat4 unproject;
-    // World up in view space.
-    vec4 up;
+    // The view matrix, read the same way: view[i].xyz is world axis i in
+    // view space (view[2] world up) and view[3].xyz the translation.
+    mat4 view;
     // The pixels traced: origin and size.
     ivec4 rect;
     uint show;
@@ -134,6 +145,23 @@ vec3 blurred(ivec2 at, ivec2 size) {
     return sum / 32.0;
 }
 
+// What the camera last saw in the direction of view-space point p, from the
+// recall, and how much of it is p's: all of it where the surface seen there
+// lies within twice `tol` of p, none at four times. The camera has moved
+// since, by a few meters as it swings round the party, which puts the
+// surface seen in p's direction then beside p by as much.
+vec4 recall(vec3 p, float tol) {
+    mat3 toWorld = transpose(mat3(view));
+    vec3 d = toWorld * normalize(p);
+    vec2 angle = vec2(fract(atan(d.y, d.x) / 6.2831853), asin(clamp(d.z, -1.0, 1.0)) / 3.1415927 + 0.5);
+    ivec2 grid = ivec2(RECALL_WIDTH, RECALL_HEIGHT);
+    ivec2 cell = min(ivec2(angle * vec2(grid)), grid - 1);
+    uvec4 kept = cells[cell.y * RECALL_WIDTH + cell.x];
+    vec4 colour = unpackUnorm4x8(kept.x);
+    float apart = distance(uintBitsToFloat(kept.yzw), toWorld * (p - view[3].xyz));
+    return vec4(colour.rgb, colour.a * (1.0 - smoothstep(2.0 * tol, 4.0 * tol, apart)));
+}
+
 float luma(ivec2 p, ivec2 size) {
     return dot(texelFetch(before, clamp(p, ivec2(0), size - 1), 0).rgb, vec3(0.299, 0.587, 0.114));
 }
@@ -171,7 +199,7 @@ void main() {
             if (dot(n, dir) > 0.0) {
                 n = -n;
             }
-            vec3 upward = normalize(up.xyz);
+            vec3 upward = normalize(view[2].xyz);
             // Falls, glass and other steep surfaces are not mirrors.
             float level = smoothstep(0.85, 0.95, dot(n, upward));
             float facing = dot(upward, -dir);
@@ -207,15 +235,17 @@ void main() {
                     if (rayQueryGetIntersectionTypeEXT(s, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
                         if (COUNT) atomicAdd(counts[1], 1u);
                         vec3 hit = origin + r * rayQueryGetIntersectionTEXT(s, true);
-                        weight = 0.0;
+                        float dh = length(hit);
+                        // The depth buffer's error and the traced scene's
+                        // simplifications grow with distance.
+                        float tol = 0.02 * dh + 0.15;
+                        vec4 recalled = recall(hit, tol);
+                        mirrored = recalled.rgb;
+                        weight = recalled.a;
                         if (project(vec4(hit, 1.0), uv)) {
                             ivec2 at = ivec2(uv * vec2(size));
                             float shown = shownDistance(at, size);
                             if (shown >= 0.0) {
-                                float dh = length(hit);
-                                // The depth buffer's error and the traced
-                                // scene's simplifications grow with distance.
-                                float tol = 0.02 * dh + 0.15;
                                 float match = 1.0 - smoothstep(tol, 2.0 * tol, abs(shown - dh));
                                 vec4 seen = match < 1.0 ? around(at, size, dh, tol) : vec4(0.0);
                                 float sure = match + (1.0 - match) * seen.a;
@@ -225,11 +255,17 @@ void main() {
                                 // to its surroundings', not the occluder's shape.
                                 float stand = 0.5 * (1.0 - sure);
                                 vec3 sum = texelFetch(before, at, 0).rgb * match + seen.rgb * (1.0 - match) * seen.a;
-                                mirrored = (sum + (stand > 0.0 ? blurred(at, size) * stand : vec3(0.0))) / (sure + stand);
-                                // In units of the height, so the sides of a
-                                // wide screen fade over as narrow a band.
+                                vec3 screen = (sum + (stand > 0.0 ? blurred(at, size) * stand : vec3(0.0))) / (sure + stand);
+                                // Toward the edges the screen gives way to the
+                                // recall, over a band in units of the height,
+                                // so the sides of a wide screen fade over as
+                                // narrow a band.
                                 vec2 margin = min(uv, 1.0 - uv) * vec2(float(size.x) / float(size.y), 1.0);
-                                weight = (sure + stand) * smoothstep(0.0, 0.03, min(margin.x, margin.y));
+                                float edge = smoothstep(0.0, 0.03, min(margin.x, margin.y));
+                                float onScreen = (sure + stand) * edge;
+                                float earlier = weight * (1.0 - edge);
+                                weight = onScreen + earlier;
+                                mirrored = (screen * onScreen + mirrored * earlier) / max(weight, 1.0e-4);
                             }
                         } else if (COUNT) {
                             atomicAdd(counts[2], 1u);
