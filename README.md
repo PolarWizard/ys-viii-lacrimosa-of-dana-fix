@@ -13,7 +13,7 @@
 - Removes the round blob shadow under characters
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Runs the game's SSAO at the render resolution instead of a fixed 1920x1080
-- Ray traces ambient occlusion, sun shadows and water reflections on a GPU with ray tracing, through DXVK (included)
+- Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included). This needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`). On any other GPU the game draws its own.
 - Keeps characters, enemies and party members drawn when the camera comes near them
 - Keeps the game running and audible when its window loses focus
 - Ignores the keyboard, pads and mouse buttons while another window is in front
@@ -71,7 +71,8 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 - Edit `<game folder>/scripts/ys_viii_lacrimosa_of_dana_fix.toml`
 
 ## License
-Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`.
+Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`. The release's `LICENSES` also holds the licenses of DXVK (zlib) and Ultimate ASI Loader (MIT), which ship in its zip.
 
 ## Special Thanks
 - Thank you [SUWSF](https://github.com/PhantomGamers/SUWSF) for the Ys VIII patches the stretched HUD option follows!
+- Thank you [DXVK](https://github.com/doitsujin/dxvk), included in the release, for the Vulkan device the ray tracing runs on!
