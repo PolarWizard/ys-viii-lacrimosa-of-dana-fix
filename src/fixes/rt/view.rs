@@ -79,7 +79,8 @@ const FOLIAGE_FAMILY: &[u8] = b"45";
 /// An instance stream's record: three float4 columns of a 4x3 placement,
 /// then the instance's alpha.
 const GROUP_RECORD: usize = 0x34;
-/// The most group-object instances one frame's scene holds.
+/// The most group-object instances one frame's scene holds, the nearest the
+/// eye: each costs the sun's rays and the top level's build.
 const MAX_GROUPED: usize = 4096;
 /// The vertex these families draw with: the colour's alpha at byte 43 and the
 /// texture coordinates, two floats, at byte 48.
@@ -1918,9 +1919,10 @@ impl Tracer {
         }
         #[cfg(feature = "autotest")]
         let mut kept = 0u32;
-        let mut grouped = 0usize;
         let wide_view = camera_view.map(|v| v.map(f64::from)).unwrap_or_default();
         let mut records: Vec<LeafRecord> = Vec::new();
+        // The group objects' instances, with their squared distance from the eye.
+        let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
         for (draw, _last, _) in self.kept.values() {
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
             if count == MAX_INSTANCES {
@@ -1944,29 +1946,41 @@ impl Tracer {
             }
             // A group object's instances share its leaf record.
             let single = [std::array::from_fn(|i| draw.matrices[i])];
-            let mut worlds = draw.group.as_deref().unwrap_or(&single);
-            if draw.group.is_some() {
-                worlds = &worlds[..worlds.len().min(MAX_GROUPED - grouped)];
-                grouped += worlds.len();
-            }
-            for world in &worlds[..worlds.len().min((MAX_INSTANCES - count) as usize)] {
-                let w = multiply(&world.map(f64::from), &wide_view).map(|x| x as f32);
-                let flags = if draw.leaf.is_none() && (volume(&w) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
+            for world in draw.group.as_deref().unwrap_or(&single) {
+                let w = multiply(&world.map(f64::from), &wide_view);
+                let t = w.map(|x| x as f32);
+                let flags = if draw.leaf.is_none() && (volume(&t) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
                 let instance = vk::AccelerationStructureInstanceKHR {
-                    transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
+                    transform: vk::TransformMatrixKHR { matrix: [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14]] },
                     instance_custom_index_and_mask: vk::Packed24_8::new(index, mask),
                     instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
                     acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
                 };
-                unsafe { out.add(count as usize).write(instance) };
-                count += 1;
+                if draw.group.is_some() {
+                    grouped.push((w[12] * w[12] + w[13] * w[13] + w[14] * w[14], instance));
+                } else {
+                    unsafe { out.add(count as usize).write(instance) };
+                    count += 1;
+                }
             }
         }
-        if grouped == MAX_GROUPED {
+        // The group objects' instances take the room the others leave, up to
+        // MAX_GROUPED, nearest the eye first, so the cut is the same each
+        // frame and drops the farthest.
+        let room = ((MAX_INSTANCES - count) as usize).min(MAX_GROUPED);
+        if grouped.len() > room {
+            grouped.select_nth_unstable_by(room, |a, b| a.0.total_cmp(&b.0));
+            grouped.truncate(room);
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Relaxed) {
-                log(&format!("rt: the frame's group objects have more than {MAX_GROUPED} instances; the rest are left out"));
+                log(&format!("rt: the frame's group objects have more than {room} instances; the farthest are left out"));
             }
+        }
+        #[cfg(feature = "autotest")]
+        LAST_GROUPED.store(grouped.len() as u32, Relaxed);
+        for (_, instance) in grouped {
+            unsafe { out.add(count as usize).write(instance) };
+            count += 1;
         }
 
         #[cfg(feature = "autotest")]
@@ -1985,7 +1999,6 @@ impl Tracer {
                 stat.store(value, Relaxed);
             }
             LAST_LEAVES.store(records.len() as u32, Relaxed);
-            LAST_GROUPED.store(grouped as u32, Relaxed);
         }
         let tlases = [self.tlas];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
@@ -2401,7 +2414,8 @@ impl Tracer {
 /// itself is write-only. A group draw of `45` then becomes one instance per
 /// record whose alpha is at least a half, each the record's placement times
 /// the draw's world matrix, all sharing the draw's mesh and leaf record; at
-/// most 4096 a frame. Group draws are captured only while the game draws
+/// most 4096 a frame, in the room the other instances leave, the nearest
+/// the eye first. Group draws are captured only while the game draws
 /// grass into its shadow map ([`grass_shadows::casting`]), and `45r`'s never,
 /// as the game casts no shadow from them otherwise.
 ///
