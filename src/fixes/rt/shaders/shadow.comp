@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 
 // Traces the sun's visibility on a grid over the game's target, at a share
 // of its pixels, for the blur and the encode passes that turn it into the
@@ -10,8 +12,10 @@
 // away the blocker is, which sets how wide its penumbra spreads. The
 // game's shadow map is filtered at the point, narrower than the receivers'
 // shaders filter it, and counts only where its caster is one the scene does
-// not hold, such as a tree's leaf cards, so those keep their shadows while
-// the scene's casters cast traced ones.
+// not hold, such as a two-sided leaf card, so those keep their shadows
+// while the scene's casters cast traced ones. The scene's leaves, cards cut
+// out by their texture's alpha, block the sun ray only where that alpha is
+// solid.
 // With soft edges (mode 2) the map's share joins the traced visibility
 // before the blur, with a width set by its occluders' distance the same
 // way, so the shadows of the casters only the map holds soften alike.
@@ -43,7 +47,33 @@ layout(push_constant) uniform Params {
     // edges, 2 with soft), the width and height of the game's target in
     // pixels, and the receivers' shadow filter value (float bits).
     uvec4 info;
+    // The device address of the scene's leaf records, one per leaf instance
+    // at its custom index; zero keeps the leaves out of the rays.
+    uvec2 records;
 };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+struct Leaf {
+    // The mesh's vertices, 22 words each with the colour at word 10 and the
+    // texture coordinates at words 12 and 13, and its indices.
+    uvec2 vertices;
+    uvec2 indices;
+    // The texture's alpha: a byte per point of a grid, four to a word, each
+    // row starting a new word; and the grid's width, and height << 16.
+    uvec2 alpha;
+    uint size;
+    uint unused;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
+
+// The instance mask bits of the static and skinned instances, whose whole
+// triangles block a ray, and of the leaves.
+const uint SOLID_INSTANCES = 0x03u;
+const uint LEAF_INSTANCES = 0x04u;
+// The alpha, texture times vertex colour, from which a leaf blocks the sun:
+// the median of the 4x4 dither the game's shadow pass cuts its casters by,
+// so a leaf's traced shadow covers what its dithered one does.
+const float LEAF_SOLID = 0.5;
 
 // The least cosine between a facet's normal and the sun for its own ray.
 const float GRAZING = 0.1;
@@ -125,7 +155,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         }
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0x03, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, SOLID_INSTANCES, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return vec4(1.0, LEAST_WIDTH, 0.0, 1.0);
@@ -152,22 +182,56 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     if (dot(n, light.xyz) < GRAZING) {
         return vec4(1.0, 0.0, depth, lit);
     }
+    // The map's occluders' distance toward the sun, from their mean depth,
+    // and how far from it along a ray a caster may be theirs.
+    mat3 m = mat3(toShadow);
+    float deeper = (m * light.xyz).z;
+    float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
+    float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
+    // Only a leaf's triangles are candidates: the ray takes the other
+    // instances' hits itself. A candidate blocks where the leaf's alpha, at
+    // the hit's texture coordinates, is solid. One the ray passes through
+    // at the map's occluders' distance is their caster: the map's shadow
+    // there is the leaf's own, which the scene now casts.
+    bool leaves = records != uvec2(0u);
+    bool owned = false;
     // Off the surface by more than the hit's error at this distance; the
     // nearest blocker, whose distance sets the penumbra's width.
     rayQueryEXT sun;
     vec3 origin = hit + n * (0.02 + 0.002 * t);
-    rayQueryInitializeEXT(sun, scene, gl_RayFlagsOpaqueEXT, 0x03, origin, 0.0, light.xyz, 1.0e4);
-    while (rayQueryProceedEXT(sun)) {}
+    rayQueryInitializeEXT(sun, scene, gl_RayFlagsNoneEXT, leaves ? SOLID_INSTANCES | LEAF_INSTANCES : SOLID_INSTANCES, origin, 0.0, light.xyz, 1.0e4);
+    while (rayQueryProceedEXT(sun)) {
+        Leaf leaf = Leaves(records).l[rayQueryGetIntersectionInstanceCustomIndexEXT(sun, false)];
+        uint first = 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(sun, false));
+        vec2 b = rayQueryGetIntersectionBarycentricsEXT(sun, false);
+        vec3 weight = vec3(1.0 - b.x - b.y, b.x, b.y);
+        vec2 uv = vec2(0.0);
+        float alpha = 0.0;
+        for (uint k = 0u; k < 3u; k++) {
+            uint at = 22u * Words(leaf.indices).w[first + k];
+            uv += weight[k] * uintBitsToFloat(uvec2(Words(leaf.vertices).w[at + 12u], Words(leaf.vertices).w[at + 13u]));
+            alpha += weight[k] * float(Words(leaf.vertices).w[at + 10u] >> 24u);
+        }
+        // The nearest point of the grid, the texture repeating.
+        ivec2 size = ivec2(leaf.size & 0xffffu, leaf.size >> 16u);
+        ivec2 p = min(ivec2(fract(uv) * vec2(size)), size - 1);
+        uint word = Words(leaf.alpha).w[p.y * ((size.x + 3) / 4) + p.x / 4];
+        alpha *= float((word >> (8 * (p.x & 3))) & 0xffu) / (255.0 * 255.0);
+        if (alpha >= LEAF_SOLID) {
+            rayQueryConfirmIntersectionEXT(sun);
+        } else if (abs(rayQueryGetIntersectionTEXT(sun, false) - tOcc) < margin) {
+            owned = true;
+        }
+    }
     if (rayQueryGetIntersectionTypeEXT(sun, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
         // The scene's own shadow: the map's edge of the same caster would
         // only widen it.
         float width = clamp(rayQueryGetIntersectionTEXT(sun, true) * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
         return vec4(0.0, width, depth, 1.0);
     }
-    // The map's occluders' distance toward the sun, from their mean depth.
-    mat3 m = mat3(toShadow);
-    float deeper = (m * light.xyz).z;
-    float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
+    if (owned) {
+        lit = 1.0;
+    }
     // Lit by the scene, yet the map's filter finds occluders. Centred on
     // the point, they cover it, and the sun ray just missed them: a caster
     // the scene lacks. Off to one side, they may be the soft edge of a
@@ -176,11 +240,13 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // over the stretch of the ray where their depth in the map lies, tells.
     // The step aside keeps the map's depth, so it may dip into the receiver;
     // lifted back to the receiver's plane, the ray cannot hit it from below.
+    // It takes a leaf as its whole triangles, as the map's filter spreads a
+    // leaf's shadow over its gaps.
     if (lit < 1.0 && length(held.xy) * float(textureSize(shadowMap, 0).x) >= 0.5) {
-        float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
         vec3 aside = inverse(m) * vec3(held.xy, 0.0);
         rayQueryEXT beside;
-        rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x03,
+        rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+            leaves ? SOLID_INSTANCES | LEAF_INSTANCES : SOLID_INSTANCES,
             origin + aside + n * max(-dot(aside, n), 0.0), max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
         while (rayQueryProceedEXT(beside)) {}
         if (rayQueryGetIntersectionTypeEXT(beside, true) != gl_RayQueryCommittedIntersectionNoneEXT) {

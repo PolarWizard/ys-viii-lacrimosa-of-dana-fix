@@ -1,0 +1,34 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Copies the alpha of one mip level of a cut-out texture into its entry of
+// the alpha table, which the sun's rays read where they cross a leaf: one
+// byte per point of a grid spread evenly over the level, four points to a
+// word, each row starting a new word. Each invocation writes one word.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D tex;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Words { uint w[]; };
+
+layout(push_constant) uniform Params {
+    // The entry's device address.
+    uvec2 entry;
+    // The grid's width and height.
+    ivec2 size;
+};
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int words = (size.x + 3) / 4;
+    if (p.x >= words || p.y >= size.y) {
+        return;
+    }
+    ivec2 level = textureSize(tex, 0);
+    uint word = 0u;
+    for (int k = 0; k < 4; k++) {
+        ivec2 at = min(ivec2(4 * p.x + k, p.y), size - 1);
+        word |= uint(texelFetch(tex, at * level / size, 0).a * 255.0 + 0.5) << (8 * k);
+    }
+    Words(entry).w[p.y * words + p.x] = word;
+}

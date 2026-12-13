@@ -115,6 +115,20 @@ pub static TEST_RADIUS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static TEST_SOFT: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// For the test harness, whether the sun's rays leave the leaves out, so
+/// their shadows are the shadow map's.
+#[cfg(feature = "autotest")]
+pub static TEST_NO_LEAVES: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sun's rays test the leaves.
+fn leaves() -> bool {
+    #[cfg(feature = "autotest")]
+    if TEST_NO_LEAVES.load(Relaxed) {
+        return false;
+    }
+    true
+}
+
 /// The harness's value in `test`, if it set one.
 #[cfg(feature = "autotest")]
 fn tested(test: &AtomicU32) -> Option<f64> {
@@ -338,6 +352,7 @@ fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, s
         light: [light[0] / length, light[1] / length, light[2] / length, spread].map(|x| x as f32),
         eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, 1.0],
         info: [if soft_radius() > 0.0 { 2 } else { 1 }, target.0, target.1, filter.to_bits()],
+        records: [0; 2],
     })
 }
 
@@ -777,6 +792,9 @@ struct Params {
     /// the target's width and height in pixels, and the receivers' shadow
     /// filter value (f32 bits).
     info: [u32; 4],
+    /// The device address of the scene's leaf records; 0 keeps the leaves
+    /// out of the rays.
+    records: [u32; 2],
 }
 
 /// Writes `bytes` into the dynamic constant buffer `buffer`, then lets
@@ -829,12 +847,15 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         if ![0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter) {
             return vanilla();
         }
-        // Only draws the traced scene holds, by mesh and world matrix: no
-        // characters, instanced foliage, two-sided, see-through or cut-out draws.
+        // Only draws the traced scene holds whole, by mesh and world matrix: no
+        // characters, instanced foliage, two-sided, see-through or cut-out
+        // draws, the leaves included, whose surface the eye's ray does not find.
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
         let held = TRACER.with(|t| {
-            t.try_borrow().is_ok_and(|t| t.as_ref().is_some_and(|t| t.meshes.contains_key(&key) && t.kept.contains_key(&(key, world))))
+            t.try_borrow().is_ok_and(|t| {
+                t.as_ref().is_some_and(|t| t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none()))
+            })
         });
         if !held {
             return vanilla();
@@ -854,8 +875,8 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             let mut slot = slot.borrow_mut();
             let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
             // The scene the HBAO+ command built last, and the view space it is in.
-            let Some((d, tlas, scene_view)) =
-                TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (t.device.clone(), t.tlas, t.camera.map(|c| c.0)))))
+            let Some((d, tlas, scene_view, records)) = TRACER
+                .with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (t.device.clone(), t.tlas, t.camera.map(|c| c.0), t.records.address))))
             else {
                 return Ok(false);
             };
@@ -892,7 +913,8 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                     let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &v, target)) else {
                         return Ok(false);
                     };
-                    params
+                    let records = if leaves() { records } else { 0 };
+                    Params { records: [records as u32, (records >> 32) as u32], ..params }
                 };
                 let shadow_map: ID3D11Texture2D =
                     views[0].1.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
@@ -1099,6 +1121,22 @@ pub fn after_main_pass() {
 /// they are the spill of a scene caster's map edge (share 1) or a caster
 /// the scene lacks (share kept). Occluders centred on the point are a
 /// caster the sun ray would have hit had the scene held it.
+/// The scene's leaves, cut-out cards whose instances have their own mask
+/// bit, block the sun ray only where their alpha is solid: at each leaf
+/// triangle the ray crosses, the shader reads the triangle's three indices
+/// and its vertices' texture coordinates and colour alpha from the leaf's
+/// record, and the texture's alpha at the hit from the alpha table, at the
+/// nearest stored texel with the texture repeating; the triangle blocks
+/// where their product is a half or more, the median of the 4x4 dither
+/// (0.062 to 0.994) the game's shadow pass discards its casters' pixels by,
+/// so the traced shadow covers what the map's does. The map still holds
+/// the leaves' shadows, so its share must not count for them: a leaf
+/// triangle the sun ray passes through, where the alpha is clear, within
+/// the same stretch around the map's occluders' distance marks them as the
+/// leaf's, and the ray from beside the point takes the leaves as whole
+/// triangles, as the map's filter spreads a leaf's shadow over its gaps.
+/// A leaf's own surface keeps the game's shadow map: the eye's ray passes
+/// it, so the mask at its pixels is of the surface behind.
 /// The mask has a texel per pixel, padded so every pixel's centre falls on a
 /// texel corner within the band the shaders' edge fade leaves whole; mode
 /// 1's gathers, at the centre and one texel along each diagonal by the

@@ -1,6 +1,8 @@
-//! Which draws' colour textures cut their surfaces away, so the traced scene
-//! leaves them out: grass clumps, flower patches and other cards whose
-//! texture is mostly see-through.
+//! Which draws' colour textures cut their surfaces away: grass clumps,
+//! flower patches, leaf cards and other cards whose texture is mostly
+//! see-through. The traced scene leaves such a draw out, or holds it as a
+//! leaf, whose triangles block a ray only where the texture's alpha, kept
+//! here in a table the rays read, is solid.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -13,15 +15,32 @@ use super::super::gpu::{Buffer, Res, err};
 use super::{Draw, Surface, log};
 
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
+const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");
 
-/// The private data each measured texture carries: [`SOLID`], [`CUT_OUT`],
-/// or [`REPORTED`] for a cut-out texture whose draws left out are logged.
-/// It goes with the texture, so a texture freed and another made at its
-/// address starts unmeasured.
+/// The private data each measured texture carries. It goes with the
+/// texture, so a texture freed and another made at its address starts
+/// unmeasured.
 const MEASURED: GUID = GUID::from_u128(0x6c1f4e7a_29b3_4d0e_9a51_c8d27f30b6e4);
-const SOLID: u8 = 1;
-const CUT_OUT: u8 = 2;
-const REPORTED: u8 = 3;
+
+/// A measured texture's state: [`SOLID`], [`CUT_OUT`], or [`REPORTED`] for a
+/// cut-out texture whose draws left out are logged; and for a cut-out one the
+/// alpha table entry that holds its alpha, with the entry's generation when
+/// it was written. The entry is still the texture's while the generations
+/// match.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    state: u16,
+    entry: u16,
+    generation: u32,
+}
+const SOLID: u16 = 1;
+const CUT_OUT: u16 = 2;
+const REPORTED: u16 = 3;
+/// In place of an entry: none yet, and never one, as the texture's alpha
+/// cannot be read.
+const NO_ENTRY: u16 = u16::MAX;
+const NEVER: u16 = u16::MAX - 1;
 
 /// The most textures measured in one frame; the rest wait for the next.
 const MAX_MEASURED: u32 = 256;
@@ -35,6 +54,29 @@ const CUT_SHARE: f32 = 0.05;
 /// size spread over it, as `cutout.comp` does.
 const MEASURED_SIZE: u32 = 128;
 
+/// The alpha table: [`ENTRIES`] entries of one byte per texel of a grid of
+/// at most [`ALPHA_SIZE`] a side, four texels to a 32-bit word, each row
+/// starting a new word.
+const ALPHA_SIZE: u32 = 512;
+const ENTRIES: usize = 256;
+const ENTRY_BYTES: u64 = (ALPHA_SIZE * ALPHA_SIZE) as u64;
+
+/// A draw traced as a leaf: its texture's alpha table entry and the width
+/// and height of the grid stored there.
+#[derive(Clone, Copy)]
+pub(super) struct Leaf {
+    entry: u16,
+    pub(super) size: [u16; 2],
+}
+
+/// An alpha table entry: how many textures it has held, and the last frame
+/// a leaf used it.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    generation: u32,
+    last_used: u32,
+}
+
 /// A texture being measured, with its counter's texel total and the view
 /// the count reads.
 struct Measuring {
@@ -43,8 +85,18 @@ struct Measuring {
     view: vk::ImageView,
 }
 
+/// A texture whose alpha this frame copies into `entry`, as a grid of `size`.
+struct Copying {
+    texture: ID3D11Texture2D,
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+    entry: u16,
+    size: [u16; 2],
+}
+
 pub(super) struct Cutouts {
-    pipeline: vk::Pipeline,
+    /// The count's and the alpha copy's.
+    pipelines: [vk::Pipeline; 2],
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -55,26 +107,59 @@ pub(super) struct Cutouts {
     queued: Vec<(ID3D11Texture2D, f32)>,
     /// Textures in the frame on the GPU, whose counts are read once it is done.
     measuring: Vec<Measuring>,
+    /// The alpha table, in device memory, and its entries.
+    alphas: Buffer,
+    entries: [Entry; ENTRIES],
+    /// The frames classified so far, from 1, so every entry starts unused for two frames.
+    frame: u32,
+    /// Textures given an entry this frame, whose alpha its command buffer
+    /// copies, and those of the frame on the GPU, held until it is done.
+    copying: Vec<Copying>,
+    copied: Vec<(ID3D11Texture2D, vk::ImageView)>,
     /// Draws left out of the last frame's scene as cut out.
     pub(super) left_out: u32,
 }
 
 /// The first of a texture's `levels` mip levels no wider or taller than
-/// [`MEASURED_SIZE`], or its last.
-fn measured_level(width: u32, height: u32, levels: u32) -> u32 {
+/// `limit`, or its last.
+fn fitting_level(width: u32, height: u32, levels: u32, limit: u32) -> u32 {
     let levels = levels.max(1);
-    (0..levels).find(|l| width.max(height) >> l <= MEASURED_SIZE).unwrap_or(levels - 1)
+    (0..levels).find(|l| width.max(height) >> l <= limit).unwrap_or(levels - 1)
 }
 
-fn measured(texture: &ID3D11Texture2D) -> Option<u8> {
-    let (mut value, mut size) = (0u8, 1u32);
-    unsafe { texture.GetPrivateData(&MEASURED, &mut size, Some((&raw mut value).cast::<c_void>())) }.ok()?;
-    Some(value)
+fn measured(texture: &ID3D11Texture2D) -> Option<Mark> {
+    let (mut mark, mut size) = (Mark::default(), size_of::<Mark>() as u32);
+    unsafe { texture.GetPrivateData(&MEASURED, &mut size, Some((&raw mut mark).cast::<c_void>())) }.ok()?;
+    Some(mark)
 }
 
-fn mark(texture: &ID3D11Texture2D, value: u8) {
+fn mark(texture: &ID3D11Texture2D, mark: Mark) {
     // A texture left unmarked is only measured again.
-    let _ = unsafe { texture.SetPrivateData(&MEASURED, 1, Some((&raw const value).cast::<c_void>())) };
+    let _ = unsafe { texture.SetPrivateData(&MEASURED, size_of::<Mark>() as u32, Some((&raw const mark).cast::<c_void>())) };
+}
+
+/// A view of the first level of `texture` no larger than `limit`, the layout
+/// it is read in, and the width and height of the grid, of at most `limit`,
+/// that is sampled on it.
+fn level_view(d: &ash::Device, texture: &ID3D11Texture2D, limit: u32) -> Res<(vk::ImageView, vk::ImageLayout, u32, u32)> {
+    let surface = unsafe { Surface::of(texture) }?;
+    // DXVK keeps a texture between its commands in this layout.
+    if ![vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL].contains(&surface.layout) {
+        return Err(format!("image layout {}", surface.layout.as_raw()));
+    }
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    let level = fitting_level(desc.Width, desc.Height, desc.MipLevels, limit);
+    let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(level).level_count(1).layer_count(1);
+    let view = unsafe {
+        d.create_image_view(
+            &vk::ImageViewCreateInfo::default().image(surface.image).view_type(vk::ImageViewType::TYPE_2D).format(surface.format).subresource_range(range),
+            None,
+        )
+    }
+    .map_err(err("image view"))?;
+    let grid = |size: u32| (size >> level).clamp(1, limit);
+    Ok((view, surface.layout, grid(desc.Width), grid(desc.Height)))
 }
 
 impl Cutouts {
@@ -94,147 +179,242 @@ impl Cutouts {
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("cut-out descriptor set layout"))?;
+        // A set per texture measured and per alpha copied in one frame.
+        let sets = MAX_MEASURED + ENTRIES as u32;
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: MAX_MEASURED },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: sets },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: MAX_MEASURED },
         ];
-        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_MEASURED).pool_sizes(&pool_sizes), None) }
+        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&pool_sizes), None) }
             .map_err(err("cut-out descriptor pool"))?;
-        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: 8 }];
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: 16 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("cut-out pipeline layout"))?;
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(CUTOUT_SHADER)).map_err(|e| format!("shader: {e}"))?;
-        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-        let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-        let pipeline = unsafe {
-            d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
+        let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
+            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
+            let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
+            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+            let pipeline = unsafe {
+                d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
+            };
+            unsafe { d.destroy_shader_module(module, None) };
+            Ok(pipeline.map_err(|(_, e)| format!("cut-out pipeline: {e:?}"))?[0])
         };
-        unsafe { d.destroy_shader_module(module, None) };
-        let pipeline = pipeline.map_err(|(_, e)| format!("cut-out pipeline: {e:?}"))?[0];
+        let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?];
         let counts = Buffer::new(d, memory, u64::from(MAX_MEASURED) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-        Ok(Cutouts { pipeline, layout, set_layout, pool, counts, queued: Vec::new(), measuring: Vec::new(), left_out: 0 })
+        let alphas = Buffer::new(d, memory, ENTRIES as u64 * ENTRY_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        Ok(Cutouts {
+            pipelines,
+            layout,
+            set_layout,
+            pool,
+            counts,
+            queued: Vec::new(),
+            measuring: Vec::new(),
+            alphas,
+            entries: [Entry::default(); ENTRIES],
+            frame: 1,
+            copying: Vec::new(),
+            copied: Vec::new(),
+            left_out: 0,
+        })
     }
 
-    /// Leaves out of `draws` those whose colour texture is cut out, and those
-    /// whose texture is not measured yet, which this queues. The first frame
-    /// a cut-out texture leaves draws out, it logs how many and their index
+    /// Sorts `draws` by their colour textures: a draw with a solid texture
+    /// stays; one with a cut-out texture becomes a leaf if it may and the
+    /// alpha table has room, else it is left out; one whose texture is not
+    /// measured yet is left out, and the texture queued. The first frame a
+    /// cut-out texture leaves draws out, this logs how many and their index
     /// total, which shows a texture shared with large solid geometry.
-    pub(super) fn leave_out(&mut self, draws: &mut Vec<Draw>) {
+    pub(super) fn classify(&mut self, d: &ash::Device, draws: &mut Vec<Draw>) {
         self.left_out = 0;
+        self.frame += 1;
         // Cut-out textures not reported yet, with their draws and indices.
-        let mut first: Vec<(ID3D11Texture2D, u32, u32)> = Vec::new();
-        draws.retain(|d| {
-            let Some((texture, reference)) = &d.texture else { return true };
-            match measured(texture) {
-                Some(SOLID) => return true,
-                Some(CUT_OUT) => match first.iter_mut().find(|f| f.0.as_raw() == texture.as_raw()) {
-                    Some(f) => (f.1, f.2) = (f.1 + 1, f.2 + d.indices),
-                    None => first.push((texture.clone(), 1, d.indices)),
-                },
-                Some(_) => {}
-                None => {
-                    if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
-                        self.queued.push((texture.clone(), *reference));
-                    }
-                    return false;
+        let mut first: Vec<(ID3D11Texture2D, Mark, u32, u32)> = Vec::new();
+        draws.retain_mut(|draw| {
+            let Some((texture, reference)) = &draw.texture else { return true };
+            let Some(mark) = measured(texture) else {
+                if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
+                    self.queued.push((texture.clone(), *reference));
+                }
+                return false;
+            };
+            if mark.state == SOLID {
+                return true;
+            }
+            if draw.leafy {
+                draw.leaf = self.leaf(d, texture, mark);
+                if draw.leaf.is_some() {
+                    return true;
+                }
+            }
+            if mark.state == CUT_OUT {
+                match first.iter_mut().find(|f| f.0.as_raw() == texture.as_raw()) {
+                    Some(f) => (f.2, f.3) = (f.2 + 1, f.3 + draw.indices),
+                    None => first.push((texture.clone(), mark, 1, draw.indices)),
                 }
             }
             self.left_out += 1;
             false
         });
-        for (texture, count, indices) in first {
+        for (texture, old, count, indices) in first {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut desc) };
             log(&format!("rt: cut-out texture {}x{} (format {}) leaves out {count} draws, {indices} indices", desc.Width, desc.Height, desc.Format.0));
-            mark(&texture, REPORTED);
+            // A leaf of the same texture, sorted after its first draw left out, may have given it an entry.
+            mark(&texture, Mark { state: REPORTED, ..measured(&texture).unwrap_or(old) });
         }
     }
 
-    /// A view of the level of `texture` to measure, the layout it is read
-    /// in, and the width and height of the grid the count samples on it.
-    fn level_view(d: &ash::Device, texture: &ID3D11Texture2D) -> Res<(vk::ImageView, vk::ImageLayout, u32, u32)> {
-        let surface = unsafe { Surface::of(texture) }?;
-        // DXVK keeps a texture between its commands in this layout.
-        if ![vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL].contains(&surface.layout) {
-            return Err(format!("image layout {}", surface.layout.as_raw()));
+    /// The alpha table entry of a cut-out `texture` marked `old`, for a leaf
+    /// drawn this frame. A texture without one takes the entry no leaf has
+    /// used for longest, the last frame's scene and this one's apart, and
+    /// its alpha is queued to be copied there; the entry's new generation
+    /// tells the texture that held it that it is gone.
+    fn leaf(&mut self, d: &ash::Device, texture: &ID3D11Texture2D, old: Mark) -> Option<Leaf> {
+        if old.entry == NEVER {
+            return None;
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
-        let level = measured_level(desc.Width, desc.Height, desc.MipLevels);
-        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(level).level_count(1).layer_count(1);
-        let view = unsafe {
-            d.create_image_view(
-                &vk::ImageViewCreateInfo::default().image(surface.image).view_type(vk::ImageViewType::TYPE_2D).format(surface.format).subresource_range(range),
-                None,
-            )
-        }
-        .map_err(err("image view"))?;
-        let grid = |size: u32| (size >> level).clamp(1, MEASURED_SIZE);
-        Ok((view, surface.layout, grid(desc.Width), grid(desc.Height)))
+        let level = fitting_level(desc.Width, desc.Height, desc.MipLevels, ALPHA_SIZE);
+        let size = [desc.Width, desc.Height].map(|n| (n >> level).clamp(1, ALPHA_SIZE) as u16);
+        let held = self.entries.get(old.entry as usize).is_some_and(|e| e.generation == old.generation);
+        let entry = if held {
+            old.entry
+        } else {
+            let free = (0..ENTRIES).filter(|&i| self.entries[i].last_used + 1 < self.frame).min_by_key(|&i| self.entries[i].last_used);
+            let Some(free) = free else {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    log(&format!("rt: the alpha table's {ENTRIES} entries are all in use; further cut-out textures' draws are left out"));
+                }
+                return None;
+            };
+            let (view, layout) = match level_view(d, texture, ALPHA_SIZE) {
+                Ok((view, layout, ..)) => (view, layout),
+                Err(e) => {
+                    log(&format!("rt: a cut-out texture's alpha cannot be read, its draws are left out: {e}"));
+                    mark(texture, Mark { entry: NEVER, ..old });
+                    return None;
+                }
+            };
+            let generation = self.entries[free].generation + 1;
+            self.entries[free].generation = generation;
+            let entry = free as u16;
+            mark(texture, Mark { entry, generation, ..old });
+            self.copying.push(Copying { texture: texture.clone(), view, layout, entry, size });
+            log(&format!(
+                "rt: cut-out texture {}x{} (format {}) is traced by its alpha at {}x{}, entry {free} (generation {generation})",
+                desc.Width, desc.Height, desc.Format.0, size[0], size[1]
+            ));
+            entry
+        };
+        self.entries[entry as usize].last_used = self.frame;
+        Some(Leaf { entry, size })
+    }
+
+    /// The device address of `leaf`'s alpha, for an instance of this frame's
+    /// scene, which keeps its entry from other textures.
+    pub(super) fn alpha(&mut self, leaf: &Leaf) -> vk::DeviceAddress {
+        self.entries[leaf.entry as usize].last_used = self.frame;
+        self.alphas.address + u64::from(leaf.entry) * ENTRY_BYTES
     }
 
     /// Records into `cmd` a count of each queued texture's see-through
-    /// texels; textures that cannot be measured are taken as solid.
+    /// texels, and the copies of the queued alphas into their entries;
+    /// textures that cannot be measured are taken as solid.
     pub(super) fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, sampler: vk::Sampler) -> Res<()> {
-        if self.queued.is_empty() {
+        if self.queued.is_empty() && self.copying.is_empty() {
             return Ok(());
         }
+        let (pool, set_layout, pipeline_layout) = (self.pool, self.set_layout, self.layout);
+        let bind = |view: vk::ImageView, layout: vk::ImageLayout, counts: Option<vk::Buffer>, push: &[u8]| -> Res<()> {
+            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
+                .map_err(err("cut-out descriptor set"))?[0];
+            let image = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
+            let buffer = [vk::DescriptorBufferInfo { buffer: counts.unwrap_or_default(), offset: 0, range: vk::WHOLE_SIZE }];
+            let mut writes =
+                vec![vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image)];
+            if counts.is_some() {
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer));
+            }
+            unsafe {
+                d.update_descriptor_sets(&writes, &[]);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipeline_layout, 0, &[set], &[]);
+                d.cmd_push_constants(cmd, pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            }
+            Ok(())
+        };
         unsafe { std::ptr::write_bytes(self.counts.mapped as *mut u32, 0, self.queued.len()) };
-        unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
+        unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]) };
         for (texture, reference) in std::mem::take(&mut self.queued) {
-            let (view, layout, width, height) = match Self::level_view(d, &texture) {
+            let (view, layout, width, height) = match level_view(d, &texture, MEASURED_SIZE) {
                 Ok(v) => v,
                 Err(e) => {
                     static LOGGED: AtomicBool = AtomicBool::new(false);
                     if !LOGGED.swap(true, Relaxed) {
                         log(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
                     }
-                    mark(&texture, SOLID);
+                    mark(&texture, Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
                     continue;
                 }
             };
-            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.set_layout])) }
-                .map_err(err("cut-out descriptor set"))?[0];
-            let image = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
-            let buffer = [vk::DescriptorBufferInfo { buffer: self.counts.buffer, offset: 0, range: vk::WHOLE_SIZE }];
-            let writes = [
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image),
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer),
-            ];
             let slot = self.measuring.len() as u32;
-            unsafe {
-                d.update_descriptor_sets(&writes, &[]);
-                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
-                let push = [slot.to_ne_bytes(), reference.to_ne_bytes()].concat();
-                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
-                d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
-            }
+            bind(view, layout, Some(self.counts.buffer), &[slot.to_ne_bytes(), reference.to_ne_bytes()].concat())?;
+            unsafe { d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1) };
             self.measuring.push(Measuring { texture, texels: width * height, view });
         }
-        let to_host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
-        unsafe { d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &to_host, &[], &[]) };
+        if !self.copying.is_empty() {
+            // After the passes that trace the last scene, which read the table.
+            let after = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_WRITE)];
+            let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
+            unsafe {
+                d.cmd_pipeline_barrier(cmd, all, compute, vk::DependencyFlags::empty(), &after, &[], &[]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
+            }
+            for c in std::mem::take(&mut self.copying) {
+                let address = self.alphas.address + u64::from(c.entry) * ENTRY_BYTES;
+                let [width, height] = c.size.map(u32::from);
+                bind(c.view, c.layout, None, &[&address.to_ne_bytes()[..], &width.to_ne_bytes(), &height.to_ne_bytes()].concat())?;
+                unsafe { d.cmd_dispatch(cmd, width.div_ceil(4).div_ceil(8), height.div_ceil(8), 1) };
+                self.copied.push((c.texture, c.view));
+            }
+        }
+        // The host reads the counts, and the passes submitted after this
+        // command buffer the table.
+        let written = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ)];
+        let readers = vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER;
+        unsafe { d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, readers, vk::DependencyFlags::empty(), &written, &[], &[]) };
         Ok(())
     }
 
     /// Marks the textures measured in the frame the GPU just finished, and
-    /// frees what measuring them took.
+    /// frees what measuring them and copying its alphas took.
     pub(super) fn read(&mut self, d: &ash::Device) {
-        if self.measuring.is_empty() {
+        if self.measuring.is_empty() && self.copied.is_empty() {
             return;
         }
         let counts = unsafe { std::slice::from_raw_parts(self.counts.mapped as *const u32, self.measuring.len()) };
         for (m, &cut) in self.measuring.drain(..).zip(counts) {
             let share = cut as f32 / m.texels as f32;
-            let value = if share > CUT_SHARE { CUT_OUT } else { SOLID };
-            mark(&m.texture, value);
-            if value == CUT_OUT {
+            let state = if share > CUT_SHARE { CUT_OUT } else { SOLID };
+            mark(&m.texture, Mark { state, entry: NO_ENTRY, generation: 0 });
+            if state == CUT_OUT {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { m.texture.GetDesc(&mut desc) };
-                log(&format!("rt: texture {}x{} (format {}) is {:.0}% see-through: its draws are left out", desc.Width, desc.Height, desc.Format.0, share * 100.0));
+                log(&format!("rt: texture {}x{} (format {}) is {:.0}% see-through, a cut-out", desc.Width, desc.Height, desc.Format.0, share * 100.0));
             }
             unsafe { d.destroy_image_view(m.view, None) };
+        }
+        for (_, view) in self.copied.drain(..) {
+            unsafe { d.destroy_image_view(view, None) };
         }
         let _ = unsafe { d.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty()) };
     }
@@ -242,16 +422,22 @@ impl Cutouts {
 
 #[cfg(test)]
 mod tests {
-    use super::measured_level;
+    use super::{ALPHA_SIZE, MEASURED_SIZE, Mark, fitting_level};
 
     #[test]
     fn level_fits_or_is_the_last() {
-        assert_eq!(measured_level(1024, 512, 11), 3);
-        assert_eq!(measured_level(128, 128, 8), 0);
-        assert_eq!(measured_level(64, 2048, 12), 4);
+        assert_eq!(fitting_level(1024, 512, 11, MEASURED_SIZE), 3);
+        assert_eq!(fitting_level(128, 128, 8, MEASURED_SIZE), 0);
+        assert_eq!(fitting_level(64, 2048, 12, MEASURED_SIZE), 4);
+        assert_eq!(fitting_level(2048, 1024, 12, ALPHA_SIZE), 2);
         // Too few levels to shrink that far: the smallest there is.
-        assert_eq!(measured_level(1024, 1024, 2), 1);
+        assert_eq!(fitting_level(1024, 1024, 2, MEASURED_SIZE), 1);
         // A count of 0 is read as one level.
-        assert_eq!(measured_level(256, 256, 0), 0);
+        assert_eq!(fitting_level(256, 256, 0, MEASURED_SIZE), 0);
+    }
+
+    #[test]
+    fn mark_has_no_padding() {
+        assert_eq!(size_of::<Mark>(), 8);
     }
 }
