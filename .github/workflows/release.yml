@@ -47,6 +47,9 @@ jobs:
           # Download and checksum-verify Ultimate ASI Loader straight into the package
           python scripts/loader.py package
 
+          # Download and checksum-verify DXVK, which the ray tracing runs on, and add its license
+          python scripts/dxvk.py package --license
+
           Compress-Archive -Path package/* -DestinationPath "${{ github.event.repository.name }}_${{ github.ref_name }}.zip"
 
       - name: Create GitHub Release

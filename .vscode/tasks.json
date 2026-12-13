@@ -38,6 +38,17 @@
             ],
             "group": "build",
             "problemMatcher": []
+        },
+        {
+            "label": "dxvk",
+            "type": "shell",
+            "command": "python",
+            "args": [
+                "${workspaceFolder}\\scripts\\dxvk.py",
+                "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Ys VIII Lacrimosa of Dana"
+            ],
+            "group": "build",
+            "problemMatcher": []
         }
     ]
 }

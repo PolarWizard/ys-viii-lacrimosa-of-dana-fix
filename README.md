@@ -54,13 +54,17 @@ cd ys-viii-lacrimosa-of-dana-fix
 ```ps1
 python scripts/loader.py "<path to 'Ys VIII Lacrimosa of Dana' folder>"
 ```
-3. Build and install the fix:
+3. Install [DXVK](https://github.com/doitsujin/dxvk), which the ray tracing runs on, into the game folder (only needed once):
+```ps1
+python scripts/dxvk.py "<path to 'Ys VIII Lacrimosa of Dana' folder>"
+```
+4. Build and install the fix:
 ```ps1
 python scripts/install.py "<path to 'Ys VIII Lacrimosa of Dana' folder>"
 ```
 This builds a release DLL with `cargo` and copies it to `<game folder>/scripts/ys_viii_lacrimosa_of_dana_fix.asi`, along with a default config on first install. Pass `--debug` to build and install a debug build instead.
 
-If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.json` (`loader`, `install`, `build and install`) -- edit the game folder path in there to match your install first.
+If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.json` (`loader`, `dxvk`, `install`, `build and install`) -- edit the game folder path in there to match your install first.
 
 ## Configuration
 - Edit `<game folder>/scripts/ys_viii_lacrimosa_of_dana_fix.toml`
