@@ -1,8 +1,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#include "leaf.glsl"
 
 // Traces the sun's visibility on a grid over the game's target, at a share
 // of its pixels, for the blur and the encode passes that turn it into the
@@ -51,29 +51,6 @@ layout(push_constant) uniform Params {
     // at its custom index; zero keeps the leaves out of the rays.
     uvec2 records;
 };
-
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
-struct Leaf {
-    // The mesh's vertices, 22 words each with the colour at word 10 and the
-    // texture coordinates at words 12 and 13, and its indices.
-    uvec2 vertices;
-    uvec2 indices;
-    // The texture's alpha: a byte per point of a grid, four to a word, each
-    // row starting a new word; and the grid's width, and height << 16.
-    uvec2 alpha;
-    uint size;
-    uint unused;
-};
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
-
-// The instance mask bits of the static and skinned instances, whose whole
-// triangles block a ray, and of the leaves.
-const uint SOLID_INSTANCES = 0x03u;
-const uint LEAF_INSTANCES = 0x04u;
-// The alpha, texture times vertex colour, from which a leaf blocks the sun:
-// the median of the 4x4 dither the game's shadow pass cuts its casters by,
-// so a leaf's traced shadow covers what its dithered one does.
-const float LEAF_SOLID = 0.5;
 
 // The least cosine between a facet's normal and the sun for its own ray.
 const float GRAZING = 0.1;
@@ -189,8 +166,8 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     float tOcc = deeper < 0.0 ? max((held.z - s.z) / deeper, 0.0) : 0.0;
     float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
     // Only a leaf's triangles are candidates: the ray takes the other
-    // instances' hits itself. A candidate blocks where the leaf's alpha, at
-    // the hit's texture coordinates, is solid. One the ray passes through
+    // instances' hits itself. A candidate blocks where the leaf's alpha at
+    // the hit is solid. One the ray passes through
     // at the map's occluders' distance is their caster: the map's shadow
     // there is the leaf's own, which the scene now casts.
     bool leaves = records != uvec2(0u);
@@ -201,22 +178,8 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     vec3 origin = hit + n * (0.02 + 0.002 * t);
     rayQueryInitializeEXT(sun, scene, gl_RayFlagsNoneEXT, leaves ? SOLID_INSTANCES | LEAF_INSTANCES : SOLID_INSTANCES, origin, 0.0, light.xyz, 1.0e4);
     while (rayQueryProceedEXT(sun)) {
-        Leaf leaf = Leaves(records).l[rayQueryGetIntersectionInstanceCustomIndexEXT(sun, false)];
-        uint first = 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(sun, false));
-        vec2 b = rayQueryGetIntersectionBarycentricsEXT(sun, false);
-        vec3 weight = vec3(1.0 - b.x - b.y, b.x, b.y);
-        vec2 uv = vec2(0.0);
-        float alpha = 0.0;
-        for (uint k = 0u; k < 3u; k++) {
-            uint at = 22u * Words(leaf.indices).w[first + k];
-            uv += weight[k] * uintBitsToFloat(uvec2(Words(leaf.vertices).w[at + 12u], Words(leaf.vertices).w[at + 13u]));
-            alpha += weight[k] * float(Words(leaf.vertices).w[at + 10u] >> 24u);
-        }
-        // The nearest point of the grid, the texture repeating.
-        ivec2 size = ivec2(leaf.size & 0xffffu, leaf.size >> 16u);
-        ivec2 p = min(ivec2(fract(uv) * vec2(size)), size - 1);
-        uint word = Words(leaf.alpha).w[p.y * ((size.x + 3) / 4) + p.x / 4];
-        alpha *= float((word >> (8 * (p.x & 3))) & 0xffu) / (255.0 * 255.0);
+        float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(sun, false),
+            rayQueryGetIntersectionPrimitiveIndexEXT(sun, false), rayQueryGetIntersectionBarycentricsEXT(sun, false));
         if (alpha >= LEAF_SOLID) {
             rayQueryConfirmIntersectionEXT(sun);
         } else if (abs(rayQueryGetIntersectionTEXT(sun, false) - tOcc) < margin) {

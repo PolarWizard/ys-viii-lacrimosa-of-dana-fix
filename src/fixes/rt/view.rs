@@ -1095,7 +1095,8 @@ struct Tracer {
     skins: skin::Skins,
 }
 
-/// The shaders' push constants; the debug view's take only the projection.
+/// The shaders' push constants; the debug view's take only the projection
+/// and the leaf records' device address.
 #[repr(C)]
 struct Params {
     projection: [f32; 16],
@@ -1109,6 +1110,8 @@ struct Params {
     full: u32,
     scale: u32,
     fog: u32,
+    unused: u32,
+    records: [u32; 2],
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -1981,6 +1984,8 @@ impl Tracer {
             full: FULL_RAYS.load(Relaxed),
             scale,
             fog: u32::from(fog_in_normals()),
+            unused: 0,
+            records: [self.records.address as u32, (self.records.address >> 32) as u32],
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {
