@@ -23,8 +23,7 @@
 //! back to 2 before the session ends), `shsoft <degrees>` (the traced sun
 //! shadows' soft radius, 0 hard-edged), `shleaves 0|1|2` (whether the sun's
 //! rays test the leaves; 2 leaves the group objects' draws out of the scene),
-//! `aoleaves 0|1` and `waterleaves 0|1` (whether the occlusion's and the
-//! reflections' rays test the leaves),
+//! `waterleaves 0|1` (whether the reflections' rays test the leaves),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
 
@@ -574,7 +573,6 @@ fn execute(line: &str, shots: &Path) {
             super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
             super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);
         }
-        "aoleaves" => super::rt::view::TEST_AO_LEAVES.store(arg(0, 1) != 0, Relaxed),
         "waterleaves" => super::rt::view::water::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
         "grass" => {
             use super::grass_shadows as g;

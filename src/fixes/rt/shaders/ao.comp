@@ -68,10 +68,6 @@ layout(push_constant) uniform Params {
     // How many of the depth buffer's pixels each of these pixels spans, each
     // way: 2, or 3 with the debug switch.
     uint scale;
-    // For the test harness: 1 if the occlusion rays test the leaves; and the
-    // device address of the scene's leaf records.
-    layout(offset = 164) uint leaves;
-    uvec2 records;
 };
 
 const uint RAYS = 4u;
@@ -217,14 +213,8 @@ void main() {
         vec3 dir = t * (s * cos(phi)) + b * (s * sin(phi)) + n * sqrt(1.0 - u1);
         // The nearest hit, whose distance weights it.
         rayQueryEXT q;
-        // Without the leaves' mask bit no triangle is a candidate.
-        rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, leaves != 0u ? cull | LEAF_INSTANCES : cull, origin, 0.0, dir, radius);
-        while (rayQueryProceedEXT(q)) {
-            if (leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
-                    rayQueryGetIntersectionBarycentricsEXT(q, false)) >= LEAF_SOLID) {
-                rayQueryConfirmIntersectionEXT(q);
-            }
-        }
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, cull, origin, 0.0, dir, radius);
+        while (rayQueryProceedEXT(q)) {}
         bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         open += hit ? rayQueryGetIntersectionTEXT(q, true) / radius : 1.0;
         moving = moving || (hit && (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED) != 0u);

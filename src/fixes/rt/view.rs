@@ -137,19 +137,6 @@ pub static LAST_GROUPED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static TEST_NO_GROUPS: AtomicBool = AtomicBool::new(false);
 
-/// For the test harness: whether the occlusion's rays test the leaves.
-#[cfg(feature = "autotest")]
-pub static TEST_AO_LEAVES: AtomicBool = AtomicBool::new(false);
-
-/// 1 if the occlusion's rays test the leaves: only from the test harness, as
-/// leaves that occlude darken the ground round every plant.
-fn occlusion_tests_leaves() -> u32 {
-    #[cfg(feature = "autotest")]
-    return u32::from(TEST_AO_LEAVES.load(Relaxed));
-    #[cfg(not(feature = "autotest"))]
-    0
-}
-
 /// Whether the group objects' draws are captured: while the game draws them
 /// into the shadow map, as only then do they cast shadows at all.
 fn groups_traced() -> bool {
@@ -1237,8 +1224,8 @@ struct Params {
     full: u32,
     scale: u32,
     fog: u32,
-    /// For the test harness: 1 if the occlusion's rays test the leaves.
-    leaves: u32,
+    /// Keeps `records` at a multiple of 8 bytes, as the debug view's `uvec2` is.
+    unused: u32,
     records: [u32; 2],
 }
 
@@ -2144,7 +2131,7 @@ impl Tracer {
             full: FULL_RAYS.load(Relaxed),
             scale,
             fog: u32::from(fog_in_normals()),
-            leaves: occlusion_tests_leaves(),
+            unused: 0,
             records: [self.records.address as u32, (self.records.address >> 32) as u32],
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
