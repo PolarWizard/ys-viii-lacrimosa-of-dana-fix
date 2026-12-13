@@ -20,7 +20,10 @@
 //! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
 //! setting back before the session ends), `aoopt 0|1|2` (the Ambient
 //! Occlusion option in memory, PC-system +0x124: off, SSAO, HBAO+; put it
-//! back to 2 before the session ends), `shsoft <degrees>` (the traced sun
+//! back to 2 before the session ends), `aostr [strength]` (the current
+//! area's ambient occlusion strength in memory, written again every frame and
+//! after every map change; without a value it stops and puts back the
+//! area's own), `shsoft <degrees>` (the traced sun
 //! shadows' soft radius, 0 hard-edged), `shrows 1|4` (1 forces one shadow mask
 //! texel row per pixel row, 4 keeps the default), `shleaves 0|1|2` (whether the sun's
 //! rays test the leaves; 2 leaves the group objects' draws out of the scene),
@@ -94,6 +97,17 @@ const MAP_PATH: usize = 0x22920;
 /// Flag 0x196, SF_ENTRY (`CGame+0x2c6a10 + 4 * 0x196`): 0 in play, 0x65 and
 /// 0x66 during fast travel, 1 to 3 during a door's map change.
 const SF_ENTRY: usize = 0x2c7068;
+/// GameMain's current area index (`i32`) and its areas of 0x1ce0 bytes,
+/// each with the ambient occlusion strength at +0x2d0 and the area's own at
+/// +0x2dc, as the map's `[SSAO]` blend sets both (`Arg_RunChunks`
+/// 0x140426500, chunk 0x401e).
+const AREA_INDEX: usize = 0x1df4;
+const AREA_SIZE: usize = 0x1ce0;
+const AO_STRENGTH: usize = 0x2d0;
+const AREA_AO_STRENGTH: usize = 0x2dc;
+
+/// The strength `aostr` holds every area at, as `f32` bits; NaN holds none.
+static HELD_AO_STRENGTH: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The game's fast-travel table and allocator, found by [`install`].
 struct Warps {
@@ -226,6 +240,11 @@ fn start_warp(cgame: usize, game_main: usize, row: &Row) -> bool {
     true
 }
 
+/// The current area of `game_main`.
+fn area(game_main: usize) -> usize {
+    game_main.wrapping_add_signed(unsafe { read::<i32>(game_main + AREA_INDEX) } as isize * AREA_SIZE as isize)
+}
+
 /// CGame and GameMain while in gameplay; none before the first frame
 /// publishes CGlobal.
 fn in_game(cglobal: usize) -> Option<(usize, usize)> {
@@ -266,6 +285,10 @@ pub fn frame(cglobal: usize) {
         *waits = why.unwrap_or("");
     }
     drop(warp_to);
+    let strength = f32::from_bits(HELD_AO_STRENGTH.load(Relaxed));
+    if !strength.is_nan() && let Some((_, game_main)) = in_game(cglobal) {
+        unsafe { write(area(game_main) + AO_STRENGTH, strength) };
+    }
     if let Some(at) = MOVE_TO.lock().unwrap().take()
         && let Some((cgame, _)) = in_game(cglobal)
     {
@@ -560,6 +583,16 @@ fn execute(line: &str, shots: &Path) {
             Some(pc) => unsafe { write(pc + 0x124, arg(0, 2) as i32) },
             None => log_error("autotest: no PC system"),
         },
+        "aostr" => match args.first().and_then(|x| x.parse::<f32>().ok()) {
+            Some(strength) => HELD_AO_STRENGTH.store(strength.to_bits(), Relaxed),
+            None => {
+                HELD_AO_STRENGTH.store(u32::MAX, Relaxed);
+                if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
+                    let area = area(game_main);
+                    unsafe { write(area + AO_STRENGTH, read::<f32>(area + AREA_AO_STRENGTH)) };
+                }
+            }
+        },
         "shscale" => {
             use super::rt::view::shadow as s;
             let f = |i: usize| args.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0).to_bits();
@@ -644,10 +677,11 @@ fn execute(line: &str, shots: &Path) {
                     line += &format!(", Adol at {at:?}");
                 }
                 line += &format!(
-                    ", map {}, SF_ENTRY {:#x}, yaw goal {}",
+                    ", map {}, SF_ENTRY {:#x}, yaw goal {}, AO strength {}",
                     narrow((game_main + MAP_PATH) as *const u8),
                     unsafe { read::<i32>(cgame + SF_ENTRY) },
-                    unsafe { read::<f32>(game_main + YAW_GOAL) }
+                    unsafe { read::<f32>(game_main + YAW_GOAL) },
+                    unsafe { read::<f32>(area(game_main) + AO_STRENGTH) }
                 );
                 let view = &super::rt::view::LAST_MAX_DEPTH;
                 line += &format!(
