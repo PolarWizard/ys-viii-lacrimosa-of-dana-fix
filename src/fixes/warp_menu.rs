@@ -73,13 +73,11 @@ impl Layout {
         960.0 + (x - 960.0) * self.region.2 as f32 / self.screen.0 as f32
     }
 
-    /// The x range, on the full-screen canvas, of a rect that touches an edge
-    /// of the fit-rect canvas: a touching side moves to the screen's edge,
-    /// the other stays where it is. `None` for a rect that touches neither.
-    fn strip_x(self, x0: f32, x1: f32) -> Option<(f32, f32)> {
-        let (left, right) = (x0 <= 0.0, x1 >= 1920.0);
-        (left || right)
-            .then(|| (if left { x0 } else { x0 + self.side }, if right { self.span } else { x1 + self.side }))
+    /// The x range, on the full-screen canvas, of a rect that spans the
+    /// fit-rect canvas from edge to edge (a band): the whole screen. `None`
+    /// for a narrower rect, which stays in the fit rect.
+    fn band_x(self, x0: f32, x1: f32) -> Option<(f32, f32)> {
+        (x0 <= 0.0 && x1 >= 1920.0).then_some((0.0, self.span))
     }
 }
 
@@ -140,9 +138,9 @@ unsafe extern "system" fn soft_rect(
     alpha: f32,
 ) {
     let original = SOFT_RECT.get().unwrap();
-    let strip = if MENU.load(Relaxed) != 0 && !SCOPE.load(Relaxed) { Layout::current().strip_x(x0, x1) } else { None };
+    let band = if MENU.load(Relaxed) != 0 && !SCOPE.load(Relaxed) { Layout::current().band_x(x0, x1) } else { None };
     unsafe {
-        match strip {
+        match band {
             Some((left, right)) => {
                 open();
                 original(textures, pattern, left, y0, right, y1, feather_x, feather_y, colour, alpha);
@@ -262,10 +260,10 @@ unsafe extern "system" fn soft_rect(
 /// rect, over its icon. The rect is the wrapper's own stack copy.
 ///
 /// `FUN_1401dbe50` is detoured and acts only inside the detoured
-/// `FUN_140313590`: a rect touching a canvas edge is drawn on the
-/// full-screen canvas with that side at the screen's edge and the other side
-/// where it was (`x + s`), so the bands span the screen and each strip runs
-/// from its panel to the nearer screen edge with its feather unchanged.
+/// `FUN_140313590`: a rect from canvas edge to canvas edge is drawn on the
+/// full-screen canvas from screen edge to screen edge, so the bands span the
+/// screen with their feather unchanged. The strips touch one edge only and
+/// stay in the fit rect with the rest of the chrome.
 ///
 /// The pointer stays in the fit rect, where canvas x is pixel `o + x fit_w /
 /// 1920`; its NDC in the full-screen view is `(x - 960) / 960 * fit_w / W`,
@@ -395,10 +393,10 @@ mod tests {
                 let ndc = (layout.pick_x(x) - 960.0) / 960.0;
                 assert!((ndc - (pixel(x) / (w as f32 / 2.0) - 1.0)).abs() < 1e-4);
             }
-            assert_eq!(layout.strip_x(0.0, 1920.0), Some((0.0, layout.span)));
-            assert_eq!(layout.strip_x(0.0, 526.0), Some((0.0, 526.0 + layout.side)));
-            assert_eq!(layout.strip_x(1300.0, 1920.0), Some((1300.0 + layout.side, layout.span)));
-            assert_eq!(layout.strip_x(500.0, 900.0), None);
+            assert_eq!(layout.band_x(0.0, 1920.0), Some((0.0, layout.span)));
+            assert_eq!(layout.band_x(0.0, 526.0), None);
+            assert_eq!(layout.band_x(1300.0, 1920.0), None);
+            assert_eq!(layout.band_x(500.0, 900.0), None);
         }
         assert_eq!(Layout::of(7680, 2160).span, 3840.0);
     }
