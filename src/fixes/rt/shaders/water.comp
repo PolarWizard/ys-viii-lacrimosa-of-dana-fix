@@ -34,7 +34,9 @@
 // rock face rising from the water, the start lifted off the water can be
 // inside the rock, and the ray leaves the scene through its back; such a
 // pixel keeps the water's own colour, not a pale line of sky along the
-// shore. The
+// shore. The eye's check passes back faces, as the game's rasterizer culls
+// them, so a rock's shell the camera sits inside hides no water the game
+// shows; the eye still meets a rock holding the start by its front. The
 // water's ripples, read as the slope of its own colour, tilt the mirror a
 // little, so it is not a sharp copy of upright things over moving water. The
 // reflection is blended in by Schlick's Fresnel for water (F0 0.02), weak
@@ -340,7 +342,7 @@ void main() {
                         if (!far) {
                             float reach = length(origin);
                             rayQueryEXT eye;
-                            rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, STATIC_INSTANCES, vec3(0.0), 0.0, origin / reach, reach * 0.999);
+                            rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, vec3(0.0), 0.0, origin / reach, reach * 0.999);
                             while (rayQueryProceedEXT(eye)) {}
                             if (rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
                                 weight = 0.0;
