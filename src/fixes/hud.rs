@@ -4,10 +4,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_END};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
 
 use crate::fixes::commands;
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{
     ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, read, rip_target, write,
 };
@@ -156,7 +156,7 @@ fn side_canvas(region: (i32, i32, i32, i32)) -> f32 {
 /// the game window in front, switches [`show_world_ui_in_side_areas`] off and
 /// on.
 pub fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_END.0)) } as u16 & 0x8000 != 0;
+    let down = dev_key(VK_END);
     if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         let on = !SIDE_AREAS.fetch_xor(true, Relaxed);
         log(&format!("hud: world UI in the side areas {} (End)", if on { "on" } else { "off" }));

@@ -5,9 +5,9 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F1};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
 
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::fixes::fixed_step::idle_frame;
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, write};
 
@@ -50,7 +50,7 @@ fn describe(mode: u8) -> String {
 /// Called once per drawn frame from the main loop: F1, edge-triggered with the
 /// game window in front, steps to the next state.
 pub fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F1.0)) } as u16 & 0x8000 != 0;
+    let down = dev_key(VK_F1);
     if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         let mode = next_mode(MODE.load(Relaxed));
         MODE.store(mode, Relaxed);

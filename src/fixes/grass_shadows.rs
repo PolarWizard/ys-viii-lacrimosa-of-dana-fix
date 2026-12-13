@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use grapnel::Context;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_NUMPAD5};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD5;
 
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
 
 /// The `JNZ` that skips the group objects in the shadow pass, once found.
@@ -98,9 +98,7 @@ fn lower_depth(m: &mut [f32; 16], by: f32) {
 /// Called once per drawn frame from the main loop, between frames, so the
 /// patched bytes never change under the draw that runs them.
 pub fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_NUMPAD5.0)) } as u16 & 0x8000 != 0;
-    #[cfg(feature = "autotest")]
-    let down = down || crate::fixes::autotest::key_down(i32::from(VK_NUMPAD5.0));
+    let down = dev_key(VK_NUMPAD5);
     let mut mode = None;
     if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         mode = Some(match MODE.load(Relaxed) {

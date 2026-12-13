@@ -7,10 +7,10 @@ use std::sync::{Mutex, PoisonError};
 use grapnel::Context;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Direct3D11::{D3D11_ASYNC_GETDATA_DONOTFLUSH, ID3D11DeviceContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F2};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_F2;
 use windows::core::Interface;
 
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read};
 
 // The renderer R, which RBX holds in the command executor.
@@ -137,7 +137,7 @@ static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 /// Whether the queries are read late: on until F2, edge-triggered with the
 /// game window in front, switches it.
 fn late_queries() -> bool {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F2.0)) } as u16 & 0x8000 != 0;
+    let down = dev_key(VK_F2);
     if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         let on = !LATE_ON.fetch_xor(true, Relaxed);
         log(&format!("occlusion: queries read late {} (F2)", if on { "on" } else { "off" }));

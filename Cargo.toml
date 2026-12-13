@@ -8,8 +8,10 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [features]
+# Developer A/B hotkeys (F1-F9, F11, Home, End, Numpad 5); never in a release.
+dev-keys = []
 # Test-only remote control (src/fixes/autotest.rs); never in a release.
-autotest = []
+autotest = ["dev-keys"]
 # Test-only boot straight into the autosave (src/fixes/quickboot.rs); never in a release.
 quickboot = []
 

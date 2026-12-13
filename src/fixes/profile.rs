@@ -16,10 +16,10 @@ use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::ProcessStatus::K32EnumProcessModules;
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F11};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
 use windows::core::Interface;
 
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, readable, write_code};
 
 // The renderer R, CGlobal+0x10, and its fields.
@@ -804,9 +804,7 @@ fn log_modules() {
 
 /// F11 pressed since the last frame, with the game window in front.
 fn key_pressed() -> bool {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F11.0)) } as u16 & 0x8000 != 0;
-    #[cfg(feature = "autotest")]
-    let down = down || super::autotest::key_down(i32::from(VK_F11.0));
+    let down = dev_key(VK_F11);
     let was_down = KEY_DOWN.swap(down, Relaxed);
     down && !was_down && game_in_front()
 }

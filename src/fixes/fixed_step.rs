@@ -12,11 +12,11 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::PCWSTR;
 
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
 
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
@@ -393,7 +393,7 @@ fn at_limiter(ctx: &mut Context) {
         s.toggle();
     }
     if game_in_front() {
-        let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
+        let pressed = |key: VIRTUAL_KEY| dev_key(key);
         let down = pressed(VK_F8);
         if down && !s.key_down {
             s.toggle();

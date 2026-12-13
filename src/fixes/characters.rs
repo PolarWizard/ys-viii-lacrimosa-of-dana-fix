@@ -3,9 +3,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_HOME};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME;
 
-use crate::fixes::window::game_in_front;
+use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log};
 
 /// Whether characters stay drawn near the camera; Home switches back to the
@@ -22,7 +22,7 @@ const FORCE_FADE_OUT: usize = 0xf0c;
 /// Called once per drawn frame from the main loop: Home, edge-triggered with
 /// the game window in front, switches between kept and the game's fades.
 pub fn poll_key() {
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_HOME.0)) } as u16 & 0x8000 != 0;
+    let down = dev_key(VK_HOME);
     if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
         let keep = !KEEP.fetch_xor(true, Relaxed);
         log(&format!("characters: near fade {} (Home)", if keep { "off" } else { "the game's" }));

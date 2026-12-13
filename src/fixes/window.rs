@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::utils::{
@@ -57,6 +58,19 @@ pub fn game_in_front() -> bool {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     pid == unsafe { GetCurrentProcessId() }
+}
+
+/// Whether the developer hotkey `key` is down. The A/B switches on these keys
+/// exist only in builds with the `dev-keys` feature; a release reacts to none
+/// of them.
+pub fn dev_key(key: VIRTUAL_KEY) -> bool {
+    if !cfg!(feature = "dev-keys") {
+        return false;
+    }
+    let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
+    #[cfg(feature = "autotest")]
+    let down = down || super::autotest::key_down(i32::from(key.0));
+    down
 }
 
 /// The game's pad merger, `Input_ReadPad(input, n)`.
