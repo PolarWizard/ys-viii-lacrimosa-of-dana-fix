@@ -356,10 +356,11 @@ fn fog_into_normals(module: &ModuleInfo) -> bool {
 }
 
 /// Makes the `[ray_tracing]` switches, not the game's Ambient Occlusion
-/// option, decide whether the traced passes run. While any of them traces,
-/// the HBAO+ command they run from is recorded whatever the option; while the
-/// traced occlusion is on, the game's SSAO stays off. HBAO+ itself runs only
-/// while the option is HBAO+ ([`around_hbao`]).
+/// option or the area's occlusion strength, decide whether the traced passes
+/// run. While any of them traces, the HBAO+ command they run from is
+/// recorded whatever the option and the strength; while the traced
+/// occlusion is on, the game's SSAO stays off. HBAO+ itself runs only where
+/// the game would run it ([`around_hbao`]).
 ///
 /// # How it was found
 ///
@@ -389,6 +390,24 @@ fn fog_into_normals(module: &ModuleInfo) -> bool {
 /// The three SSAO checks match the same six bytes; the instruction after the
 /// `JNZ` tells them apart.
 ///
+/// Past their option checks, the SSAO generate, filter and composite and
+/// `Post_HbaoPlus` also return where the current area's occlusion strength
+/// is 0 or below. The current area is GameMain + 0x1ce0 times the index at
+/// GameMain+0x1df4, and its strength is at the area's +0x2d0. In
+/// `Post_HbaoPlus`, `MOVSS XMM7,[RDI+0x2d0]` at 0x140282786,
+/// `COMISS XMM6,XMM7` with XMM6 zero, then `JNC` at 0x140282791
+/// (`ys8.exe+0x282791`) to the epilogue. The command's payload then takes
+/// XMM7 as HBAO+'s strength (+0x98). The map's `[SSAO]` section sets the
+/// strength, its second value, blend (chunk 0x401e of the map's `.arb`,
+/// `Arg_RunChunks` 0x140426500), and the default is 0.7
+/// (`Map_BuildNodeLists` 0x14026f4f0). The event scripts' `SetSSAOParam`
+/// sets it too. A scan of every `.arb` in the game folder finds a 0 blend in
+/// two maps, `mp1201v1` (an event-only map of Castaway Village) and
+/// `mp6409v1` (Temple of the Great Tree - Front, fast-travel crystal 39).
+/// Three event scripts set 0 for the length of the event (`EV_M00S010` on
+/// the Lombardia, `EV_M07S000` in Castaway Village, `EV_M06S230` at Octus
+/// Overlook).
+///
 /// # Why it works
 ///
 /// The hooks sit on the checks and point RAX at a stand-in holding the
@@ -402,7 +421,39 @@ fn fog_into_normals(module: &ModuleInfo) -> bool {
 /// change. It runs every 3D frame before the command is recorded, so the
 /// command replays later in the frame under the option it was recorded
 /// with.
+///
+/// While anything traces, the hook on the strength's `JNC` sets the carry
+/// flag, as `COMISS` does when the strength is above 0, so the command is
+/// recorded there too. XMM7 keeps the area's strength, so the payload
+/// carries it, and [`around_hbao`] neither traces the occlusion nor runs
+/// HBAO+ where it is 0 or below: the area stays as undarkened as the game
+/// leaves it, while the sun shadows and the water reflections trace. The
+/// SSAO passes keep their own strength checks. The hook logs each time the
+/// strength crosses 0.
 fn follow_switches_over_ao_option(module: &ModuleInfo) {
+    const STRENGTH_CHECK_SIG: &str = "F3 0F 10 BF D0 02 00 00    0F 2F F7    0F 83";
+    const CF: u64 = 1;
+    /// Whether the area's occlusion strength, as the hook last read it, is 0
+    /// or below.
+    static NO_STRENGTH: AtomicBool = AtomicBool::new(false);
+    // shortcut: with a signature missing its check is not hooked, so at SSAO or Off, or in an area of strength 0, no HBAO+ command runs and the shadow swap reuses an old mask; gate tracing() on both if a game update ever breaks one.
+    let tag = "rt (HBAO+ strength check)";
+    // The JNC, after the MOVSS and the COMISS.
+    if let Some(at) = find(module, &SignatureHook { tag, signature: STRENGTH_CHECK_SIG, offset: 11 }) {
+        hook_at(module, tag, at, |ctx| {
+            let none = ctx.xmm7.f32()[0] <= 0.0;
+            if NO_STRENGTH.swap(none, Relaxed) != none {
+                log(if none {
+                    "rt: this area's ambient occlusion strength is 0, so it gets no occlusion, traced or not"
+                } else {
+                    "rt: this area's ambient occlusion strength is above 0"
+                });
+            }
+            if tracing() {
+                ctx.rflags |= CF;
+            }
+        });
+    }
     let sites = [
         ("rt (HBAO+ option check)", "83 78 4C 02    0F 85"),
         ("rt (SSAO generate option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    49 63 87 F4 1D 00 00"),
@@ -410,7 +461,6 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
         ("rt (SSAO composite option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    E8"),
     ]
     .map(|(tag, signature)| (tag, find(module, &SignatureHook { tag, signature, offset: 0 })));
-    // shortcut: with a signature missing nothing here is hooked, so at SSAO or Off no HBAO+ command runs and the shadow swap reuses an old mask; gate tracing() on the option if a game update ever breaks one.
     let [(tag, Some(hbao)), ssao @ ..] = sites else { return };
     if ssao.iter().any(|(_, at)| at.is_none()) {
         return;
@@ -816,8 +866,10 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
 /// The profiler's detour of `Cmd14_HBAO` calls this around the original.
 /// While anything traces, the command is recorded whatever the game's
-/// Ambient Occlusion option ([`follow_switches_over_ao_option`]), so `pass`
-/// runs only while that option is HBAO+.
+/// Ambient Occlusion option and the area's occlusion strength
+/// ([`follow_switches_over_ao_option`]), so `pass` runs only while that
+/// option is HBAO+ and the strength is above 0, and the occlusion is traced
+/// only while the strength is above 0.
 pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if water::is_marker(entry) {
         water::run_marker(entry);
@@ -826,17 +878,18 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
-    let pass = move || if AO_OPTION.load(Relaxed) == 2 { pass() } else { 0 };
+    let payload = unsafe { read::<usize>(entry + 8) };
+    let occluded = !(unsafe { read::<f32>(payload + 0x98) } <= 0.0);
+    let pass = move || if AO_OPTION.load(Relaxed) == 2 && occluded { pass() } else { 0 };
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     let frame = FRAMES.fetch_add(1, Relaxed);
     skin::next_frame();
     poll_keys();
     shadow::after_main_pass();
-    let payload = unsafe { read::<usize>(entry + 8) };
     let scene = SCENE.with(|s| s.borrow_mut().take());
     let work = if VIEW.load(Relaxed) {
         scene.map(|target| (target, Pass::View))
-    } else if AO.load(Relaxed) {
+    } else if AO.load(Relaxed) && occluded {
         unsafe { occlusion(payload) }
     } else if shadow::on() || water::reflecting() {
         scene.map(|target| (target, Pass::Scene))
@@ -844,8 +897,9 @@ pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
         None
     };
     let Some((target, work)) = work else {
-        // Untraced, the kept instances and cached meshes would hold buffers
-        // the game frees.
+        // Untraced, the captured draws, the kept instances and the cached
+        // meshes would hold buffers the game frees.
+        DRAWS.with(|d| d.borrow_mut().clear());
         TRACER.with(|slot| {
             if let Some(tracer) = slot.borrow_mut().as_mut()
                 && tracer.wait().is_ok()
