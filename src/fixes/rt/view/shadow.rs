@@ -1067,13 +1067,12 @@ pub fn after_main_pass() {
 /// ray from the eye through its screen point into the scene the last HBAO+
 /// command built, which lies in that frame's view space, and from the surface
 /// it hits a ray toward the sun, which finds the nearest blocker. The eye's
-/// ray passes the back faces, as the game's rasterizer culls them (every
-/// static draw culls back faces): with the orbit camera inside a cliff's
-/// shell on the Nameless Coast river bank (Adol at 100, -1370), a two-sided
-/// ray stopped 0.13 to 0.28 m out on the shell's inside, whose own sun ray
-/// hit the shell, so the whole view behind it came out in shadow where the
-/// game showed lit grass. A facet
-/// within about 6 degrees of edge-on to the sun, or turned from it, casts no
+/// ray passes back faces, as the game's rasterizer culls them; the scene
+/// holds no two-sided static draw. Where the orbit camera sits inside a
+/// cliff's shell (Nameless Coast river bank, Adol at 100, -1370), the shell's
+/// inside lies 0.13 to 0.28 m from the eye and its own sun ray hits the
+/// shell, while the game shows the lit ground beyond it. A facet within
+/// about 6 degrees of edge-on to the sun, or turned from it, casts no
 /// sun ray: the scene's meshes are low-poly and smooth-shaded, and the game
 /// lights them by their vertex normals, which near the shadow's terminator
 /// still face the sun where the facet does not, so a facet test there would
