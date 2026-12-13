@@ -43,11 +43,11 @@ const STAMPS: u32 = 4;
 /// own filtered shadow edges.
 const TRACE_SCALE: f64 = 0.45;
 
-/// The sun's angular radius, in degrees, that sets how fast penumbrae widen
-/// with the blocker's distance. An artistic choice well under the real
-/// sun's 0.27: with that, shadows of far casters such as cliffs come out
-/// nearly as soft as the game's own filtered ones, and this keeps them a
-/// little softer than hard instead.
+/// The sun's angular radius, in degrees, that sets how fast the blur widens
+/// with the blocker's distance, and so how much of a far caster's corners
+/// and small features its hard-edged shadow rounds off. An artistic choice
+/// well under the real sun's 0.27, which keeps the detail of far casters'
+/// shadows.
 const SUN_RADIUS: f64 = 0.1;
 
 /// `Gfx_RecordSetCB`'s stage numbers for the vertex and pixel shaders.
@@ -1058,8 +1058,8 @@ pub fn after_main_pass() {
 /// half the radius of the sun's disc seen from the receiver over the
 /// blocker's distance, as a disc's own spread is, on screen at the point's
 /// depth, capped at three samples, and only among samples on the same
-/// surface, so penumbrae widen away from their casters as a real sun's do:
-/// each sample takes the widest width of the samples within two of their own
+/// surface, so the farther a caster, the more of its shadow's small features
+/// are smoothed away, as a real sun's penumbrae do: each sample takes the widest width of the samples within two of their own
 /// widths, so both sides of an edge blur alike and its profile rises evenly.
 /// Each sample also filters
 /// the game's shadow map as the receivers' shaders do, by the filter value
@@ -1080,9 +1080,13 @@ pub fn after_main_pass() {
 /// weighted 2 3 3 2 across, as the vertical offset is under half a texel.
 /// The encode pass takes each sample's lesser of the blurred visibility and
 /// the shadow map's share, upsamples it from the samples on the texel's
-/// surface and writes it as a 4x2 ordered dither, which those weights bring
-/// back within 0.09 at any phase; screen-locked and without history, it
-/// neither trails nor crawls.
+/// surface and writes the texel lit where it is over a half: shadows come
+/// out hard-edged along the blurred visibility's half-way line, with those
+/// weights smoothing the edge over a few pixels. A dither of the in-between
+/// values would come back from the taps only where the visibility is even
+/// over the 4x2 texels; the map's mottled share of leaves' shadows is not,
+/// and there a dither leaves a speckle of 4x2 blocks. Screen-locked and
+/// without history, the mask neither trails nor crawls.
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point

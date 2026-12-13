@@ -6,13 +6,17 @@
 // are given, every pixel's centre falls on a texel corner and inside the
 // band the shaders' edge fade leaves whole. Their filter mode 1 then takes
 // its 20 binary taps from the same 4x2 texels around each pixel, weighted
-// 2 3 3 2 across, so a 4x2 ordered dither of the soft visibility comes
-// back within 0.09 of it at any phase.
+// 2 3 3 2 across, which smooths a hard edge in the mask over a few pixels.
 //
 // The visibility at a texel is the lesser of each sample's blurred trace
 // and shadow map share, upsampled from the samples on the texel's surface:
 // taken per sample, as a sample the traced scene shadows and one the map
-// alone shadows each leave the other channel open.
+// alone shadows each leave the other channel open. The texel is lit where
+// that visibility is over a half, so shadows come out hard-edged along the
+// blurred visibility's half-way line: a dither of the in-between values
+// would come back from those taps only where the visibility is even over
+// the 4x2 texels, and the map's mottled share of leaves' shadows is not,
+// so there it would leave a speckle of 4x2 blocks.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r32f) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
@@ -23,9 +27,6 @@ layout(push_constant) uniform Params {
     // width and height of the game's target in pixels.
     layout(offset = 160) uvec4 info;
 };
-
-// The dither's thresholds' ranks, by row then column modulo 4.
-const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
 
 // The mask texel at px: 1 lit, 0 in shadow.
 float encode(ivec2 px, ivec2 size) {
@@ -59,8 +60,7 @@ float encode(ivec2 px, ivec2 size) {
         }
         v = sum.x / sum.y;
     }
-    float threshold = (RANKS[(px.y & 1) * 4 + (px.x & 3)] + 0.5) / 8.0;
-    return v > threshold ? 1.0 : 0.0;
+    return v > 0.5 ? 1.0 : 0.0;
 }
 
 // Four texels across per invocation.
