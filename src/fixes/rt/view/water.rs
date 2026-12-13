@@ -2,7 +2,7 @@
 //! surfaces the game draws, found by ray tracing a scene of their own, with
 //! the static scene mirrored in them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 #[cfg(feature = "autotest")]
@@ -10,7 +10,9 @@ use std::sync::atomic::AtomicU32;
 
 use ash::vk;
 use grapnel::Context;
-use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Texture2D,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
@@ -37,14 +39,29 @@ pub(super) const FAMILIES: [&[u8]; 2] = [b"155", b"156"];
 /// The most water draws one pass places.
 const MAX_WATER: u32 = 256;
 
-/// The first eight bytes of a water marker's payload. No pointer, which is
-/// what an HBAO+ command's payload starts with, can be non-canonical like it.
+/// The water scene's instance masks: the water the main pass draws, and the
+/// backdrop's sea.
+const NEAR_WATER: u8 = 0x01;
+const FAR_SEA: u8 = 0x02;
+
+/// The greatest height span, in meters, of a backdrop surface counted as sea.
+const FLAT: f32 = 1.0;
+
+/// The first eight bytes of a marker's payload. No pointer, which is what an
+/// HBAO+ command's payload starts with, can be non-canonical like it.
 const MAGIC: u64 = 0x8000_5741_5445_5221;
+/// What a marker does, its payload's third value: run the water pass, start
+/// or end the backdrop.
+const WATER_PASS: i32 = 0;
+const BACKDROP_START: i32 = 1;
+const BACKDROP_END: i32 = 2;
 
 /// Water reflections: on from the config, switched with Numpad 4 in builds
 /// with developer keys.
 pub(super) static REFLECT: AtomicBool = AtomicBool::new(false);
 static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// Whether the backdrop's start marker was recorded, so its end is too.
+static BACKDROP_RECORDED: AtomicBool = AtomicBool::new(false);
 
 /// For the test harness: the last water pass's draws, those placed in its
 /// scene, those whose mesh is not built yet, those recorded with another
@@ -74,16 +91,25 @@ pub static LAST_WATER_MISSES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 static RUNNING: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
-/// The water draws since the last marker, and the scene colour and depth
-/// they drew into.
+/// The water draws since the last marker, the backdrop's sea draws, and the
+/// scene colour and depth the water drew into.
 struct Batch {
     draws: Vec<Draw>,
+    far: Vec<Draw>,
     colour: Option<ID3D11Texture2D>,
     depth: Option<ID3D11Texture2D>,
 }
 
 impl Batch {
-    const EMPTY: Batch = Batch { draws: Vec::new(), colour: None, depth: None };
+    const EMPTY: Batch = Batch { draws: Vec::new(), far: Vec::new(), colour: None, depth: None };
+}
+
+/// The backdrop's depth: the context and depth texture its sea drew with,
+/// until the backdrop's end copies it into `copy`, which the water pass
+/// reads.
+struct Backdrop {
+    drawn: Option<(ID3D11DeviceContext1, ID3D11Texture2D)>,
+    copy: Option<ID3D11Texture2D>,
 }
 
 // The render thread's, as the view's state is; never dropped, as they hold
@@ -93,24 +119,91 @@ thread_local! {
     /// Water draws whose mesh the next traced frame builds.
     static UNBUILT: ManuallyDrop<RefCell<Vec<Draw>>> = const { ManuallyDrop::new(RefCell::new(Vec::new())) };
     static WATER: ManuallyDrop<RefCell<Option<Water>>> = const { ManuallyDrop::new(RefCell::new(None)) };
+    /// Whether the replay is between the backdrop's markers.
+    static IN_BACKDROP: Cell<bool> = const { Cell::new(false) };
+    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copy: None })) };
 }
 
 pub(super) fn reflecting() -> bool {
     REFLECT.load(Relaxed)
 }
 
-/// Adds a water draw, and the targets it draws into, to what the next marker
-/// reflects.
-pub(super) unsafe fn push(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
+/// The colour and depth textures `context` draws into, its colour target
+/// being `colour`.
+unsafe fn targets(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) -> (Option<ID3D11Texture2D>, Option<ID3D11Texture2D>) {
     let mut depth = None;
     unsafe { context.OMGetRenderTargets(None, Some(&mut depth)) };
     let texture = |view: Option<windows::Win32::Graphics::Direct3D11::ID3D11Resource>| view.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
+    (texture(unsafe { colour.GetResource() }.ok()), texture(depth.and_then(|d| unsafe { d.GetResource() }.ok())))
+}
+
+/// Adds a water draw, and the targets it draws into, to what the next marker
+/// reflects.
+pub(super) unsafe fn push(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
     BATCH.with(|b| {
         let mut b = b.borrow_mut();
-        if b.draws.len() < MAX_WATER as usize {
-            b.colour = texture(unsafe { colour.GetResource() }.ok());
-            b.depth = texture(depth.and_then(|d| unsafe { d.GetResource() }.ok()));
+        if b.draws.len() + b.far.len() < MAX_WATER as usize {
+            (b.colour, b.depth) = unsafe { targets(context, colour) };
             b.draws.push(draw);
+        }
+    });
+}
+
+/// Whether the replay is drawing the backdrop.
+pub(super) fn in_backdrop() -> bool {
+    IN_BACKDROP.get()
+}
+
+/// Adds a backdrop sea draw to what the next marker reflects, and notes the
+/// depth it draws into, which the backdrop's end copies. The backdrop draws
+/// into the main pass's colour and depth textures, which the water pass
+/// takes from it when no water draw follows.
+pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
+    let (Some(scene), Some(depth)) = (unsafe { targets(context, colour) }) else { return };
+    BACKDROP.with(|b| {
+        b.borrow_mut().drawn.get_or_insert_with(|| (context.clone(), depth.clone()));
+    });
+    BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        // At most half the instances, so the water drawn after it keeps room.
+        if b.far.len() < MAX_WATER as usize / 2 && b.draws.len() + b.far.len() < MAX_WATER as usize {
+            b.colour.get_or_insert(scene);
+            b.depth.get_or_insert(depth);
+            b.far.push(draw);
+        }
+    });
+}
+
+/// At the backdrop's end, before the main pass clears the depth buffer:
+/// copies the depth the backdrop's sea drew into, if it drew this frame.
+fn end_backdrop() {
+    IN_BACKDROP.set(false);
+    BACKDROP.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some((context, depth)) = b.drawn.take() else { return };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { depth.GetDesc(&mut desc) };
+        let fits = b.copy.as_ref().is_some_and(|copy| {
+            let mut have = D3D11_TEXTURE2D_DESC::default();
+            unsafe { copy.GetDesc(&mut have) };
+            (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
+        });
+        if !fits {
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            let mut copy = None;
+            let made = unsafe { depth.GetDevice() }.and_then(|device| unsafe { device.CreateTexture2D(&desc, None, Some(&mut copy)) });
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if let Err(e) = made
+                && !LOGGED.swap(true, Relaxed)
+            {
+                log_error(&format!("rt: no copy of the backdrop's depth, the far sea is not reflected: {e}"));
+            }
+            b.copy = copy;
+        }
+        if let Some(copy) = &b.copy {
+            unsafe { context.CopyResource(copy, &depth) };
         }
     });
 }
@@ -126,9 +219,37 @@ pub(super) fn settle(device: &ash::Device) -> Res<()> {
     WATER.with(|water| water.borrow_mut().as_mut().map_or(Ok(()), |water| water.settle(device)))
 }
 
-/// Whether command `entry`, of the HBAO+ type, is a water marker.
+/// Whether command `entry`, of the HBAO+ type, is a marker.
 pub(super) fn is_marker(entry: usize) -> bool {
     unsafe { read::<u64>(read::<usize>(entry + 8)) == MAGIC }
+}
+
+/// Does what marker `entry` asks for.
+pub(super) fn run_marker(entry: usize) {
+    match unsafe { read::<i32>(read::<usize>(entry + 8) + 8) } {
+        BACKDROP_START => IN_BACKDROP.set(true),
+        BACKDROP_END => end_backdrop(),
+        _ => run(),
+    }
+}
+
+/// Records a marker of `kind` into the command list of the renderer of game
+/// `ctx.rdi`.
+fn record(ctx: &Context, kind: i32) {
+    let payload = [MAGIC as u32 as i32, (MAGIC >> 32) as u32 as i32, kind, 0];
+    commands::record(unsafe { read::<usize>(ctx.rdi as usize + 0x28) }, 0x14, &payload);
+}
+
+/// Records a marker of `kind` while a traced pass reflects, and returns
+/// whether it did.
+fn record_marker(ctx: &Context, kind: i32) -> bool {
+    // A traced pass is on only once the HBAO+ detour, which takes the
+    // markers, has run.
+    let on = REFLECT.load(Relaxed) && tracing();
+    if on {
+        record(ctx, kind);
+    }
+    on
 }
 
 fn poll_key() {
@@ -150,15 +271,11 @@ fn after_flush(ctx: &Context, first: bool) {
             last.store(running.swap(0, Relaxed), Relaxed);
         }
     }
-    // A traced pass is on only once the HBAO+ detour, which takes the
-    // markers, has run.
-    if REFLECT.load(Relaxed) && tracing() {
-        let payload = [MAGIC as u32 as i32, (MAGIC >> 32) as u32 as i32, 0, 0];
-        commands::record(unsafe { read::<usize>(ctx.rdi as usize + 0x28) }, 0x14, &payload);
-    } else if first {
+    if !record_marker(ctx, WATER_PASS) && first {
         // Nothing reflects them, and they hold the game's buffers.
         BATCH.with(|b| *b.borrow_mut() = Batch::EMPTY);
         UNBUILT.with(|u| u.borrow_mut().clear());
+        BACKDROP.with(|b| b.borrow_mut().drawn = None);
         #[cfg(feature = "autotest")]
         for counter in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES] {
             counter.store(0, Relaxed);
@@ -194,6 +311,22 @@ fn after_flush(ctx: &Context, first: bool) {
 /// shape. The refraction pixel shader samples the scene copy through that
 /// distortion, times the vertex colour, with no reflection term, and no pass
 /// draws one.
+///
+/// Past the zone's water the sea is the backdrop's. Before the main pass,
+/// `Game_Draw3DPass` calls `Map_DrawModels` (0x140284830) in mode 1 at
+/// 0x14028e954: it draws the backdrop model and flushes its queue layers. A
+/// census of one frame's draws at the south coast shows those draws binding
+/// the scene colour as their only target, with the main pass's depth texture
+/// and depth writes on, the main pass's view, and a projection with near and
+/// far planes of 5 and 16002 m against the main pass's 0.1 and 801, at the
+/// same field of view. The south coast's backdrop, `map/bg0001/bg0001.it3`,
+/// holds `BG2_sea`, a plane at Z 0 about 10.8 km across, of render type 94
+/// (`UV_SUPERLIGHT` in `pcshader/shdlist.csv`), whose animation scrolls its
+/// texture coordinates. It draws with vertex shader `32ur_vv`, a variant of
+/// family 32, like the backdrop's clouds, which write no depth, and its
+/// rivers. The main pass's water mesh ends at a straight line short of the
+/// horizon, and the depth buffer, cleared before the main pass, holds the sky
+/// over the backdrop's sea.
 ///
 /// # Why it works
 ///
@@ -254,6 +387,20 @@ fn after_flush(ctx: &Context, first: bool) {
 /// infinitely far; toward the screen's edges the screen gives way to them.
 /// Where neither holds sky, it takes a running average of the sky pixels in
 /// the top of the frame.
+/// The backdrop's sea is a second water scene in the same structure, under
+/// its own instance mask. Hooks before and after the backdrop's call record
+/// markers, commands of type 0x14 like the pass's own. Between them, a draw
+/// whose vertex shader is a `32u` variant is kept for the next water pass,
+/// not the scene, and the pass places those whose mesh is flat within a
+/// meter. At the second marker, before the main pass clears it, the depth
+/// texture is copied into a texture of its format that shaders read. Where
+/// the depth buffer holds the sky and the eye's ray finds no water, a second
+/// ray looks for the backdrop's sea, no farther than the copied depth's point
+/// by the backdrop's projection, so the sea behind an island, the lone tree or
+/// the far shore is not found. The far sea mirrors as the near water does,
+/// and as the mirrored ray depends only on the eye's ray, the two join with
+/// no seam where the near water ends. The pass unprojects the depth buffer
+/// with the traced frame's projection, which the main pass's draws share.
 /// It is mixed into the water's colour by Schlick's Fresnel with water's
 /// reflectance of 0.02 head on, so looking down the water keeps the game's
 /// look and at grazing angles it mirrors, and faded out as the surface turns
@@ -266,8 +413,12 @@ pub(super) fn install(module: &ModuleInfo) {
          E8 ?? ?? ?? ??    41 B8 FF FF FF FF";
     const AFTER_LAYER_2_SIG: &str = "C7 44 24 20 02 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
          E8 ?? ?? ?? ??    89 74 24 20";
+    // Map_DrawModels(game map, 1): the backdrop.
+    const BACKDROP_SIG: &str = "BA 01 00 00 00    48 8B 8F ?? ?? ?? ??    E8 ?? ?? ?? ??    48 8B 87 ?? ?? ?? ??    81 A0 ?? ?? ?? ?? FF FE FF FF";
     // Past the flush's CALL.
     const AFTER_CALL: usize = 0x1d;
+    // Past the backdrop's CALL.
+    const AFTER_BACKDROP: usize = 0x11;
     let site = |tag, signature| find(module, &SignatureHook { tag, signature, offset: AFTER_CALL });
     let (Some(first), Some(second)) = (site("rt (water, layer 1)", AFTER_LAYER_1_SIG), site("rt (water, layer 2)", AFTER_LAYER_2_SIG)) else {
         return;
@@ -279,6 +430,16 @@ pub(super) fn install(module: &ModuleInfo) {
         && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false))
     {
         log("rt: water reflections ready (Numpad 4)");
+    }
+    let Some(backdrop) = find(module, &SignatureHook { tag: "rt (water, backdrop)", signature: BACKDROP_SIG, offset: 0 }) else { return };
+    // The end goes in first, so a start is never recorded without it.
+    if hook_at(module, "rt (water, backdrop end)", backdrop + AFTER_BACKDROP, |ctx| {
+        if BACKDROP_RECORDED.swap(false, Relaxed) {
+            record(ctx, BACKDROP_END);
+        }
+    }) && hook_at(module, "rt (water, backdrop start)", backdrop, |ctx| BACKDROP_RECORDED.store(record_marker(ctx, BACKDROP_START), Relaxed))
+    {
+        log("rt: the backdrop's sea reflects too");
     }
 }
 
@@ -357,6 +518,9 @@ struct Params {
     /// The pixels traced: origin and size.
     rect: [i32; 4],
     show: u32,
+    /// Elements 10 and 14 of the backdrop's projection, which turn its depth
+    /// into view-space z; 0 when no backdrop sea is placed.
+    backdrop: [f32; 2],
 }
 
 /// What one water pass writes from the host or reads while it runs. A frame
@@ -472,7 +636,7 @@ impl Water {
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
         // copied, 4 the colour written, 5 the sky average and counts, 6 the
-        // recall.
+        // recall, 7 the backdrop's depth.
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let types = [
@@ -483,6 +647,7 @@ impl Water {
             T::STORAGE_IMAGE,
             T::STORAGE_BUFFER,
             T::STORAGE_BUFFER,
+            T::COMBINED_IMAGE_SAMPLER,
         ];
         let bindings: Vec<_> = (0..)
             .zip(types)
@@ -568,6 +733,7 @@ impl Water {
         let tracer = &*tracer;
         let d = &tracer.device;
         let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
+        let projection = tracer.projection;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { colour.GetDesc(&mut desc) };
         let (width, height) = (desc.Width, desc.Height);
@@ -575,12 +741,12 @@ impl Water {
         // One instance per water draw, placed as the traced frame's are.
         let wide_view = view.map(f64::from);
         let out = slot.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
-        let total = batch.draws.len();
+        let total = batch.draws.len() + batch.far.len();
         let (mut placed, mut stale, mut unbuilt) = (0u32, 0u32, 0u32);
-        let mut projection = None;
+        let mut backdrop = [0.0; 2];
         // The pixels the placed water can cover, least and greatest corners.
         let mut covered: Option<[u32; 4]> = None;
-        for draw in batch.draws {
+        for (draw, far) in batch.draws.into_iter().map(|d| (d, false)).chain(batch.far.into_iter().map(|d| (d, true))) {
             if !views_close(&draw.matrices[16..32], &view) {
                 stale += 1;
                 continue;
@@ -590,6 +756,11 @@ impl Water {
                 UNBUILT.with(|u| u.borrow_mut().push(draw));
                 continue;
             };
+            // Of the backdrop's surfaces whose texture coordinates scroll,
+            // the sea is flat; clouds and falls are not.
+            if far && !mesh.bounds.is_some_and(|b| b[5] - b[2] < FLAT) {
+                continue;
+            }
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
             let world_view = multiply(&world, &wide_view);
             let to_clip = multiply(&world_view, &std::array::from_fn(|i| f64::from(draw.matrices[32 + i])));
@@ -598,7 +769,7 @@ impl Water {
             let w = world_view.map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
-                instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, 0xff),
+                instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, if far { FAR_SEA } else { NEAR_WATER }),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
                     vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
@@ -606,7 +777,9 @@ impl Water {
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
             };
             unsafe { out.add(placed as usize).write(instance) };
-            projection.get_or_insert_with(|| std::array::from_fn::<f32, 16, _>(|i| draw.matrices[32 + i]));
+            if far {
+                backdrop = [draw.matrices[32 + 10], draw.matrices[32 + 14]];
+            }
             placed += 1;
         }
         #[cfg(feature = "autotest")]
@@ -615,7 +788,7 @@ impl Water {
             RUNNING[2].fetch_add(unbuilt, Relaxed);
             RUNNING[3].fetch_add(stale, Relaxed);
         }
-        let (Some(projection), Some([left, top, right, bottom])) = (projection, covered) else { return Ok(()) };
+        let Some([left, top, right, bottom]) = covered else { return Ok(()) };
         let Some(unproject) = invert(&projection.map(f64::from)) else { return Ok(()) };
         if left >= right || top >= bottom {
             return Ok(());
@@ -633,18 +806,39 @@ impl Water {
             log(&format!("rt: water pass: {total} draws, {placed} placed ({stale} with another camera, {unbuilt} not built), target {width}x{height}"));
         }
         let general = vk::ImageLayout::GENERAL;
-        let depth_view = unsafe {
-            d.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(depth.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(depth.format)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1)),
-                None,
-            )
-        }
-        .map_err(err("water depth view"))?;
+        let depth_view_of = |surface: &Surface| -> Res<vk::ImageView> {
+            let view = unsafe {
+                d.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(surface.image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(surface.format)
+                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1)),
+                    None,
+                )
+            }
+            .map_err(err("water depth view"))?;
+            Ok(view)
+        };
+        let depth_view = depth_view_of(&depth)?;
         slot.views.push(depth_view);
+        // The backdrop's depth, copied at its end; while no backdrop sea is
+        // placed the shader reads none, and the binding takes the depth.
+        let far_depth = match BACKDROP.with(|b| b.borrow().copy.clone()).filter(|_| backdrop[0] != 0.0) {
+            Some(copy) => {
+                let surface = unsafe { Surface::of(&copy) }?;
+                if !surface.usage.contains(vk::ImageUsageFlags::SAMPLED) {
+                    return Err("the backdrop's depth copy cannot be sampled".into());
+                }
+                let view = depth_view_of(&surface)?;
+                slot.views.push(view);
+                Some((surface, view))
+            }
+            None => {
+                backdrop = [0.0; 2];
+                None
+            }
+        };
         // The shader reads the scene colour itself where it can sample it as
         // the copy's format, else a copy of it.
         let sampled = dest.usage.contains(vk::ImageUsageFlags::SAMPLED) && dest.format == vk::Format::R8G8B8A8_UNORM;
@@ -671,6 +865,7 @@ impl Water {
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, source), image(vk::Sampler::null(), o.colour.view));
+        let far_info = image(tracer.sampler, far_depth.as_ref().map_or(depth_view, |(_, view)| *view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         let recall = [vk::DescriptorBufferInfo { buffer: self.recall.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
@@ -683,6 +878,7 @@ impl Water {
             write(4, T::STORAGE_IMAGE).image_info(&colour_info),
             write(5, T::STORAGE_BUFFER).buffer_info(&stats),
             write(6, T::STORAGE_BUFFER).buffer_info(&recall),
+            write(7, T::COMBINED_IMAGE_SAMPLER).image_info(&far_info),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
         // The counts start again; the sky average carries over once cleared.
@@ -732,6 +928,7 @@ impl Water {
             view,
             rect: [left, top, right - left, bottom - top].map(|x| x as i32),
             show: u32::from(VIEW.load(Relaxed)),
+            backdrop,
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let all = Stage::ALL_COMMANDS;
@@ -782,9 +979,15 @@ impl Water {
         }
         vk_.transition(dest.this, colour_aspect, dest.layout, general);
         vk_.transition(depth.this, depth.aspects(), depth.layout, general);
+        if let Some((far, _)) = &far_depth {
+            vk_.transition(far.this, far.aspects(), far.layout, general);
+        }
         vk_.flush();
         let cmds = [cmd];
         let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], slot.fence) });
+        if let Some((far, _)) = &far_depth {
+            vk_.transition(far.this, far.aspects(), general, far.layout);
+        }
         vk_.transition(depth.this, depth.aspects(), general, depth.layout);
         vk_.transition(dest.this, colour_aspect, general, dest.layout);
         for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {

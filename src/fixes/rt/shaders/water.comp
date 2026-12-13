@@ -5,7 +5,11 @@
 // Reflections on water, one invocation per pixel of the rectangle of the
 // scene colour the water's meshes cover. The eye's ray goes into the water
 // scene no farther than the depth buffer's point, so water behind a nearer
-// surface is not found; a hit on a surface facing up is water. Water mirrors
+// surface is not found; a hit on a surface facing up is water. Where the
+// depth buffer holds the sky and no such water lies, a second ray looks for
+// the backdrop's sea, which the game draws before the main pass clears the
+// depth buffer, no farther than the backdrop's own depth there, so the sea
+// behind an island or the far shore is not found. Water mirrors
 // about world up, so the slightly tilted triangles of a level stretch mirror
 // one continuous image instead of one with a seam at each polygon edge. The
 // reflected ray goes into the static scene. A hit is mirrored only where the
@@ -63,6 +67,8 @@ layout(binding = 5) buffer Stats {
 layout(binding = 6) readonly buffer Recall {
     uvec4 cells[];
 };
+// The depth buffer as the backdrop left it.
+layout(binding = 7) uniform sampler2D backdropDepth;
 
 layout(push_constant) uniform Params {
     // The game's projection, row-vector, which GLSL's column-major mat4
@@ -76,6 +82,10 @@ layout(push_constant) uniform Params {
     // The pixels traced: origin and size.
     ivec4 rect;
     uint show;
+    // Elements 10 and 14 of the backdrop's projection, so its view-space z
+    // is backdropB / (depth - backdropQ); 0 when no backdrop sea is placed.
+    float backdropQ;
+    float backdropB;
 };
 
 // Water pixels, reflections that hit (and of them off screen), and misses.
@@ -83,6 +93,10 @@ shared uint counts[4];
 
 // The instance mask bit of the static meshes; the skinned instance has 0x02.
 const uint STATIC_INSTANCES = 0x01u;
+// The water scene's instance mask bits: the main pass's water, the
+// backdrop's sea.
+const uint NEAR_WATER = 0x01u;
+const uint FAR_SEA = 0x02u;
 
 // Where a view-space point or direction (w = 0) projects to, 0 to 1 from the
 // screen's top left, and whether that is on screen in front of the eye.
@@ -226,8 +240,15 @@ void main() {
         // water, whose reflected ray starts behind the rock face.
         float shown = shownDistance(px, size);
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, 0xFF, vec3(0.0), 0.0, dir, shown < 0.0 ? 1.0e7 : shown * 1.003 + 0.01);
+        rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, NEAR_WATER, vec3(0.0), 0.0, dir, shown < 0.0 ? 1.0e7 : shown * 1.003 + 0.01);
         while (rayQueryProceedEXT(q)) {}
+        bool far = shown < 0.0 && backdropQ != 0.0 && rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT;
+        if (far) {
+            float z = texelFetch(backdropDepth, px, 0).r;
+            float limit = isSky(z) ? 1.0e7 : backdropB / (z - backdropQ) / dir.z * 1.003 + 0.01;
+            rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, FAR_SEA, vec3(0.0), 0.0, dir, limit);
+            while (rayQueryProceedEXT(q)) {}
+        }
         // Only water pixels read the colour and are written.
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
             vec4 c = texelFetch(before, px, 0);
@@ -315,12 +336,15 @@ void main() {
                                 mirrored = mix(mirrored, texelFetch(before, at, 0).rgb, inside(uv, size));
                             }
                         }
-                        float reach = length(origin);
-                        rayQueryEXT eye;
-                        rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, STATIC_INSTANCES, vec3(0.0), 0.0, origin / reach, reach * 0.999);
-                        while (rayQueryProceedEXT(eye)) {}
-                        if (rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
-                            weight = 0.0;
+                        // The far sea lies where the screen shows nothing nearer.
+                        if (!far) {
+                            float reach = length(origin);
+                            rayQueryEXT eye;
+                            rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, STATIC_INSTANCES, vec3(0.0), 0.0, origin / reach, reach * 0.999);
+                            while (rayQueryProceedEXT(eye)) {}
+                            if (rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                                weight = 0.0;
+                            }
                         }
                     }
                     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);

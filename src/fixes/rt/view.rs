@@ -418,7 +418,7 @@ unsafe fn shader_kind(r: usize) -> u8 {
     if kind != 0 {
         return kind;
     }
-    let name = unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index as usize * 0x48) };
+    let name = unsafe { shader_name(r, index as usize) };
     let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
     let kind = if STATIC_FAMILIES.contains(&digits) {
         STATIC
@@ -434,6 +434,11 @@ unsafe fn shader_kind(r: usize) -> u8 {
     let label = ["", "shown", "skipped", "skinned", "water"][kind as usize];
     log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
     kind
+}
+
+/// The file name of the vertex shader at `index` of the game's shader table.
+unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
+    unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index * 0x48) }
 }
 
 /// The texture at pixel shader slot 0, the colour texture whose alpha the
@@ -480,12 +485,20 @@ unsafe fn capture(r: usize, entry: usize) {
         if kind != STATIC && !skinned && !is_water {
             return;
         }
+        // The backdrop's sea and its other surfaces whose texture
+        // coordinates scroll (family 32's "32u" variants), kept apart from
+        // the scene for the water pass.
+        let far = kind == STATIC && water::in_backdrop() && shader_name(r, read::<i32>(r + 0x1ec8) as usize).starts_with(b"32u");
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
         let mut views = [None, None];
         context.OMGetRenderTargets(Some(&mut views), None);
-        // Only the main pass binds two targets, the scene colour and normals.
-        let [Some(colour), Some(_)] = &views else { return };
+        // Only the main pass binds two targets, the scene colour and normals;
+        // the backdrop, drawn before it, binds the colour alone.
+        let [Some(colour), normals] = &views else { return };
+        if normals.is_none() && !far {
+            return;
+        }
         // See-through surfaces write no depth, and block no light; water
         // goes to a scene of its own whatever its depth and cull state.
         let mut state = None;
@@ -509,7 +522,7 @@ unsafe fn capture(r: usize, entry: usize) {
                 return;
             }
         }
-        if SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none()) {
+        if !far && (SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none())) {
             SCENE_VIEW.set(colour.as_raw() as usize);
             let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
             SCENE.with(|s| *s.borrow_mut() = target);
@@ -547,8 +560,11 @@ unsafe fn capture(r: usize, entry: usize) {
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
-        let texture = if skinned || is_water { None } else { colour_texture(context) };
+        let texture = if skinned || is_water || far { None } else { colour_texture(context) };
         let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, bones };
+        if far {
+            return water::push_far(draw, context, colour);
+        }
         if is_water {
             return water::push(draw, context, colour);
         }
@@ -599,7 +615,7 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// The profiler's detour of `Cmd14_HBAO` calls this around the original.
 pub fn around_hbao(entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if water::is_marker(entry) {
-        water::run();
+        water::run_marker(entry);
         return 0;
     }
     if !CAPTURING.load(Relaxed) {
@@ -947,6 +963,8 @@ struct Tracer {
     pending: Vec<(MeshKey, usize, u32, u64)>,
     /// The camera's view matrix at the last traced frame, and when.
     camera: Option<([f32; 16], Instant)>,
+    /// The last traced frame's projection, the main pass's.
+    projection: [f32; 16],
     /// How long the camera has moved over the traced frames.
     moving: Duration,
     /// How many camera cuts the traced frames have seen.
@@ -1144,6 +1162,7 @@ impl Tracer {
             kept: HashMap::new(),
             pending: Vec::new(),
             camera: None,
+            projection: [0.0; 16],
             moving: Duration::ZERO,
             cuts: 0,
             blocks: Vec::new(),
@@ -1403,6 +1422,7 @@ impl Tracer {
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
         let now = Instant::now();
         let last = self.camera.replace((*view, now));
+        self.projection = *projection;
         let cut = match (position(view), last.and_then(|(old, then)| Some((position(&old)?, then)))) {
             (Some(c), Some((old, then))) => {
                 now - then > CUT_GAP || (0..3).map(|i| (c[i] - old[i]).powi(2)).sum::<f64>() > CUT_DISTANCE * CUT_DISTANCE
