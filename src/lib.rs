@@ -106,6 +106,7 @@ fn main(this_module: HMODULE) {
         report("ai (flee heading)", fixes::ai::flee_straight_away(&module));
         report("combat (Earth Orb curses)", fixes::combat::orb_blocks_curses(&module));
         report("events (pending map entry)", fixes::events::reset_entry_on_load(&module));
+        report("loading (thread stop)", fixes::loading::wait_for_loading_thread(&module));
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));
         report("diagnostics (engine log)", fixes::diagnostics::log_engine_messages(&module));
         report("diagnostics (crash dumps)", fixes::diagnostics::write_full_crash_dumps(&module));
