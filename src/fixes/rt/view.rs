@@ -215,6 +215,70 @@ fn tracing() -> bool {
     VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting()
 }
 
+/// Whether the hook that puts the fog into the normals target is in.
+static FOG_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the model pixel shaders write the fog's share into the normals
+/// target's blue: while the traced occlusion runs without HBAO+, the
+/// target's one reader, which takes it as normals.
+fn fog_in_normals() -> bool {
+    FOG_HOOKED.load(Relaxed) && AO.load(Relaxed) && !HBAO_KEPT.load(Relaxed)
+}
+
+/// Makes the model pixel shaders write the fog into the normals target while
+/// [`fog_in_normals`], for the composite to scale the occlusion by.
+///
+/// # How it was found
+///
+/// The model pixel shaders (`pcshader/usershd/*_p.shd`, DXBC) end their
+/// colour with the fog: `colour * f + fogColour * (1 - f)`, where `f`, the
+/// share of the lit colour the fog leaves, is the vertex shader's
+/// `TEXCOORD8.w`, with the distance fog, the height fog and the fog volumes
+/// in it (04_vv: `o5.w = 1 - fog`). So the colour HBAO+ and the traced
+/// occlusion darken is already fogged. Their second target, the normals,
+/// takes `(N.xy * 0.5 + 0.5, f, 1)` where `zwrite` (pixel cb0 +0x18) is
+/// above 0 and `(N * 0.5 + 0.5, 1)` where it is 8; with 0 they write zero,
+/// which the target's blend by its own alpha keeps out of its colour.
+/// `zwrite` has no other use but a test against 0 for the near fade. The
+/// toon shaders (15_p, 17_p, 166_p), 40_p and 155_p write 0 in place of `f`.
+/// `Mesh_BuildDrawConstants` (0x1403040b0) sets `zwrite` to 1 when the draw tests and writes depth, and
+/// to 8 when the PC settings' ambient occlusion (+0x4c) is 2, HBAO+:
+/// `CMP dword [RAX+0x4c],2` at 0x1403042a4 (`ys8.exe+0x3042a4`, RAX the
+/// settings from `PcSystem_GetSettings`), then `JNZ` past
+/// `MOV dword [R14+0x18],8.0`. The game's own SSAO (setting 1) reads that
+/// blue as `f` (custom/ssao_p: no occlusion where it is 0, the darkening
+/// scaled by it), and HBAO+ (`Post_HbaoPlus` 0x140282720, payload +8) is the
+/// target's only reader at setting 2.
+///
+/// # Why it works
+///
+/// Pointing RAX at a block whose setting is 1 makes the check fail, so
+/// `zwrite` stays 1 and the normals target holds `f` by the time HBAO+'s
+/// command runs; RAX is not read again before the next call. The
+/// constants are recorded after the check, so the recorded ones are the
+/// ones changed. HBAO+ is skipped while the traced occlusion replaces it,
+/// and kept by the debug key only with the switch off, so it does not read
+/// `f` as a normal.
+fn fog_into_normals(module: &ModuleInfo) -> bool {
+    const SETTINGS_CHECK_SIG: &str = "83 78 4C 02    75 08    41 C7 46 18 00 00 00 41";
+    /// Stands in for the settings at the check: its ambient occlusion
+    /// (+0x4c) is 1.
+    static SSAO_SETTINGS: [u32; 20] = {
+        let mut settings = [0; 20];
+        settings[0x4c / 4] = 1;
+        settings
+    };
+    let tag = "rt (fog into the normals)";
+    let Some(at) = find(module, &SignatureHook { tag, signature: SETTINGS_CHECK_SIG, offset: 0 }) else { return false };
+    let hooked = hook_at(module, tag, at, |ctx| {
+        if fog_in_normals() {
+            ctx.rax = SSAO_SETTINGS.as_ptr() as u64;
+        }
+    });
+    FOG_HOOKED.store(hooked, Relaxed);
+    hooked
+}
+
 /// Copies the matrices a vertex shader's cb0 starts with while the game
 /// records them: by the time the draw runs, that constant buffer is unmapped.
 unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
@@ -475,26 +539,29 @@ enum Pass {
     /// The debug view, over the scene colour.
     View,
     /// Ambient occlusion from the `depth` texture, multiplied into the target
-    /// in place of HBAO+'s, with HBAO+'s `strength`.
-    Occlusion { depth: ID3D11Texture2D, strength: f32 },
+    /// in place of HBAO+'s, with HBAO+'s `strength`, by the share of the
+    /// colour the fog leaves, from the `normals` target.
+    Occlusion { depth: ID3D11Texture2D, normals: ID3D11Texture2D, strength: f32 },
     /// The scene alone, for the shadow mask and the water reflections; HBAO+
     /// runs as the game runs it.
     // shortcut: still allocates the traced images of the other passes (about 230 MB at 7680x2160); skip them if memory matters.
     Scene,
 }
 
-/// HBAO+'s inputs in its command's payload: the depth texture, and the
-/// target it multiplies its occlusion into.
+/// HBAO+'s inputs in its command's payload: the depth texture, the normals
+/// target, and the target it multiplies its occlusion into.
 unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
-    let (depth, target) = unsafe { (read::<usize>(payload) as *mut c_void, read::<usize>(payload + 0x10) as *mut c_void) };
+    let [depth, normals, target] = unsafe { read::<[usize; 3]>(payload) }.map(|p| p as *mut c_void);
     let depth = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&depth) }?;
+    let normals = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&normals) }?;
     let target = unsafe { ID3D11RenderTargetView::from_raw_borrowed(&target) }?;
     let depth = unsafe { depth.GetResource() }.ok()?.cast().ok()?;
+    let normals = unsafe { normals.GetResource() }.ok()?.cast().ok()?;
     let target = unsafe { target.GetResource() }.ok()?.cast().ok()?;
     let strength = unsafe { read::<f32>(payload + 0x98) };
     #[cfg(feature = "autotest")]
     LAST_MAX_DEPTH.store(unsafe { read::<u32>(payload + 0x9c) }, Relaxed);
-    Some((target, Pass::Occlusion { depth, strength }))
+    Some((target, Pass::Occlusion { depth, normals, strength }))
 }
 
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
@@ -900,6 +967,7 @@ struct Params {
     hbao: u32,
     full: u32,
     scale: u32,
+    fog: u32,
 }
 
 fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -952,7 +1020,7 @@ impl Tracer {
         // The compute pipelines: binding 0 the scene, 1 the image written, and
         // for the occlusion 2 the depth, 3 the colour it darkens, 4 and 5 the
         // occlusion traced, 6 the last frame's average, 7 and 8 this one's,
-        // and 9 the colour before HBAO+.
+        // 9 the colour before HBAO+ and 10 the normals target.
         let stage = vk::ShaderStageFlags::COMPUTE;
         let sampled = |binding| {
             vk::DescriptorSetLayoutBinding::default()
@@ -987,13 +1055,14 @@ impl Tracer {
             storage(7),
             sampled(8),
             sampled(9),
+            sampled(10),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("descriptor set layout"))?;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 3 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 6 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 7 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
@@ -1370,13 +1439,15 @@ impl Tracer {
         if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
             return Err("the target's image cannot be copied into".into());
         }
-        // The occlusion reads the depth buffer and the colour it darkens.
-        let depth = match work {
+        // The occlusion reads the depth buffer, the normals target and the
+        // colour it darkens.
+        let inputs = match work {
             Pass::View | Pass::Scene => None,
-            Pass::Occlusion { depth: texture, .. } => {
+            Pass::Occlusion { depth: texture, normals, .. } => {
                 let depth = unsafe { Surface::of(texture) }?;
-                if !(dest.usage & depth.usage).contains(vk::ImageUsageFlags::SAMPLED) {
-                    return Err("the target or depth image cannot be sampled".into());
+                let normals = unsafe { Surface::of(normals) }?;
+                if !(dest.usage & depth.usage & normals.usage).contains(vk::ImageUsageFlags::SAMPLED) {
+                    return Err("the target, depth or normals image cannot be sampled".into());
                 }
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 if !LOGGED.swap(true, Relaxed) {
@@ -1392,7 +1463,7 @@ impl Tracer {
                         depth.format.as_raw()
                     ));
                 }
-                Some(depth)
+                Some((depth, normals))
             }
         };
         let (width, height) = (desc.Width, desc.Height);
@@ -1578,12 +1649,13 @@ impl Tracer {
         let general = vk::ImageLayout::GENERAL;
         let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }];
         let mut sampled = Vec::new();
-        if let Some(depth) = &depth {
+        if let Some((depth, normals)) = &inputs {
             let depth_view = self.view_of(depth, vk::ImageAspectFlags::DEPTH)?;
+            let normals_view = self.view_of(normals, vk::ImageAspectFlags::COLOR)?;
             let colour_view = self.view_of(&dest, vk::ImageAspectFlags::COLOR)?;
             use vk::DescriptorType as T;
             let read = T::COMBINED_IMAGE_SAMPLER;
-            // Bindings 2 to 9, in order.
+            // Bindings 2 to 10, in order.
             for (ty, image_view) in [
                 (read, depth_view),
                 (read, colour_view),
@@ -1593,6 +1665,7 @@ impl Tracer {
                 (T::STORAGE_IMAGE, accumulated),
                 (read, accumulated),
                 (read, before),
+                (read, normals_view),
             ] {
                 sampled.push((ty, [vk::DescriptorImageInfo { sampler: self.sampler, image_view, image_layout: general }]));
             }
@@ -1697,6 +1770,7 @@ impl Tracer {
             hbao: u32::from(HBAO_KEPT.load(Relaxed)),
             full: FULL_RAYS.load(Relaxed),
             scale,
+            fog: u32::from(fog_in_normals()),
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let dispatch = |pipeline, width: u32, height: u32| unsafe {
@@ -1748,8 +1822,9 @@ impl Tracer {
             vk_.transition(surface, colour, layout, general);
         }
         vk_.transition(dest.this, colour, dest.layout, general);
-        if let Some(depth) = &depth {
+        if let Some((depth, normals)) = &inputs {
             vk_.transition(depth.this, depth.aspects(), depth.layout, general);
+            vk_.transition(normals.this, colour, normals.layout, general);
         }
         let synced = Instant::now();
         vk_.flush();
@@ -1758,8 +1833,9 @@ impl Tracer {
         if let Some(timing) = &mut self.timing {
             timing.sync(synced.elapsed());
         }
-        if let Some(depth) = &depth {
+        if let Some((depth, normals)) = &inputs {
             vk_.transition(depth.this, depth.aspects(), general, depth.layout);
+            vk_.transition(normals.this, colour, general, normals.layout);
         }
         vk_.transition(dest.this, colour, general, dest.layout);
         for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
@@ -1917,7 +1993,11 @@ impl Tracer {
 /// it misses those hidden occluders too. At
 /// full resolution the target's colour times the open share, with HBAO+'s scale and power, is
 /// blitted back over the target, so the passes after it see it as they saw
-/// HBAO+'s; with HBAO+ kept, the copied colour times the open share is mixed
+/// HBAO+'s. The colour is already fogged, so the darkening is scaled by the
+/// share of it the fog leaves, which [`fog_into_normals`] has the pixel
+/// shaders write into the normals target (a pixel whose shader writes none
+/// there takes the whole darkening); with HBAO+ kept, the copied colour
+/// times the open share is mixed
 /// with the colour HBAO+ darkened by the share of the four nearest points at
 /// the pixel's depth that the traced scene holds. Water draws go to a scene
 /// of their own, for the reflections; other draws that write no depth, and
@@ -1969,6 +2049,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
     if hooked {
         skin::hook(module);
         water::install(module);
+        fog_into_normals(module);
     }
     shadow::install(module);
     hooked
