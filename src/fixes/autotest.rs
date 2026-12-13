@@ -21,8 +21,8 @@
 //! setting back before the session ends), `aoopt 0|1|2` (the Ambient
 //! Occlusion option in memory, PC-system +0x124: off, SSAO, HBAO+; put it
 //! back to 2 before the session ends), `shsoft <degrees>` (the traced sun
-//! shadows' soft radius, 0 hard-edged), `shleaves 0|1` (whether the sun's
-//! rays test the leaves),
+//! shadows' soft radius, 0 hard-edged), `shleaves 0|1|2` (whether the sun's
+//! rays test the leaves; 2 also captures the leafy shaders' two-sided draws),
 //! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
 //! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
 
@@ -568,7 +568,10 @@ fn execute(line: &str, shots: &Path) {
             Some(radius) => super::rt::view::shadow::TEST_SOFT.store(radius.to_bits(), Relaxed),
             None => log_error("autotest: shsoft <sun radius in degrees, 0 hard>"),
         },
-        "shleaves" => super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
+        "shleaves" => {
+            super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
+            super::rt::view::TEST_TWO_SIDED.store(arg(0, 1) == 2, Relaxed);
+        }
         "grass" => {
             use super::grass_shadows as g;
             let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);

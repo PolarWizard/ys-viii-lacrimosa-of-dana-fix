@@ -234,7 +234,8 @@ impl Cutouts {
         // Cut-out textures not reported yet, with their draws and indices.
         let mut first: Vec<(ID3D11Texture2D, Mark, u32, u32)> = Vec::new();
         draws.retain_mut(|draw| {
-            let Some((texture, reference)) = &draw.texture else { return true };
+            // A two-sided draw is in the scene only as a leaf.
+            let Some((texture, reference)) = &draw.texture else { return !draw.two_sided };
             let Some(mark) = measured(texture) else {
                 if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
                     self.queued.push((texture.clone(), *reference));
@@ -242,7 +243,7 @@ impl Cutouts {
                 return false;
             };
             if mark.state == SOLID {
-                return true;
+                return !draw.two_sided;
             }
             if draw.leafy {
                 draw.leaf = self.leaf(d, texture, mark);

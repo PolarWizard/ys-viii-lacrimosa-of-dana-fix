@@ -120,6 +120,18 @@ pub static LAST_LEAVES: AtomicU32 = AtomicU32::new(0);
 /// out from them, and the bottom levels waiting to be destroyed.
 #[cfg(feature = "autotest")]
 pub static LAST_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// For the test harness: two-sided draws of the leafy shaders are captured
+/// too, and traced as leaves where their texture is a cut-out.
+#[cfg(feature = "autotest")]
+pub static TEST_TWO_SIDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether two-sided draws of the leafy shaders are captured.
+fn two_sided_leaves() -> bool {
+    #[cfg(feature = "autotest")]
+    return TEST_TWO_SIDED.load(Relaxed);
+    #[cfg(not(feature = "autotest"))]
+    false
+}
 static KEYS_DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 /// The world, view and projection matrices a model vertex shader's cb0
@@ -152,6 +164,8 @@ struct Draw {
     /// and its texture's alpha once it is.
     leafy: bool,
     leaf: Option<cutout::Leaf>,
+    /// Whether the draw is two-sided: in the scene only as a leaf.
+    two_sided: bool,
     /// A skinned draw's bone palette.
     bones: Option<Arc<[[f32; 4]]>>,
     /// Whether the draw's rasterizer state takes counter-clockwise triangles
@@ -546,11 +560,15 @@ unsafe fn capture(r: usize, entry: usize) {
         // draws), solid like the rest of it; left out, the occlusion would
         // not hold those parts.
         let mut front_ccw = false;
+        let mut two_sided = false;
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
             if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned {
-                return;
+                if !(leafy && two_sided_leaves()) {
+                    return;
+                }
+                two_sided = true;
             }
             front_ccw = desc.FrontCounterClockwise.as_bool();
         }
@@ -593,7 +611,7 @@ unsafe fn capture(r: usize, entry: usize) {
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far { None } else { colour_texture(context) };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, bones, front_ccw };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, two_sided, bones, front_ccw };
         if far {
             return water::push_far(draw, context, colour);
         }
@@ -1315,6 +1333,9 @@ impl Tracer {
             }
             if let Some(mesh) = self.meshes.get_mut(&key).filter(|_| vertices > 0) {
                 mesh.bounds = Some(bounds);
+                if mesh.leaf.is_some() {
+                    log(&format!("rt: a mesh of {} triangles is traced as a leaf, its vertices within {bounds:?}", key.2 / 3));
+                }
             }
         }
         for b in self.temp.drain(..) {
