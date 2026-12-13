@@ -13,13 +13,14 @@ use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
 use super::super::gpu::{Buffer, Res, err};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
-use super::{Draw, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply, tracing};
+use super::{Draw, Mesh, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply, tracing};
 use crate::fixes::commands;
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
@@ -50,11 +51,12 @@ const FLAT: f32 = 1.0;
 /// The first eight bytes of a marker's payload. No pointer, which is what an
 /// HBAO+ command's payload starts with, can be non-canonical like it.
 const MAGIC: u64 = 0x8000_5741_5445_5221;
-/// What a marker does, its payload's third value: run the water pass, start
-/// or end the backdrop.
-const WATER_PASS: i32 = 0;
+/// What a marker does, its payload's third value: run the water pass after
+/// layer 1 or after layer 2, start or end the backdrop.
+const AFTER_LAYER_1: i32 = 0;
 const BACKDROP_START: i32 = 1;
 const BACKDROP_END: i32 = 2;
+const AFTER_LAYER_2: i32 = 3;
 
 /// Water reflections: on from the config, switched with Numpad 4 in builds
 /// with developer keys.
@@ -106,10 +108,12 @@ impl Batch {
 
 /// The backdrop's depth: the context and depth texture its sea drew with,
 /// until the backdrop's end copies it into `copy`, which the water pass
-/// reads.
+/// reads; and the depth texture's width, height and format `copy` was last
+/// made for, whether or not that succeeded.
 struct Backdrop {
     drawn: Option<(ID3D11DeviceContext1, ID3D11Texture2D)>,
     copy: Option<ID3D11Texture2D>,
+    made_for: Option<(u32, u32, DXGI_FORMAT)>,
 }
 
 // The render thread's, as the view's state is; never dropped, as they hold
@@ -121,7 +125,7 @@ thread_local! {
     static WATER: ManuallyDrop<RefCell<Option<Water>>> = const { ManuallyDrop::new(RefCell::new(None)) };
     /// Whether the replay is between the backdrop's markers.
     static IN_BACKDROP: Cell<bool> = const { Cell::new(false) };
-    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copy: None })) };
+    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copy: None, made_for: None })) };
 }
 
 pub(super) fn reflecting() -> bool {
@@ -154,11 +158,21 @@ pub(super) fn in_backdrop() -> bool {
     IN_BACKDROP.get()
 }
 
+/// Whether a backdrop surface whose texture coordinates scroll is flat
+/// enough to be sea; clouds and falls are not.
+fn flat(mesh: &Mesh) -> bool {
+    mesh.bounds.is_some_and(|b| b[5] - b[2] < FLAT)
+}
+
 /// Adds a backdrop sea draw to what the next marker reflects, and notes the
 /// depth it draws into, which the backdrop's end copies. The backdrop draws
 /// into the main pass's colour and depth textures, which the water pass
 /// takes from it when no water draw follows.
 pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
+    // A surface already built and not flat is not sea, and needs no copy.
+    if TRACER.with(|t| Some(!flat(t.try_borrow().ok()?.as_ref()?.meshes.get(&draw.key())?))) == Some(true) {
+        return;
+    }
     let (Some(scene), Some(depth)) = (unsafe { targets(context, colour) }) else { return };
     BACKDROP.with(|b| {
         b.borrow_mut().drawn.get_or_insert_with(|| (context.clone(), depth.clone()));
@@ -183,21 +197,19 @@ fn end_backdrop() {
         let Some((context, depth)) = b.drawn.take() else { return };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { depth.GetDesc(&mut desc) };
-        let fits = b.copy.as_ref().is_some_and(|copy| {
-            let mut have = D3D11_TEXTURE2D_DESC::default();
-            unsafe { copy.GetDesc(&mut have) };
-            (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
-        });
-        if !fits {
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let size = (desc.Width, desc.Height, desc.Format);
+        // Made again only when the depth texture changes, so a failure is
+        // not retried each frame.
+        if b.made_for != Some(size) {
+            b.made_for = Some(size);
+            // Bound as the depth texture is, so DXVK makes it a depth image
+            // like it, which shaders can also read.
+            desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
             let mut copy = None;
             let made = unsafe { depth.GetDevice() }.and_then(|device| unsafe { device.CreateTexture2D(&desc, None, Some(&mut copy)) });
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if let Err(e) = made
-                && !LOGGED.swap(true, Relaxed)
-            {
+            if let Err(e) = made {
                 log_error(&format!("rt: no copy of the backdrop's depth, the far sea is not reflected: {e}"));
             }
             b.copy = copy;
@@ -229,7 +241,7 @@ pub(super) fn run_marker(entry: usize) {
     match unsafe { read::<i32>(read::<usize>(entry + 8) + 8) } {
         BACKDROP_START => IN_BACKDROP.set(true),
         BACKDROP_END => end_backdrop(),
-        _ => run(),
+        kind => run(kind == AFTER_LAYER_2),
     }
 }
 
@@ -271,11 +283,10 @@ fn after_flush(ctx: &Context, first: bool) {
             last.store(running.swap(0, Relaxed), Relaxed);
         }
     }
-    if !record_marker(ctx, WATER_PASS) && first {
+    if !record_marker(ctx, if first { AFTER_LAYER_1 } else { AFTER_LAYER_2 }) && first {
         // Nothing reflects them, and they hold the game's buffers.
         BATCH.with(|b| *b.borrow_mut() = Batch::EMPTY);
         UNBUILT.with(|u| u.borrow_mut().clear());
-        BACKDROP.with(|b| b.borrow_mut().drawn = None);
         #[cfg(feature = "autotest")]
         for counter in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES] {
             counter.store(0, Relaxed);
@@ -326,7 +337,11 @@ fn after_flush(ctx: &Context, first: bool) {
 /// family 32, like the backdrop's clouds, which write no depth, and its
 /// rivers. The main pass's water mesh ends at a straight line short of the
 /// horizon, and the depth buffer, cleared before the main pass, holds the sky
-/// over the backdrop's sea.
+/// over the backdrop's sea. In the 40 backdrop models under `map/bg*`, the
+/// nodes of render types 93 and 94, the two drawn with `32u` vertex shaders,
+/// are water by name and material (sea, lake, pool, river, falls and swamp),
+/// clouds, ground fog and smoke with an alpha-test chunk (`ALTT`) like the
+/// clouds, and sky fog domes.
 ///
 /// # Why it works
 ///
@@ -387,20 +402,6 @@ fn after_flush(ctx: &Context, first: bool) {
 /// infinitely far; toward the screen's edges the screen gives way to them.
 /// Where neither holds sky, it takes a running average of the sky pixels in
 /// the top of the frame.
-/// The backdrop's sea is a second water scene in the same structure, under
-/// its own instance mask. Hooks before and after the backdrop's call record
-/// markers, commands of type 0x14 like the pass's own. Between them, a draw
-/// whose vertex shader is a `32u` variant is kept for the next water pass,
-/// not the scene, and the pass places those whose mesh is flat within a
-/// meter. At the second marker, before the main pass clears it, the depth
-/// texture is copied into a texture of its format that shaders read. Where
-/// the depth buffer holds the sky and the eye's ray finds no water, a second
-/// ray looks for the backdrop's sea, no farther than the copied depth's point
-/// by the backdrop's projection, so the sea behind an island, the lone tree or
-/// the far shore is not found. The far sea mirrors as the near water does,
-/// and as the mirrored ray depends only on the eye's ray, the two join with
-/// no seam where the near water ends. The pass unprojects the depth buffer
-/// with the traced frame's projection, which the main pass's draws share.
 /// It is mixed into the water's colour by Schlick's Fresnel with water's
 /// reflectance of 0.02 head on, so looking down the water keeps the game's
 /// look and at grazing angles it mirrors, and faded out as the surface turns
@@ -408,6 +409,25 @@ fn after_flush(ctx: &Context, first: bool) {
 /// pixels are read and written, into an output holding a copy of the scene
 /// colour's rectangle, which is copied back over the scene colour, so the
 /// effects and post-processing after it draw on top.
+///
+/// The backdrop's sea is a second water scene in the same structure, under
+/// its own instance mask. Hooks before and after the backdrop's call record
+/// markers, commands of type 0x14 like the pass's own. Between them, a draw
+/// whose vertex shader is a `32u` variant is kept for a water pass, not the
+/// scene, and the pass places those whose mesh is flat within a meter; one
+/// whose mesh is already built and not flat is dropped at once. The sea goes
+/// into the pass after layer 1 when water was drawn in layer 1, else into
+/// the pass after layer 2, so it is reflected once whichever layer holds the
+/// map's water, and also where no water of the map is in view. At the second
+/// marker, before the main pass clears it, the depth texture is copied into
+/// a texture made like it that shaders also read. Where the depth buffer
+/// holds the sky and the eye's ray finds no water, a second ray looks for the
+/// backdrop's sea, no farther than the copied depth's point by the
+/// backdrop's projection, so the sea behind an island, the lone tree or the
+/// far shore is not found. The far sea mirrors as the near water does, and
+/// as the mirrored ray depends only on the eye's ray, the two join with no
+/// seam where the near water ends. The pass unprojects the depth buffer with
+/// the traced frame's projection, which the main pass's draws share.
 pub(super) fn install(module: &ModuleInfo) {
     const AFTER_LAYER_1_SIG: &str = "C7 44 24 20 01 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
          E8 ?? ?? ?? ??    41 B8 FF FF FF FF";
@@ -426,11 +446,12 @@ pub(super) fn install(module: &ModuleInfo) {
     if !commands::init(module) {
         return;
     }
-    if hook_at(module, "rt (water, layer 1)", first, |ctx| after_flush(ctx, true))
-        && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false))
+    if !(hook_at(module, "rt (water, layer 1)", first, |ctx| after_flush(ctx, true))
+        && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false)))
     {
-        log("rt: water reflections ready (Numpad 4)");
+        return;
     }
+    log("rt: water reflections ready (Numpad 4)");
     let Some(backdrop) = find(module, &SignatureHook { tag: "rt (water, backdrop)", signature: BACKDROP_SIG, offset: 0 }) else { return };
     // The end goes in first, so a start is never recorded without it.
     if hook_at(module, "rt (water, backdrop end)", backdrop + AFTER_BACKDROP, |ctx| {
@@ -443,15 +464,22 @@ pub(super) fn install(module: &ModuleInfo) {
     }
 }
 
-/// Runs the water pass for the draws since the last marker.
-pub(super) fn run() {
-    let batch = BATCH.with(|b| std::mem::replace(&mut *b.borrow_mut(), Batch::EMPTY));
+/// Runs the water pass for the draws since the last marker; `last` is the
+/// marker after layer 2. While no water draw came, the backdrop's sea waits
+/// for that marker.
+fn run(last: bool) {
+    let Some(batch) = BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        (last || !b.draws.is_empty()).then(|| std::mem::replace(&mut *b, Batch::EMPTY))
+    }) else {
+        return;
+    };
     #[cfg(feature = "autotest")]
     {
-        RUNNING[0].fetch_add(batch.draws.len() as u32, Relaxed);
+        RUNNING[0].fetch_add((batch.draws.len() + batch.far.len()) as u32, Relaxed);
         RUNNING[4].fetch_add(1, Relaxed);
     }
-    let Some(vk_) = INTEROP.get().filter(|_| !batch.draws.is_empty()) else { return };
+    let Some(vk_) = INTEROP.get().filter(|_| !batch.draws.is_empty() || !batch.far.is_empty()) else { return };
     TRACER.with(|tracer| {
         let mut tracer = tracer.borrow_mut();
         let Some(tracer) = tracer.as_mut() else { return };
@@ -756,9 +784,7 @@ impl Water {
                 UNBUILT.with(|u| u.borrow_mut().push(draw));
                 continue;
             };
-            // Of the backdrop's surfaces whose texture coordinates scroll,
-            // the sea is flat; clouds and falls are not.
-            if far && !mesh.bounds.is_some_and(|b| b[5] - b[2] < FLAT) {
+            if far && !flat(mesh) {
                 continue;
             }
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
@@ -823,13 +849,11 @@ impl Water {
         let depth_view = depth_view_of(&depth)?;
         slot.views.push(depth_view);
         // The backdrop's depth, copied at its end; while no backdrop sea is
-        // placed the shader reads none, and the binding takes the depth.
-        let far_depth = match BACKDROP.with(|b| b.borrow().copy.clone()).filter(|_| backdrop[0] != 0.0) {
-            Some(copy) => {
-                let surface = unsafe { Surface::of(&copy) }?;
-                if !surface.usage.contains(vk::ImageUsageFlags::SAMPLED) {
-                    return Err("the backdrop's depth copy cannot be sampled".into());
-                }
+        // placed, or the copy cannot be read, the shader reads none, the
+        // binding takes the depth, and the near water reflects alone.
+        let copied = BACKDROP.with(|b| b.borrow().copy.clone()).filter(|_| backdrop[0] != 0.0);
+        let far_depth = match copied.and_then(|copy| unsafe { Surface::of(&copy) }.ok()).filter(|s| s.usage.contains(vk::ImageUsageFlags::SAMPLED)) {
+            Some(surface) => {
                 let view = depth_view_of(&surface)?;
                 slot.views.push(view);
                 Some((surface, view))
