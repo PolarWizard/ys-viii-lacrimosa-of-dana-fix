@@ -185,11 +185,12 @@ impl Cutouts {
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("cut-out descriptor set layout"))?;
-        // A set per texture measured and per alpha copied in one frame.
+        // A set per texture measured and per alpha copied in one frame. Each
+        // set takes both bindings' descriptors from the pool, written or not.
         let sets = MAX_MEASURED + ENTRIES as u32;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: sets },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: MAX_MEASURED },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: sets },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&pool_sizes), None) }
             .map_err(err("cut-out descriptor pool"))?;
