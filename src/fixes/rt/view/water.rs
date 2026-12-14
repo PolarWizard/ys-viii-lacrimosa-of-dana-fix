@@ -697,7 +697,16 @@ pub(super) struct Params {
     records: [u32; 2],
 }
 
-const _: () = assert!(std::mem::offset_of!(Params, records) == 224, "water.comp's std430 places `records` at 224");
+// Where water.comp's std430 block places each member, the recall's dispatch
+// in whole groups of 8, and a marker's first value no pointer can equal.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Params, unproject) == 64 && offset_of!(Params, view) == 128 && offset_of!(Params, rect) == 192);
+    assert!(offset_of!(Params, show) == 208 && offset_of!(Params, backdrop) == 212 && offset_of!(Params, records) == 224);
+    assert!(size_of::<Params>() == 232);
+    assert!(RECALL[0].is_multiple_of(8) && RECALL[1].is_multiple_of(8));
+    assert!(MAGIC >> 47 != 0 && MAGIC >> 47 != 0x1ffff);
+};
 
 /// For the test harness, whether the reflected rays leave the leaves out.
 #[cfg(feature = "autotest")]
