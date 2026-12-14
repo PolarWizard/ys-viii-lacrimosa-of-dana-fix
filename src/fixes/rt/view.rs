@@ -1250,6 +1250,21 @@ fn volume(m: &[f32]) -> f32 {
     m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
 }
 
+/// The game's row-vector matrix `t` (translation in row 3) as a Vulkan
+/// instance transform, which acts on column vectors: the transpose without
+/// its last row.
+fn instance_transform(t: &[f32; 16]) -> vk::TransformMatrixKHR {
+    vk::TransformMatrixKHR { matrix: [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14]] }
+}
+
+/// Whether an instance placed by `t`, from model to view space, needs its
+/// triangles' facing flipped for a ray to cull the faces the game's
+/// rasterizer culls: when `t` mirrors, unless the draw takes
+/// counter-clockwise triangles as front faces.
+fn flips_facing(t: &[f32; 16], front_ccw: bool) -> bool {
+    (volume(t) < 0.0) != front_ccw
+}
+
 /// The view matrix most of the frame's draws were recorded with, the grass
 /// shaders' aside, many of which the late passes draw, unless there are no
 /// others.
@@ -2406,9 +2421,9 @@ impl Tracer {
             for world in draw.group.as_deref().unwrap_or(&single) {
                 let w = multiply(&world.map(f64::from), &wide_view);
                 let t = w.map(|x| x as f32);
-                let flags = if (volume(&t) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
+                let flags = if flips_facing(&t, draw.front_ccw) { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
                 let instance = vk::AccelerationStructureInstanceKHR {
-                    transform: vk::TransformMatrixKHR { matrix: [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14]] },
+                    transform: instance_transform(&t),
                     instance_custom_index_and_mask: vk::Packed24_8::new(index, mask),
                     instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
                     acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },

@@ -979,7 +979,7 @@ impl Water {
             covered = Some(covered.map_or(r, |c| [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])]));
             let w = world_view.map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR { matrix: [w[0], w[4], w[8], w[12], w[1], w[5], w[9], w[13], w[2], w[6], w[10], w[14]] },
+                transform: super::instance_transform(&w),
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, if far { FAR_SEA } else { NEAR_WATER }),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
