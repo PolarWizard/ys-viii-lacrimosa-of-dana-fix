@@ -149,7 +149,8 @@ fn at_ramp(ctx: &mut Context) {
 
 /// D, on a step the accumulator paid for while the draw side runs: the
 /// sights' clear on the first step after a draw, one ramp step for each
-/// recorded actor, and on a catch-up step the HUD's ailment hand-off.
+/// recorded actor still in the object list, and on a catch-up step the HUD's
+/// ailment hand-off.
 /// Returns the ramp steps run.
 pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
     if !catch_up {
@@ -161,7 +162,11 @@ pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
         return 0;
     }
     let d = unsafe { read::<f32>(gm + WORLD_STEP) } * 0.1;
-    let ramps = ramps();
+    let mut ramps = ramps();
+    if !ramps.is_empty() {
+        let live = super::interp::objects(cglobal);
+        ramps.retain(|(actor, _)| live.contains(actor));
+    }
     for &(actor, target) in ramps.iter() {
         let alpha = unsafe { read::<f32>(actor + TARGET_ALPHA) };
         let next = ramp(alpha, target, d);
@@ -474,8 +479,10 @@ fn mencap_fade(ctx: &mut Context, k: f32) {
 ///   sets XMM6 to the current value, so both of its compares fail and it
 ///   draws the value unchanged. D runs the same ramp, with the zeroing below
 ///   0.001, once per paid step for every recorded actor, with GM+0x185738 as
-///   the step finds it, and F empties the list. An actor ramps once per paid
-///   step exactly when the draw before the batch drew it, under every
+///   the step finds it, and F empties the list. D first drops the actors that
+///   are no longer in the object list `[CGame+0x2e61e0]`, so an actor deleted
+///   since the draw recorded it is never written. An actor ramps once per
+///   paid step exactly when the draw before the batch drew it, under every
 ///   condition that draw tested. At 60 FPS every step reads the value it
 ///   reads in vanilla, and the draw shows each value one frame later.
 /// - Ailment hand-off: the draw's own move stays. A copy runs at D only on a

@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use grapnel::Context;
 
+pub(super) use models::objects;
 use super::game_main;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log};
 
