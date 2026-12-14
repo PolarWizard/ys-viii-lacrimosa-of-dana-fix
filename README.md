@@ -73,7 +73,7 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 - Edit `<game folder>/scripts/ys_viii_lacrimosa_of_dana_fix.toml`
 
 ## License
-Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`. The release's `LICENSES` also holds the licenses of DXVK (zlib), the libraries built into DXVK's DLLs (MIT) and Ultimate ASI Loader (MIT), which ship in its zip.
+Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`. The release's `LICENSES` also holds the licenses of DXVK (zlib), the libraries built into DXVK's DLLs (MIT, with a BSD-3-Clause part in winpthreads) and Ultimate ASI Loader (MIT), which ship in its zip.
 
 ## Special Thanks
 - Thank you [SUWSF](https://github.com/PhantomGamers/SUWSF) for the Ys VIII patches the stretched HUD option follows!
