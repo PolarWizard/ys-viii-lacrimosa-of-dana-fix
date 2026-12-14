@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU32;
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
@@ -152,7 +152,7 @@ pub(super) fn reflecting() -> bool {
 unsafe fn targets(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) -> (Option<ID3D11Texture2D>, Option<ID3D11Texture2D>) {
     let mut depth = None;
     unsafe { context.OMGetRenderTargets(None, Some(&mut depth)) };
-    let texture = |view: Option<windows::Win32::Graphics::Direct3D11::ID3D11Resource>| view.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
+    let texture = |view: Option<ID3D11Resource>| view.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
     (texture(unsafe { colour.GetResource() }.ok()), texture(depth.and_then(|d| unsafe { d.GetResource() }.ok())))
 }
 
@@ -199,7 +199,8 @@ fn flat(mesh: &Mesh) -> bool {
 /// takes from it when no water draw follows.
 pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
     // A surface already built and not flat is not sea, and needs no copy.
-    if TRACER.with(|t| Some(!flat(t.try_borrow().ok()?.as_ref()?.meshes.get(&draw.key())?))) == Some(true) {
+    let built_not_flat = TRACER.with(|t| t.try_borrow().ok()?.as_ref()?.meshes.get(&draw.key()).map(|mesh| !flat(mesh))).unwrap_or(false);
+    if built_not_flat {
         return;
     }
     let (Some(scene), Some(depth)) = (unsafe { targets(context, colour) }) else { return };
