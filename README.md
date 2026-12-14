@@ -76,5 +76,4 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`. The release's `LICENSES` also holds the licenses of DXVK (zlib), the libraries built into DXVK's DLLs (MIT, with a BSD-3-Clause part in winpthreads) and Ultimate ASI Loader (MIT), which ship in its zip.
 
 ## Special Thanks
-- Thank you [SUWSF](https://github.com/PhantomGamers/SUWSF) for the Ys VIII patches the stretched HUD option follows!
 - Thank you [DXVK](https://github.com/doitsujin/dxvk), included in the release, for the Vulkan device the ray tracing runs on!
