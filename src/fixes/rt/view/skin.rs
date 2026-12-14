@@ -218,13 +218,13 @@ pub(super) fn next_frame() {
 }
 
 /// Hooks `Gfx_UploadCB` right after it copies constants into the ring.
-pub(super) fn hook(module: &ModuleInfo) -> bool {
+pub(super) fn hook(module: &ModuleInfo) {
     // MOVSXD R8,EDI; MOV RDX,R14; SHR EBX,4; CALL memcpy; then the hooked
     // MOVSXD RDX,[R12+0x644d8].
     const UPLOAD_CB_SIG: &str = "4C 63 C7    49 8B D6    C1 EB 04    E8 ?? ?? ?? ??    49 63 94 24 D8 44 06 00";
     let tag = "rt (bone palettes)";
-    let Some(at) = find(module, &SignatureHook { tag, signature: UPLOAD_CB_SIG, offset: 0xe }) else { return false };
-    hook_at(module, tag, at, |ctx| unsafe { record(ctx) })
+    let Some(at) = find(module, &SignatureHook { tag, signature: UPLOAD_CB_SIG, offset: 0xe }) else { return };
+    hook_at(module, tag, at, |ctx| unsafe { record(ctx) });
 }
 
 /// The skinning shader's push constants.

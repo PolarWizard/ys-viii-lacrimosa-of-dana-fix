@@ -238,7 +238,7 @@ pub fn after_device_creation(device: *mut c_void) {
         return;
     }
     let Some(this) = unsafe { IUnknown::from_raw_borrowed(&device) }.and_then(|device| device.cast::<IDXGIVkInteropDevice>().ok()) else {
-        log_error("rt: the D3D11 device has no DXVK interop interface");
+        log_error("rt: the D3D11 device has no DXVK interop interface, ray tracing off");
         return;
     };
     let mut interop = Interop {
@@ -254,15 +254,15 @@ pub fn after_device_creation(device: *mut c_void) {
         interop.this.get_submission_queue(&mut interop.queue, &mut interop.queue_family);
     }
     if interop.device.as_raw() != vulkan::ray_tracing_device() {
-        log_error("rt: DXVK's device is not the one created with ray tracing");
+        log_error("rt: DXVK's device is not the one created with ray tracing, ray tracing off");
         return;
     }
     log(&format!("rt: DXVK device {:#x}, queue family {}", interop.device.as_raw(), interop.queue_family));
     let interop = INTEROP.get_or_init(|| interop);
     match selftest::run(vulkan::get_instance_proc_addr(), interop) {
         Ok(t) if t == [1.0, 1.0, -1.0, -1.0] => log(&format!("rt: self-test passed (hit distances {t:?})")),
-        Ok(t) => return log_error(&format!("rt: self-test FAILED (hit distances {t:?}, expected [1, 1, -1, -1])")),
-        Err(e) => return log_error(&format!("rt: self-test failed: {e}")),
+        Ok(t) => return log_error(&format!("rt: self-test FAILED (hit distances {t:?}, expected [1, 1, -1, -1]), ray tracing off")),
+        Err(e) => return log_error(&format!("rt: self-test failed, ray tracing off: {e}")),
     }
     if let Ok(exe) = unsafe { GetModuleHandleW(None) } {
         let module = ModuleInfo::new(exe);

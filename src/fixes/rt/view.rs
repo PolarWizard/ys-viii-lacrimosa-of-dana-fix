@@ -389,17 +389,16 @@ fn fog_in_normals() -> bool {
 /// `f` as a normal. With the traced occlusion off, the check reads the
 /// player's option, so the normals target holds what that option's reader
 /// expects.
-fn fog_into_normals(module: &ModuleInfo) -> bool {
+fn fog_into_normals(module: &ModuleInfo) {
     const SETTINGS_CHECK_SIG: &str = "83 78 4C 02    75 08    41 C7 46 18 00 00 00 41";
     let tag = "rt (fog into the normals)";
-    let Some(at) = find(module, &SignatureHook { tag, signature: SETTINGS_CHECK_SIG, offset: 0 }) else { return false };
+    let Some(at) = find(module, &SignatureHook { tag, signature: SETTINGS_CHECK_SIG, offset: 0 }) else { return };
     let hooked = hook_at(module, tag, at, |ctx| {
         if fog_in_normals() {
             ctx.rax = AO_STAND_INS[1].as_ptr() as u64;
         }
     });
     FOG_HOOKED.store(hooked, Relaxed);
-    hooked
 }
 
 /// Makes the `[ray_tracing]` switches, not the game's Ambient Occlusion
@@ -2863,7 +2862,7 @@ impl Tracer {
 /// of the resolution instead of half, for less than half the rays: creases come out softer and lighter, as each occlusion
 /// pixel and each averaged block then covers one and a half times the
 /// screen in each direction.
-pub fn capture_scene(module: &ModuleInfo) -> bool {
+pub fn capture_scene(module: &ModuleInfo) {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \
          48 63 89 D8 44 06 00    48 8B 05 ?? ?? ?? ??";
@@ -2876,12 +2875,15 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
     fn sig(tag: &'static str, signature: &'static str) -> SignatureHook {
         SignatureHook { tag, signature, offset: 0 }
     }
+    fn not_applied() {
+        log_error("rt: scene capture not applied, ray tracing off -- see the lines above");
+    }
     let (Some(record), Some(alloc), Some(draw)) = (
         find(module, &sig("rt (constant record)", RECORD_CB_SIG)),
         find(module, &sig("rt (constant allocation)", ALLOC_CB_SIG)),
         find(module, &sig("rt (draw)", DRAW_SIG)),
     ) else {
-        return false;
+        return not_applied();
     };
     // MOV RAX,[g_CurCBMapped] at +0x3b; MOV RAX,[g_CBForNextRecord] at +0x42.
     let mapped = rip_target(alloc + 0x3b, 3, 7);
@@ -2893,25 +2895,26 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
             }
         });
     CAPTURING.store(hooked, Relaxed);
-    // Without it static meshes still trace, and skinned draws find no palette.
-    if hooked {
-        // Without both, the grass shaders' draws stay out of the scene.
-        if grass_shadows::find_identity(module)
-            && let Some(update) = find(module, &sig("rt (instance records)", UPDATE_HOLDER_SIG))
-        {
-            hook_at(module, "rt (instance records)", update, |ctx| {
-                if tracing() && groups_traced() {
-                    unsafe { record_group(ctx) };
-                }
-            });
-        }
-        skin::hook(module);
-        water::install(module);
-        fog_into_normals(module);
-        follow_switches_over_ao_option(module);
+    if !hooked {
+        return not_applied();
     }
+    // Without both, the grass shaders' draws stay out of the scene.
+    if grass_shadows::find_identity(module)
+        && let Some(update) = find(module, &sig("rt (instance records)", UPDATE_HOLDER_SIG))
+    {
+        hook_at(module, "rt (instance records)", update, |ctx| {
+            if tracing() && groups_traced() {
+                unsafe { record_group(ctx) };
+            }
+        });
+    }
+    // Without the palette hook, static meshes still trace and skinned draws find no palette.
+    skin::hook(module);
+    water::install(module);
+    fog_into_normals(module);
+    follow_switches_over_ao_option(module);
     shadow::install(module);
-    hooked
+    log("rt: scene capture applied");
 }
 
 #[cfg(test)]
