@@ -81,8 +81,9 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 ///
 /// # Logo movie
 ///
-/// How it was found: `App_Run` calls `Movie_Open(CGlobal, "logo", 1, 2, 4, -1)`
-/// once, just before the main loop; the signature is that call with its
+/// How it was found: `App_Run` (0x1401c4910) calls
+/// `Movie_Open(CGlobal, "logo", 1, 2, 4, -1)` (0x1401c6d80) once, at
+/// 0x1401c49dc just before the main loop; the signature is that call with its
 /// argument setup.
 ///
 /// Why it works: the call becomes a NOP, so no movie object is made. That is
@@ -93,10 +94,11 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 ///
 /// # Load request
 ///
-/// How it was found: `SaveSlot_LoadSelect`, which the title calls in its
-/// load step, ends with `SaveData_RequestLoad(..., mode 2, slot -1)`; the
-/// signature is that call with its argument stores, hooked after the mode and
-/// slot are on the stack. RBX holds CGame.
+/// How it was found: `SaveSlot_LoadSelect` (0x1401bbf90), which the title
+/// calls in its load step, ends with `SaveData_RequestLoad(..., mode 2,
+/// slot -1)` (0x140039120, called at 0x1401bc0ee); the signature is that call
+/// with its argument stores, hooked at 0x1401bc0e3, after the mode and slot
+/// are on the stack. RBX holds CGame.
 ///
 /// Why it works: with a slot of 0 or more and a mode other than 2, the
 /// request names that slot itself (`data%04d`) and opens no dialog, the shape
