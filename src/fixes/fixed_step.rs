@@ -691,15 +691,17 @@ where
 /// be with `cap` 0. A `cap` below 15 is raised to 15: 4 steps a frame at a
 /// lower rate would run the game slower than real time. On from the first
 /// frame if `on`; off, the game's own loop runs as it does without the fix,
-/// and the hooks still go in. F8 switches it off and on while the game
-/// window is in front. The camera, the models and the actors are drawn
-/// between the last two steps (`interp`), which F5 switches off and on while
-/// the step runs, F9 the models and actors alone, F4 the effects alone, and
-/// F3 the popups, the billboard matrix, debris, damage numbers, bubble tails,
-/// the map clock and menu tweens alone. Trail ribbons move in 60 Hz steps.
-/// The draw's own clocks and state changes follow the steps too
-/// (`draw_side`). F6 caps the frame rate at 60, 40 or 30 FPS, or not at all,
-/// with the step on or off.
+/// and the hooks still go in. The camera, the models and the actors are
+/// drawn between the last two steps (`interp`), and so are the effects and
+/// the weather, and the popups, the billboard matrix, debris, damage numbers,
+/// bubble tails, the map clock, menu tweens and the SP and EXP orbs. Trail
+/// ribbons keep their 60 Hz samples; only the newest segment follows the
+/// blended place. The draw's own clocks and state changes follow the steps
+/// too (`draw_side`). In builds with developer keys, while the game window
+/// is in front, F8 switches the step off and on, and while it runs F5
+/// switches the interpolation, F9 the models and actors alone, F4 the
+/// effects and the weather alone, and F3 the rest alone; F6 caps the frame
+/// rate at 60, 40 or 30 FPS, or not at all, with the step on or off.
 ///
 /// # How it was found
 ///

@@ -84,7 +84,7 @@ const MOVIE_VARIABLE: u64 = 0x8000; // in a track's flags: the target is no inst
 /// `Project_WorldToVirtual(position, out, projection, view)`.
 type ProjectFn = unsafe extern "system" fn(usize, usize, usize, usize);
 
-/// F3's value, set before each frame.
+/// Interpolation on and F3 not off, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// `g_CStrPopupList` and its count.
 static POPUP_LIST: AtomicUsize = AtomicUsize::new(0);
@@ -673,9 +673,9 @@ impl Channel for Hud {
 /// the draw: the skill and EXP popups follow their actor, item sprites and
 /// ripples face the drawn camera, debris, damage numbers, speech bubble
 /// tails, Flash menu tweens and the SP and EXP orbs move between the last
-/// two steps, and water and swaying plants run on a blended map clock. F3
-/// switches it off and on while interpolation runs, and every F8 switch-on
-/// turns it on.
+/// two steps, and water and swaying plants run on a blended map clock. In
+/// builds with developer keys, F3 switches it off and on while
+/// interpolation runs, and every F8 switch-on turns it on.
 ///
 /// # How it was found
 ///
@@ -819,8 +819,9 @@ impl Channel for Hud {
 /// - A snapped draw of the window holds every blend until the next D and
 ///   drops the kept Flash slots. The popups and the billboard matrix are
 ///   still rebuilt, from the camera and actors as that draw shows them.
-/// - With F3, F5 or F8 off, D keeps nothing, A and B return at once, and
-///   the store hook returns before it reads anything.
+/// - With the step, the interpolation or this channel off, D keeps nothing,
+///   A and B return at once, and the store hook returns before it reads
+///   anything.
 pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Hud> {
     const POPUP_UPDATE_SIG: &str = "48 8B C4    55    41 56    48 81 EC C8 00 00 00    48 63 2D ?? ?? ?? ??    \
          4C 8B 35 ?? ?? ?? ??    48 85 ED    0F 8E";

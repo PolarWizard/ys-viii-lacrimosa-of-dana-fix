@@ -49,7 +49,7 @@ type Mtx = [f32; 16];
 static IN_STEP: AtomicBool = AtomicBool::new(false);
 /// A sets it and B clears it.
 static IN_DRAW: AtomicBool = AtomicBool::new(false);
-/// F9's value, set before each frame.
+/// Interpolation on and F9 not off, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// `Actor_PerFrameFlagReset`, the slot-13 function of the actor classes.
 static ACTOR_RESET: AtomicUsize = AtomicUsize::new(0);
@@ -628,9 +628,9 @@ impl Channel for Models {
 
 /// Blends every model a step poses, and the actors that own them, between
 /// the last two steps inside the draw window: each node's world matrix,
-/// each bone palette, and the actor's world matrix and ground point. F9
-/// switches it off and on while interpolation runs, and every F8 switch-on
-/// turns it on.
+/// each bone palette, and the actor's world matrix and ground point. In
+/// builds with developer keys, F9 switches it off and on while
+/// interpolation runs, and every F8 switch-on turns it on.
 ///
 /// # How it was found
 ///
@@ -748,8 +748,9 @@ impl Channel for Models {
 ///   whose parent's root is not blended is not blended either, through
 ///   every level of a chain, so it stays on the parent's node. Its +0x3d0 is
 ///   not the node's motion and keeps the 3-unit limit.
-/// - With F9, F5 or F8 off, the registry is empty and every hook returns at
-///   once except `Model_Free`'s, which finds nothing to drop.
+/// - With the step, the interpolation or this channel off, the registry is
+///   empty: `Model_Free`'s hook finds nothing to drop, and the party and
+///   IK-reset hooks only pass the discontinuity to the effect channel.
 /// - The HP gauge and anything else anchored to a node follow through the
 ///   node blend.
 /// - Inside the window the funnel registers nothing. B's restore takes the

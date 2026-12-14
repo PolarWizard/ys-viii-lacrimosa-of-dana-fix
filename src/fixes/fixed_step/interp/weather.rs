@@ -24,7 +24,7 @@ struct Layout {
 }
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
-/// F4's value, set before each frame.
+/// Interpolation on and F4 not off, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// A sets it and B clears it.
 static IN_DRAW: AtomicBool = AtomicBool::new(false);
@@ -189,9 +189,9 @@ impl Channel for Weather {
 
 /// Blends the four corners of every weather particle between the last two
 /// steps inside the draw window, so rain, snow and spores move at the
-/// display rate. F4 switches it with the effects, while interpolation runs,
-/// and every F8 switch-on turns it on. A particle's fade keeps the last
-/// step's value.
+/// display rate. In builds with developer keys, F4 switches it with the
+/// effects while interpolation runs, and every F8 switch-on turns it on. A
+/// particle's fade keeps the last step's value.
 ///
 /// # How it was found
 ///
@@ -240,8 +240,8 @@ impl Channel for Weather {
 /// - Nothing frees, spawns or moves a particle inside the window: the list
 ///   changes only in the step, the purge and the script commands, so B
 ///   writes to the entries A wrote to.
-/// - A snapped draw shows cur. With F4, F5 or F8 off, D keeps nothing and A
-///   and B return at once.
+/// - A snapped draw shows cur. With the step, the interpolation or the
+///   effects off, D keeps nothing and A and B return at once.
 pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Weather> {
     const BUILD_SIG: &str = "48 89 5C 24 08    48 89 6C 24 10    48 89 74 24 18    48 89 7C 24 20    41 56    41 57    \
          4C 8B 35 ?? ?? ?? ??    48 8D 1D ?? ?? ?? ??    48 63 2D ?? ?? ?? ??    4C 8D 3D";

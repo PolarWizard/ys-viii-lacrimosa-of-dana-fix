@@ -65,7 +65,7 @@ const MAX_UV: f32 = 0.1;
 const MAX_AXES: f32 = 0.35;
 const MAX_SPIN: f32 = 90.0;
 
-/// F4's value, set before each frame.
+/// Interpolation on and F4 not off, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// A sets it and B clears it.
 static IN_DRAW: AtomicBool = AtomicBool::new(false);
@@ -565,8 +565,9 @@ impl Channel for Effects {
 /// window: the translation and the rotation of its final matrix, its position,
 /// its keyed size, and its keyed look: sprite spin, colour multiplier and add,
 /// UV scroll and rectangle, and glow. Sprites, meshes, projectiles and hit
-/// sparks then move, spin, fade and scroll at the display rate. F4 switches it
-/// off and on while interpolation runs, and every F8 switch-on turns it on.
+/// sparks then move, spin, fade and scroll at the display rate. In builds
+/// with developer keys, F4 switches it off and on while interpolation runs,
+/// and every F8 switch-on turns it on.
 /// The newest segment of a trail ribbon follows the blended place; the older
 /// ones stay as sampled. Gravity drop keeps the last step's values.
 ///
@@ -710,7 +711,7 @@ impl Channel for Effects {
 ///   step, a changed tree or parent), or an actor's +0x3d0 that A did not
 ///   blend. An element that points at one of them is drawn as the step left
 ///   it, with its owner. A bullet's matrices are never held, so projectiles
-///   blend. With F9 off nothing is held.
+///   blend. With the model channel off nothing is held.
 /// - A screen-space element's +0x1a0 is in canvas units, where 8 units would
 ///   stop fast HUD motion, so it has no move limit. A spawn places it as a
 ///   new handle. It counts neither as `far` nor in the largest move, which
@@ -740,8 +741,8 @@ impl Channel for Effects {
 ///   element for two steps: the step they came in, and the next, in which
 ///   the elements attached to a moved actor follow it. `Map_Load` snaps the
 ///   window, and `EfxMgr_ClearInstances` leaves no handle to match.
-/// - With F4, F5 or F8 off, D keeps no prev, A and B return at once, and so
-///   does every discontinuity hook.
+/// - With the step, the interpolation or this channel off, D keeps no prev,
+///   A and B return at once, and so does every discontinuity hook.
 pub(super) fn channel() -> Effects {
     Effects
 }

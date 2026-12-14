@@ -46,7 +46,7 @@ struct Cut {
 }
 
 struct Window {
-    /// The fixed step and F5 both on; the limiter hook sets it before each frame.
+    /// The fixed step and its interpolation both on; the limiter hook sets it before each frame.
     active: bool,
     /// The last step's weight in the next draw, set with `active`.
     alpha: f32,
@@ -185,11 +185,13 @@ fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
 
 /// Shows the state the draw reads between the last two fixed steps, at the
 /// point of the frame the accumulator has reached, instead of the last step
-/// alone. Runs while the fixed step runs; F5 switches it off and on, and
-/// every F8 switch-on turns it on. Its channels are the field camera
-/// (`camera`), the models with their actors (`models`), the effect elements
-/// (`effects`), and the popups, the billboard matrix, debris, damage
-/// numbers, bubble tails, the map clock and menu tweens (`hud`).
+/// alone. Runs while the fixed step runs; in builds with developer keys F5
+/// switches it off and on, and every F8 switch-on turns it on. Its channels
+/// are the field camera (`camera`), the models with their actors
+/// (`models`), the effect elements (`effects`), the popups, the billboard
+/// matrix, debris, damage numbers, bubble tails, the map clock, menu tweens
+/// and the SP and EXP orbs (`hud`), and the rain, snow and spore quads
+/// (`weather`).
 ///
 /// # How it was found
 ///
