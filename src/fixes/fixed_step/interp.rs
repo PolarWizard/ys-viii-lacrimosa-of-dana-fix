@@ -61,18 +61,15 @@ struct Stats {
     blended: u32,
     snapped: u32,
     cuts: u32,
-    by_what: Vec<(&'static str, u32)>,
+    by_what: Tally,
 }
 
 impl Stats {
-    const NEW: Self = Self { blended: 0, snapped: 0, cuts: 0, by_what: Vec::new() };
+    const NEW: Self = Self { blended: 0, snapped: 0, cuts: 0, by_what: Tally::NEW };
 
     fn count(&mut self, cut: Cut) {
         self.cuts += 1;
-        match self.by_what.iter_mut().find(|(what, _)| *what == cut.what) {
-            Some((_, n)) => *n += 1,
-            None => self.by_what.push((cut.what, 1)),
-        }
+        self.by_what.add(cut.what);
         if self.cuts <= LOGGED_CUTS {
             log(&format!("fixed step: camera cut, {}", cut.detail));
         }
@@ -139,13 +136,11 @@ pub(super) fn at_step_end(cglobal: usize) {
 /// the fixed step's summary.
 pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut window().stats);
-    let what: Vec<String> = s.by_what.iter().map(|(what, n)| format!("{what} {n}")).collect();
-    let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
     let (models, effects, hud) = (models::take_summary(), effects::take_summary(), hud::take_summary());
     let weather = weather::take_summary();
     format!(
-        "{} frames blended, {} snapped, {} camera cuts{what}, {models}, {effects}, {hud}, {weather}",
-        s.blended, s.snapped, s.cuts
+        "{} frames blended, {} snapped, {} camera cuts{}, {models}, {effects}, {hud}, {weather}",
+        s.blended, s.snapped, s.cuts, s.by_what
     )
 }
 
@@ -181,6 +176,35 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
     std::array::from_fn(|i| lerp(a[i], b[i], t))
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// Counts by cause, shown as " (cause n, ...)" after a total, or nothing.
+#[derive(Default)]
+struct Tally(Vec<(&'static str, u32)>);
+
+impl Tally {
+    const NEW: Self = Self(Vec::new());
+
+    fn add(&mut self, what: &'static str) {
+        match self.0.iter_mut().find(|(w, _)| *w == what) {
+            Some((_, n)) => *n += 1,
+            None => self.0.push((what, 1)),
+        }
+    }
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let what: Vec<String> = self.0.iter().map(|(what, n)| format!("{what} {n}")).collect();
+        write!(f, " ({})", what.join(", "))
+    }
 }
 
 /// The entries of a game list that are not null: the array of pointers

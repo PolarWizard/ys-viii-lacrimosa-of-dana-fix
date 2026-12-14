@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::{CGAME, draw_side};
-use super::{Channel, Cut, mix, pointers};
+use super::{Channel, Cut, Tally, distance, mix, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
 // Node fields.
@@ -188,7 +188,7 @@ struct Stats {
     nodes: u32,
     actors: u32,
     snaps: u32,
-    by_what: Vec<(&'static str, u32)>,
+    by_what: Tally,
     held: u32,
     off_step: u32,
     frees_in_draw: u32,
@@ -198,10 +198,7 @@ struct Stats {
 impl Stats {
     fn snap(&mut self, what: &'static str) {
         self.snaps += 1;
-        match self.by_what.iter_mut().find(|(w, _)| *w == what) {
-            Some((_, n)) => *n += 1,
-            None => self.by_what.push((what, 1)),
-        }
+        self.by_what.add(what);
     }
 }
 
@@ -226,10 +223,6 @@ struct Registry {
 
 fn position(m: &Mtx) -> [f32; 3] {
     [m[12], m[13], m[14]]
-}
-
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
 
 /// Whether row `row` of the two matrices points more than 45 degrees apart.
@@ -563,10 +556,8 @@ pub(super) fn end_steps() {
 pub(super) fn take_summary() -> String {
     with(|m| {
         let s = std::mem::take(&mut m.stats);
-        let what: Vec<String> = s.by_what.iter().map(|(what, n)| format!("{what} {n}")).collect();
-        let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
         format!(
-            "{} model roots, {} roots with {} nodes and {} actors blended in the last draw, {} actor snaps{what}, \
+            "{} model roots, {} roots with {} nodes and {} actors blended in the last draw, {} actor snaps{}, \
              {} held by the move or turn limit, {} off-step poses, {} frees in the draw window, \
              largest root move {:.3}",
             m.roots.len(),
@@ -574,6 +565,7 @@ pub(super) fn take_summary() -> String {
             s.nodes,
             s.actors,
             s.snaps,
+            s.by_what,
             s.held,
             s.off_step,
             s.frees_in_draw,

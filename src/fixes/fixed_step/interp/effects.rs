@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::CGAME;
-use super::{Channel, Cut, lerp, mix, models};
+use super::{Channel, Cut, distance, lerp, mix, models};
 use crate::utils::{read, readable, write};
 
 // CGame fields.
@@ -201,7 +201,6 @@ impl Pose {
 
     /// The larger of the two moves from `self` to `to`.
     fn moved(&self, to: &Self) -> f32 {
-        let distance = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
         distance(self.origin, to.origin).max(distance(self.position, to.position))
     }
 }

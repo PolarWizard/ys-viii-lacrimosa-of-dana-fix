@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
-use super::{Channel, Cut, game_main, lerp, mix};
+use super::{Channel, Cut, distance, game_main, lerp, mix};
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, write};
 
 // GameMain fields.
@@ -152,10 +152,6 @@ impl Shot {
     fn final_eye(&self) -> [f32; 3] {
         [self.target_eye[4], self.target_eye[5], self.target_eye[6]]
     }
-}
-
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 /// How far the eye and the target moved from `prev` to `cur`, each the larger

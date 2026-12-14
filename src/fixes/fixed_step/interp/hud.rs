@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::super::CGAME;
-use super::{Channel, Cut, game_main, lerp, mix, models, pointers};
+use super::{Channel, Cut, distance, game_main, lerp, mix, models, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
 // GameMain fields.
@@ -255,7 +255,7 @@ impl Debris {
             && self.vftable == prev.vftable
             && self.age >= prev.age
             && (self.position, self.ground) != (prev.position, prev.ground)
-            && (0..3).map(|i| (self.position[i] - prev.position[i]).powi(2)).sum::<f32>() <= MAX_MOVE * MAX_MOVE
+            && distance(self.position, prev.position) <= MAX_MOVE
     }
 }
 

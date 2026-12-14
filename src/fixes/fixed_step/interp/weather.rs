@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::{Channel, Cut, mix, pointers};
+use super::{Channel, Cut, distance, mix, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, read, rip_target, write};
 
 // Particle fields.
@@ -80,8 +80,8 @@ unsafe fn set_corners(at: usize, corners: &Corners) {
 /// further than `MAX_MOVE` (or is not a number).
 fn blend(prev: &Corners, cur: &Corners, t: f32) -> Option<Corners> {
     let far = prev.iter().zip(cur).any(|(a, b)| {
-        let d: f32 = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum();
-        d.sqrt().is_nan() || d.sqrt() > MAX_MOVE
+        let d = distance(*a, *b);
+        d.is_nan() || d > MAX_MOVE
     });
     (!far).then(|| std::array::from_fn(|i| mix(prev[i], cur[i], t)))
 }
