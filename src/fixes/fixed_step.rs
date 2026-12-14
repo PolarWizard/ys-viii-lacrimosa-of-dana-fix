@@ -113,11 +113,9 @@ struct State {
     play_sum: f32,
     /// GameMain and its own +0x185740, put back after the play-time call.
     play_saved: Option<(usize, f32)>,
-    /// The save dialog's last P, its 60 FPS frames owed, and the count P
-    /// hands it this frame.
+    /// The save dialog's last P and its 60 FPS frames owed.
     dialog_at: Option<Instant>,
     dialog_owed: f32,
-    dialog_count: Option<i8>,
     /// The blend weight the last frame drew with.
     drawn_alpha: f32,
     /// The last C.
@@ -176,7 +174,6 @@ impl State {
             play_saved: None,
             dialog_at: None,
             dialog_owed: 0.0,
-            dialog_count: None,
             drawn_alpha: 0.0,
             at_c: None,
             stats: Stats::new(None),
@@ -470,11 +467,12 @@ fn at_limiter(ctx: &mut Context) {
     }
 }
 
-/// P, after the draw and the NOPed producers, before the play-time call.
+/// P, after the draw, the NOPed producers and the play-time call's load of
+/// the count byte into EDX.
 fn at_play_time(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
-    let poll = {
+    let (poll, dialog_count) = {
         let mut s = state();
         s.steps_since_draw = 0;
         s.presents_at_p = unsafe { read::<u32>(cglobal + PRESENT_COUNT) };
@@ -484,19 +482,23 @@ fn at_play_time(ctx: &mut Context, game: &Game) {
             s.play_saved = Some((gm, unsafe { read::<f32>(gm + STEP_FACTOR) }));
             unsafe { write(gm + STEP_FACTOR, sum) };
         }
-        s.dialog_count = None;
+        let mut dialog_count = None;
         if s.on && game.save_dialog_open(cgame) {
             // A longer gap is a newly opened dialog: it gets one frame.
             let since = s.dialog_at.map(|at| at.elapsed().as_secs_f32()).filter(|&t| t < 0.25);
             let (count, owed) = dialog_frames(s.dialog_owed, since);
             s.dialog_at = Some(Instant::now());
             s.dialog_owed = owed;
-            s.dialog_count = Some(count);
+            dialog_count = Some(count);
         }
-        !s.on || s.dialog_count.is_some_and(|count| count > 0)
+        (!s.on || dialog_count.is_some_and(|count| count > 0), dialog_count)
     };
     if poll {
         game.poll_input(cglobal, unsafe { read::<f32>(cglobal + HALF_FRAME_TIME) });
+    }
+    // The save dialog's count in the count byte's place.
+    if let Some(count) = dialog_count {
+        ctx.rdx = count as u64;
     }
 }
 
@@ -507,13 +509,6 @@ fn dialog_frames(owed: f32, since: Option<f32>) -> (i8, f32) {
     let owed = owed + since.map_or(1.0, |t| t * 60.0);
     let count = (owed + 0.5).floor().clamp(0.0, MAX_STEPS);
     (count as i8, (owed - count).clamp(-0.5, 0.5))
-}
-
-/// After P's load of the count byte: the save dialog's count in its place.
-fn at_save_tick(ctx: &mut Context) {
-    if let Some(count) = state().dialog_count {
-        ctx.rdx = count as u64;
-    }
 }
 
 /// C, after the Present: plans this frame's steps.
@@ -710,7 +705,8 @@ where
 /// 0x1401c65ba  CALL FUN_14002ae30         ; mouse                       <- NOP
 /// 0x1401c65d0  CALL FUN_1401d37c0         ; touch                       <- NOP
 /// 0x1401c65f6  CALL FUN_1401d44d0         ; last input device           <- NOP
-/// 0x1401c65fb  ... CALL FUN_1401b6920     ; play time, PC save dialog   <- P
+/// 0x1401c65fb  MOVSX EDX,[RDI+0x1723fc]  ; the count byte, its second argument
+/// 0x1401c6602  ... CALL FUN_1401b6920     ; play time, PC save dialog   <- P
 /// 0x1401c6616  CALL FUN_1401c8310         ; Present
 /// 0x1401c661b                                                           <- C
 /// 0x1401c6640  loop top                                                 <- D
@@ -809,11 +805,12 @@ where
 ///   where the dialog iterates: it reads them then, and the steps clear the
 ///   pad anyway.
 /// - Save dialog: P hands it the 60 FPS frames that wall time has run since
-///   the last P (rounded, at most 4) in place of the count byte, through EDX
-///   after the byte's load (+7 into P's signature). It then iterates twice per
-///   60 Hz frame at any draw rate, as at 60 FPS, so its repeat and lockout
-///   keep their speed. A frame with none only draws the dialog, and its
-///   input waits for the next one that iterates.
+///   the last P (rounded, at most 4) in place of the count byte: P sits
+///   after the byte's load into EDX (+7 into its signature) and replaces
+///   EDX. The dialog then iterates twice per 60 Hz frame at any draw rate,
+///   as at 60 FPS, so its repeat and lockout keep their speed. A frame with
+///   none only draws the dialog, and its input waits for the next one that
+///   iterates.
 /// - H turns the reset into a debt that D pays before the next step, so a
 ///   draw without a step before it still shows the characters. Inside a
 ///   yes/no box (bit 0x200) H resets at once, as the box's own frames need,
@@ -925,9 +922,8 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
         }
     };
 
-    let ready = move_calls(module, tag, &producers, play_time, move |ctx| at_play_time(ctx, &game))
-        // Past P's `MOVSX EDX` (7 bytes), at the `MOVZX R8D,R15B` before the call.
-        && hook_at(module, tag, play_time + 7, at_save_tick)
+    // Past the signature's `MOVSX EDX` (7 bytes), at the `MOVZX R8D,R15B` before the call.
+    let ready = move_calls(module, tag, &producers, play_time + 7, move |ctx| at_play_time(ctx, &game))
         && move_calls(module, tag, &[reset], reset, move |ctx| at_reset(ctx, &game))
         && hook_at(module, tag, count, at_count)
         && hook_at(module, tag, step, move |ctx| at_step(ctx, &game))
