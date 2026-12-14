@@ -64,6 +64,9 @@ const MEASURED_SIZE: u32 = 128;
 const ALPHA_SIZE: u32 = 512;
 const ENTRIES: usize = 256;
 const ENTRY_BYTES: u64 = (ALPHA_SIZE * ALPHA_SIZE) as u64;
+// `alpha.comp` writes each row as whole words, which fill an entry only if
+// its side is a multiple of four; a leaf keeps its grid's size in 16 bits.
+const _: () = assert!(ALPHA_SIZE.is_multiple_of(4) && ALPHA_SIZE <= u16::MAX as u32);
 
 /// A draw traced as a leaf: its texture's alpha table entry, the entry's
 /// generation when the draw was sorted, and the width and height of the grid
@@ -142,6 +145,12 @@ fn fitting_level(width: u32, height: u32, levels: u32, limit: u32) -> u32 {
     (0..levels).find(|l| width.max(height) >> l <= limit).unwrap_or(levels - 1)
 }
 
+/// The width or height of the grid sampled on mip `level` of a texture
+/// `size` across: the level's own, or `limit` on a larger level.
+fn grid(size: u32, level: u32, limit: u32) -> u32 {
+    (size >> level).clamp(1, limit)
+}
+
 fn measured(texture: &ID3D11Texture2D) -> Option<Mark> {
     let (mut mark, mut size) = (Mark::default(), size_of::<Mark>() as u32);
     unsafe { texture.GetPrivateData(&MEASURED, &mut size, Some((&raw mut mark).cast::<c_void>())) }.ok()?;
@@ -174,8 +183,7 @@ fn level_view(d: &ash::Device, texture: &ID3D11Texture2D, limit: u32) -> Res<(vk
         )
     }
     .map_err(err("image view"))?;
-    let grid = |size: u32| (size >> level).clamp(1, limit);
-    Ok((view, surface.layout, grid(desc.Width), grid(desc.Height)))
+    Ok((view, surface.layout, grid(desc.Width, level, limit), grid(desc.Height, level, limit)))
 }
 
 impl Cutouts {
@@ -317,7 +325,7 @@ impl Cutouts {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let level = fitting_level(desc.Width, desc.Height, desc.MipLevels, ALPHA_SIZE);
-        let size = [desc.Width, desc.Height].map(|n| (n >> level).clamp(1, ALPHA_SIZE) as u16);
+        let size = [desc.Width, desc.Height].map(|n| grid(n, level, ALPHA_SIZE) as u16);
         let held = self.entries.get(old.entry as usize).is_some_and(|e| e.generation == old.generation);
         let (entry, generation) = if held {
             (old.entry, old.generation)
