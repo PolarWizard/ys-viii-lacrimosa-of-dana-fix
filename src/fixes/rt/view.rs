@@ -29,9 +29,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_NUMPAD6, VK_PRIOR};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
-use super::gpu::{Buffer, Res, err};
+use super::gpu::{Buffer, Res, err, wait};
 use super::timing::{self, Timing};
-use super::{INTEROP, Interop, Lent};
+use super::{INTEROP, Interop, Lent, vulkan};
 use crate::fixes::grass_shadows;
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read, rip_target};
@@ -71,7 +71,7 @@ unsafe trait IDXGIVkInteropSurface: IUnknown {
 }
 
 /// The most instances one frame's scene holds, drawn and kept.
-const MAX_INSTANCES: u32 = 16384;
+pub(super) const MAX_INSTANCES: u32 = 16384;
 
 /// How long the camera may move, after the game last drew an instance, before
 /// the instance leaves the scene: while the camera holds still nothing kept
@@ -86,7 +86,7 @@ const CUT_GAP: Duration = Duration::from_secs(2);
 
 /// Vertex shader families, the digits that start their file names, whose
 /// vertices only the world matrix moves: no bones, no instance stream.
-const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
+pub(super) const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
 /// The static families whose cut-out draws are traced as leaves, by the
 /// shaders named with the family's digits alone or with an `r`, which leaves
 /// out the shadow matrix: the `u` variants move the texture coordinates by a
@@ -108,11 +108,11 @@ const LEAFY_STRIDE: u32 = 88;
 /// instance and the leaves. The occlusion's rays from a point on a skinned
 /// mesh trace only the static bit; a ray that tests leaves adds theirs.
 const STATIC_MASK: u8 = 0x01;
-const SKINNED_MASK: u8 = 0x02;
+pub(super) const SKINNED_MASK: u8 = 0x02;
 const LEAF_MASK: u8 = 0x04;
 /// The custom index bit of the skinned meshes' instance, by which the
 /// occlusion tells its hits; static meshes' indices stay far below it.
-const SKINNED_INDEX: u32 = 0x80_0000;
+pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
 /// Vertex shader families whose vertices bones move, by the palette in cb1.
 const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
@@ -244,11 +244,11 @@ static KEYS_DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 type Matrices = [f32; 48];
 
 /// A mesh, by its vertex and index buffers and index count.
-type MeshKey = (usize, usize, u32);
+pub(super) type MeshKey = (usize, usize, u32);
 
 /// An instance, by its mesh and world matrix: the same mesh placed twice is
 /// two instances, and a mesh that moves is a new one where it moved to.
-type Instance = (MeshKey, [u32; 16]);
+pub(super) type Instance = (MeshKey, [u32; 16]);
 
 /// cb0 as recorded for each vertex shader constant binding, by (buffer,
 /// first constant), since the last replayed draw: the first record after a
@@ -265,48 +265,48 @@ static REPLAYED: AtomicBool = AtomicBool::new(false);
 
 /// The instance records the game last wrote into each instance stream's
 /// vertex buffer since the last camera cut, by the buffer.
-static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::new(Default::default);
+pub(super) static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::new(Default::default);
 
 /// A model draw, holding its buffers so the game cannot free them before the
 /// view reads them.
-struct Draw {
-    vb: ID3D11Buffer,
-    ib: ID3D11Buffer,
-    indices: u32,
-    stride: u32,
-    matrices: Matrices,
+pub(super) struct Draw {
+    pub(super) vb: ID3D11Buffer,
+    pub(super) ib: ID3D11Buffer,
+    pub(super) indices: u32,
+    pub(super) stride: u32,
+    pub(super) matrices: Matrices,
     /// The colour texture whose alpha the pixel shader cuts the surface by,
     /// and the alpha below which its texels count as see-through.
-    texture: Option<(ID3D11Texture2D, f32)>,
+    pub(super) texture: Option<(ID3D11Texture2D, f32)>,
     /// Whether the draw may be traced as a leaf if its texture is a cut-out,
     /// and its texture's alpha once it is.
-    leafy: bool,
+    pub(super) leafy: bool,
     leaf: Option<cutout::Leaf>,
     /// Whether the draw is in the scene only as a leaf: a two-sided one, or
     /// one of the grass shaders.
-    leaf_only: bool,
+    pub(super) leaf_only: bool,
     /// Whether the draw is one of the grass shaders: a leaf whatever its
     /// texture, placed by its world matrix whichever view it was recorded
     /// with.
-    foliage: bool,
+    pub(super) foliage: bool,
     /// A group object's draw: the world matrix of each of its instances. It
     /// is in the scene only for the frame that drew it.
-    group: Option<Vec<[f32; 16]>>,
+    pub(super) group: Option<Vec<[f32; 16]>>,
     /// A skinned draw's bone palette.
-    bones: Option<Arc<[[f32; 4]]>>,
+    pub(super) bones: Option<Arc<[[f32; 4]]>>,
     /// Whether the draw's rasterizer state takes counter-clockwise triangles
     /// as front faces.
-    front_ccw: bool,
+    pub(super) front_ccw: bool,
     /// Whether the draw's rasterizer state culls no face.
-    two_sided: bool,
+    pub(super) two_sided: bool,
 }
 
 impl Draw {
-    fn key(&self) -> MeshKey {
+    pub(super) fn key(&self) -> MeshKey {
         (self.vb.as_raw() as usize, self.ib.as_raw() as usize, self.indices)
     }
 
-    fn instance(&self) -> Instance {
+    pub(super) fn instance(&self) -> Instance {
         let world = self.group.as_ref().map_or(&self.matrices[..16], |group| &group[0][..]);
         (self.key(), std::array::from_fn(|i| world[i].to_bits()))
     }
@@ -606,7 +606,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
 
 /// Copies the matrices a vertex shader's cb0 starts with while the game
 /// records them: by the time the draw runs, that constant buffer is unmapped.
-unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
+pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
     unsafe { shadow::record(ctx, mapped, next) };
     if !tracing() || ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
         return;
@@ -789,7 +789,7 @@ unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
 /// none of its textures has alpha (`Mesh_BindMaterialTextures` 0x14002fac0
 /// through `TexMgr_WaitSlotHasAlpha` 0x1403729a0), in which case blending is
 /// off and alpha only tests against the low reference.
-unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Texture2D, f32)> {
+pub(super) unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Texture2D, f32)> {
     unsafe {
         let mut blend = None;
         context.OMGetBlendState(Some(&mut blend), None, None);
@@ -812,7 +812,7 @@ unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Textur
 }
 
 /// Notes a draw's mesh and matrices if it is a model the view shows.
-unsafe fn capture(r: usize, entry: usize) {
+pub(super) unsafe fn capture(r: usize, entry: usize) {
     REPLAYED.store(true, Relaxed);
     unsafe {
         let p = read::<usize>(entry + 8);
@@ -961,7 +961,7 @@ unsafe fn capture(r: usize, entry: usize) {
 /// buffer, `GpuBuffer_UpdateHolder`'s arguments in `ctx`: RDX the holder,
 /// whose first field is the buffer and whose int at +8 must be positive for
 /// the game to write, R8 the records and R9 their size.
-unsafe fn record_group(ctx: &Context) {
+pub(super) unsafe fn record_group(ctx: &Context) {
     let holder = ctx.rdx as usize;
     let (buffer, size) = (unsafe { read::<usize>(holder) }, ctx.r9 as u32 as usize);
     if !leaves_traced() || buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
@@ -1318,7 +1318,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 }
 
 /// DXVK's Vulkan buffer and offset behind a D3D11 buffer.
-unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
+pub(super) unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
     let interop = buffer.cast::<IDXGIVkInteropBuffer>().ok()?;
     let (mut address, mut handle, mut offset, mut info) = (0, vk::Buffer::null(), 0, vk::BufferCreateInfo::default());
     let got = unsafe { interop.get_vulkan_buffer_info(&mut address, &mut handle, &mut offset, &mut info) };
@@ -1326,12 +1326,12 @@ unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
 }
 
 /// `a * b` for 4x4 row-major matrices.
-fn multiply(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+pub(super) fn multiply(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     std::array::from_fn(|i| (0..4).map(|k| a[i / 4 * 4 + k] * b[k * 4 + i % 4]).sum())
 }
 
 /// The inverse of a 4x4 row-major matrix, by Gauss-Jordan elimination.
-fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
+pub(super) fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
     let mut a = *m;
     let mut inverse: [f64; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
     for col in 0..4 {
@@ -1398,7 +1398,7 @@ fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
 /// beyond no single plane, reads as in view and is dropped until the game
 /// draws it again; the game's sphere test reads such a node as in view
 /// too, and draws it.
-fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
+pub(super) fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
     let corners: [[f64; 4]; 8] = std::array::from_fn(|corner| {
         let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
         std::array::from_fn(|j| p[0] * to_clip[j] + p[1] * to_clip[4 + j] + p[2] * to_clip[8 + j] + to_clip[12 + j])
@@ -1412,7 +1412,7 @@ fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
 /// within half the box's world-space diagonal of `at`: a pose that close to
 /// one the game drew this frame and not the frame before is the same object
 /// moved there.
-fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
+pub(super) fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
     let diagonal: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| f64::from(bounds[i + 3] - bounds[i]) * world[4 * i + j]).sum());
     let distance: f64 = (0..3).map(|i| (world[12 + i] - at[i]).powi(2)).sum();
     distance < diagonal.iter().map(|d| d * d).sum::<f64>() / 4.0
@@ -1435,7 +1435,7 @@ fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
 /// size by which [`near`] could tell an earlier pose of it as the same
 /// object moved, so while its point lay outside the view every frame's pose
 /// would stay in the scene.
-fn vanishing(world: &[f32]) -> bool {
+pub(super) fn vanishing(world: &[f32]) -> bool {
     volume(world).abs() < 1e-18
 }
 
@@ -1448,7 +1448,7 @@ fn volume(m: &[f32]) -> f32 {
 /// The game's row-vector matrix `t` (translation in row 3) as a Vulkan
 /// instance transform, which acts on column vectors: the transpose without
 /// its last row.
-fn instance_transform(t: &[f32; 16]) -> vk::TransformMatrixKHR {
+pub(super) fn instance_transform(t: &[f32; 16]) -> vk::TransformMatrixKHR {
     vk::TransformMatrixKHR { matrix: [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14]] }
 }
 
@@ -1456,14 +1456,14 @@ fn instance_transform(t: &[f32; 16]) -> vk::TransformMatrixKHR {
 /// triangles' facing flipped for a ray to cull the faces the game's
 /// rasterizer culls: when `t` mirrors, unless the draw takes
 /// counter-clockwise triangles as front faces.
-fn flips_facing(t: &[f32; 16], front_ccw: bool) -> bool {
+pub(super) fn flips_facing(t: &[f32; 16], front_ccw: bool) -> bool {
     (volume(t) < 0.0) != front_ccw
 }
 
 /// The view matrix most of the frame's draws were recorded with, the grass
 /// shaders' aside, many of which the late passes draw, unless there are no
 /// others.
-fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
+pub(super) fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
     let most = |foliage: bool| {
         // A frame's draws share two or three views: a list, compared by bits.
         let mut counts: Vec<([u32; 16], usize)> = Vec::new();
@@ -1483,7 +1483,7 @@ fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
 /// its clip position in the previous one, from both frames' view and
 /// projection matrices. It is worked out in f64, as the world's points are
 /// far from its origin.
-fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], old_projection: &[f32; 16]) -> Option<[f32; 16]> {
+pub(super) fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], old_projection: &[f32; 16]) -> Option<[f32; 16]> {
     let wide = |m: &[f32; 16]| m.map(f64::from);
     let back = multiply(&invert(&wide(projection))?, &invert(&wide(view))?);
     Some(multiply(&multiply(&back, &wide(old_view)), &wide(old_projection)).map(|x| x as f32))
@@ -1491,26 +1491,26 @@ fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], 
 
 /// Waits for the shadow mask's and the water's passes, which trace the top
 /// level built last and so the bottom levels it holds.
-fn settle_tracing(d: &ash::Device) -> Res<()> {
+pub(super) fn settle_tracing(d: &ash::Device) -> Res<()> {
     water::settle(d)?;
     shadow::settle_all()
 }
 
-struct Mesh {
+pub(super) struct Mesh {
     /// Its static and water instances' custom index, which the debug view
     /// reads as a tint: how many meshes the cache held when this one
     /// entered it, so two meshes can share one once others were evicted.
     /// Below [`SKINNED_INDEX`], the bit by which the occlusion tells
     /// the skinned instance's hits.
-    index: u32,
+    pub(super) index: u32,
     structure: vk::AccelerationStructureKHR,
     /// The block its bottom level is in, and the bytes of it the bottom
     /// level takes.
     block: usize,
     range: Range<u64>,
-    address: vk::DeviceAddress,
+    pub(super) address: vk::DeviceAddress,
     /// The least and greatest corners of its vertices, once read back.
-    bounds: Option<[f32; 6]>,
+    pub(super) bounds: Option<[f32; 6]>,
     /// Its vertex and index buffers, held so their addresses, the cache's
     /// key, cannot pass to new buffers while the mesh is cached.
     buffers: [ID3D11Buffer; 2],
@@ -1600,16 +1600,16 @@ struct Fresh {
 
 /// DXVK's Vulkan image behind a D3D11 texture, through its
 /// `IDXGIVkInteropSurface`, released when dropped.
-struct Surface {
+pub(super) struct Surface {
     this: IDXGIVkInteropSurface,
-    image: vk::Image,
-    layout: vk::ImageLayout,
-    usage: vk::ImageUsageFlags,
-    format: vk::Format,
+    pub(super) image: vk::Image,
+    pub(super) layout: vk::ImageLayout,
+    pub(super) usage: vk::ImageUsageFlags,
+    pub(super) format: vk::Format,
 }
 
 impl Surface {
-    unsafe fn of(texture: &ID3D11Texture2D) -> Res<Self> {
+    pub(super) unsafe fn of(texture: &ID3D11Texture2D) -> Res<Self> {
         let this = texture.cast::<IDXGIVkInteropSurface>().map_err(|e| format!("no DXVK surface: {e}"))?;
         let mut surface = Surface {
             this,
@@ -1628,12 +1628,12 @@ impl Surface {
     }
 
     /// The image as a pass of ours borrows it from DXVK.
-    fn lent(&self) -> Lent {
+    pub(super) fn lent(&self) -> Lent {
         Lent { surface: self.this.as_raw() as usize, image: self.image, aspects: self.aspects(), layout: self.layout }
     }
 
     /// The image's aspects, for layout changes.
-    fn aspects(&self) -> vk::ImageAspectFlags {
+    pub(super) fn aspects(&self) -> vk::ImageAspectFlags {
         use vk::Format as F;
         match self.format {
             F::D16_UNORM | F::X8_D24_UNORM_PACK32 | F::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
@@ -1644,10 +1644,10 @@ impl Surface {
 }
 
 /// A D3D11 texture the compute shaders use through DXVK's Vulkan image.
-struct Image {
-    texture: ID3D11Texture2D,
-    surface: Surface,
-    view: vk::ImageView,
+pub(super) struct Image {
+    pub(super) texture: ID3D11Texture2D,
+    pub(super) surface: Surface,
+    pub(super) view: vk::ImageView,
 }
 
 /// The traced images: the colour written over the target, the target's
@@ -1655,12 +1655,12 @@ struct Image {
 /// traced and its running average, one per frame parity, as each frame reads
 /// the last one's. Those of the occlusion are made by the first frame that
 /// traces it.
-struct Output {
-    colour: Image,
-    before: Image,
+pub(super) struct Output {
+    pub(super) colour: Image,
+    pub(super) before: Image,
     occlusion: Option<(Image, [Image; 2])>,
-    width: u32,
-    height: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
     scale: u32,
 }
 
@@ -1718,28 +1718,28 @@ fn log_starved(e: &str) {
     }
 }
 
-struct Tracer {
-    device: ash::Device,
-    accel: ash::khr::acceleration_structure::Device,
-    memory: vk::PhysicalDeviceMemoryProperties,
-    meshes: HashMap<MeshKey, Mesh>,
+pub(super) struct Tracer {
+    pub(super) device: ash::Device,
+    pub(super) accel: ash::khr::acceleration_structure::Device,
+    pub(super) memory: vk::PhysicalDeviceMemoryProperties,
+    pub(super) meshes: HashMap<MeshKey, Mesh>,
     /// The instances traced, with the frame each was last drawn in and
     /// [`Tracer::moving`] then: the frame's draws and the ones drawn before
     /// that are not known to be gone, so occluders the game culls outside the
     /// view still cast occlusion.
-    kept: HashMap<Instance, (Draw, u32, Duration)>,
+    pub(super) kept: HashMap<Instance, (Draw, u32, Duration)>,
     /// The meshes built by the frame in flight, whose bounds are read from
     /// its build input once it is done: mesh, host address of the first
     /// vertex, stride and vertex count.
     pending: Vec<(MeshKey, usize, u32, u64)>,
     /// The camera's view matrix at the last traced frame, and when.
-    camera: Option<([f32; 16], Instant)>,
+    pub(super) camera: Option<([f32; 16], Instant)>,
     /// The last traced frame's projection, the main pass's.
-    projection: [f32; 16],
+    pub(super) projection: [f32; 16],
     /// How long the camera has moved over the traced frames.
     moving: Duration,
     /// How many camera cuts the traced frames have seen.
-    cuts: u32,
+    pub(super) cuts: u32,
     blocks: Vec<Block>,
     /// The blocks of the leaves' vertices and indices.
     leaf_blocks: Vec<Block>,
@@ -1749,18 +1749,18 @@ struct Tracer {
     /// allocates the frame's whole build input first.
     starved: Option<Instant>,
     /// The scene's leaf records, in device memory, and what it holds.
-    records: Buffer,
+    pub(super) records: Buffer,
     recorded: Vec<LeafRecord>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
     /// after its wait for the last one: work submitted before that frame's
     /// may still reach them.
-    dead: Vec<(vk::AccelerationStructureKHR, usize, Range<u64>, Option<(usize, Range<u64>)>)>,
+    pub(super) dead: Vec<(vk::AccelerationStructureKHR, usize, Range<u64>, Option<(usize, Range<u64>)>)>,
     /// Whether `dead` holds bottom levels evicted on an untraced frame. The
     /// top level, not built again then, still holds them, and the water's
     /// passes since may still trace it.
-    dead_untraced: bool,
-    tlas: vk::AccelerationStructureKHR,
+    pub(super) dead_untraced: bool,
+    pub(super) tlas: vk::AccelerationStructureKHR,
     tlas_storage: Buffer,
     tlas_scratch: Buffer,
     instances: Buffer,
@@ -1768,7 +1768,7 @@ struct Tracer {
     layout: vk::PipelineLayout,
     /// The debug view's, and the occlusion's trace, filter and composite.
     pipelines: [vk::Pipeline; 4],
-    sampler: vk::Sampler,
+    pub(super) sampler: vk::Sampler,
     cmd: vk::CommandBuffer,
     /// Copies the target's colour before HBAO+; done once `fence` is, as it
     /// is submitted ahead of `cmd` on the same queue.
@@ -1783,11 +1783,11 @@ struct Tracer {
     /// released it and DXVK's own work with it is done, and does not see
     /// this work.
     held: Vec<ID3D11Texture2D>,
-    output: Option<Output>,
+    pub(super) output: Option<Output>,
     /// The last occlusion frame's number, view and projection.
     previous: Option<(u32, [f32; 16], [f32; 16])>,
     cutouts: cutout::Cutouts,
-    timing: Option<Timing>,
+    pub(super) timing: Option<Timing>,
     skins: skin::Skins,
 }
 
@@ -1813,7 +1813,7 @@ struct Params {
     records: [u32; 2],
 }
 
-fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
+pub(super) fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
     vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::INSTANCES).geometry(
         vk::AccelerationStructureGeometryDataKHR {
             instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
@@ -1824,8 +1824,8 @@ fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGe
 
 impl Tracer {
     // shortcut: objects made before a failing step are not freed, a one-off leak when the view cannot start.
-    fn new(vk_: &Interop) -> Res<Self> {
-        let static_fn = ash::StaticFn { get_instance_proc_addr: super::vulkan::get_instance_proc_addr() };
+    pub(super) fn new(vk_: &Interop) -> Res<Self> {
+        let static_fn = ash::StaticFn { get_instance_proc_addr: vulkan::get_instance_proc_addr() };
         let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
         let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_.device) };
         let accel = ash::khr::acceleration_structure::Device::new(&instance, &device);
@@ -1998,7 +1998,7 @@ impl Tracer {
     /// textures is freed: the blocks, the scene, the alpha table, the traced
     /// images, and those passes' own.
     // shortcut: the pipelines, pools, layouts, samplers and fences are not freed, a one-off leak after an error.
-    fn shut(mut self, vk_: &Interop) {
+    pub(super) fn shut(mut self, vk_: &Interop) {
         let d = self.device.clone();
         if let Err(e) = vk_.with_queue(|| unsafe { d.queue_wait_idle(vk_.queue) }) {
             // shortcut: leaks the tracer, Vulkan and D3D11 objects alike, as work it submitted may still use them; a one-off leak after an error.
@@ -2030,10 +2030,10 @@ impl Tracer {
 
     /// Waits for the last frame's work, then takes its texture measures and
     /// frees its build inputs and views.
-    fn wait(&mut self) -> Res<()> {
+    pub(super) fn wait(&mut self) -> Res<()> {
         if self.in_flight {
             let waited = Instant::now();
-            super::gpu::wait(&self.device, self.fence, "wait")?;
+            wait(&self.device, self.fence, "wait")?;
             let waited = waited.elapsed();
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
@@ -2185,7 +2185,7 @@ impl Tracer {
 
     /// Copies `target`'s colour before HBAO+ darkens it, in a submission of
     /// its own ahead of HBAO+'s work.
-    fn save_colour(&mut self, vk_: &Interop, target: &ID3D11Texture2D) -> Res<()> {
+    pub(super) fn save_colour(&mut self, vk_: &Interop, target: &ID3D11Texture2D) -> Res<()> {
         self.wait()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
@@ -2229,7 +2229,7 @@ impl Tracer {
     /// Drops the cached meshes whose buffers the game has freed, and the kept
     /// instances of them: a buffer with no references beyond the cache's and
     /// the kept instances' is one the game has released.
-    fn evict_freed(&mut self) {
+    pub(super) fn evict_freed(&mut self) {
         let mut ours: HashMap<usize, u32> = HashMap::new();
         let held = self.kept.values().flat_map(|(draw, ..)| [&draw.vb, &draw.ib]).chain(self.meshes.values().flat_map(|m| &m.buffers));
         for buffer in held {
