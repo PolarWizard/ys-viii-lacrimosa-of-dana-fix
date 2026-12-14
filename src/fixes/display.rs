@@ -148,6 +148,13 @@ unsafe fn create_device_on_preferred(
 /// is no `IDXGIFactory6` (Windows 10 before 1803), adapter 0 is a software
 /// adapter, or creating the device on it fails, the hook makes the original
 /// call unchanged. The log names the adapter it used.
+///
+/// The same import hook is ray tracing's hook on device creation: before the
+/// call it runs `rt::before_device_creation`, which installs the Vulkan hooks
+/// that add ray tracing to the device DXVK is about to create, and after a
+/// successful call it hands the new device to `rt::after_device_creation`,
+/// which takes its Vulkan handles. Ray tracing therefore needs this install
+/// to succeed.
 pub fn prefer_high_performance_gpu(module: &ModuleInfo) -> bool {
     let tag = "display (GPU)";
     let Some(slot) = find_import(module, tag, "d3d11.dll", "D3D11CreateDevice") else {
