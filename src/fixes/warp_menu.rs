@@ -1,5 +1,5 @@
 //! The world map (the warp menu, menu type 1): its 3D map across the whole
-//! screen, its panels and text in the fit rect.
+//! screen, up to 4.3:1, its panels and text in the fit rect.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -24,7 +24,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static MENU: AtomicUsize = AtomicUsize::new(0);
 /// The renderer R, noted when the map bodies are about to be drawn.
 static RENDERER: AtomicUsize = AtomicUsize::new(0);
-/// Whether the full-screen canvas is open.
+/// Whether the view's canvas is open.
 static SCOPE: AtomicBool = AtomicBool::new(false);
 /// R+0x644e8 as the open scope found it.
 static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
@@ -32,12 +32,17 @@ static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
 /// The projections of the world view and of an area page, in the menu object.
 const WORLD_PROJECTION: usize = 0x4a8;
 const PAGE_PROJECTION: usize = 0x5e8;
+/// The widest view the map is shown in: wider, the camera sees past the
+/// backdrop planes.
+const MAX_ASPECT: f32 = 4.3;
 
-/// The output size, the fit rect, the width `side` of one side area in
-/// canvas units and the canvas width `span = 1920 + 2 side` of the output.
+/// The view the map is shown in (the whole screen, or its centred 4.3:1 part
+/// on a wider one), the fit rect, the width `side` between the view's edge
+/// and the fit rect in canvas units, and the view's canvas width `span =
+/// 1920 + 2 side`.
 #[derive(Clone, Copy)]
 struct Layout {
-    screen: (i32, i32),
+    view: (i32, i32, i32, i32),
     region: (i32, i32, i32, i32),
     side: f32,
     span: f32,
@@ -46,34 +51,35 @@ struct Layout {
 impl Layout {
     fn of(w: i32, h: i32) -> Self {
         let region = crate::hud_region(w, h);
-        let side = commands::side_canvas(region);
-        Self { screen: (w, h), region, side, span: 1920.0 + 2.0 * side }
+        let view_x = (w - (h as f32 * MAX_ASPECT) as i32).max(0) / 2;
+        // The fit rect's place inside the view.
+        let side = commands::side_canvas((region.0 - view_x, region.1, region.2, region.3));
+        Self { view: (view_x, 0, w - 2 * view_x, h), region, side, span: 1920.0 + 2.0 * side }
     }
 
     /// A fit-rect canvas x as the canvas x whose `(x - 960) / 960` is its
-    /// NDC in the full-screen view.
+    /// NDC in the view.
     fn pick_x(self, x: f32) -> f32 {
-        960.0 + (x - 960.0) * self.region.2 as f32 / self.screen.0 as f32
+        960.0 + (x - 960.0) * self.region.2 as f32 / self.view.2 as f32
     }
 
-    /// The x range, on the full-screen canvas, of a rect that spans the
-    /// fit-rect canvas from edge to edge (a band): the whole screen. `None`
-    /// for a narrower rect, which stays in the fit rect.
+    /// The x range, on the view's canvas, of a rect that spans the fit-rect
+    /// canvas from edge to edge (a band): the whole view. `None` for a
+    /// narrower rect, which stays in the fit rect.
     fn band_x(self, x0: f32, x1: f32) -> Option<(f32, f32)> {
         (x0 <= 0.0 && x1 >= 1920.0).then_some((0.0, self.span))
     }
 }
 
-/// Opens the full-screen canvas: a full-screen viewport, and R+0x644e8
-/// scaled so that the 2D converters map `span` canvas units onto it.
+/// Opens the view's canvas: the view's viewport, and R+0x644e8 scaled so
+/// that the 2D converters map `span` canvas units onto it.
 fn open(layout: Layout) {
-    let (w, h) = layout.screen;
-    let saved = commands::open_wide_canvas(RENDERER.load(Relaxed), (0, 0, w, h), layout.span);
+    let saved = commands::open_wide_canvas(RENDERER.load(Relaxed), layout.view, layout.span);
     SAVED_SCALE.store(saved.to_bits(), Relaxed);
     SCOPE.store(true, Relaxed);
 }
 
-/// Closes the full-screen canvas, if open: the fit rect and R+0x644e8 come back.
+/// Closes the view's canvas, if open: the fit rect and R+0x644e8 come back.
 fn close(layout: Layout) {
     if SCOPE.swap(false, Relaxed) {
         let saved = f32::from_bits(SAVED_SCALE.load(Relaxed));
@@ -121,7 +127,8 @@ unsafe extern "system" fn soft_rect(
 
 /// Shows the world map's 3D map across the whole screen, so that a wider
 /// screen sees more of the island at the sides, and keeps its panels, text
-/// and buttons in the fit rect. Until every hook is in, the whole menu stays
+/// and buttons in the fit rect. A screen wider than 4.3:1 shows the map in
+/// its centred 4.3:1 part. Until every hook is in, the whole menu stays
 /// boxed to the fit rect.
 ///
 /// # How it was found
@@ -205,37 +212,39 @@ unsafe extern "system" fn soft_rect(
 ///
 /// # Why it works
 ///
-/// Between the open and close hooks the viewport is the whole screen, so the
-/// bodies, which draw through their own matrices, fill it; with the aspect
-/// left at width / height the picture keeps its proportions and the wider
-/// view shows more of the planes, which at 32:9 extend past the view at
-/// every zoom and tilt: the farthest visible corner is about 820 units to
-/// the side of the target, in the world view at zoom 1.75 and tilt 0.5236
-/// with `FUN_1401cef80`'s y scale 1.3333 / tan(fov / 2), against a
-/// 1000-unit margin. Off, both aspect hooks write 16/9, the aspect of the
-/// fit rect the menu is then boxed to.
+/// Between the open and close hooks the viewport is the view: the whole
+/// screen, or its centred 4.3:1 part on a wider one. The bodies, which draw
+/// through their own matrices, fill it, and both aspect hooks write the
+/// view's width / height, so the picture keeps its proportions and a wider
+/// view shows more of the planes. The farthest point the camera sees to the
+/// side of the target is in the world view at zoom 1.75 and tilt 0.5236:
+/// with `FUN_1401cef80`'s y scale 1.3333 / tan(fov / 2) it is about 820
+/// units out at 32:9, and the distance grows with the aspect, to about 990
+/// units at 4.3:1, inside the planes' 1000-unit margin. Off, both aspect
+/// hooks write 16/9, the aspect of the fit rect the menu is then boxed to.
 ///
-/// The full-screen canvas is `span = 1920 + 2s` units wide from the screen's
-/// left edge (`s` = the fit-rect x in canvas units), so a canvas unit keeps
-/// its size: R+0x644e8, which the textured and colour converters
-/// (`FUN_140019cb0`, `FUN_14001ad60`) read at each call, is scaled by
-/// `span / 1920` while it is open. The reticle is drawn on it: the wrapper
-/// hook gives the map's projections the rect `{0, 0, span, 1080}`, and the
-/// reticle's 1920 becomes `span`, so its right-hand line ends at the
-/// screen's edge. Outside the scope the same hook gives the rect
-/// `{-s, 0, 1920 + s, 1080}`, which puts the name bubble, drawn in the fit
-/// rect, over its icon. The rect is the wrapper's own stack copy.
+/// The view's canvas is `span = 1920 + 2s` units wide from the view's left
+/// edge (`s` = the distance from that edge to the fit rect, in canvas
+/// units), so a canvas unit keeps its size: R+0x644e8, which the textured
+/// and colour converters (`FUN_140019cb0`, `FUN_14001ad60`) read at each
+/// call, is scaled by `span / 1920` while it is open. The reticle is drawn
+/// on it: the wrapper hook gives the map's projections the rect `{0, 0,
+/// span, 1080}`, and the reticle's 1920 becomes `span`, so its right-hand
+/// line ends at the view's edge. Outside the scope the same hook gives the
+/// rect `{-s, 0, 1920 + s, 1080}`, which puts the name bubble, drawn in the
+/// fit rect, over its icon. The rect is the wrapper's own stack copy.
 ///
 /// `FUN_1401dbe50` is detoured and acts only inside the detoured
 /// `FUN_140313590`: a rect from canvas edge to canvas edge is drawn on the
-/// full-screen canvas from screen edge to screen edge, so the bands span the
-/// screen with their feather unchanged. The strips touch one edge only and
-/// stay in the fit rect with the rest of the chrome.
+/// view's canvas from edge to edge, so the bands span the view with their
+/// feather unchanged. The strips touch one edge only and stay in the fit
+/// rect with the rest of the chrome.
 ///
 /// The pointer stays in the fit rect, where canvas x is pixel `o + x fit_w /
-/// 1920`; its NDC in the full-screen view is `(x - 960) / 960 * fit_w / W`,
-/// so the pick hook passes `960 + (x - 960) fit_w / W`. The chrome's hit
-/// rects are in fit-rect canvas units and still match what is drawn there.
+/// 1920`; the fit rect is centred in the view, so its NDC in the view is
+/// `(x - 960) / 960 * fit_w / V`, with `V` the view's width, and the pick
+/// hook passes `960 + (x - 960) fit_w / V`. The chrome's hit rects are in
+/// fit-rect canvas units and still match what is drawn there.
 ///
 /// Each close goes in before its open, and the scope opens only once every
 /// hook is in.
@@ -263,6 +272,7 @@ pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     let tag = "warp_menu";
     let layout = Layout::of(w, h);
     let _ = LAYOUT.set(layout);
+    let aspect = layout.view.2 as f32 / h as f32;
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let aspects = pattern_scan_all(module.address, ASPECT_SIG);
     if aspects.len() != 2 {
@@ -270,10 +280,8 @@ pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
         return false;
     }
     if !aspects.iter().all(|&at| {
-        hook_at(module, tag, at + AFTER_DIVIDE, |ctx| {
-            if !wide() {
-                ctx.xmm2.f32()[0] = 16.0 / 9.0;
-            }
+        hook_at(module, tag, at + AFTER_DIVIDE, move |ctx| {
+            ctx.xmm2.f32()[0] = if wide() { aspect } else { 16.0 / 9.0 };
         })
     }) {
         return false;
