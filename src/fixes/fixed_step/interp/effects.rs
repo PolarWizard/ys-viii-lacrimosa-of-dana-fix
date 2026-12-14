@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::CGAME;
-use super::{Channel, Cut, distance, lerp, mix, models};
+use super::{Channel, distance, lerp, mix, models};
 use crate::utils::{read, readable, write};
 
 // CGame fields.
@@ -534,7 +534,7 @@ impl Channel for Effects {
         }
     }
 
-    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
+    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) {
         if ENABLED.load(Relaxed) {
             let mut e = effects();
             if snap {
@@ -543,7 +543,6 @@ impl Channel for Effects {
             e.with_entries(cglobal, |e, entries| unsafe { e.blend(entries, alpha, models::keep_held) });
             IN_DRAW.store(true, Relaxed);
         }
-        None
     }
 
     fn close(&mut self, cglobal: usize) {

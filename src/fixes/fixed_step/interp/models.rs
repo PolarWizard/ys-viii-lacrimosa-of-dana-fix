@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::{CGAME, draw_side};
-use super::{Channel, Cut, Tally, distance, mix, pointers};
+use super::{Channel, Tally, distance, mix, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
 // Node fields.
@@ -589,7 +589,7 @@ impl Channel for Models {
         IN_STEP.store(false, Relaxed);
     }
 
-    fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
+    fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) {
         if ENABLED.load(Relaxed) {
             with(|m| {
                 if snap {
@@ -599,7 +599,6 @@ impl Channel for Models {
             });
             IN_DRAW.store(true, Relaxed);
         }
-        None
     }
 
     fn close(&mut self, _cglobal: usize) {

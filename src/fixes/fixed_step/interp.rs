@@ -13,10 +13,7 @@ use grapnel::Context;
 
 pub(super) use models::objects;
 use super::game_main;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read};
-
-/// Cuts logged per summary period; the rest are only counted.
-const LOGGED_CUTS: u32 = 10;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read};
 
 /// State that the draw reads and the step writes, shown between two steps.
 ///
@@ -31,18 +28,12 @@ trait Channel: Send {
     /// E, after every step.
     fn step_end(&mut self, _cglobal: usize) {}
     /// A: takes `cur`, sets `prev = cur` on `snap` or on a discontinuity of
-    /// its own (returned), then writes `prev + (cur - prev) * alpha` in place.
-    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) -> Option<Cut>;
+    /// its own, then writes `prev + (cur - prev) * alpha` in place.
+    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool);
     /// B: writes back what A wrote over, if A wrote.
     fn close(&mut self, cglobal: usize);
     /// Interpolation switched on or off: nothing kept from before is valid.
     fn forget(&mut self);
-}
-
-/// A channel's discontinuity between `prev` and `cur`.
-struct Cut {
-    what: &'static str,
-    detail: String,
 }
 
 struct Window {
@@ -60,20 +51,10 @@ struct Window {
 struct Stats {
     blended: u32,
     snapped: u32,
-    cuts: u32,
-    by_what: Tally,
 }
 
 impl Stats {
-    const NEW: Self = Self { blended: 0, snapped: 0, cuts: 0, by_what: Tally::NEW };
-
-    fn count(&mut self, cut: Cut) {
-        self.cuts += 1;
-        self.by_what.add(cut.what);
-        if self.cuts <= LOGGED_CUTS {
-            log(&format!("fixed step: camera cut, {}", cut.detail));
-        }
-    }
+    const NEW: Self = Self { blended: 0, snapped: 0 };
 }
 
 /// Every site runs on the main thread. A site may take this lock while it
@@ -136,12 +117,9 @@ pub(super) fn at_step_end(cglobal: usize) {
 /// the fixed step's summary.
 pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut window().stats);
-    let (models, effects, hud) = (models::take_summary(), effects::take_summary(), hud::take_summary());
-    let weather = weather::take_summary();
-    format!(
-        "{} frames blended, {} snapped, {} camera cuts{}, {models}, {effects}, {hud}, {weather}",
-        s.blended, s.snapped, s.cuts, s.by_what
-    )
+    let (camera, models, effects) = (camera::take_summary(), models::take_summary(), effects::take_summary());
+    let (hud, weather) = (hud::take_summary(), weather::take_summary());
+    format!("{} frames blended, {} snapped, {camera}, {models}, {effects}, {hud}, {weather}", s.blended, s.snapped)
 }
 
 /// A, before the draw (RDI = CGlobal).
@@ -154,11 +132,7 @@ fn at_draw_start(ctx: &mut Context) {
     let snap = std::mem::take(&mut w.jump);
     let alpha = w.alpha;
     let Window { channels, stats, .. } = &mut *w;
-    for channel in channels.iter_mut() {
-        if let Some(cut) = channel.open(cglobal, alpha, snap) {
-            stats.count(cut);
-        }
-    }
+    channels.iter_mut().for_each(|c| c.open(cglobal, alpha, snap));
     stats.blended += 1;
     stats.snapped += u32::from(snap);
 }

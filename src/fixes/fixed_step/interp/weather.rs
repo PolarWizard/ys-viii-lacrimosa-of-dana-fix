@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::{Channel, Cut, distance, mix, pointers};
+use super::{Channel, distance, mix, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, read, rip_target, write};
 
 // Particle fields.
@@ -161,7 +161,7 @@ impl Channel for Weather {
         w.prev.sort_unstable_by_key(|&(at, _)| at);
     }
 
-    fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
+    fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) {
         if let Some(l) = LAYOUT.get().filter(|_| ENABLED.load(Relaxed)) {
             let mut w = weather();
             if snap {
@@ -169,7 +169,6 @@ impl Channel for Weather {
             }
             w.open(l, alpha);
         }
-        None
     }
 
     fn close(&mut self, _cglobal: usize) {

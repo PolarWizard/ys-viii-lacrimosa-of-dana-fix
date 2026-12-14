@@ -2,11 +2,11 @@
 //! point lights and the directional light it puts in view space, and the
 //! projection the battle popups cache from it.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::{Channel, Cut, distance, game_main, lerp, mix};
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, write};
+use super::{Channel, Tally, distance, game_main, lerp, mix};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, read, write};
 
 // GameMain fields.
 const CAMERA: usize = 0x1e18;
@@ -48,6 +48,8 @@ const MIN_JUMP: f32 = 1.0;
 const SURGE: f32 = 2.0;
 /// An FOV change above this ratio is a cut.
 const FOV_JUMP: f32 = 1.5;
+/// Cuts logged per summary period; the rest are only counted.
+const LOGGED_CUTS: u32 = 10;
 
 /// `Camera_GetFov(camera)`.
 type GetFovFn = unsafe extern "system" fn(usize) -> f32;
@@ -58,6 +60,45 @@ static GET_FOV: OnceLock<GetFovFn> = OnceLock::new();
 /// The camera whose FOV the window holds, 0 outside A..B, and that FOV's bits.
 static FOV_CAMERA: AtomicUsize = AtomicUsize::new(0);
 static FOV: AtomicU32 = AtomicU32::new(0);
+
+/// The cuts since the last summary or since interpolation switched on. A
+/// takes it while it holds the window's lock.
+static CUTS: Mutex<Cuts> = Mutex::new(Cuts::NEW);
+
+struct Cuts {
+    count: u32,
+    by_what: Tally,
+}
+
+impl Cuts {
+    const NEW: Self = Self { count: 0, by_what: Tally::NEW };
+}
+
+fn cuts() -> MutexGuard<'static, Cuts> {
+    CUTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The camera's discontinuity between `prev` and `cur`.
+struct Cut {
+    what: &'static str,
+    detail: String,
+}
+
+/// Counts a cut, and logs the first `LOGGED_CUTS` of a period.
+fn count(cut: &Cut) {
+    let mut c = cuts();
+    c.count += 1;
+    c.by_what.add(cut.what);
+    if c.count <= LOGGED_CUTS {
+        log(&format!("fixed step: camera cut, {}", cut.detail));
+    }
+}
+
+/// The cuts since the last call, for the fixed step's summary.
+pub(super) fn take_summary() -> String {
+    let c = std::mem::replace(&mut *cuts(), Cuts::NEW);
+    format!("{} camera cuts{}", c.count, c.by_what)
+}
 
 /// `Camera_GetFov`: the window's FOV for its camera while A..B is open.
 unsafe extern "system" fn get_fov(camera: usize) -> f32 {
@@ -291,19 +332,22 @@ impl Channel for Camera {
         self.upload_view = (gm != 0).then(|| (gm, unsafe { read(gm + CAMERA + VIEW) }));
     }
 
-    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
+    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) {
         let gm = game_main(cglobal);
         if gm == 0 {
-            return None;
+            return;
         }
         let camera = gm + CAMERA;
         let cur = unsafe { Shot::read(cglobal, camera) };
-        let (prev, jump) = match self.prev {
+        let prev = match self.prev {
             Some((owner, prev)) if owner == gm && !snap => match cut(&prev, &cur, self.before) {
-                Some(jump) => (cur, Some(jump)),
-                None => (prev, None),
+                Some(jump) => {
+                    count(&jump);
+                    cur
+                }
+                None => prev,
             },
-            _ => (cur, None),
+            _ => cur,
         };
         self.prev = Some((gm, prev));
         let shot = prev.blend(&cur, alpha);
@@ -330,7 +374,6 @@ impl Channel for Camera {
             saved
         };
         self.open = Some(Open { gm, cur, shadow, lights, light_dir, projection });
-        jump
     }
 
     fn close(&mut self, cglobal: usize) {
@@ -358,6 +401,7 @@ impl Channel for Camera {
         self.prev = None;
         self.at_step = None;
         self.upload_view = None;
+        *cuts() = Cuts::NEW;
     }
 }
 

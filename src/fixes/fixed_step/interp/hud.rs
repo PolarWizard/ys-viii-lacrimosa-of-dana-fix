@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::super::CGAME;
-use super::{Channel, Cut, distance, game_main, lerp, mix, models, pointers};
+use super::{Channel, distance, game_main, lerp, mix, models, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
 // GameMain fields.
@@ -641,13 +641,12 @@ impl Channel for Hud {
         }
     }
 
-    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
+    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) {
         let gm = game_main(cglobal);
         if ENABLED.load(Relaxed) && gm != 0 {
             let leader = unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + LEADER) } != 0;
             unsafe { hud().blend(gm, leader, &popups(), &models::objects(cglobal), alpha, snap) };
         }
-        None
     }
 
     fn close(&mut self, cglobal: usize) {
