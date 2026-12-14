@@ -522,6 +522,12 @@ pub fn install(module: &ModuleInfo) -> bool {
         let Some(at) = find_import(module, tag, dll, name) else { return false };
         *slot = at;
     }
+    let _ = std::fs::create_dir_all(&dir);
+    let commands = dir.join("autotest.in");
+    if let Err(e) = std::fs::write(&commands, "") {
+        log_error(&format!("autotest: cannot empty {}: {e}", commands.display()));
+        return false;
+    }
     let _ = ORIGINALS.set(slots.map(|slot| unsafe { read::<usize>(slot) }));
     for (slot, (_, name, hook)) in slots.into_iter().zip(hooks) {
         write_code(slot, &hook.to_le_bytes());
@@ -535,12 +541,6 @@ pub fn install(module: &ModuleInfo) -> bool {
         rows: rip_target(table + 9, 3, 7),
         pool: rip_target(table + 0x10, 3, 7),
     });
-    let _ = std::fs::create_dir_all(&dir);
-    let commands = dir.join("autotest.in");
-    if let Err(e) = std::fs::write(&commands, "") {
-        log_error(&format!("autotest: cannot empty {}: {e}", commands.display()));
-        return false;
-    }
     std::thread::spawn(move || run(&commands, &dir));
     true
 }
