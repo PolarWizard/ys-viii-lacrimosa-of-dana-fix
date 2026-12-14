@@ -22,6 +22,8 @@ static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
 /// The most vertices one fog draw may copy: 0xC0000 bytes of 24-byte
 /// vertices, under the 1 MB dynamic vertex buffer.
 const FOG_CHUNK: i32 = 32768;
+/// The aspect of the map camera's view in vanilla.
+const VANILLA_VIEW: f32 = 30.0 / 17.0;
 
 /// Whether the map is drawn across the whole screen: every hook, the
 /// backdrop's included, is in.
@@ -33,7 +35,6 @@ pub fn wide() -> bool {
 /// covers the half diagonal of its 30/17 view, scaled to this view's half
 /// diagonal.
 fn fog_extent(aspect: f32) -> f32 {
-    const VANILLA_VIEW: f32 = 30.0 / 17.0;
     16.0 / 9.0 * (aspect * aspect + 1.0).sqrt() / (VANILLA_VIEW * VANILLA_VIEW + 1.0).sqrt()
 }
 
@@ -105,7 +106,7 @@ pub fn install(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region: (i32, i
 /// so the terrain keeps the icons' scale out to the screen's edges. At the
 /// meeting point XMM9 holds 30/17 only on the map's path, so the hook
 /// replaces that value alone and the disc keeps 1.0. The cull aspect is
-/// scaled by the same ratio the view widens by, output aspect over 16/9, so
+/// scaled by the same ratio the view widens by, output aspect over 30/17, so
 /// the planes keep their margin around what is visible.
 fn widen_terrain(module: &ModuleInfo, aspect: f32) -> bool {
     const ASPECT_SIG: &str = "F3 44 0F 10 0D ?? ?? ?? ??    F3 0F 10 1D ?? ?? ?? ??    48 8D 8B 00 01 00 00";
@@ -124,7 +125,7 @@ fn widen_terrain(module: &ModuleInfo, aspect: f32) -> bool {
         }
     }) && hook_at(module, tag, cull_load + AFTER_LOAD, move |ctx| {
         if wide() {
-            ctx.xmm9.f32()[0] *= aspect / (16.0 / 9.0);
+            ctx.xmm9.f32()[0] *= aspect / VANILLA_VIEW;
         }
     })
 }
