@@ -1206,11 +1206,16 @@ fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
 /// each of the node's meshes. The test has no term for distance or level of
 /// detail. A mesh whose box is not wholly outside and that the frame did not
 /// draw is therefore one the game hides or has freed: by a script's node
-/// group, by the callback's own cover clipping (`Map_IsMeshBGClipped`
-/// 0x1402a3bb0) and visibility boxes, or by `Node_Draw`'s group fade (the
-/// node's +0x10e at 0). A box outside the frustum past a corner, beyond no
-/// single plane, reads as in view and is dropped until the game draws it
-/// again.
+/// group, by the callback's visibility boxes, or by `Node_Draw`'s group
+/// fade (the node's +0x10e at 0). The callback's cover clipping
+/// (`Map_IsMeshBGClipped` 0x1402a3bb0) hides none of the map's meshes: the
+/// callback calls it only while bit 0x100 of the scene's flag word
+/// (GameMain+0x1dd50) is set, and `Game_Draw3DPass` sets that bit
+/// (0x14028e91c) only round the backdrop's `Map_DrawModels(GameMain, 1)`,
+/// clearing it after (0x14028e960). A box outside the frustum past a corner,
+/// beyond no single plane, reads as in view and is dropped until the game
+/// draws it again; the game's sphere test reads such a node as in view
+/// too, and draws it.
 fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
     let corners: [[f64; 4]; 8] = std::array::from_fn(|corner| {
         let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
