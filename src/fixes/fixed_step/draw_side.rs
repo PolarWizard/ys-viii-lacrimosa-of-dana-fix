@@ -64,9 +64,6 @@ fn ramps() -> MutexGuard<'static, Vec<(usize, f32)>> {
 /// smooth sites' K, or `None` while the fixed step is off.
 pub(super) fn begin_frame(cglobal: usize, steps: Option<(u32, f32)>) {
     CGLOBAL.store(cglobal, Relaxed);
-    #[cfg(feature = "autotest")]
-    crate::fixes::autotest::frame(cglobal);
-    crate::fixes::quickboot::frame(cglobal);
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
     STEPS.store(steps.map_or(-1, |(k, _)| k as i32), Relaxed);
     SMOOTH_STEPS.store(steps.map_or(0.0, |(_, k)| k).to_bits(), Relaxed);

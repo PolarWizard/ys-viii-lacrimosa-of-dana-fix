@@ -53,6 +53,9 @@ const UNCAPPED: f64 = 1.0e6;
 /// From the config: whether the step starts on, and the frame cap (0: none).
 static START_ON: AtomicBool = AtomicBool::new(true);
 static CAP: AtomicU32 = AtomicU32::new(0);
+/// Set once every hook of the step is in; until then the limiter hook runs
+/// only the other modules' per-frame work.
+static READY: AtomicBool = AtomicBool::new(false);
 /// The frame caps F6 steps through, in order, before it turns the cap off.
 const CAPS: [f64; 3] = [60.0, 40.0, 30.0];
 const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
@@ -364,13 +367,20 @@ pub fn idle_frame() -> bool {
 }
 
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
-/// CGlobal): latches the keys, then owns the target.
+/// CGlobal): runs the other modules' per-frame work, then, once every hook of
+/// the step is in, latches the keys and owns the target.
 fn at_limiter(ctx: &mut Context) {
+    let cglobal = ctx.rdi as usize;
     super::gpu::poll_key();
     super::characters::poll_key();
     super::grass_shadows::poll_key();
     super::hud::poll_key();
-    let cglobal = ctx.rdi as usize;
+    #[cfg(feature = "autotest")]
+    super::autotest::frame(cglobal);
+    super::quickboot::frame(cglobal);
+    if !READY.load(Relaxed) {
+        return;
+    }
     let mut s = state();
     if !s.started {
         s.started = true;
@@ -671,9 +681,9 @@ where
 /// frame (in fast-forward, 0 to 4 batches of the game's 8 or 16 steps),
 /// while frames are drawn at up to `cap` a second, or as fast as they can
 /// be with `cap` 0. A `cap` below 15 is raised to 15: 4 steps a frame at a
-/// lower rate would run the game slower than real time. On from the first frame if `on`; off, the game's own
-/// loop runs as it does without the fix, and the hooks still go in, as the
-/// frame hook also runs quick start. F8 switches it off and on while the game
+/// lower rate would run the game slower than real time. On from the first
+/// frame if `on`; off, the game's own loop runs as it does without the fix,
+/// and the hooks still go in. F8 switches it off and on while the game
 /// window is in front. The camera, the models and the actors are drawn
 /// between the last two steps (`interp`), which F5 switches off and on while
 /// the step runs, F9 the models and actors alone, F4 the effects alone, and
@@ -833,9 +843,12 @@ where
 /// producers in order with the frame function's arguments (nothing between
 /// the calls reads their output, and the counter CGlobal+0x172400 that gates
 /// the last call goes from 0 to 1 every frame, so it always runs), H calls
-/// the reset at once, and the other sites change nothing. Every hook is in
-/// before the limiter hook goes in last, so a failed install leaves the key
-/// unread.
+/// the reset at once, and the other sites change nothing.
+///
+/// The limiter hook goes in first and on its own: it also runs quick start,
+/// the test harness and other modules' developer keys before every frame,
+/// whatever becomes of the rest. Its own part waits until every other hook
+/// is in, so a failed install leaves the key unread.
 pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
     START_ON.store(on, Relaxed);
     if (1..MIN_CAP).contains(&cap) {
@@ -862,8 +875,13 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
 
     let tag = "fixed step";
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
+    let Some(limiter) = site(LIMITER_SIG, 3) else {
+        return false;
+    };
+    if !hook_at(module, tag, limiter, at_limiter) {
+        return false;
+    }
     let (
-        Some(limiter),
         Some(reset),
         Some(input),
         Some(touch),
@@ -876,7 +894,6 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
         Some(map_load),
         Some(save_state),
     ) = (
-        site(LIMITER_SIG, 3),
         site(RESET_SIG, 0x29),
         site(INPUT_SIG, 0x18),
         site(TOUCH_SIG, 0x11),
@@ -908,7 +925,7 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
         }
     };
 
-    move_calls(module, tag, &producers, play_time, move |ctx| at_play_time(ctx, &game))
+    let ready = move_calls(module, tag, &producers, play_time, move |ctx| at_play_time(ctx, &game))
         // Past P's `MOVSX EDX` (7 bytes), at the `MOVZX R8D,R15B` before the call.
         && hook_at(module, tag, play_time + 7, at_save_tick)
         && move_calls(module, tag, &[reset], reset, move |ctx| at_reset(ctx, &game))
@@ -924,8 +941,9 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
             interp::map_load();
         })
         && draw_side::install(module)
-        && interp::install(module)
-        && hook_at(module, tag, limiter, at_limiter)
+        && interp::install(module);
+    READY.store(ready, Relaxed);
+    ready
 }
 
 #[cfg(test)]
