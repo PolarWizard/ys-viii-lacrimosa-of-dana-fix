@@ -194,7 +194,7 @@ pub fn log_engine_messages(module: &ModuleInfo) -> bool {
 /// crashed" with no error code. Its dump type is an immediate:
 ///
 /// ```text
-/// MOV  R9D,0x1            ; DumpType = MiniDumpWithDataSegs  <- 0x1165
+/// MOV  R9D,0x1            ; DumpType = MiniDumpWithDataSegs  <- 0x1061
 /// MOV  R8,RSI             ; the .dmp file
 /// MOV  EDX,EDI            ; process id
 /// MOV  RCX,RAX            ; process handle
@@ -207,18 +207,22 @@ pub fn log_engine_messages(module: &ModuleInfo) -> bool {
 ///
 /// # Why it works
 ///
-/// 0x1165 is `MiniDumpWithDataSegs | MiniDumpWithHandleData |
-/// MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory |
-/// MiniDumpWithProcessThreadData | MiniDumpWithThreadInfo`. The indirectly
-/// referenced memory is the memory around every pointer found on a thread's
-/// stack, which takes in the heap objects the crashing code was using. The
-/// dump grows from about 1 MB to a few MB. The immediate is read only while
+/// 0x1061 is `MiniDumpWithDataSegs | MiniDumpWithUnloadedModules |
+/// MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo`. The
+/// indirectly referenced memory is the memory around every pointer found on
+/// a thread's stack, which takes in the heap objects the crashing code was
+/// using. The dump grows from about 1 MB to a few MB. It leaves out
+/// `MiniDumpWithProcessThreadData` and `MiniDumpWithHandleData`: the first
+/// adds the environment block and command line, the second handle names with
+/// user-profile paths, and the crash handler copies the dump folder's path to
+/// the clipboard (`SetClipboardData` in `FUN_14003aed0`) for the player to
+/// send the dump on. The immediate is read only while
 /// the game crashes, so play is unaffected. It applies at every aspect
 /// ratio.
 pub fn write_full_crash_dumps(module: &ModuleInfo) -> bool {
     const DUMP_TYPE_SIG: &str = "41 B9 01 00 00 00    4C 8B C6    8B D7    48 8B C8    E8";
     const IMMEDIATE: usize = 2;
-    const DUMP_TYPE: u32 = 0x1165;
+    const DUMP_TYPE: u32 = 0x1061;
 
     let tag = "diagnostics (crash dumps)";
     let Some(immediate) = find(module, &SignatureHook { tag, signature: DUMP_TYPE_SIG, offset: IMMEDIATE }) else {
