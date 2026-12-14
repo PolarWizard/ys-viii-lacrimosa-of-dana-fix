@@ -5,14 +5,14 @@
 
 // Averages the traced occlusion over each 4x4 block, whose pixels took
 // different directions, among the pixels on the same surface: those whose
-// depth is what the surface's slope predicts there. It then blends it
-// into the previous frames' average at the same point: the point is moved
-// into the previous frame's view, and its average there, blended from the
-// four nearest pixels at its depth, is kept. Points the traced scene does
-// not hold are written with no frames, and get HBAO+'s occlusion if it is kept.
-// A block with a point on or near a skinned mesh keeps at most a few frames,
-// and a point such a block left starts its average anew, so a character
-// that moves leaves no trail of old occlusion.
+// depth is what the surface's slope predicts there. It then blends it into
+// the previous frames' average at the same point: the point is moved into
+// the previous frame's view, and its average there, blended from the four
+// nearest pixels at its depth, is kept. Points the traced scene does not
+// hold are written with no frames, and get HBAO+'s occlusion if it is kept.
+// A block with a point on or near a skinned mesh keeps at most a few
+// frames, and a point such a block left starts its average anew, so a
+// character that moves leaves no trail of old occlusion.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 5) uniform sampler2D traced;

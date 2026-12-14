@@ -3,9 +3,10 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 
 // Copies the alpha of one mip level of a cut-out texture into its entry of
-// the alpha table, which the sun's rays read where they cross a leaf: one
-// byte per point of a grid spread evenly over the level, four points to a
-// word, each row starting a new word. Each invocation writes one word.
+// the alpha table, which the rays that test leaves read where they cross
+// one: one byte per point of a grid spread evenly over the level, four
+// points to a word, each row starting a new word. Each invocation writes
+// one word.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D tex;
 
