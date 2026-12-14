@@ -426,7 +426,8 @@ unsafe extern "system" fn portrait_quad(
 /// Every smaller portrait draws as before.
 pub fn stretch_script_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
     const PORTRAIT_QUAD_SIG: &str = "48 8B C4    55    41 54    41 55    41 56    41 57    48 8D A8 88 FE FF FF    48 81 EC 50 02 00 00";
-    const DRAW_RECT_INT_SIG: &str = "66 0F 6E 6C 24 28    66 41 0F 6E D9    66 41 0F 6E D0    66 0F 6E CA    0F 5B ED";
+    const DRAW_RECT_INT_SIG: &str = "66 0F 6E 6C 24 28    66 41 0F 6E D9    66 41 0F 6E D0    66 0F 6E CA    0F 5B ED    \
+         0F 5B DB    0F 5B D2    0F 5B C9    F3 0F 11 6C 24 28    E9";
     const TAIL_JUMP: usize = 0x26;
 
     let sig = SignatureHook { tag: "script_fades", signature: PORTRAIT_QUAD_SIG, offset: 0 };
