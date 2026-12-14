@@ -22,6 +22,7 @@ const PRESENT_COUNT: usize = 0x34; // R+0x24, u32, +1 per Present
 const PRESENT_STAMP: usize = 0x64518; // R+0x64508, f64 ms of the last Present
 const FRAME_TIME: usize = 0x64520; // R+0x64510, f32, time since the last Present in 60 FPS frames
 const HALF_FRAME_TIME: usize = 0x64524; // R+0x64514
+const LOADING_CALLBACK: usize = 0x64628; // R+0x64618, nonzero while the loading thread runs
 const PAD_STATE: usize = 0x120448;
 const TOUCH: usize = 0x123eb0;
 const CPAD: usize = 0x16b2d0;
@@ -457,9 +458,10 @@ fn at_limiter(ctx: &mut Context) {
     interp::begin_frame(s.on && s.interp, s.models, s.effects, s.hud, alpha);
     let presents_at_f = s.presents_at_f.take();
     let movie = unsafe { read::<usize>(cglobal + MOVIE) } != 0;
+    let loading = unsafe { read::<usize>(cglobal + LOADING_CALLBACK) } != 0;
     if !s.on {
         // The game's own target, or the one-shot override that replaces it.
-        if let Some(cap) = s.cap.filter(|_| !movie) {
+        if let Some(cap) = s.cap.filter(|_| !movie && !loading) {
             let over = ctx.rax as usize + LIMITER_OVERRIDE;
             unsafe {
                 if read::<f64>(over) > cap {
@@ -479,7 +481,8 @@ fn at_limiter(ctx: &mut Context) {
     }
     unsafe { write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0) };
     if !movie {
-        ctx.xmm1.f64()[0] = s.limit();
+        // The loading thread moves the limiter's mark 30 times a second: a longer wait would never end.
+        ctx.xmm1.f64()[0] = if loading { s.limit().max(60.0) } else { s.limit() };
     } else {
         s.stats.movie_frames += 1;
     }
@@ -774,9 +777,15 @@ where
 ///   0x200 of CGame+0x2ebbb0 set, nested inside a step, inside
 ///   `FUN_1401b6920` or inside the post slot.
 /// - `FUN_14003a920` replaces its target with the one-shot timer+0x208 (200
-///   from the player update, 72 from climbing) and clears it.
-/// - `FUN_1402f0580` loads a map, only after the post slot (from the deferred
-///   queue) or from a save load.
+///   from the player update, 72 from climbing) and clears it. It waits until
+///   1 / target seconds have passed since the mark timer+0x10, then sets the
+///   mark. The loading thread `FUN_140030550` calls it too, with the same
+///   timer and a target of 30 (0x1400305a2), for as long as its frame
+///   callback R+0x64618 is set, and the main loop keeps running through a
+///   save's load: the thread then moves the mark every 33 ms, and a main
+///   loop that waits longer than that never gets out. With a cap of 10, 15,
+///   16 or 20 the game stayed on the loading logo after a save's load, its
+///   main thread in that wait; at 30 and uncapped it went on.
 ///
 /// Every signature below matches once in `.text`, and no branch lands inside
 /// the bytes a hook replaces. E hooks the 6-byte store alone: a longer patch
@@ -791,7 +800,9 @@ where
 ///   reaches, and the one-shot override is cleared. While a movie plays the target
 ///   stays 60: the movie branch runs no step and counts Presents. F6's cap
 ///   lowers the target, and with the step off the override too, so the
-///   limiter waits for the cap.
+///   limiter waits for the cap. While the loading thread runs, a cap below
+///   60 gives way to 60, the game's own target, which the main loop's wait
+///   reaches 16.7 ms after the thread's mark.
 /// - C: an accumulator in 60 FPS frames takes the wall time since the last
 ///   C, read from the performance counter as the game reads it, so the
 ///   frame times add up to the time played. R+0x64510 read once per frame
