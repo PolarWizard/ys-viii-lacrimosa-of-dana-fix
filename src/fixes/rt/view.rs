@@ -30,7 +30,7 @@ use super::timing::{self, Timing};
 use super::{INTEROP, Interop};
 use crate::fixes::grass_shadows;
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read, rip_target};
 
 mod cutout;
 pub mod skin;
@@ -1400,6 +1400,14 @@ fn room(
     Ok((blocks.len() - 1, range))
 }
 
+/// Notes, once, that the GPU refused the memory for a new mesh.
+fn log_starved(e: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        log_warn(&format!("rt: no memory for a new mesh ({e}); such meshes stay out of the scene until there is"));
+    }
+}
+
 struct Tracer {
     device: ash::Device,
     accel: ash::khr::acceleration_structure::Device,
@@ -1425,6 +1433,11 @@ struct Tracer {
     blocks: Vec<Block>,
     /// The blocks of the leaves' vertices and indices.
     leaf_blocks: Vec<Block>,
+    /// When the GPU last refused the memory for a mesh seen for the first
+    /// time. Such a mesh is left out of the scene and built at a later
+    /// draw; none is tried for a second after a refusal, as each try
+    /// allocates the frame's whole build input first.
+    starved: Option<Instant>,
     /// The scene's leaf records, in device memory, and what it holds.
     records: Buffer,
     recorded: Vec<LeafRecord>,
@@ -1639,6 +1652,7 @@ impl Tracer {
             cuts: 0,
             blocks: Vec::new(),
             leaf_blocks: Vec::new(),
+            starved: None,
             records,
             recorded: Vec::new(),
             dead: Vec::new(),
@@ -2106,7 +2120,8 @@ impl Tracer {
         let mut input_size = 0u64;
         // Water meshes too, which the water pass places, never this scene.
         let water_draws = water::to_build();
-        for draw in draws.iter().chain(&water_draws) {
+        let starved = self.starved.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        for draw in draws.iter().chain(&water_draws).filter(|_| !starved) {
             let key = draw.key();
             if self.meshes.contains_key(&key) || fresh.iter().any(|f| f.key == key) {
                 continue;
@@ -2138,10 +2153,17 @@ impl Tracer {
             });
         }
         let transfer_input = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        let input = if fresh.is_empty() { None } else { Some(Buffer::new(&d, &self.memory, input_size, transfer_input, true)?) };
+        // A refused allocation leaves the meshes it was for unbuilt, not the
+        // scene untraced: none of them is cached, so their next draws find
+        // them new again.
+        let mut input = if fresh.is_empty() { None } else { Buffer::new(&d, &self.memory, input_size, transfer_input, true).map_err(|e| log_starved(&e)).ok() };
+        if input.is_none() && !fresh.is_empty() {
+            self.starved = Some(Instant::now());
+            fresh.clear();
+        }
         let input_address = input.as_ref().map_or(0, |b| b.address);
         let input_mapped = input.as_ref().map_or(0, |b| b.mapped);
-        let pending: Vec<_> =
+        let mut pending: Vec<_> =
             fresh.iter().map(|f| (f.key, input_mapped + f.copies[0].1.dst_offset as usize, f.stride, f.vertices)).collect();
         let geometries: Vec<_> = fresh
             .iter()
@@ -2169,7 +2191,13 @@ impl Tracer {
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[f.key.2 / 3], &mut sizes) };
             let storage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
-            let (block, range) = room(&mut self.blocks, &d, &self.memory, sizes.acceleration_structure_size, storage, 64 << 20)?;
+            let (block, range) = match room(&mut self.blocks, &d, &self.memory, sizes.acceleration_structure_size, storage, 64 << 20) {
+                Ok(room) => room,
+                Err(e) => {
+                    log_starved(&e);
+                    break;
+                }
+            };
             let buffer = self.blocks[block].buffer.buffer;
             let offset = range.start;
             (f.block, f.range) = (block, range);
@@ -2193,11 +2221,31 @@ impl Tracer {
             scratch_size = (scratch_size + sizes.build_scratch_size).next_multiple_of(256);
             infos.push(info);
         }
+        // The meshes from the one a block was refused for wait.
+        if infos.len() < fresh.len() {
+            self.starved = Some(Instant::now());
+            fresh.truncate(infos.len());
+            pending.truncate(infos.len());
+        }
         let scratch = if fresh.is_empty() {
             None
         } else {
-            Some(Buffer::new(&d, &self.memory, scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false)?)
+            Buffer::new(&d, &self.memory, scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false).map_err(|e| log_starved(&e)).ok()
         };
+        // Without the scratch none is built: their bottom levels go.
+        if scratch.is_none() && !fresh.is_empty() {
+            self.starved = Some(Instant::now());
+            for f in fresh.drain(..) {
+                unsafe { accel.destroy_acceleration_structure(f.structure, None) };
+                self.blocks[f.block].free.free_range(f.range);
+            }
+            infos.clear();
+            pending.clear();
+        }
+        // Nothing reads the input then; it is freed with the last frame's.
+        if fresh.is_empty() {
+            self.temp.extend(input.take());
+        }
         let scratch_base = scratch.as_ref().map_or(0, |b| b.address.next_multiple_of(256));
         for (info, f) in infos.iter_mut().zip(&fresh) {
             info.dst_acceleration_structure = f.structure;
@@ -2212,7 +2260,7 @@ impl Tracer {
         // rays to read the texture coordinates of the triangles they cross.
         // shortcut: the whole 88-byte vertices, three cache lines per triangle read; copy the coordinates and alpha alone if the trace's time needs it.
         let mut leaf_copies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> = Vec::new();
-        for draw in draws.iter().filter(|d| d.leaf.is_some()) {
+        for draw in draws.iter().filter(|d| d.leaf.is_some() && !starved) {
             let Some(mesh) = self.meshes.get_mut(&draw.key()).filter(|m| m.leaf.is_none()) else { continue };
             let (Some((vb, vb_offset)), Some((ib, ib_offset))) = (unsafe { vulkan_buffer(&draw.vb) }, unsafe { vulkan_buffer(&draw.ib) }) else {
                 continue;
@@ -2223,7 +2271,11 @@ impl Tracer {
             let ib_at = vb_size.next_multiple_of(4);
             let ib_size = u64::from(draw.indices) * 4;
             let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
-            let (block, range) = room(&mut self.leaf_blocks, &d, &self.memory, ib_at + ib_size, usage, 16 << 20)?;
+            // Without its copy the leaf is left out, and tried again at a later draw.
+            let Ok((block, range)) = room(&mut self.leaf_blocks, &d, &self.memory, ib_at + ib_size, usage, 16 << 20).map_err(|e| log_starved(&e)) else {
+                self.starved = Some(Instant::now());
+                continue;
+            };
             let (to, offset) = (&self.leaf_blocks[block].buffer, range.start);
             leaf_copies.push((vb, to.buffer, vk::BufferCopy { src_offset: vb_offset, dst_offset: offset, size: vb_size }));
             leaf_copies.push((ib, to.buffer, vk::BufferCopy { src_offset: ib_offset, dst_offset: offset + ib_at, size: ib_size }));
