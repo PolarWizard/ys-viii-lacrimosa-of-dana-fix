@@ -144,10 +144,11 @@ const MAX_PALETTES: usize = PALETTE_FRAMES as usize * MAX_DRAWS;
 /// The frame count, which stamps each palette copy.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
-/// Each bone palette uploaded, by (ring buffer, first constant), with the
-/// generation it was copied in: rows of four floats, four per bone.
+/// A bone palette: rows of four floats, four per bone.
 type Palette = Arc<[[f32; 4]]>;
 type Palettes = HashMap<(usize, u32), (u32, Palette)>;
+/// Each bone palette uploaded, by (ring buffer, first constant), with the
+/// generation it was copied in.
 static PALETTES: LazyLock<Mutex<Palettes>> = LazyLock::new(Default::default);
 
 /// Palettes copied since the last frame, and their size range in
@@ -576,7 +577,9 @@ impl Skins {
 }
 
 /// The skinned bottom level's build: built anew, fast to trace, its hit
-/// triangles' positions readable by the debug view, updatable in place.
+/// triangles' positions readable by the rays that hit it (the occlusion's
+/// and the shadows' eye rays take the hit triangle's normal from them),
+/// updatable in place.
 fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     type F = vk::BuildAccelerationStructureFlagsKHR;
     vk::AccelerationStructureBuildGeometryInfoKHR::default()
