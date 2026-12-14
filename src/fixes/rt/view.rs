@@ -936,6 +936,9 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
 /// with the debug view on, the frame's model draws are traced over the scene
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
+/// With only the sun shadows or the water reflections on, the scene is built
+/// for them and `pass` runs as the game runs it. A command 0x14 that is one
+/// of the water pass's markers runs that pass instead.
 /// Ray tracing's detour of `Cmd14_HBAO` ([`super::detour_hbao`]) calls this
 /// around the original.
 /// While anything traces, the command is recorded whatever the game's
@@ -943,6 +946,29 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// ([`follow_switches_over_ao_option`]), so `pass` runs only while that
 /// option is HBAO+ and the strength is above 0, and the occlusion is traced
 /// only while the strength is above 0.
+///
+/// The scene is built from the model draws recorded since the last HBAO
+/// command. Those the late passes drew after it carry the view of the frame
+/// before, not the one most of the frame's draws share ([`shared_view`]): of
+/// them the static draws go into the scene and the skinned ones are left
+/// out.
+///
+/// # How it was found
+///
+/// The warp crystal at Nostalgia Cape (two draws, of 504 and 204 indices) and
+/// three leaf draws there are drawn only in the late passes. With every draw
+/// recorded with another view left out, they left the scene on each frame
+/// the camera moved and came back when it stood still, and the crystal's
+/// occlusion on the ground went and came with them: over a few slow pans 86
+/// instances dropped as undrawn were drawn again at the same pose, 79 of
+/// them within 120 frames.
+///
+/// # Why it works
+///
+/// A static draw lies where its world matrix puts it whichever camera
+/// recorded it, so the late passes' static draws are in the scene with the
+/// camera moving as they are with it still. A skinned draw recorded with
+/// another view holds the pose of the frame before.
 pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if water::is_marker(entry) {
         water::run_marker(entry);
@@ -1191,24 +1217,6 @@ fn volume(m: &[f32]) -> f32 {
 /// The view matrix most of the frame's draws were recorded with, the grass
 /// shaders' aside, many of which the late passes draw, unless there are no
 /// others.
-///
-/// # How it was found
-///
-/// The warp crystal at Nostalgia Cape (two draws, of 504 and 204 indices) and
-/// three leaf draws there are drawn only in the late passes. With every draw
-/// recorded with another view left out, they left the scene on each frame
-/// the camera moved and came back when it stood still, and the crystal's
-/// occlusion on the ground went and came with them: over a few slow pans 86
-/// instances dropped as undrawn were drawn again at the same pose, 79 of
-/// them within 120 frames.
-///
-/// # Why it works
-///
-/// [`around_hbao`] leaves out only the skinned draws recorded with another
-/// view, which hold the pose of the frame before. A static draw lies where
-/// its world matrix puts it whichever camera recorded it, so the late
-/// passes' static draws are in the scene with the camera moving as they are
-/// with it still.
 fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
     let most = |foliage: bool| {
         let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
