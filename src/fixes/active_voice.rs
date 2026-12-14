@@ -86,9 +86,10 @@ unsafe fn voice_list_plays(mode: i32, rsf: usize, work: usize) {
     }
 }
 
-/// On the sound thread, once per pass: a pause turns the voices down and
-/// stops them once the ramp to silence has played; a resume starts them and
-/// turns them back up.
+/// On the sound thread, at every reap (once per pass, and again whenever the
+/// sample cache reaps to make room): a pause turns the voices down and stops
+/// them once the ramp to silence has played; a resume starts them and turns
+/// them back up. A repeated call within a pass finds nothing to change.
 unsafe fn apply(sound: usize) {
     let pause = PAUSE.load(Relaxed);
     let mut applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -168,41 +169,43 @@ unsafe fn call<T>(voice: usize, offset: usize, value: T) {
 /// without `GameMain_Update` too, so there the voice runs ahead the same way.
 ///
 /// The sound thread `Thread_SeSignal` (0x14041a790) owns the channels: each
-/// pass (at least every 16 ms) calls `SoundChannel_ReapFinished`
-/// (0x140416d00), which destroys the source voice (+0x156e8[i]) of a channel
-/// with no buffer queued. A channel (+0x2ab80, 0xd8 each) keeps the ids of
-/// its request at +0x30, their count at +0x40. The game itself never calls
-/// `Stop` or `SetVolume` on these voices: it sets their level through
+/// pass (at least every 16 ms) calls `SoundChannel_ReapFinished` (0x140416d00),
+/// which destroys the source voice (`+0x156e8[i]`) of a channel with no buffer
+/// queued; `SeCache_MakeRoom` (0x1404172e0) and `SeCache_EvictOne`
+/// (0x14041a390) call it too, on the same thread, before they free sample
+/// memory for a load. A channel (+0x2ab80, 0xd8 each) keeps the ids of its
+/// request at +0x30, their count at +0x40. The game itself never calls `Stop`
+/// or `SetVolume` on these voices: it sets their level through
 /// `SetOutputMatrix` (`XAudio2_UpdateChannelOutputMatrix` 0x14041c680) and
-/// stops them with a fade of that level and `DestroyVoice`
-/// (`SoundChannel_Stop` 0x14041faf0). A loopback capture of a test tone
-/// played through the same `xaudio2_7.dll` shows that `Stop` and `Start` cut
-/// the output at the start of a 10 ms processing pass with no ramp (one-sample
-/// steps of up to 0.9 of the tone's peak), also when a `SetVolume` lands in
-/// the same pass, while `SetVolume` alone ramps linearly to the new level
-/// over the first 48 samples (1 ms) of the next pass. The voice lines are
-/// 24-bit PCM that peaks at 0.4 to 0.7 of full scale within a word, so a bare
-/// `Stop` or `Start` mid-word steps by that much and clicks.
+/// stops them with a fade of that level and `DestroyVoice` (`SoundChannel_Stop`
+/// 0x14041faf0). A loopback capture of a test tone played through the same
+/// `xaudio2_7.dll` shows that `Stop` and `Start` cut the output at the start of
+/// a 10 ms processing pass with no ramp (one-sample steps of up to 0.9 of the
+/// tone's peak), also when a `SetVolume` lands in the same pass, while
+/// `SetVolume` alone ramps linearly to the new level over the first 48 samples
+/// (1 ms) of the next pass. The voice lines are 24-bit PCM that peaks at 0.4 to
+/// 0.7 of full scale within a word, so a bare `Stop` or `Start` mid-word steps
+/// by that much and clicks.
 ///
-/// The journal's voice list, `RsfNative_148_VoiceListPlay` (0x1400e2e50;
-/// mode 1 plays the selected entry, 0 polls, -1 stops), plays its entries
-/// through `Sound_PlaySe` with the same id 0x20000000, then lowers the BGM 3
-/// levels, saves the old level at +0x386ac of the Rsf manager's work block
+/// The journal's voice list, `RsfNative_148_VoiceListPlay` (0x1400e2e50; mode 1
+/// plays the selected entry, 0 polls, -1 stops), plays its entries through
+/// `Sound_PlaySe` with the same id 0x20000000, then lowers the BGM 3 levels,
+/// saves the old level at +0x386ac of the Rsf manager's work block
 /// (`[CRsfMgr+0xbb0]`, zeroed by `CRsfMgr_Open` 0x1400c31c0) and sets bit
-/// 0x1000000 of the manager's flags +0x14. Only with that bit set does it
-/// look at the sound:
-/// a poll returns the entry as still playing while `SoundEfx_IsIdPlaying`
-/// (0x140353c70) finds 0x20000000 on a channel whose voice still has a
-/// buffer queued, and otherwise, as does a play or a stop, it calls
-/// `RsfVoiceEvent_Stop` (0x1400c6670), which clears the bit, calls
-/// `Sound_StopById(0x20000000, 150)` and restores the saved BGM level unless
-/// it is -1. At that test of the bit (0x1400e2ed8) EBX holds the mode, R8
-/// the manager and R9 the work block. The first play, with the bit clear,
-/// stops nothing, and the list item (`item_dtt.rsb`) marks the entry while
-/// the polls return it. A stopped voice keeps its buffer, so a paused chatter
-/// voice left beside that play keeps the entry marked and the BGM lowered
-/// after the entry's voice has ended, until another entry plays or the list
-/// closes.
+/// 0x1000000 of the manager's flags +0x14. Only with that bit set does it look
+/// at the sound: a poll returns the entry as still playing while
+/// `SoundEfx_IsIdPlaying` (0x140353c70) finds 0x20000000 on a channel whose
+/// voice still has a buffer queued, and otherwise, as does a play or a stop, it
+/// calls `RsfVoiceEvent_Stop` (0x1400c6670), which clears the bit, calls
+/// `Sound_StopById(0x20000000, 150)`, restores the saved BGM level unless it is
+/// -1 and then sets it to -1, so +0x386ac holds the 0 of `CRsfMgr_Open` only
+/// until the first stop. At that test of the bit (0x1400e2ed8) EBX holds the
+/// mode, R8 the manager and R9 the work block. The first play, with the bit
+/// clear, stops nothing, and the list item (`item_dtt.rsb`) marks the entry
+/// while the polls return it. A stopped voice keeps its buffer, so a paused
+/// chatter voice left beside that play keeps the entry marked and the BGM
+/// lowered after the entry's voice has ended, until another entry plays or the
+/// list closes.
 ///
 /// # Why it works
 ///
@@ -213,23 +216,24 @@ unsafe fn call<T>(voice: usize, offset: usize, value: T) {
 /// asks for the voices back. A hook on the reap's first instruction, on the
 /// sound thread that creates and destroys the source voices, acts on every
 /// channel carrying 0x20000000 when the request changes: a pause calls
-/// `SetVolume(0)` and, on its first pass 20 ms (two processing passes) later,
-/// `Stop`; a resume calls `Start` and `SetVolume(1)`, which ramps up from 0.
-/// So the voice fades out and in over 1 ms instead of stepping. A stopped source voice keeps its
-/// buffer and position, so the reap leaves it alone and `Start` continues the
-/// line from where it was stopped, in step with its frozen timer. A popup
-/// that ran out (no slot with text) still stops its voices through the game's
-/// own call, and whatever stops 0x20000000 voices (a script's
-/// `ActiveVoiceStop`, loading a save, returning to the title, the voice
-/// list's stop) fades and destroys a paused one as it does a playing one.
+/// `SetVolume(0)` and, on its first reap 20 ms (two processing passes) later,
+/// `Stop`; a resume calls `Start` and `SetVolume(1)`, which ramps up from 0. So
+/// the voice fades out and in over 1 ms instead of stepping. A stopped source
+/// voice keeps its buffer and position, so the reap leaves it alone and `Start`
+/// continues the line from where it was stopped, in step with its frozen timer.
+/// A popup that ran out (no slot with text) still stops its voices through the
+/// game's own call, and whatever stops 0x20000000 voices (a script's
+/// `ActiveVoiceStop`, loading a save, returning to the title, the voice list's
+/// stop) fades and destroys a paused one as it does a playing one.
 ///
 /// A hook on the voice list's test of its bit, after the list's own checks
 /// passed, sets the bit and -1 as the saved level when a play finds the bit
 /// clear while a chatter line is paused. The game then takes its own path for
 /// a play during an event: `RsfVoiceEvent_Stop` destroys the paused voice,
 /// as the hold's stop would have when the menu opened, and leaves the BGM
-/// level alone (the work block's 0 would otherwise be restored as a level),
-/// the entry plays and sets the bit again, and its polls see only its voice.
+/// level alone (until the first stop since `CRsfMgr_Open` the work block
+/// holds 0, which would otherwise be restored as a level), the entry plays
+/// and sets the bit again, and its polls see only its voice.
 pub fn resume_after_pause(module: &ModuleInfo) -> bool {
     const HOLD_SIG: &str = "8B 81 D8 01 00 00    85 C0    7E 29    83 E8 01    89 81 D8 01 00 00    75 1E    \
          48 8B 89 C0 01 00 00    BA 00 00 00 20";
