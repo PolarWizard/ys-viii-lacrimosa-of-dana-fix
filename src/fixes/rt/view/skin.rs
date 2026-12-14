@@ -197,14 +197,17 @@ unsafe fn record(ctx: &Context) {
     if !(64..=MAX_PALETTE).contains(&size) || !size.is_multiple_of(64) {
         return;
     }
-    let mut rows = vec![[0f32; 4]; size as usize / 16];
-    unsafe { std::ptr::copy_nonoverlapping(ctx.r14 as *const u8, rows.as_mut_ptr().cast::<u8>(), size as usize) };
+    let mut rows = Arc::<[[f32; 4]]>::new_uninit_slice(size as usize / 16);
+    // Just made, so not shared.
+    let Some(fresh) = Arc::get_mut(&mut rows) else { return };
+    unsafe { std::ptr::copy_nonoverlapping(ctx.r14 as *const u8, fresh.as_mut_ptr().cast::<u8>(), size as usize) };
+    let rows = unsafe { rows.assume_init() };
     let generation = GENERATION.load(Relaxed);
     let mut palettes = lock(&PALETTES);
     if palettes.len() >= MAX_PALETTES {
         palettes.clear();
     }
-    palettes.insert((ctx.rbp as usize, ctx.rbx as u32), (generation, rows.into()));
+    palettes.insert((ctx.rbp as usize, ctx.rbx as u32), (generation, rows));
     drop(palettes);
     RECORDED.fetch_add(1, Relaxed);
     LARGEST.fetch_max(size, Relaxed);
