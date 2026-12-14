@@ -1215,8 +1215,8 @@ fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
 
 /// Whether a mesh placed by `world`, with model-space `bounds`, has its origin
 /// within half the box's world-space diagonal of `at`: a pose that close to
-/// one the game drew this frame is the same object moved there, as two
-/// copies of one mesh that close would overlap.
+/// one the game drew this frame and not the frame before is the same object
+/// moved there.
 fn near(bounds: &[f32; 6], world: &[f64; 16], at: &[f64; 3]) -> bool {
     let diagonal: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| f64::from(bounds[i + 3] - bounds[i]) * world[4 * i + j]).sum());
     let distance: f64 = (0..3).map(|i| (world[12 + i] - at[i]).powi(2)).sum();
@@ -1982,7 +1982,8 @@ impl Tracer {
     /// Merges the frame's `draws`, seen with `view` and `projection`, into the
     /// kept instances, and drops the kept ones the frame shows are gone: those
     /// with a part inside the view that the game did not draw, the old poses
-    /// of a mesh the game drew this frame close by, those it has not drawn
+    /// of a mesh the game drew close by this frame and not the one before,
+    /// those it has not drawn
     /// for [`KEEP_MOVING`] of camera motion, those whose mesh is not cached,
     /// all of them after a camera cut or a map change, and past
     /// [`MAX_INSTANCES`] the least recently drawn. A group object's draw is
@@ -2024,19 +2025,24 @@ impl Tracer {
         {
             self.moving += now - then;
         }
-        // Where the frame drew each mesh, so a mesh that moves leaves no
-        // trail of its earlier poses.
+        // Where the frame drew each mesh at a pose the frame before did not,
+        // so a mesh that moves leaves no trail of its earlier poses. A pose
+        // drawn in both frames is no move: a copy of the mesh that stays in
+        // view would else take the copy beside it out of the scene once the
+        // game culls that one.
         let mut drawn: Vec<(MeshKey, [f64; 3])> = Vec::with_capacity(draws.len());
         for draw in draws {
-            if draw.group.is_none() {
-                drawn.push((draw.key(), std::array::from_fn(|i| f64::from(draw.matrices[12 + i]))));
-            }
+            let at = (draw.key(), std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
+            let grouped = draw.group.is_some();
             #[cfg(feature = "autotest")]
             if let Some(at) = hidden.remove(&draw.instance()) {
                 LAST_LATE[2].fetch_add(1, Relaxed);
                 LAST_LATE[3].fetch_add(u32::from(frame.wrapping_sub(at) < 120), Relaxed);
             }
-            self.kept.insert(draw.instance(), (draw, frame, self.moving));
+            let before = self.kept.insert(draw.instance(), (draw, frame, self.moving));
+            if !grouped && before.is_none_or(|(_, last, _)| frame.wrapping_sub(last) > 1) {
+                drawn.push(at);
+            }
         }
         drawn.sort_unstable_by_key(|&(key, _)| key);
         let to_clip = multiply(&wide(view), &wide(projection));
