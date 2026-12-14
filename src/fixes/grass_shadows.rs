@@ -45,8 +45,8 @@ const STREAM: usize = 0x64908;
 /// grass-shader map node drawn without instances.
 static IDENTITY: AtomicUsize = AtomicUsize::new(0);
 
-/// Finds `g_IdentityInstanceVB` by the `LEA` that hands it to
-/// `Gfx_SetInstanceStream` in `Material_SetShaderConstants` (0x140309420).
+/// Finds `g_IdentityInstanceVB` by the `LEA` at 0x140309420 that hands it to
+/// `Gfx_SetInstanceStream` in `Material_SetShaderConstants` (0x140308e50).
 pub fn find_identity(module: &ModuleInfo) -> bool {
     const IDENTITY_SIG: &str = "45 8D 46 01    48 8D 15 ?? ?? ?? ??    48 8B 4E 78    E8";
     if IDENTITY.load(Relaxed) == 0
@@ -88,8 +88,8 @@ const SHARP_PUSH: f32 = 0.0006;
 /// `SHARP_PUSH`, so a blade still does not shadow itself.
 const RECV: f32 = 0.0003;
 /// The sharp mode's shadow filter value in place of the game's 10.0: the
-/// receivers' tap radius is 0.0000974 UV times this (0.8 texel of an 8192
-/// map, 1.6 of a 16384 one).
+/// receivers' tap radius is 0.0000974 UV (0.8 texel of an 8192 map, 1.6 of a
+/// 16384 one) times this, 2.4 or 4.8 texels at 3.0 against 8 or 16 at 10.0.
 const FILTER: f32 = 3.0;
 /// For the test harness, the values used in place of `FILTER` (0 keeps the
 /// game's), `SHARP_PUSH` and `RECV`, as f32 bits.
@@ -281,7 +281,8 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// `shdb_vv` and their variants), whose inputs hold no instance data. A map
 /// node drawn with the grass shader also gets slot 0x3b; for one drawn
 /// without instances `Material_SetShaderConstants` binds the one-instance
-/// `g_IdentityInstanceVB` instead:
+/// `g_IdentityInstanceVB` instead, at 0x14030942b below and the same way at
+/// 0x140309999 on its other path:
 ///
 /// ```text
 /// 1403093fe  MOV  RCX,[RSI+0x78]          ; the draw's render context
@@ -296,7 +297,7 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// the identity world matrix, each instance's placement in the stream; it is
 /// the only caller of `Gfx_SetInstanceStream` with a stream of its own, the
 /// others being `DrawQueue_Flush`, which replays a queued node's, and the
-/// identity fallback above. The
+/// two identity fallbacks above. The
 /// light's projection is a scaled orthographic one, [1, 0, 0, 0, 0, 1, 0, 0,
 /// 0, 0, 1.0345, 0, 0, 0, -10.345, 300], so the depth is (1.0345 z - 10.345)
 /// / 300.
@@ -316,10 +317,10 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// ```
 ///
 /// The receivers' softness is a per-draw float. Their pixel shaders read
-/// cb0[2].w: 0 takes one tap, 1.0 a small kernel, any other value 16 taps
+/// `cb0[2].w`: 0 takes one tap, 1.0 a small kernel, any other value 16 taps
 /// on a spiral, rotated per pixel, of radius 0.0000974 UV times the value,
-/// 0.8 texel of an 8192 map. `Mesh_BuildDrawConstants` (0x1403040b0)
-/// stores it at +0x2c of the pixel constants, from
+/// 0.8 texel of an 8192 map per unit of it. `Mesh_BuildDrawConstants`
+/// (0x1403040b0) stores it at +0x2c of the pixel constants, from
 /// `PcSettings_GetShadowFilterParam` (0x1401b58e0), of which it is the only
 /// caller (0x14030465c). That function returns 0, 1.0 or 10.0 for the three
 /// Shadow Filtering settings:
@@ -330,7 +331,7 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// 1401b58e5  JZ    1401b5903              ; 0: XORPS XMM0,XMM0; RET
 /// 1401b58e7  SUB   EDX,1
 /// 1401b58ea  JZ    1401b58fa              ; 1: MOVSS XMM0,[1.0]; RET
-/// 1401b58ec  CMP   EDX,1                  <- patch, 14 bytes
+/// 1401b58ec  CMP   EDX,1                  <- patch, 10 of these 14 bytes
 /// 1401b58ef  JNZ   1401b5906              ; above 2: RET
 /// 1401b58f1  MOVSS XMM0,[1405b24a4]       ; 2: 10.0
 /// 1401b58f9  RET
