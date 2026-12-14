@@ -901,7 +901,7 @@ enum Pass {
     Occlusion { depth: ID3D11Texture2D, normals: ID3D11Texture2D, strength: f32 },
     /// The scene alone, for the shadow mask and the water reflections; HBAO+
     /// runs as the game runs it.
-    // shortcut: still allocates the traced images of the other passes (about 230 MB at 7680x2160); skip them if memory matters.
+    // shortcut: with the shadows alone, still allocates the two full-size colour images of the other passes (about 130 MB at 7680x2160); skip them if memory matters.
     Scene,
 }
 
@@ -1345,15 +1345,21 @@ struct Image {
 /// The traced images: the colour written over the target, the target's
 /// colour before HBAO+, and at one `scale`th of its resolution the occlusion
 /// traced and its running average, one per frame parity, as each frame reads
-/// the last one's.
+/// the last one's. Those of the occlusion are made by the first frame that
+/// traces it.
 struct Output {
     colour: Image,
     before: Image,
-    traced: Image,
-    history: [Image; 2],
+    occlusion: Option<(Image, [Image; 2])>,
     width: u32,
     height: u32,
     scale: u32,
+}
+
+impl Output {
+    fn images(&self) -> impl Iterator<Item = &Image> {
+        [&self.colour, &self.before].into_iter().chain(self.occlusion.iter().flat_map(|(traced, history)| std::iter::once(traced).chain(history)))
+    }
 }
 
 /// Bottom levels live in 64 MB blocks, and the leaves' vertices and indices
@@ -1755,20 +1761,21 @@ impl Tracer {
     }
 
     /// The traced images for a target of `width` x `height`, made again
-    /// when the size or the occlusion's share of it changes.
-    fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32) -> Res<&Output> {
+    /// when the size or the occlusion's share of it changes, with the
+    /// occlusion's once `occluded`.
+    fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32, occluded: bool) -> Res<&Output> {
         let scale = if THIRD.load(Relaxed) { 3 } else { 2 };
-        if self.output.as_ref().is_some_and(|o| (o.width, o.height, o.scale) == (width, height, scale)) {
+        let same = self.output.as_ref().is_some_and(|o| (o.width, o.height, o.scale) == (width, height, scale));
+        if same && self.output.as_ref().is_some_and(|o| o.occlusion.is_some() || !occluded) {
             return Ok(self.output.as_ref().unwrap());
         }
         // The new images hold no average of the last frame.
         self.previous = None;
-        if self.output.is_some() {
+        if !same && self.output.is_some() {
             water::settle(&self.device)?;
         }
-        if let Some(old) = self.output.take() {
-            let [first, second] = old.history;
-            for image in [old.colour, old.before, old.traced, first, second] {
+        if let Some(old) = self.output.take_if(|_| !same) {
+            for image in old.images() {
                 unsafe { self.device.destroy_image_view(image.view, None) };
             }
         }
@@ -1802,12 +1809,17 @@ impl Tracer {
             .map_err(err("image view"))?;
             Ok(Image { _texture: texture, surface, view })
         };
-        let colour = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
-        let before = image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
-        let small = || image(width.div_ceil(scale), height.div_ceil(scale), DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
-        let (traced, history) = (small()?, [small()?, small()?]);
-        log(&format!("rt: tracing {width}x{height} into the scene colour, occlusion at {}x{}", width.div_ceil(scale), height.div_ceil(scale)));
-        Ok(self.output.insert(Output { colour, before, traced, history, width, height, scale }))
+        let (small_width, small_height) = (width.div_ceil(scale), height.div_ceil(scale));
+        let small = || image(small_width, small_height, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
+        let occlusion = if occluded { Some((small()?, [small()?, small()?])) } else { None };
+        let full = || image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM);
+        let output = match self.output.take() {
+            Some(output) => Output { occlusion, ..output },
+            None => Output { colour: full()?, before: full()?, occlusion, width, height, scale },
+        };
+        let traced = if occluded { format!(", occlusion at {small_width}x{small_height}") } else { String::new() };
+        log(&format!("rt: tracing {width}x{height} into the scene colour{traced}"));
+        Ok(self.output.insert(output))
     }
 
     /// Copies `target`'s colour before HBAO+ darkens it, in a submission of
@@ -1818,7 +1830,7 @@ impl Tracer {
         unsafe { target.GetDesc(&mut desc) };
         let dest = unsafe { Surface::of(target) }?;
         let (before, before_layout, image) = {
-            let o = self.ensure_output(target, desc.Width, desc.Height)?;
+            let o = self.ensure_output(target, desc.Width, desc.Height, true)?;
             (o.before.surface.this, o.before.surface.layout, o.before.surface.image)
         };
         let (d, cmd, general) = (&self.device, self.before_cmd, vk::ImageLayout::GENERAL);
@@ -2038,13 +2050,15 @@ impl Tracer {
         let (width, height) = (desc.Width, desc.Height);
         let parity = (frame & 1) as usize;
         let (view, out_image, before, traced, last, accumulated, ours, scale) = {
-            let o = self.ensure_output(target, width, height)?;
+            let o = self.ensure_output(target, width, height, matches!(work, Pass::Occlusion { .. }))?;
             if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 return Err("the traced image cannot be copied from".into());
             }
-            let ours: Vec<_> =
-                [&o.colour, &o.before, &o.traced, &o.history[0], &o.history[1]].iter().map(|i| (i.surface.this, i.surface.layout)).collect();
-            (o.colour.view, o.colour.surface.image, o.before.view, o.traced.view, o.history[parity ^ 1].view, o.history[parity].view, ours, o.scale)
+            let ours: Vec<_> = o.images().map(|i| (i.surface.this, i.surface.layout)).collect();
+            // Only the occlusion binds its images.
+            let [traced, last, accumulated] =
+                o.occlusion.as_ref().map_or([vk::ImageView::null(); 3], |(traced, history)| [traced.view, history[parity ^ 1].view, history[parity].view]);
+            (o.colour.view, o.colour.surface.image, o.before.view, traced, last, accumulated, ours, o.scale)
         };
         let d = self.device.clone();
         let accel = self.accel.clone();
