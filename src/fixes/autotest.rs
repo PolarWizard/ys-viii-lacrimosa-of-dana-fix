@@ -777,7 +777,7 @@ fn execute(line: &str, shots: &Path) {
                 );
                 let view = &super::rt::view::LAST_MAX_DEPTH;
                 line += &format!(
-                    ", AO max depth {}, {} instances ({} kept undrawn), {} stale draws dropped, {} cut-out draws left out, {} leaves ({} group instances)",
+                    ", AO max depth {}, {} instances ({} kept undrawn), {} late skinned draws left out, {} cut-out draws left out, {} leaves ({} group instances)",
                     f32::from_bits(view.load(Relaxed)),
                     super::rt::view::LAST_INSTANCES.load(Relaxed),
                     super::rt::view::LAST_KEPT.load(Relaxed),
@@ -802,18 +802,21 @@ fn execute(line: &str, shots: &Path) {
                     skin::LAST_SKIN_SKIPPED.load(Relaxed)
                 );
                 use super::rt::view::water as w;
+                // The pixel counts and the time are the last pass's, kept
+                // through frames and maps that run none.
+                let passes = w::LAST_WATER_PASSES.load(Relaxed);
+                let of_pass = |n: &AtomicU32| if passes == 0 { 0 } else { n.load(Relaxed) };
                 line += &format!(
-                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {} passes ({:.3} ms gpu), {} pixels, {} hits ({} off screen), {} sky",
+                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {passes} passes ({:.3} ms gpu), {} pixels, {} hits ({} off screen), {} sky",
                     w::LAST_WATER_DRAWS.load(Relaxed),
                     w::LAST_WATER_PLACED.load(Relaxed),
                     w::LAST_WATER_UNBUILT.load(Relaxed),
                     w::LAST_WATER_STALE.load(Relaxed),
-                    w::LAST_WATER_PASSES.load(Relaxed),
-                    f32::from_bits(super::rt::timing::LAST_WATER_MS.load(Relaxed)),
-                    w::LAST_WATER_PIXELS.load(Relaxed),
-                    w::LAST_WATER_HITS.load(Relaxed),
-                    w::LAST_WATER_OFFSCREEN.load(Relaxed),
-                    w::LAST_WATER_MISSES.load(Relaxed)
+                    f32::from_bits(of_pass(&super::rt::timing::LAST_WATER_MS)),
+                    of_pass(&w::LAST_WATER_PIXELS),
+                    of_pass(&w::LAST_WATER_HITS),
+                    of_pass(&w::LAST_WATER_OFFSCREEN),
+                    of_pass(&w::LAST_WATER_MISSES)
                 );
                 use super::rt::view::shadow as s;
                 let mask = s::LAST_SHADOW_MASK.load(Relaxed);
