@@ -60,7 +60,8 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Skips the DLC check's loading screen and the logo movie and hooks the
 /// title's load request. Fails, changing nothing, unless all three sites are
-/// found.
+/// found. The publisher logo and the title are handled by [`frame`], which
+/// runs from fixed_step's limiter hook.
 ///
 /// # DLC check screen
 ///
@@ -153,7 +154,9 @@ fn game_root(cglobal: usize) -> String {
 }
 
 /// On the main thread before every frame: ends the publisher logo at once,
-/// then sends the first title into its load step.
+/// then sends the first title into its load step. fixed_step's limiter hook
+/// calls it, so without that hook the publisher logo and the title menu stay
+/// although the DLC screen and the logo movie are skipped.
 ///
 /// How it was found: the scene state at CGame+0x251bf0 is 3 while the logo
 /// shows, and the logo's update writes 5 when the logo has faded out; the
