@@ -74,18 +74,27 @@ pub(super) fn on_main_thread() -> bool {
     MAIN_THREAD.load(Relaxed) == unsafe { GetCurrentThreadId() }
 }
 
+/// CGlobal, as the limiter hook last found it in RDI.
+pub(super) fn cglobal() -> usize {
+    CGLOBAL.load(Relaxed)
+}
+
+/// Whether a yes/no box runs its own frames: bit 0x200 of CGame+0x2ebbb0.
+pub(super) fn in_yes_no_box() -> bool {
+    let cgame = unsafe { read::<usize>(cglobal() + CGAME) };
+    (unsafe { read::<u32>(cgame + STOP_FLAGS) } & STOPFLAG_YESNO) != 0
+}
+
 /// K and the smooth sites' K for a draw-side site; `None` where the draw
 /// keeps its own pacing: the fixed step off, a thread other than the main
 /// loop's (the loading screen), or the frames of a yes/no box, which run
 /// their own 60 FPS steps.
 fn draw_steps() -> Option<(u32, f32)> {
     let steps = STEPS.load(Relaxed);
-    if steps < 0 || !on_main_thread() {
+    if steps < 0 || !on_main_thread() || in_yes_no_box() {
         return None;
     }
-    let cgame = unsafe { read::<usize>(CGLOBAL.load(Relaxed) + CGAME) };
-    (unsafe { read::<u32>(cgame + STOP_FLAGS) } & STOPFLAG_YESNO == 0)
-        .then(|| (steps as u32, f32::from_bits(SMOOTH_STEPS.load(Relaxed))))
+    Some((steps as u32, f32::from_bits(SMOOTH_STEPS.load(Relaxed))))
 }
 
 /// Whether this drawn frame follows no step (K = 0) with the draw side on.
@@ -290,14 +299,14 @@ fn minimap_debounce(ctx: &mut Context, k: u32) {
 
 /// Before the draw-alpha call, which scales its advance by the count byte.
 fn draw_alpha_count(_: &mut Context, k: u32) {
-    let at = CGLOBAL.load(Relaxed) + STEP_COUNT;
+    let at = cglobal() + STEP_COUNT;
     GAME_COUNT.store(unsafe { read(at) }, Relaxed);
     unsafe { write(at, k as i8) };
 }
 
 /// After the draw-alpha call, under the same gate: the game's count goes back.
 fn restore_count(_: &mut Context, _: u32) {
-    unsafe { write(CGLOBAL.load(Relaxed) + STEP_COUNT, GAME_COUNT.load(Relaxed)) };
+    unsafe { write(cglobal() + STEP_COUNT, GAME_COUNT.load(Relaxed)) };
 }
 
 /// Before `Math_LerpLinear(a = XMM0, b = XMM1, t = XMM2)`, which returns

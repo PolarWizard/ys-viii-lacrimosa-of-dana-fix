@@ -309,6 +309,11 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// GameMain, or 0 outside the game.
+fn game_main(cglobal: usize) -> usize {
+    unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) }
+}
+
 /// The engine functions the hooks call, read from the `CALL rel32`s inside
 /// the signatures, and the save worker's state word.
 #[derive(Clone, Copy)]
@@ -519,7 +524,7 @@ fn at_count(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let mut s = state();
     if let Some((gm, value)) = s.play_saved.take()
-        && unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) } == gm
+        && game_main(cglobal) == gm
     {
         unsafe { write(gm + STEP_FACTOR, value) };
     }
@@ -593,7 +598,7 @@ fn at_step(ctx: &mut Context, game: &Game) {
 /// E, after the update slot returns.
 fn at_step_end(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
-    let gm = unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) };
+    let gm = game_main(cglobal);
     let mut s = state();
     if gm != 0 && (!s.on || s.paid_step()) {
         s.play_sum += unsafe { read::<f32>(gm + STEP_FACTOR) };

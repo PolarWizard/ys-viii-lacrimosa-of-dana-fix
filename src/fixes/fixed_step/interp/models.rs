@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::super::{CGAME, STOP_FLAGS, STOPFLAG_YESNO, draw_side};
+use super::super::{CGAME, draw_side};
 use super::{Channel, Cut, mix};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
@@ -51,7 +51,6 @@ static IN_STEP: AtomicBool = AtomicBool::new(false);
 static IN_DRAW: AtomicBool = AtomicBool::new(false);
 /// F9's value, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
 /// `Actor_PerFrameFlagReset`, the slot-13 function of the actor classes.
 static ACTOR_RESET: AtomicUsize = AtomicUsize::new(0);
 /// `g_ActorListCount`.
@@ -262,7 +261,7 @@ pub(super) fn objects(cglobal: usize) -> Vec<usize> {
 /// is `Actor_PerFrameFlagReset`.
 fn actor_list() -> Vec<usize> {
     let key = ACTOR_RESET.load(Relaxed);
-    let mut actors = objects(CGLOBAL.load(Relaxed));
+    let mut actors = objects(draw_side::cglobal());
     actors.retain(|&object| unsafe { read::<usize>(read::<usize>(object) + RESET_SLOT) } == key);
     actors
 }
@@ -518,8 +517,7 @@ fn at_pose(root: usize) {
     if IN_DRAW.load(Relaxed) {
         return with(|m| m.pose_in_draw(root));
     }
-    let in_step = IN_STEP.load(Relaxed)
-        && unsafe { read::<u32>(read::<usize>(CGLOBAL.load(Relaxed) + CGAME) + STOP_FLAGS) } & STOPFLAG_YESNO == 0;
+    let in_step = IN_STEP.load(Relaxed) && !draw_side::in_yes_no_box();
     with(|m| unsafe { m.pose(root, in_step) });
 }
 
@@ -591,11 +589,10 @@ pub(super) fn take_summary() -> String {
 pub(super) struct Models;
 
 impl Channel for Models {
-    fn snapshot(&mut self, cglobal: usize) {
+    fn snapshot(&mut self, _cglobal: usize) {
         if !ENABLED.load(Relaxed) {
             return;
         }
-        CGLOBAL.store(cglobal, Relaxed);
         with(|m| unsafe { m.step(&actor_list()) });
         IN_STEP.store(true, Relaxed);
     }
@@ -604,9 +601,8 @@ impl Channel for Models {
         IN_STEP.store(false, Relaxed);
     }
 
-    fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
+    fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
         if ENABLED.load(Relaxed) {
-            CGLOBAL.store(cglobal, Relaxed);
             with(|m| {
                 if snap {
                     m.jump_all("window");

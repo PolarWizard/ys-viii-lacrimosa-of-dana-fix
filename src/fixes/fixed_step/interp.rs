@@ -11,8 +11,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use grapnel::Context;
 
-use super::{CGAME, GAME_MAIN};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read};
+use super::game_main;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log};
 
 /// Cuts logged per summary period; the rest are only counted.
 const LOGGED_CUTS: u32 = 10;
@@ -85,10 +85,6 @@ static WINDOW: Mutex<Window> =
 
 fn window() -> MutexGuard<'static, Window> {
     WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn game_main(cglobal: usize) -> usize {
-    unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) }
 }
 
 /// Called by the limiter hook before every frame: `active` with the fixed
