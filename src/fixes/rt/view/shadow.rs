@@ -44,17 +44,19 @@ const STAMPS: u32 = 4;
 /// own filtered shadow edges.
 const TRACE_SCALE: f64 = 0.45;
 
-/// The sun's angular radius, in degrees, that sets how fast the blur widens
+/// The sun's angular radius, in degrees, for hard edges, which only the test
+/// harness selects, by a soft radius of 0: it sets how fast the blur widens
 /// with the blocker's distance, and so how much of a far caster's corners
-/// and small features its hard-edged shadow rounds off. An artistic choice
-/// well under the real sun's 0.27, which keeps the detail of far casters'
-/// shadows.
+/// and small features its hard-edged shadow rounds off. Well under the real
+/// sun's 0.27, it keeps the detail of far casters' shadows.
 const SUN_RADIUS: f64 = 0.1;
 
-/// The sun's apparent angular radius, in degrees, for soft edges: penumbrae
-/// widen with the blocker's distance, sharp where a caster meets the
-/// ground, and the mask carries them in steps of a twentieth. 0 keeps the
-/// hard edges of `SUN_RADIUS`.
+/// The sun's angular radius, in degrees, for the soft edges of every mask
+/// outside the test harness: penumbrae widen with the blocker's distance,
+/// sharp where a caster meets the ground, and the mask carries them in 19
+/// levels, 0 to 20 twentieths of the light without 1 and 19. A width chosen
+/// by eye, about twice the real sun's 0.27. The harness's 0 gives the hard
+/// edges of `SUN_RADIUS`.
 const SOFT_RADIUS: f64 = 0.5;
 
 /// The renderer's Present count.
@@ -271,7 +273,8 @@ unsafe fn receiver(r: usize, index: i32) -> bool {
 }
 
 /// Copies a receiver's vertex shader cb0 and every pixel shader cb0 that can
-/// hold the filter mode while the game records them; `Gfx_RecordSetCB`'s arguments are in `ctx`.
+/// hold the filter mode while the game records them; `Gfx_RecordSetCB`'s
+/// arguments are in `ctx`.
 pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
     if !on() || slot != 0 || (stage != VS && stage != PS) {
@@ -342,7 +345,9 @@ fn padded(n: u32) -> u32 {
 /// four while the mask then stays within D3D11's largest 2D texture and at
 /// most half again as wide as tall, which keeps the receivers' diagonal taps
 /// between two thirds of a row and a row above and below their centre;
-/// else one.
+/// else one, where those taps lie the mask's height over its width of a row
+/// from a centre between two rows: within those two rows on a mask over
+/// twice as wide as tall, in the two beyond them on a narrower one.
 fn mask_rows(width: u32, height: u32) -> u32 {
     #[cfg(feature = "autotest")]
     if TEST_ONE_ROW.load(Relaxed) {
@@ -1182,6 +1187,15 @@ pub fn after_main_pass(renderer: usize) {
 /// `21`, `23`, `32`, `115`, `170`, plain or `u`) hold four matrices in cb0,
 /// world, view, projection and the shadow matrix, and pass the world position
 /// times the shadow matrix to the pixel shader; the `r` variants hold three.
+/// `Camera_FitShadowCamera` (0x1401ffaa0) builds that matrix, one for the
+/// whole scene (its only call, at 0x14027c1e5, asks for one, `EBP` 1 from
+/// 0x14027bfe0): the light's view (`Mtx44_LookAt`), a turn about the light's
+/// axis, a warp, a projection and the UV's scale and offset. The warp's
+/// column for w holds 0.05 over the camera's field of view in units of 25
+/// degrees, at least 1 (0x1401ffaa0's `0.05 / max(fov / 0.43633, 1)`), on
+/// the axis across the light's view, and the projection's holds the far
+/// distance of the shadow range in place of 1, so the matrix is projective:
+/// w is that distance, about 300 on a field map, scaled along that axis.
 /// Every model pixel shader divides that coordinate by its w, fades it out
 /// within 0.05 of the UV edges, and counts a gathered texel as occluding when
 /// `z - 0.0005 >= texel`; in mode 1 it gathers five times, at the centre
@@ -1238,20 +1252,20 @@ pub fn after_main_pass(renderer: usize) {
 /// blocker's distance, as a disc's own spread is, on screen at the point's
 /// depth, capped at three samples, and only among samples on the same
 /// surface, so the farther a caster, the more of its shadow's small features
-/// are smoothed away, as a real sun's penumbrae do: each sample takes the widest width of the samples within two of their own
-/// widths, so both sides of an edge blur alike and its profile rises evenly.
-/// Each sample also filters
-/// the game's shadow map as the receivers' shaders do, by the filter value
-/// their cb0 holds but with the spiral's value capped at 4, and keeps that
-/// share only for casters the scene does not hold, such as see-through
-/// surfaces and cut-outs that are not leaves: where the sun ray hits, the share is 1, as
-/// the map's own soft edge of the same caster would only widen the traced
-/// one; where it misses and the map's occluding taps lie off to one side of
-/// the point, a second ray toward the sun from under their mean offset, over
-/// the stretch of the ray where their mean map depth lies, finds whether
-/// they are the spill of a scene caster's map edge (share 1) or a caster
-/// the scene lacks (share kept). Occluders centred on the point are a
-/// caster the sun ray would have hit had the scene held it.
+/// are smoothed away, as a real sun's penumbrae do: each sample takes the
+/// widest width of the samples within two of their own widths, so both
+/// sides of an edge blur alike and its profile rises evenly. Each sample
+/// also filters the game's shadow map as the receivers' shaders do, by the
+/// filter value their cb0 holds but with the spiral's value capped at 4, and
+/// keeps that share only for casters the scene does not hold, such as
+/// see-through surfaces and cut-outs that are not leaves: where the sun ray
+/// hits, the share is 1, as the map's own soft edge of the same caster would
+/// only widen the traced one; where it misses and the map's occluding taps
+/// lie off to one side of the point, a second ray toward the sun from under
+/// their mean offset, over the stretch of the ray where their mean map depth
+/// lies, finds whether they are the spill of a scene caster's map edge
+/// (share 1) or a caster the scene lacks (share kept). Occluders centred on
+/// the point are a caster the sun ray would have hit had the scene held it.
 /// The scene's leaves, cut-out cards whose instances have their own mask
 /// bit, block the sun ray only where their alpha is solid: at each leaf
 /// triangle the ray crosses, the shader reads the triangle's three indices
@@ -1307,36 +1321,47 @@ pub fn after_main_pass(renderer: usize) {
 /// in the middle two. The encode pass takes each sample's lesser of the
 /// blurred visibility and the shadow map's share, upsamples it from the
 /// samples on the texel's surface, and writes each pixel row's four rows on
-/// their own. Hard-edged, a column is lit in all four rows where that
-/// visibility is over a half: shadows come out along the blurred
-/// visibility's half-way line, and the four columns a pixel reads smooth
-/// the edge across. With soft edges (`SOFT_RADIUS` above 0) the sun is that
-/// wide, so penumbrae widen with their blocker's distance up to the same
-/// three samples, below the receivers' own filtering of the map at the
-/// game's soft setting, and stay sharp where a caster meets its receiver.
-/// The map's share is read on a spiral the noise does not turn, so it is
-/// smooth from sample to sample, and joins the traced visibility before the
-/// blur with a width set the same way by its occluders' distance, from the
-/// depth their texels hold: leaf and grass shadows soften as far as their
-/// casters are, and the map's edge fade becomes a ramp instead of a
-/// straight cut. The encode then writes the blurred visibility as a level,
-/// the lit taps out of 20, by a pair of lit-row sets for the two column
-/// parities whose taps add up to it. A pixel reads an outer and an inner
-/// column of each parity, so where the level holds across its four columns
-/// it reads exactly that level, and where the level changes the error
-/// alternates from pixel to pixel: penumbrae are ramps of 21 levels with no
-/// pattern at the scale of a few pixels. With one row per pixel row, the
-/// mask is about a quarter as tall as wide, the taps cover 4x2 texels
-/// weighted 2 3 3 2 across and shared with the next pixel row, and the
-/// encode writes the soft visibility as a 4x2 ordered dither, whose ranks
-/// put each pair of consecutive levels two columns apart, so the weights
-/// bring it back within 0.09 where it is even over the texels. Screen-locked
-/// and without history, the mask neither trails nor crawls.
+/// their own. The sun is `SOFT_RADIUS` wide, so penumbrae widen with their
+/// blocker's distance up to three samples, below the receivers' own
+/// filtering of the map at the game's soft setting, and stay sharp where a
+/// caster meets its receiver. The map's share is read on a spiral the noise
+/// does not turn, so it is smooth from sample to sample, and joins the
+/// traced visibility before the blur with a width set the same way by its
+/// occluders' distance, from the depth their texels hold: leaf and grass
+/// shadows soften as far as their casters are, and the map's edge fade
+/// becomes a ramp instead of a straight cut. The encode then writes the
+/// blurred visibility as a level, the lit taps out of 20, by a pair of
+/// lit-row sets for the two column parities whose taps add up to it. A pixel
+/// reads an outer and an inner column of each parity, so where the level
+/// holds across its four columns it reads exactly that level, and where the
+/// level changes the error alternates from pixel to pixel. No pair adds up
+/// to 1 or 19, which go to the level next to them: penumbrae are ramps of 19
+/// levels with no pattern at the scale of a few pixels. With one row per
+/// pixel row, for a target over six times as wide as tall or over 3686
+/// pixels tall, a pixel's centre lies between two texel rows and the
+/// diagonal gathers the mask's height over its width of a row above and
+/// below it. On a mask over twice as wide as tall that is under half a row:
+/// the taps cover 4x2 texels weighted 2 3 3 2 across and shared with the
+/// next pixel row. On a narrower one, such as the 8534x4800 of a 7680x4320
+/// target, they cover 4x4 texels over four pixel rows, weighted 1 1 1 1 in
+/// the outer two rows and 1 2 2 1 in the middle two, so the rows of each
+/// parity still weigh 2 3 3 2 across together and a shadow's edge is
+/// averaged over two more pixel rows. The encode writes the soft visibility
+/// there as a 4x2 ordered dither, whose ranks put each pair of consecutive
+/// levels two columns apart, so those weights bring it back within 0.09
+/// where it is even over the texels. With hard edges, which only the test
+/// harness selects (a `SOFT_RADIUS` of 0), a column is lit in all its rows
+/// where the visibility is over a half: shadows come out along the blurred
+/// visibility's half-way line, and the four columns a pixel reads smooth the
+/// edge across. Screen-locked and without history, the mask neither trails
+/// nor crawls.
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point
-/// deeper in the map as farther from the sun. Everything else keeps the real
-/// shadow map.
+/// deeper in the map as farther from the sun. The matrix's w holds along it
+/// too, as the warp scales w across the light's view, so the cross product
+/// of the columns for u and v before the divide is that direction for this
+/// projective matrix as well. Everything else keeps the real shadow map.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";

@@ -13,8 +13,8 @@
 layout(constant_id = 0) const int AXIS = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
 // Visibility, width (0 where the map's answer stands alone), view depth (0
-// where no surface), the shadow map's share; after the pass across the width is the
-// one chosen, and after the pass down it is unused.
+// where no surface), the shadow map's share; after the pass across the
+// width is the one chosen, and after the pass down it is unused.
 layout(binding = 3, rgba16f) uniform readonly image2D traced;
 layout(binding = 4, rgba16f) uniform image2D across;
 layout(binding = 5, rgba16f) uniform writeonly image2D down;

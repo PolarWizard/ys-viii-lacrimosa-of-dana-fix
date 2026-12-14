@@ -13,12 +13,17 @@
 // taken per sample, as a sample the traced scene shadows and one the map
 // alone shadows each leave the other channel open.
 //
-// With one row, the mask is about a quarter as tall as wide, so the
-// diagonal taps stay in the two rows around the centre: a pixel reads 4x2
-// texels, weighted 2 3 3 2 across. Hard edges (mode 1) are lit where the
-// visibility is over a half, which those weights smooth over a few pixels.
-// Soft edges (mode 2) are a 4x2 ordered dither, which the weights bring
-// back within 0.09 of the visibility where it is even over the texels.
+// With one row, a pixel's centre lies between two texel rows and the
+// diagonal taps the mask's height over its width of a row above and below
+// it. On a mask over twice as wide as tall they stay in those two rows: a
+// pixel reads 4x2 texels, weighted 2 3 3 2 across. On a narrower one they
+// reach the two rows beyond: a pixel reads 4x4 texels over four pixel rows,
+// weighted 1 1 1 1 in the outer two and 1 2 2 1 in the middle two, so the
+// rows of each parity still weigh 2 3 3 2 across together. Hard edges
+// (mode 1) are lit where the visibility is over a half, which those weights
+// smooth over a few pixels. Soft edges (mode 2) are a 4x2 ordered dither,
+// which the weights bring back within 0.09 of the visibility where it is
+// even over the texels.
 //
 // With four rows, the mask is about as tall as wide, so the diagonal taps
 // lie a texel row or less above and below the centre: a pixel reads 4x4
@@ -30,7 +35,9 @@
 // pair of lit-row sets, one per column parity, whose taps as an outer plus
 // an inner column add up to the level. Where the level is the same across
 // a pixel's four columns, the pixel reads exactly it, with no pattern;
-// where it changes, the error alternates from pixel to pixel. The parity
+// where it changes, the error alternates from pixel to pixel. No pair adds
+// up to 1 or 19, which go to the level next to them, so the mask carries 19
+// levels: 0 to 20 twentieths without 1 and 19. The parity
 // flips from one pixel row to the next. Hard edges and the checkerboard
 // light all four rows or none.
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -54,7 +61,7 @@ const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
 // one column parity, the high nibble for the other. A set's taps as an
 // outer plus an inner column: none 0, row 0 2, row 1 3, rows 0 and 3 4,
 // rows 0 and 1 5, rows 1 and 2 6, rows 0, 1 and 3 7, rows 0 to 2 8, all
-// 10. Levels 1 and 19 have no pair.
+// 10. Levels 1 and 19 have no pair, and are not written.
 const uint SETS[21] = uint[](
     0x00u, 0x00u, 0x10u, 0x20u, 0x11u, 0x21u, 0x22u, 0x92u, 0x99u, 0x93u, 0x33u,
     0x63u, 0x66u, 0xb6u, 0xbbu, 0xb7u, 0x77u, 0xfbu, 0xf7u, 0xffu, 0xffu);
