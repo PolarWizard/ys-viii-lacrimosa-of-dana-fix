@@ -1290,7 +1290,7 @@ pub fn after_main_pass(renderer: usize) {
 /// deeper in the map as farther from the sun. Everything else keeps the real
 /// shadow map.
 pub(super) fn install(module: &ModuleInfo) {
-    const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 36    83 BB F8 48 06 00 00    76 2D    44 8B 83 FC 48 06 00    45 85 C0    7E 21";
+    const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";
     let sig = |tag, signature| SignatureHook { tag, signature, offset: 0 };
     let (Some(before), Some(after)) = (find(module, &sig("rt (shadow swap)", BEFORE_SIG)), find(module, &sig("rt (shadow restore)", AFTER_SIG)))

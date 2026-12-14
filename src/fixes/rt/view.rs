@@ -2869,7 +2869,7 @@ pub fn capture_scene(module: &ModuleInfo) {
          3B 15 ?? ?? ?? ??    77 2C    E8 ?? ?? ?? ??    48 8B 05 ?? ?? ?? ??    33 FF    48 89 05 ?? ?? ?? ??    89 3B    \
          48 8B 05 ?? ?? ?? ??";
     const DRAW_SIG: &str = "48 89 5C 24 18    48 89 74 24 20    57    48 83 EC 60    48 8B 72 08    48 8B D9    0F B6 4E 04    \
-         85 C9    74 26    83 E9 01    74 1A    83 E9 03    74 0E";
+         85 C9    74 ??    83 E9 01    74 ??    83 E9 03    74 ??";
     const UPDATE_HOLDER_SIG: &str = "48 8B 02    48 85 C0    74 15    83 7A 08 00    7E 0F    48 81 C1 A0 40 00 00    48 8B D0    E9";
     fn sig(tag: &'static str, signature: &'static str) -> SignatureHook {
         SignatureHook { tag, signature, offset: 0 }
