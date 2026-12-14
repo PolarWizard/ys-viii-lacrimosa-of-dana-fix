@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
 
+use crate::fixes::commands::{GM_CGAME, MAP_MODE};
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::fixes::fixed_step::idle_frame;
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, lock, log, log_error, read, write};
@@ -124,9 +125,7 @@ pub fn install(module: &ModuleInfo) -> bool {
     install_shadow(module) & install_minimap(module)
 }
 
-// GameMain, CGame and the minimap.
-const GM_CGAME: usize = 0x1e00;
-const MAP_MODE: usize = 0x2c7100; // CGame, i32: 1 = the full-screen map
+// CGame and the minimap.
 const MINIMAP_RECORD: usize = 0x2f2040; // CGame, the minimap's render-target record
 const RECORD_TEXTURE: usize = 0; // i32, the colour texture's id
 

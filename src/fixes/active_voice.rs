@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::fixes::commands::GAME_MAIN;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read, write};
 
 /// Set on the game thread while lines are on screen but the popup is no
@@ -17,8 +18,7 @@ static APPLIED: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
 /// XAudio2's 10 ms processing passes, so the volume ramp has played first.
 const RAMP: Duration = Duration::from_millis(20);
 
-/// CGame's GameMain pointer, and GameMain's active-voice popup.
-const GAME_MAIN: usize = 0x251bf8;
+/// GameMain's active-voice popup.
 const POPUP: usize = 0x1c198;
 /// Popup updates left before its voices stop.
 const HOLD: usize = 0x1d8;

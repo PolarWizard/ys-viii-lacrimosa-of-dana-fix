@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use super::super::{CGAME, draw_side};
+use super::super::draw_side;
 use super::{Channel, Tally, distance, mix, pointers};
+use crate::fixes::commands::CGAME;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read, rip_target, write};
 
 // Node fields.

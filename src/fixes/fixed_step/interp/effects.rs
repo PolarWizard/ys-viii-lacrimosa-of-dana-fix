@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use super::super::CGAME;
 use super::{Channel, distance, lerp, mix, models};
+use crate::fixes::commands::CGAME;
 use crate::utils::{lock, read, readable, write};
 
 // CGame fields.

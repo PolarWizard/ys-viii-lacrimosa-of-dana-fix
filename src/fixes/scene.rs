@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use grapnel::Context;
 
-use crate::fixes::{commands, full_map};
+use crate::fixes::commands::{self, GM_CGAME, MAP_MODE, R_CGAME};
+use crate::fixes::full_map;
 use crate::utils::{
-    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan_all, write_code,
+    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan_all, read, write_code,
 };
 
 /// Whether the full-screen map shows the live scene and its backdrop across
@@ -151,7 +152,7 @@ pub fn fix_title_aspect(module: &ModuleInfo, aspect: f32) -> bool {
 /// the bind is alpha test off (type 2, sub 2), which selects the fit rect.
 ///
 /// ```text
-/// MOV  R14,RCX                  ; field object, [R14+0x1e00] = game object
+/// MOV  R14,RCX                  ; GameMain, [R14+0x1e00] = CGame
 /// ...
 /// MOV  RCX,RDI                  ; renderer
 /// CALL <SetRenderTargetCached>  ; bind back buffer
@@ -171,7 +172,7 @@ pub fn fix_title_aspect(module: &ModuleInfo, aspect: f32) -> bool {
 /// [`crate::fixes::hud::fix_hud_viewport`] restores the fit rect for the 2D
 /// pass.
 ///
-/// While the full-screen map is open (game object +0x2c7100 == 1) the
+/// While the full-screen map is open (CGame+0x2c7100 == 1) the
 /// composite is full-width only once [`fix_full_map`] is in, so the live
 /// scene shows at the sides; the map's terrain, drawn right after with the
 /// composite's viewport, is put back in the fit rect by [`fix_full_map`]
@@ -184,8 +185,8 @@ pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
 
     let sig = SignatureHook { tag: "scene_viewport", signature: SCENE_BIND_SIG, offset: AFTER_BIND };
     inject_hook(module, &sig, move |ctx| {
-        let game_object = unsafe { *((ctx.r14 as usize + 0x1e00) as *const usize) };
-        let full_map_open = unsafe { *((game_object + 0x2c7100) as *const i32) } == 1;
+        let cgame = unsafe { read::<usize>(ctx.r14 as usize + GM_CGAME) };
+        let full_map_open = unsafe { read::<i32>(cgame + MAP_MODE) } == 1;
         if !full_map_open || WIDE_MAP.load(Relaxed) {
             commands::record_viewport(ctx.rdi as usize, 0, 0, w, h);
         }
@@ -273,13 +274,12 @@ pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const CROSSFADE_BUFFER: usize = 0x64950;
     const LOADING_BUFFER: usize = 0x648e0;
     const MENU_BUFFER: usize = 0x172180;
-    const CGAME: usize = 0x172168;
 
     let sig = SignatureHook { tag: "screen_captures", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
     inject_hook(module, &sig, move |ctx| {
-        let destination = unsafe { *(ctx.rdi as *const usize) };
-        let buffer = |offset: usize| unsafe { *((ctx.r13 as usize + offset) as *const usize) };
-        let map_open = || unsafe { *((buffer(CGAME) + 0x2c7100) as *const i32) } == 1;
+        let destination = unsafe { read::<usize>(ctx.rdi as usize) };
+        let buffer = |offset: usize| unsafe { read::<usize>(ctx.r13 as usize + offset) };
+        let map_open = || unsafe { read::<i32>(buffer(R_CGAME) + MAP_MODE) } == 1;
         let map_backdrop = destination == buffer(MENU_BUFFER) && WIDE_MAP.load(Relaxed) && map_open();
         if destination == buffer(CROSSFADE_BUFFER) || destination == buffer(LOADING_BUFFER) || map_backdrop {
             ctx.rbx = 0;

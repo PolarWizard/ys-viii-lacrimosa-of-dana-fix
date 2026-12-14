@@ -13,7 +13,7 @@ use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, rip_target}
 /// The renderer of the game manager (GameMain) a cutscene draw runs on:
 /// GameMain+0x1e00 is the game object, whose +0x28 is the renderer.
 fn renderer_of(game_main: u64) -> usize {
-    commands::game_renderer(unsafe { read(game_main as usize + 0x1e00) })
+    commands::game_renderer(unsafe { read(game_main as usize + commands::GM_CGAME) })
 }
 
 /// Stretches the subtitle band, the dark gradient behind cutscene subtitles,

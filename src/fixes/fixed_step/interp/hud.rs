@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use super::super::CGAME;
 use super::{Channel, distance, game_main, lerp, mix, models, pointers};
+use crate::fixes::commands::CGAME;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read, rip_target, write};
 
 // GameMain fields.

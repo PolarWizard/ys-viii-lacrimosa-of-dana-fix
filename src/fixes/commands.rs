@@ -46,6 +46,18 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_targ
 /// 2D converters.
 pub const CANVAS_SCALE: usize = 0x644e8;
 
+/// CGlobal+0x172178: the game object, CGame.
+pub const CGAME: usize = 0x172178;
+/// R+0x172168: the same CGame pointer, reached from the renderer R
+/// (CGlobal+0x10).
+pub const R_CGAME: usize = 0x172168;
+/// CGame+0x251bf8: the game manager, GameMain.
+pub const GAME_MAIN: usize = 0x251bf8;
+/// GameMain+0x1e00: back to CGame.
+pub const GM_CGAME: usize = 0x1e00;
+/// CGame+0x2c7100, i32: 1 while the full-screen map is open.
+pub const MAP_MODE: usize = 0x2c7100;
+
 /// `FUN_140012180(renderer, type, size, payload)`.
 type RecordCommandFn = unsafe extern "system" fn(renderer: usize, kind: i32, size: u32, payload: *const i32);
 

@@ -80,6 +80,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MB_SETFOREG
 use windows::core::w;
 use windows::core::Interface;
 
+use crate::fixes::commands::{CGAME, GAME_MAIN, MAP_MODE};
 use crate::utils::{ModuleInfo, SignatureHook, find, find_import, log, log_error, read, rip_target, write, write_code};
 
 /// `XINPUT_STATE`.
@@ -109,9 +110,7 @@ static ON_MAIN: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 /// at +0xb7c (degrees), and its pitch toward the goal at +0xb80, which it
 /// eases back only while Adol moves. Adol is the actor at CGame+0x2e61f8,
 /// placed at +0x400.
-const CGAME: usize = 0x172178;
 const SCENE_STATE: usize = 0x251bf0;
-const GAME_MAIN: usize = 0x251bf8;
 const YAW_GOAL: usize = 0x1e18 + 0xb7c;
 const PITCH_GOAL: usize = 0x1e18 + 0xb80;
 const LEADER: usize = 0x2e61f8;
@@ -231,7 +230,7 @@ fn warp_blocker(cgame: usize, game_main: usize, id: i32) -> Option<&'static str>
         ("saving", int(cgame + 0x2c705c) != 0),
         ("a menu is open", ptr(game_main + 0x1e10) != 0),
         ("CGame+0x2c7070 is set", int(cgame + 0x2c7070) != 0),
-        ("CGame+0x2c7100 is 1", int(cgame + 0x2c7100) == 1),
+        ("CGame+0x2c7100 is 1", int(cgame + MAP_MODE) == 1),
         ("GameMain+0x185768 or +0x18576c is set", int(game_main + 0x185768) != 0 || int(game_main + 0x18576c) != 0),
         ("GameMain+0x19a9c1 or +0x19a9c5 is set", byte(game_main + 0x19a9c1) != 0 || byte(game_main + 0x19a9c5) != 0),
         ("stop flags 0x208 are set", int(cgame + 0x2ebbb0) & 0x208 != 0),

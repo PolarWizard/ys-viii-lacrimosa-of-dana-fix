@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use grapnel::Context;
 
+use crate::fixes::commands::CGAME;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, write, write_code};
 
-// CGlobal: CGame, and the path root object whose root string is at +0x62e.
-const CGAME: usize = 0x172178;
+// CGlobal: the path root object, whose root string is at +0x62e.
 const PATH_ROOT: usize = 0x10 + 0x62e;
 // CGame: the save worker's operation byte (0 load, 1 delete), the scene
 // state, the publisher logo and the title objects.

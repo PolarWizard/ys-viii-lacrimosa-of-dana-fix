@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use grapnel::Context;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
 
+use crate::fixes::commands::{CGAME, GAME_MAIN, GM_CGAME};
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
 
@@ -29,16 +30,13 @@ const TOUCH: usize = 0x123eb0;
 const CPAD: usize = 0x16b2d0;
 const LEVEL_MASK: usize = 0x16c0c8;
 const MOVIE: usize = 0x16bbb0;
-const CGAME: usize = 0x172178;
 const STEP_COUNT: usize = 0x1723fc; // i8, re-read by the loop every iteration
 
 // CGame, GameMain and the frame limiter.
 const LAST_DEVICE: usize = 0x60; // CGame+0x60, the last-device update's argument
 const SAVE_DIALOG_BUSY: usize = 0x2c71c4;
-const GAME_MAIN: usize = 0x251bf8;
 const STOP_FLAGS: usize = 0x2ebbb0;
 const STOPFLAG_YESNO: u32 = 0x200;
-const GM_CGAME: usize = 0x1e00;
 const STEP_FACTOR: usize = 0x185740; // f32, the filtered frame factor of the last step
 const PC_MOUSE: usize = 0x68; // in the PC system object
 const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limiter

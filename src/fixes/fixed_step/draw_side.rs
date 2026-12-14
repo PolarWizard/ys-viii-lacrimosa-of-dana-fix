@@ -7,7 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use grapnel::Context;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
-use super::{CGAME, GAME_MAIN, STEP_COUNT, STOP_FLAGS, STOPFLAG_YESNO};
+use super::{STEP_COUNT, STOP_FLAGS, STOPFLAG_YESNO};
+use crate::fixes::commands::{CGAME, GAME_MAIN, MAP_MODE};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read, rip_target, write};
 
 // Actor fields.
@@ -28,7 +29,6 @@ const MINIMAP_ALPHA: usize = 0x1857c8;
 
 // CGame fields.
 const MINIGAME: usize = 0x2c7070;
-const MINIMAP_MODE: usize = 0x2c7100;
 const LEADER: usize = 0x2e61f8;
 const BOSS: usize = 0x2e6238;
 const MINIMAP_DEBOUNCE: usize = 0x2f204a;
@@ -192,7 +192,7 @@ fn hand_off_ailments(cgame: usize, gm: usize) {
         let page = if read::<usize>(gm + MENU) != 0 {
             read::<i32>(gm + HUD_MODE) == 4
         } else {
-            read::<i32>(cgame + MINIMAP_MODE) != 1
+            read::<i32>(cgame + MAP_MODE) != 1
         };
         read::<usize>(cgame + LEADER) != 0
             && read::<i32>(cgame + MINIGAME) == 0
