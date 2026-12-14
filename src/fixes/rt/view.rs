@@ -3034,6 +3034,9 @@ pub fn capture_scene(module: &ModuleInfo) {
         });
     CAPTURING.store(hooked, Relaxed);
     if !hooked {
+        // The constant hook may be in without the draw hook: with every
+        // effect off it copies nothing.
+        switch_on(false, false, false);
         return not_applied();
     }
     // Without both, the grass shaders' draws stay out of the scene.
