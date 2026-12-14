@@ -829,6 +829,9 @@ const _: () = {
     assert!(offset_of!(Params, records) == 176 && size_of::<Params>() == 184);
 };
 
+// SAFETY: 46 four-byte values in its 184 bytes, as asserted above.
+unsafe impl gpu::Plain for Params {}
+
 /// Writes `bytes` into the dynamic constant buffer `buffer`, then lets
 /// `patch` change the copy.
 unsafe fn upload(context: &ID3D11DeviceContext1, buffer: &ID3D11Buffer, bytes: &[u8], patch: impl FnOnce(&mut [u8])) -> Res<()> {

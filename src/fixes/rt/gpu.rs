@@ -14,13 +14,30 @@ pub fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e:?}")
 }
 
+/// A type whose values can be read as bytes.
+///
+/// # Safety
+///
+/// Every byte of a value is initialised: the type has no padding, between
+/// its fields or after them, and no field that may be uninitialised.
+pub unsafe trait Plain: Copy {}
+
+// SAFETY: numbers have no padding, nor has an array of a type without.
+unsafe impl Plain for f32 {}
+unsafe impl Plain for u32 {}
+unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
+// SAFETY: 12 floats, two 32-bit words and a 64-bit reference, 64 bytes.
+unsafe impl Plain for vk::AccelerationStructureInstanceKHR {}
+const _: () = assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
+
 /// The bytes of `v`, as a buffer upload or a push-constant block takes them.
-pub fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+pub fn bytes<T: Plain>(v: &[T]) -> &[u8] {
+    // SAFETY: `Plain` values are initialised bytes, `size_of_val(v)` of them.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
 }
 
 /// The bytes of one `v`.
-pub fn bytes_of<T: Copy>(v: &T) -> &[u8] {
+pub fn bytes_of<T: Plain>(v: &T) -> &[u8] {
     bytes(std::slice::from_ref(v))
 }
 

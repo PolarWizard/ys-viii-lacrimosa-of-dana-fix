@@ -98,7 +98,7 @@ use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 
-use super::super::gpu::{Buffer, Res, bytes_of, compute_pipeline, err};
+use super::super::gpu::{Buffer, Plain, Res, bytes_of, compute_pipeline, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
 use super::tracer::vulkan_buffer;
@@ -262,6 +262,9 @@ const _: () = {
     assert!(offset_of!(Params, stride_words) == 88 && offset_of!(Params, vertices) == 92 && offset_of!(Params, matrices) == 96);
     assert!(size_of::<Params>() == 104 && size_of::<Params>() <= 128);
 };
+
+// SAFETY: the fields fill its 104 bytes, as asserted above.
+unsafe impl Plain for Params {}
 
 /// One skinned draw of the frame: its shader constants, the address of its
 /// indices and their count.

@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
-use super::super::gpu::{self, Buffer, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Plain, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent};
 use super::capture::{Draw, GROUPS, Instance, MeshKey};
@@ -153,6 +153,10 @@ struct LeafRecord {
     size: [u16; 2],
     one_sided: u32,
 }
+
+// SAFETY: the fields fill its 32 bytes.
+unsafe impl Plain for LeafRecord {}
+const _: () = assert!(size_of::<LeafRecord>() == 32);
 
 /// The number after the first `key` in a shader's source, hexadecimal after
 /// `0x` and else decimal, so a constant both sides hold is compared when
@@ -483,6 +487,10 @@ struct Params {
     records: [u32; 2],
 }
 
+// SAFETY: 60 four-byte values in its 240 bytes.
+unsafe impl Plain for Params {}
+const _: () = assert!(size_of::<Params>() == 240);
+
 /// What a frame builds for the meshes it sees for the first time.
 struct MeshBuild {
     /// The new meshes, in the order of their copies in `input`.
@@ -508,19 +516,24 @@ pub(super) struct Camera {
 
 /// The images a frame reads and writes.
 struct Targets {
-    /// The scene colour, and for the occlusion the depth and the normals.
+    /// The scene colour.
     dest: Surface,
+    /// For the occlusion, the depth and the normals.
     inputs: Option<(Surface, Surface)>,
+    /// The scene colour's size in pixels.
     width: u32,
     height: u32,
-    /// The [`Output`]'s: its scale, its colour's view and image, the view of
-    /// the colour before HBAO+, and the occlusion's traced image, last
-    /// frame's average and this frame's, null when no occlusion is traced.
+    /// The [`Output`]'s scale.
     scale: u32,
+    /// The [`Output`]'s colour: its view and its image.
     view: vk::ImageView,
     out_image: vk::Image,
+    /// The [`Output`]'s colour before HBAO+.
     before: vk::ImageView,
+    /// The occlusion's traced image; null when no occlusion is traced.
     traced: vk::ImageView,
+    /// The occlusion's average of the last frame and of this one; null when
+    /// no occlusion is traced.
     last: vk::ImageView,
     accumulated: vk::ImageView,
     /// Every image of DXVK's the frame's passes use.
@@ -1000,7 +1013,8 @@ impl Tracer {
         let targets = self.targets(camera.frame, target, work)?;
         // Skinned draws are skinned and built anew each frame, and never kept.
         let (skinned, draws): (Vec<Draw>, Vec<Draw>) = draws.into_iter().partition(|d| d.bones.is_some());
-        // Water meshes too, which the water pass places, never this scene.
+        // The meshes seen for the first time are built, the water's too,
+        // which the water pass places, never this scene.
         let water_draws = water::to_build();
         let starved = self.starved.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
         let staged = self.stage_meshes(&draws, &water_draws, starved);
@@ -1528,7 +1542,7 @@ impl Tracer {
                 unsafe { d.cmd_copy_buffer(cmd, *from, *to, std::slice::from_ref(region)) };
             }
             if rerecord {
-                                // vkCmdUpdateBuffer takes at most 65536 bytes.
+                // vkCmdUpdateBuffer takes at most 65536 bytes.
                 for (i, chunk) in bytes(records).chunks(65536).enumerate() {
                     unsafe { d.cmd_update_buffer(cmd, self.records.buffer, i as u64 * 65536, chunk) };
                 }

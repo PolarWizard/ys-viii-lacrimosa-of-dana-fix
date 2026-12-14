@@ -733,6 +733,9 @@ const _: () = {
     assert!(MAGIC >> 47 != 0 && MAGIC >> 47 != 0x1ffff);
 };
 
+// SAFETY: 58 four-byte values in its 232 bytes, as asserted above.
+unsafe impl gpu::Plain for Params {}
+
 /// For the test harness, whether the reflected rays leave the leaves out.
 #[cfg(feature = "autotest")]
 pub static TEST_NO_LEAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
