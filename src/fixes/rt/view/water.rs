@@ -653,7 +653,7 @@ fn screen_rect(bounds: &[f32; 6], to_clip: &[f64; 16], width: u32, height: u32) 
 
 /// The water shader's push constants.
 #[repr(C)]
-struct Params {
+pub(super) struct Params {
     projection: [f32; 16],
     unproject: [f32; 16],
     /// The row-vector view matrix: its rows are the world axes in view

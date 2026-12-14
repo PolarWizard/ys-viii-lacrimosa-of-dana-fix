@@ -1494,8 +1494,9 @@ impl Tracer {
         let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_.device) };
         let accel = ash::khr::acceleration_structure::Device::new(&instance, &device);
         let memory = unsafe { instance.get_physical_device_memory_properties(vk_.physical_device) };
+        // The largest block of the passes that trace this scene.
         let limit = unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.max_push_constants_size;
-        if limit < size_of::<Params>() as u32 {
+        if (limit as usize) < size_of::<Params>().max(size_of::<shadow::Params>()).max(size_of::<water::Params>()) {
             return Err(format!("the GPU takes only {limit} bytes of push constants"));
         }
         let d = &device;

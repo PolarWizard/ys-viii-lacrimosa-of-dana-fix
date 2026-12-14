@@ -558,10 +558,6 @@ impl Masker {
         let (vs, ps) = (cb()?, cb()?);
         let static_fn = ash::StaticFn { get_instance_proc_addr: super::super::vulkan::get_instance_proc_addr() };
         let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
-        let limit = unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.max_push_constants_size;
-        if limit < size_of::<Params>() as u32 {
-            return Err(format!("the GPU takes only {limit} bytes of push constants"));
-        }
         let stage = vk::ShaderStageFlags::COMPUTE;
         // Binding 0 the scene, 1 the mask, 2 the shadow map, 3 the trace, 4
         // and 5 the blurs.
@@ -815,7 +811,7 @@ impl Masker {
 /// The mask shader's push constants.
 #[repr(C)]
 #[derive(Default)]
-struct Params {
+pub(super) struct Params {
     /// NDC and depth of the drawing camera to the scene's space.
     unproject: [f32; 16],
     /// The scene's space to the shadow map's UV and depth.
