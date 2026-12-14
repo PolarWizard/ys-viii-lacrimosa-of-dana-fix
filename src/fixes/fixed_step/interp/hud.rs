@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::super::CGAME;
-use super::{Channel, Cut, game_main, lerp, mix, models};
+use super::{Channel, Cut, game_main, lerp, mix, models, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
 // GameMain fields.
@@ -116,11 +116,7 @@ fn basis(view: &[f32; 16]) -> [f32; 16] {
 
 /// The live popups.
 fn popups() -> Vec<usize> {
-    unsafe {
-        let list = read::<usize>(POPUP_LIST.load(Relaxed));
-        let count = if list == 0 { 0 } else { read::<i32>(POPUP_COUNT.load(Relaxed)).clamp(0, MAX_POPUPS) };
-        (0..count as usize).map(|i| read::<usize>(list + i * 8)).filter(|&popup| popup != 0).collect()
-    }
+    unsafe { pointers(POPUP_LIST.load(Relaxed), POPUP_COUNT.load(Relaxed), MAX_POPUPS) }
 }
 
 /// What the channel blends of one damage number: alpha, x, y and scale.
@@ -218,11 +214,7 @@ impl Orb {
 
 /// The orbs of the list.
 fn orbs() -> Vec<usize> {
-    unsafe {
-        let list = read::<usize>(ORB_LIST.load(Relaxed));
-        let count = if list == 0 { 0 } else { read::<i32>(ORB_COUNT.load(Relaxed)).clamp(0, MAX_ORBS) };
-        (0..count as usize).map(|i| read::<usize>(list + i * 8)).filter(|&orb| orb != 0).collect()
-    }
+    unsafe { pointers(ORB_LIST.load(Relaxed), ORB_COUNT.load(Relaxed), MAX_ORBS) }
 }
 
 /// A debris object: its place, and the vftable and age that name it.

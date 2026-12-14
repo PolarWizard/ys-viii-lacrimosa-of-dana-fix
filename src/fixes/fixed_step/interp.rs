@@ -13,7 +13,7 @@ use grapnel::Context;
 
 pub(super) use models::objects;
 use super::game_main;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read};
 
 /// Cuts logged per summary period; the rest are only counted.
 const LOGGED_CUTS: u32 = 10;
@@ -181,6 +181,22 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
     std::array::from_fn(|i| lerp(a[i], b[i], t))
+}
+
+/// The entries of a game list that are not null: the array of pointers
+/// whose address is at `list_at`, with an i32 count at `count_at`, read as
+/// at most `max`.
+///
+/// # Safety
+///
+/// `list_at` and `count_at` are the list's array and count, and the array
+/// has room for `max` pointers.
+unsafe fn pointers(list_at: usize, count_at: usize, max: i32) -> Vec<usize> {
+    unsafe {
+        let list = read::<usize>(list_at);
+        let count = if list == 0 { 0 } else { read::<i32>(count_at).clamp(0, max) };
+        (0..count as usize).map(|i| read::<usize>(list + i * 8)).filter(|&entry| entry != 0).collect()
+    }
 }
 
 /// Shows the state the draw reads between the last two fixed steps, at the

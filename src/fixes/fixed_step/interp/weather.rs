@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::{Channel, Cut, mix};
+use super::{Channel, Cut, mix, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, read, rip_target, write};
 
 // Particle fields.
@@ -11,6 +11,7 @@ const KIND: usize = 0x00; // i32
 const AGE: usize = 0x04; // f32
 const CORNERS: usize = 0x48 + 0xc; // x y z of the first of four vertices (u, v, colour, x y z)
 const CORNER_SIZE: usize = 0x18;
+const MAX_PARTICLES: i32 = 0x200;
 
 /// A corner that moves further than this in one step is drawn as the step
 /// left it.
@@ -91,11 +92,7 @@ fn blend(prev: &Corners, cur: &Corners, t: f32) -> Option<Corners> {
 ///
 /// `l` is the list's layout.
 unsafe fn entries(l: &Layout) -> Vec<usize> {
-    unsafe {
-        let array = read::<usize>(l.array);
-        let count = read::<i32>(l.count).max(0) as usize;
-        (0..count).map(|i| read::<usize>(array + i * 8)).collect()
-    }
+    unsafe { pointers(l.array, l.count, MAX_PARTICLES) }
 }
 
 impl State {

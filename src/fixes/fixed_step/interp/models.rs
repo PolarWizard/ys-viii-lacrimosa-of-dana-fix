@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::{CGAME, draw_side};
-use super::{Channel, Cut, mix};
+use super::{Channel, Cut, mix, pointers};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
 
 // Node fields.
@@ -250,11 +250,7 @@ fn too_far(prev: &Mtx, cur: &Mtx) -> bool {
 /// Every object in the game's list: actors, debris, event and arrangement
 /// objects.
 pub(in crate::fixes::fixed_step) fn objects(cglobal: usize) -> Vec<usize> {
-    unsafe {
-        let list = read::<usize>(read::<usize>(cglobal + CGAME) + ACTOR_LIST);
-        let count = if list == 0 { 0 } else { read::<i32>(ACTOR_COUNT.load(Relaxed)).clamp(0, MAX_ACTORS) };
-        (0..count as usize).map(|i| read::<usize>(list + i * 8)).filter(|&object| object != 0).collect()
-    }
+    unsafe { pointers(read::<usize>(cglobal + CGAME) + ACTOR_LIST, ACTOR_COUNT.load(Relaxed), MAX_ACTORS) }
 }
 
 /// The actors in the game's object list: the entries whose vftable slot 13
