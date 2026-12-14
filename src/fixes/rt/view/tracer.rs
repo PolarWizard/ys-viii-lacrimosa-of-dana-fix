@@ -382,7 +382,7 @@ fn room(
 }
 
 /// Notes, once, that the GPU refused the memory for a new mesh.
-fn log_starved(e: &str) {
+pub(super) fn log_starved(e: &str) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Relaxed) {
         log_warn(&format!("rt: no memory for a new mesh ({e}); such meshes stay out of the scene until there is"));

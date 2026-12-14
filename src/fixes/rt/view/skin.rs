@@ -360,6 +360,17 @@ impl Skins {
         self.last.clear();
     }
 
+    /// Leaves the skinned meshes out of this frame, the GPU having refused a
+    /// buffer with `e`: nothing is recorded, and the next frame lays its
+    /// draws out and builds anew.
+    fn starved(&mut self, e: &str) -> Option<vk::DeviceAddress> {
+        super::tracer::log_starved(e);
+        self.jobs.clear();
+        self.copies.clear();
+        self.last.clear();
+        None
+    }
+
     /// One triangle geometry per job, from its skinned positions.
     fn geometries(&self) -> Vec<vk::AccelerationStructureGeometryKHR<'static>> {
         self.jobs
@@ -382,8 +393,8 @@ impl Skins {
 
     /// Lays out the frame's skinned `draws`, seen with `view`, in the
     /// buffers, writes their palettes, and makes room for their bottom
-    /// level: its address, or None without skinned draws. The GPU must be
-    /// done with the last frame.
+    /// level: its address, or None without skinned draws or without the
+    /// memory for them. The GPU must be done with the last frame.
     pub(super) fn prepare(
         &mut self,
         d: &ash::Device,
@@ -457,9 +468,19 @@ impl Skins {
         }
         type U = vk::BufferUsageFlags;
         let built_from = U::STORAGE_BUFFER | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        let mut regrown = grow(d, memory, &mut self.input, input_size, built_from | U::TRANSFER_DST, false)?;
-        regrown |= grow(d, memory, &mut self.palettes, palette_size, U::STORAGE_BUFFER, true)?;
-        regrown |= grow(d, memory, &mut self.positions, position_size, built_from, false)?;
+        // A refused buffer leaves the skinned meshes out of the frame, as a
+        // refused static mesh stays out of the scene; the next frame asks again.
+        let grown: Res<bool> = [
+            (&mut self.input, input_size, built_from | U::TRANSFER_DST, false),
+            (&mut self.palettes, palette_size, U::STORAGE_BUFFER, true),
+            (&mut self.positions, position_size, built_from, false),
+        ]
+        .into_iter()
+        .try_fold(false, |any, (slot, size, usage, host)| Ok(any | grow(d, memory, slot, size, usage, host)?));
+        let mut regrown = match grown {
+            Ok(regrown) => regrown,
+            Err(e) => return Ok(self.starved(&e)),
+        };
         let (Some(input), Some(palettes), Some(positions)) = (&self.input, &self.palettes, &self.positions) else {
             return Err("skin buffers missing".into());
         };
@@ -490,7 +511,9 @@ impl Skins {
         let counts: Vec<u32> = self.jobs.iter().map(|job| job.indices / 3).collect();
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &counts, &mut sizes) };
-        grow(d, memory, &mut self.scratch, sizes.build_scratch_size.max(sizes.update_scratch_size) + 256, U::STORAGE_BUFFER, false)?;
+        if let Err(e) = grow(d, memory, &mut self.scratch, sizes.build_scratch_size.max(sizes.update_scratch_size) + 256, U::STORAGE_BUFFER, false) {
+            return Ok(self.starved(&e));
+        }
         if self.storage.as_ref().is_none_or(|g| g.size < sizes.acceleration_structure_size) {
             regrown = true;
             if self.bottom != vk::AccelerationStructureKHR::null() {
@@ -500,7 +523,9 @@ impl Skins {
                 unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
                 self.bottom = vk::AccelerationStructureKHR::null();
             }
-            grow(d, memory, &mut self.storage, sizes.acceleration_structure_size, U::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
+            if let Err(e) = grow(d, memory, &mut self.storage, sizes.acceleration_structure_size, U::ACCELERATION_STRUCTURE_STORAGE_KHR, false) {
+                return Ok(self.starved(&e));
+            }
             let Some(storage) = &self.storage else { return Err("skin bottom level storage missing".into()) };
             self.bottom = unsafe {
                 accel.create_acceleration_structure(
