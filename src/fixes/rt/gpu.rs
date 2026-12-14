@@ -47,6 +47,15 @@ pub fn image_view(d: &ash::Device, image: vk::Image, format: vk::Format, aspect:
     unsafe { d.create_image_view(&info, None) }.map_err(err(what))
 }
 
+/// Records a barrier that lets work in the stages `dst` read and write what
+/// work in the stages `src` wrote.
+pub fn barrier(d: &ash::Device, cmd: vk::CommandBuffer, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags) {
+    let memory = [vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+    unsafe { d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), &memory, &[], &[]) };
+}
+
 /// Waits for `fence`, however long the GPU takes. A wait that times out says
 /// only that the work is not done yet, so it is logged once and waited for
 /// again: the objects the work uses can be neither reused nor freed before
@@ -159,4 +168,74 @@ impl Buffer {
             d.free_memory(self.memory, None);
         }
     }
+}
+
+/// A top-level acceleration structure with room for a set number of
+/// instances, its storage and the scratch its builds use.
+pub struct TopLevel {
+    pub structure: vk::AccelerationStructureKHR,
+    storage: Buffer,
+    scratch: Buffer,
+}
+
+impl TopLevel {
+    /// One sized for `max` instances. An error of its creation starts with
+    /// `what`.
+    // shortcut: a buffer made before a failing step is not freed, a one-off leak when a pass cannot start.
+    pub fn new(
+        d: &ash::Device,
+        accel: &ash::khr::acceleration_structure::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        max: u32,
+        what: &'static str,
+    ) -> Res<Self> {
+        // The sizes depend on the count alone, not on where the instances are.
+        let geometry = [instances_geometry(0)];
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &build_info(&geometry), &[max], &mut sizes) };
+        let storage = Buffer::new(d, memory, sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
+        let scratch = Buffer::new(d, memory, sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let info = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(storage.buffer)
+            .size(sizes.acceleration_structure_size)
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+        let structure = unsafe { accel.create_acceleration_structure(&info, None) }.map_err(err(what))?;
+        Ok(TopLevel { structure, storage, scratch })
+    }
+
+    /// Records its build from the first `count` of the 64-byte instances at
+    /// the device address `instances`.
+    pub fn build(&self, accel: &ash::khr::acceleration_structure::Device, cmd: vk::CommandBuffer, instances: vk::DeviceAddress, count: u32) {
+        let geometry = [instances_geometry(instances)];
+        let info = build_info(&geometry)
+            .dst_acceleration_structure(self.structure)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.scratch.address.next_multiple_of(256) });
+        let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
+        unsafe { accel.cmd_build_acceleration_structures(cmd, &[info], &[&range]) };
+    }
+
+    /// Frees it and its buffers; the GPU must be done with them.
+    pub unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+        unsafe {
+            accel.destroy_acceleration_structure(self.structure, None);
+            self.storage.destroy(d);
+            self.scratch.destroy(d);
+        }
+    }
+}
+
+fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
+    vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::INSTANCES).geometry(
+        vk::AccelerationStructureGeometryDataKHR {
+            instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                .data(vk::DeviceOrHostAddressConstKHR { device_address: address }),
+        },
+    )
+}
+
+fn build_info<'a>(geometry: &'a [vk::AccelerationStructureGeometryKHR<'a>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
+    vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .geometries(geometry)
 }

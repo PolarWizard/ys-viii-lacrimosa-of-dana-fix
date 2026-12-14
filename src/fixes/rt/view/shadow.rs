@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
-use super::super::gpu::{Res, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Res, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::{INTEROP, Interop};
 use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
 use super::math::{invert, multiply};
@@ -572,8 +572,7 @@ impl Masker {
             buffer.ok_or_else(|| "CreateBuffer gave no buffer".into())
         };
         let (vs, ps) = (cb()?, cb()?);
-        let static_fn = ash::StaticFn { get_instance_proc_addr: super::super::vulkan::get_instance_proc_addr() };
-        let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
+        let instance = vk_.load_instance();
         let stage = vk::ShaderStageFlags::COMPUTE;
         // Binding 0 the scene, 1 the mask, 2 the shadow map, 3 the trace, 4
         // and 5 the blurs.
@@ -759,19 +758,7 @@ impl Masker {
             write(5).descriptor_type(T::STORAGE_IMAGE).image_info(&images[3]),
         ];
         let params = bytes_of(params);
-        let barrier = |src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags| unsafe {
-            d.cmd_pipeline_barrier(
-                cmd,
-                src,
-                dst,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
-                &[],
-                &[],
-            )
-        };
+        let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
         lent.push(shadow.lent());
@@ -977,7 +964,7 @@ unsafe fn ensure_written(colour: &ID3D11RenderTargetView, m: &[f32; 64], filter:
             // The scene the HBAO+ command built last, and the view space it is in.
             let Some((d, tlas, scene_view, records)) = TRACER.with(|t| {
                 t.try_borrow().ok().and_then(|t| {
-                    t.as_ref().map(|t| (slot.is_none().then(|| t.device.clone()), t.tlas, t.camera.map(|c| c.0), t.records.address))
+                    t.as_ref().map(|t| (slot.is_none().then(|| t.device.clone()), t.tlas.structure, t.camera.map(|c| c.0), t.records.address))
                 })
             }) else {
                 return Ok(false);

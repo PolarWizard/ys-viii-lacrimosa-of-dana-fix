@@ -59,6 +59,12 @@ unsafe impl Send for Interop {}
 unsafe impl Sync for Interop {}
 
 impl Interop {
+    /// ash's functions of DXVK's Vulkan instance.
+    pub fn load_instance(&self) -> ash::Instance {
+        let static_fn = ash::StaticFn { get_instance_proc_addr: vulkan::get_instance_proc_addr() };
+        unsafe { ash::Instance::load(&static_fn, self.instance) }
+    }
+
     /// Runs `f` with DXVK's submission queue to itself.
     pub fn with_queue<T>(&self, f: impl FnOnce() -> T) -> T {
         unsafe { self.this.lock_submission_queue() };
@@ -173,8 +179,7 @@ static INTEROP: OnceLock<Interop> = OnceLock::new();
 #[cfg(feature = "autotest")]
 pub fn vram() -> Option<(u64, u64)> {
     let interop = INTEROP.get()?;
-    let static_fn = ash::StaticFn { get_instance_proc_addr: vulkan::get_instance_proc_addr() };
-    let instance = unsafe { ash::Instance::load(&static_fn, interop.instance) };
+    let instance = interop.load_instance();
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
     unsafe { instance.get_physical_device_memory_properties2(interop.physical_device, &mut properties) };
@@ -270,7 +275,7 @@ pub fn after_device_creation(device: *mut c_void) {
     let interop = INTEROP.get_or_init(|| interop);
     // Two hits at distance 1, to within a driver's rounding of the
     // intersection, and two misses, for which the shader writes -1 itself.
-    match selftest::run(vulkan::get_instance_proc_addr(), interop) {
+    match selftest::run(interop) {
         Ok(t) if t[..2].iter().all(|t| (t - 1.0).abs() < 1e-3) && t[2..] == [-1.0, -1.0] => log(&format!("rt: self-test passed (hit distances {t:?})")),
         Ok(t) => return log_error(&format!("rt: self-test FAILED (hit distances {t:?}, expected [1, 1, -1, -1]), ray tracing off")),
         Err(e) => return log_error(&format!("rt: self-test failed, ray tracing off: {e}")),

@@ -17,12 +17,12 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
-use super::super::gpu::{Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::capture::Draw;
 use super::math::{invert, multiply};
-use super::tracer::{Mesh, Surface, Tracer, instances_geometry};
+use super::tracer::{Mesh, Surface, Tracer};
 use super::{TRACER, VIEW};
 use crate::fixes::commands;
 use crate::fixes::window::{dev_key, game_in_front};
@@ -799,9 +799,7 @@ struct Water {
     slots: [Slot; 2],
     /// The slot the next pass takes.
     next: usize,
-    tlas: vk::AccelerationStructureKHR,
-    tlas_storage: Buffer,
-    tlas_scratch: Buffer,
+    tlas: TopLevel,
     /// The shader's: the running sky average, then the pass's counts. In
     /// device memory, as the shader's atomics on host memory would each cross
     /// the bus, at a cost that grows with the water on screen.
@@ -825,25 +823,7 @@ impl Water {
             Buffer::new(d, &t.memory, u64::from(MAX_WATER) * 64, input, true)?,
             Buffer::new(d, &t.memory, u64::from(MAX_WATER) * 64, input, true)?,
         ];
-        let geometry = [instances_geometry(instances[0].address)];
-        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-            .geometries(&geometry);
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe { t.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[MAX_WATER], &mut sizes) };
-        let tlas_storage = Buffer::new(d, &t.memory, sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
-        let tlas_scratch = Buffer::new(d, &t.memory, sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
-        let tlas = unsafe {
-            t.accel.create_acceleration_structure(
-                &vk::AccelerationStructureCreateInfoKHR::default()
-                    .buffer(tlas_storage.buffer)
-                    .size(sizes.acceleration_structure_size)
-                    .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
-                None,
-            )
-        }
-        .map_err(err("create water top level"))?;
+        let tlas = TopLevel::new(d, &t.accel, &t.memory, MAX_WATER, "create water top level")?;
         let transfer = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
         let cells = u64::from(RECALL[0]) * u64::from(RECALL[1]);
@@ -929,15 +909,15 @@ impl Water {
             held: Vec::new(),
             stamps: stamps[i],
         });
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_storage, tlas_scratch, stats, recall, recall_cuts: None, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, stats, recall, recall_cuts: None, logged: false })
     }
 
     /// Frees the buffers, the water scene and the slots' views; the GPU must
     /// be done with every pass.
     // shortcut: the pipelines, pools, layouts and fences are not freed, a one-off leak after an error.
     unsafe fn release(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
-        unsafe { accel.destroy_acceleration_structure(self.tlas, None) };
-        let mut buffers = vec![self.tlas_storage, self.tlas_scratch, self.stats, self.recall];
+        unsafe { self.tlas.destroy(d, accel) };
+        let mut buffers = vec![self.stats, self.recall];
         for slot in self.slots {
             for view in slot.views {
                 unsafe { d.destroy_image_view(view, None) };
@@ -1079,7 +1059,7 @@ impl Water {
             o.before.view
         };
 
-        let scenes = [tracer.tlas, self.tlas];
+        let scenes = [tracer.tlas.structure, self.tlas.structure];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&scenes);
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
@@ -1109,19 +1089,7 @@ impl Water {
         // Record: copy the colour, build the water scene, trace, blit back.
         let cmd = slot.cmd;
         type Stage = vk::PipelineStageFlags;
-        let barrier = |src: Stage, dst: Stage| unsafe {
-            d.cmd_pipeline_barrier(
-                cmd,
-                src,
-                dst,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
-                &[],
-                &[],
-            )
-        };
+        let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let copy = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width, height, depth: 1 }, ..Default::default() };
         // The rectangle traced: copied into the output, whose water pixels the
@@ -1135,14 +1103,6 @@ impl Water {
             dst_offset: offset,
             extent: vk::Extent3D { width: right - left, height: bottom - top, depth: 1 },
         };
-        let geometry = [instances_geometry(slot.instances.address)];
-        let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-            .geometries(&geometry)
-            .dst_acceleration_structure(self.tlas)
-            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
-        let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(placed)];
         let records = tracer.records.address;
         #[cfg(feature = "autotest")]
         let records = if TEST_NO_LEAVES.load(Relaxed) { 0 } else { records };
@@ -1178,7 +1138,7 @@ impl Water {
                 d.cmd_fill_buffer(cmd, self.recall.buffer, 0, vk::WHOLE_SIZE, 0);
             }
             barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
-            tracer.accel.cmd_build_acceleration_structures(cmd, &[build], &[&range]);
+            self.tlas.build(&tracer.accel, cmd, slot.instances.address, placed);
             barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[slot.set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);

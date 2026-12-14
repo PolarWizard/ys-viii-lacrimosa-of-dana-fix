@@ -73,9 +73,8 @@ fn build<'a>(
 /// Builds an acceleration structure for one triangle, traces four rays at it
 /// from a compute shader and returns their hit distances (-1 for a miss).
 // shortcut: the pipeline, pools and layouts made before a failing step are not freed, a one-off leak when the self-test cannot run.
-pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> {
-    let static_fn = ash::StaticFn { get_instance_proc_addr: gipa };
-    let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
+pub fn run(vk_: &Interop) -> Res<[f32; 4]> {
+    let instance = vk_.load_instance();
     let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_.device) };
     let accel = ash::khr::acceleration_structure::Device::new(&instance, &device);
     // The scene's builds are not made without this run passing.

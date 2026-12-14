@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
-use super::super::gpu::{Buffer, Res, bytes, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
-use super::super::{Interop, Lent, vulkan};
+use super::super::{Interop, Lent};
 use super::capture::{Draw, GROUPS, Instance, MeshKey};
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, reprojection};
 #[cfg(feature = "autotest")]
@@ -406,9 +406,7 @@ pub(super) struct Tracer {
     /// top level, not built again then, still holds them, and the water's
     /// passes since may still trace it.
     pub(super) dead_untraced: bool,
-    pub(super) tlas: vk::AccelerationStructureKHR,
-    tlas_storage: Buffer,
-    tlas_scratch: Buffer,
+    pub(super) tlas: TopLevel,
     instances: Buffer,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
@@ -460,20 +458,10 @@ struct Params {
     records: [u32; 2],
 }
 
-pub(super) fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGeometryKHR<'static> {
-    vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::INSTANCES).geometry(
-        vk::AccelerationStructureGeometryDataKHR {
-            instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
-                .data(vk::DeviceOrHostAddressConstKHR { device_address: address }),
-        },
-    )
-}
-
 impl Tracer {
     // shortcut: objects made before a failing step are not freed, a one-off leak when the view cannot start.
     pub(super) fn new(vk_: &Interop) -> Res<Self> {
-        let static_fn = ash::StaticFn { get_instance_proc_addr: vulkan::get_instance_proc_addr() };
-        let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
+        let instance = vk_.load_instance();
         let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_.device) };
         let accel = ash::khr::acceleration_structure::Device::new(&instance, &device);
         let memory = unsafe { instance.get_physical_device_memory_properties(vk_.physical_device) };
@@ -487,26 +475,7 @@ impl Tracer {
         // The top level, sized once for the most instances.
         let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         let instances = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * 64, input, true)?;
-        let geometry = [instances_geometry(instances.address)];
-        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-            .geometries(&geometry);
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[MAX_INSTANCES], &mut sizes) };
-        let storage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
-        let tlas_storage = Buffer::new(d, &memory, sizes.acceleration_structure_size, storage, false)?;
-        let tlas_scratch = Buffer::new(d, &memory, sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
-        let tlas = unsafe {
-            accel.create_acceleration_structure(
-                &vk::AccelerationStructureCreateInfoKHR::default()
-                    .buffer(tlas_storage.buffer)
-                    .size(sizes.acceleration_structure_size)
-                    .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
-                None,
-            )
-        }
-        .map_err(err("create top level"))?;
+        let tlas = TopLevel::new(d, &accel, &memory, MAX_INSTANCES, "create top level")?;
 
         // The compute pipelines: binding 0 the scene, 1 the image written, and
         // for the occlusion 2 the depth, 3 the colour it darkens, 4 and 5 the
@@ -608,8 +577,6 @@ impl Tracer {
             dead: Vec::new(),
             dead_untraced: false,
             tlas,
-            tlas_storage,
-            tlas_scratch,
             instances,
             set,
             layout,
@@ -654,11 +621,12 @@ impl Tracer {
                 d.destroy_image_view(view, None);
             }
             let structures = self.meshes.values().map(|mesh| mesh.structure).chain(self.dead.iter().map(|dead| dead.0));
-            for structure in structures.chain([self.tlas]) {
+            for structure in structures {
                 self.accel.destroy_acceleration_structure(structure, None);
             }
+            self.tlas.destroy(&d, &self.accel);
             let blocks = self.blocks.drain(..).chain(self.leaf_blocks.drain(..)).map(|block| block.buffer);
-            for buffer in blocks.chain(self.temp.drain(..)).chain([self.records, self.instances, self.tlas_storage, self.tlas_scratch]) {
+            for buffer in blocks.chain(self.temp.drain(..)).chain([self.records, self.instances]) {
                 buffer.destroy(&d);
             }
             self.cutouts.release(&d);
@@ -797,9 +765,6 @@ impl Tracer {
         let (d, cmd, general) = (&self.device, self.before_cmd, vk::ImageLayout::GENERAL);
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let region = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width: desc.Width, height: desc.Height, depth: 1 }, ..Default::default() };
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         let all = vk::PipelineStageFlags::ALL_COMMANDS;
         let lent = [dest.lent(), before];
         unsafe {
@@ -809,11 +774,11 @@ impl Tracer {
             if let Some(timing) = &mut self.timing {
                 timing.begin_save(d, cmd);
             }
-            d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+            gpu::barrier(d, cmd, all, all);
             Interop::relayout(d, cmd, &lent, false);
             d.cmd_copy_image(cmd, dest.image, general, image, general, &[region]);
             Interop::relayout(d, cmd, &lent, true);
-            d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+            gpu::barrier(d, cmd, all, all);
             if let Some(timing) = &self.timing {
                 timing.stamp(d, cmd, timing::SAVE_END);
             }
@@ -1336,7 +1301,7 @@ impl Tracer {
             }
             LAST_LEAVES.store(records.len() as u32, Relaxed);
         }
-        let tlases = [self.tlas];
+        let tlases = [self.tlas.structure];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
         let general = vk::ImageLayout::GENERAL;
         let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }];
@@ -1379,19 +1344,7 @@ impl Tracer {
         // Record: copy, build the new bottom levels, build the top level, trace.
         let cmd = self.cmd;
         type Stage = vk::PipelineStageFlags;
-        let barrier = |src: Stage, dst: Stage| unsafe {
-            d.cmd_pipeline_barrier(
-                cmd,
-                src,
-                dst,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
-                &[],
-                &[],
-            )
-        };
+        let barrier = |src, dst| gpu::barrier(&d, cmd, src, dst);
         let build = Stage::ACCELERATION_STRUCTURE_BUILD_KHR;
         let stamp = |query| {
             if let Some(timing) = &self.timing {
@@ -1449,18 +1402,10 @@ impl Tracer {
                 }
             }
         }
-        let geometry = [instances_geometry(self.instances.address)];
-        let tlas_build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-            .geometries(&geometry)
-            .dst_acceleration_structure(self.tlas)
-            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
-        let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         // After every trace of the last top level (shadow mask, reflections)
         // submitted before this build.
         barrier(Stage::ALL_COMMANDS, build);
-        unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
+        self.tlas.build(&accel, cmd, self.instances.address, count);
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
         stamp(timing::TLAS);
         let (strength, reproject) = match work {
