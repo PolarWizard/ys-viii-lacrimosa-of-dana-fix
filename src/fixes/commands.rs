@@ -24,6 +24,17 @@
 //! it. The recorder only appends the entry: for type 0xd it has no side
 //! effects, and `FUN_140012280` copies the payload into the list's own arena,
 //! so a stack payload is fine.
+//!
+//! # Screen size
+//!
+//! The viewports, fit rects and canvas widths the fixes record, and the h/w
+//! of [`crate::fixes::hud::fill_fit_rect`], are computed once, at start-up,
+//! from the configured resolution that
+//! [`crate::fixes::resolution::force_resolution`] makes the game use. The
+//! game can change its back buffer and fit rect later (the Resolution option,
+//! `FUN_1400ca5b0` calling `FUN_1401b2d60`; resizing or maximising the
+//! window), and these do not follow: the config sets the resolution, and a
+//! change to it takes a restart.
 
 use std::sync::OnceLock;
 
