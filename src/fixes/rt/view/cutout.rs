@@ -3,6 +3,44 @@
 //! see-through. The traced scene leaves such a draw out, or holds it as a
 //! leaf, whose triangles block a ray only where the texture's alpha, kept
 //! here in a table the rays read, is solid.
+//!
+//! A draw is left out when more than a twentieth of its colour texture's
+//! texels are see-through, below half alpha if the draw blends and below the
+//! alpha-test reference if it does not ([`super::colour_texture`]), and it is
+//! not a leaf: its alpha cuts the quads the scene would hold whole, which
+//! would darken the ground around them. Each such texture is measured once on
+//! the GPU, a count over one of its small mip levels, and carries the result
+//! as D3D11 private data, which dies with it; until then its draws are left
+//! out.
+//!
+//! A cut-out draw of the `04`, `19` and `23` shaders and their `r` variants
+//! (not their `u` variants, which move the texture coordinates by a constant)
+//! with the 88-byte vertex, two-sided or not, joins the scene as a leaf
+//! instead, as do the grass shaders' draws, `45` and `45r`, whatever their
+//! texture's measure says: an instance with its own mask bit, 0x04, and
+//! `FORCE_NO_OPAQUE`, so a ray whose mask holds the bit gets each of its
+//! triangles as a candidate, and its shader decides by the texture's alpha
+//! there whether the triangle blocks it. The sun's rays ([`super::shadow`]),
+//! the reflections' ([`super::water`]) and the debug view's do; the
+//! occlusion's rays, its eye's ray included, have mask 0x03 and pass the
+//! leaves, as leaves that occlude darken the ground round every plant (0.3 to
+//! 0.6 ms more at 7680x2160 besides).
+//!
+//! A ray's shader never reads the game's textures or buffers. The alpha of a
+//! leaf's texture is copied once, from its first mip level no larger than 512,
+//! into an entry of a 64 MB table in device memory, one byte per texel; the
+//! texture's private data names the entry and the entry's generation, so a
+//! texture whose entry went to another finds the generation changed and takes
+//! a new one, and a kept leaf whose entry went waits for its next draw. A new
+//! texture takes the entry no leaf of the last two scenes used, least recently
+//! used first; with none free, its draws are left out. The leaf's vertices and
+//! indices are copied once from DXVK's buffers into blocks of device memory,
+//! freed with the mesh. Each scene's leaf instances carry as custom index
+//! their place in a table of records, each the addresses of the vertices, the
+//! indices and the alpha entry and the alpha's size, which the frame's command
+//! buffer writes, when it differs from the last, before it builds the top
+//! level: the passes submitted before it trace the last top level with the
+//! last records, and those after it the new ones.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};

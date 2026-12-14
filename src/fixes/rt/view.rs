@@ -771,6 +771,24 @@ unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
 /// mostly shows what is behind such texels, and the low alpha-test
 /// reference, 15/255, for one that does not, which discards them. None when
 /// the texture's format has no alpha.
+///
+/// # How it was found
+///
+/// Every model pixel shader samples its colour texture at slot 0 and discards
+/// the pixel when that alpha times the vertex alpha is below `altest`, the
+/// first float of its cb0 (DXBC of the `usershd` pixel shaders: `mad` of
+/// `t0.w` and `v.w` minus `cb0[0].x`, `lt`, `discard_nz`). `altest` is never
+/// zero for models: `Mesh_ApplyMaterialRenderState` (0x14002d020) turns the
+/// alpha test on for every material, `Gfx_SetRenderState(R, 2, 1, ref)`, with
+/// a reference of 15 or 240 of 255 (`R+0x644c0` / `R+0x644c4`, set in
+/// `C3DBase_InitDrawThread` 0x140023350) by the material's param 3, and
+/// `Mesh_BuildDrawConstants` (0x1403040b0) writes it as `ref / 255`. So the
+/// shader and its constants cannot tell a cut-out card from a solid wall; only
+/// the texture's alpha can. The same material code picks alpha blending
+/// (`SRC_ALPHA`, `INV_SRC_ALPHA`) unless the material is marked opaque and
+/// none of its textures has alpha (`Mesh_BindMaterialTextures` 0x14002fac0
+/// through `TexMgr_WaitSlotHasAlpha` 0x1403729a0), in which case blending is
+/// off and alpha only tests against the low reference.
 unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Texture2D, f32)> {
     unsafe {
         let mut blend = None;
@@ -978,11 +996,108 @@ fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 
 
 /// What a traced frame draws.
 enum Pass {
-    /// The debug view, over the scene colour.
+    /// The debug view: one ray per pixel from the eye, with HBAO+'s
+    /// projection, into an image of the scene colour's size, which a Vulkan
+    /// blit then writes over the scene colour after HBAO+, converting it to
+    /// the scene's format, so the late effects, post-processing and HUD still
+    /// draw on top.
     View,
     /// Ambient occlusion from the `depth` texture, multiplied into the target
     /// in place of HBAO+'s, with HBAO+'s `strength`, by the share of the
     /// colour the fog leaves, from the `normals` target.
+    ///
+    /// # How it was found
+    ///
+    /// The skinned vertex shaders write the view-space vertex normal for the
+    /// pixel shaders: in `15b_vv`, TEXCOORD3 is the skinned normal turned by
+    /// the world matrix (cb0 rows 0-2), normalized, turned by the view matrix
+    /// (rows 4-6), normalized again. The view rows are the ones that take the
+    /// world position to the point the projection (rows 8-11) places, so the
+    /// normal is in the space the depth buffer's points are rebuilt in. The
+    /// character pixel shaders (`15_p`, `17_p`, `166_p`, `00_p`, `32_p`) write
+    /// it to the normals target as `(N.xy * 0.5 + 0.5, ..., 1)` where `zwrite`
+    /// is above 0, and `(N * 0.5 + 0.5, 1)` where it is 8. Characters are
+    /// coarse meshes that those normals shade smooth. In the harness, a
+    /// character stood by a wall, barrels and a ship's deck. Traced over the
+    /// hit triangle's normal, the occlusion showed each triangle of the arms,
+    /// legs and face as a flat patch. Traced over the drawn normal, it showed
+    /// smooth gradients with the same mean darkening.
+    ///
+    /// The frame is bound by the GPU with the occlusion on (the GPU's frame
+    /// time is the frame time), and the occlusion's trace is the largest part
+    /// of the traced work. Timed with GPU timestamps at 7680x2160, the
+    /// occlusion at 3840x1080, in a field with rocks, trees and a river: the
+    /// trace takes 1.87 ms, 0.05 ms of it without any ray, 0.33 ms for the
+    /// eye's ray and 1.50 ms for the four occlusion rays; with two occlusion
+    /// rays it takes 1.12 ms, with one 0.75 ms. So each ray a pixel casts
+    /// costs about 0.37 ms a frame, and the number of rays is what the trace's
+    /// time follows: a top level built for a fast build instead of a fast
+    /// trace makes the trace slower (1.88 to 2.39 ms), and leaving the undrawn
+    /// instances out of it saves 0.01 ms. One ray where a point's average is
+    /// merely old doubles the flicker in creases, and an average over more
+    /// frames darkens whatever sways.
+    ///
+    /// # Why it works
+    ///
+    /// HBAO+ does not run, unless the debug switch on Delete keeps it for the
+    /// points the traced scene does not hold: then a Vulkan submission of its
+    /// own first copies the target's colour, and HBAO+ darkens the target as
+    /// usual.
+    ///
+    /// At half resolution the occlusion rebuilds each pixel's view-space point
+    /// from the depth buffer and the same projection, and looks for the traced
+    /// surface there, along the eye's ray within 1 cm plus 0.3% of the
+    /// distance of the point: nearer, the scene holds back faces and
+    /// near-clipped parts the depth buffer never got, and the depth buffer
+    /// holds plants the scene leaves out, whose points a hand above the ground
+    /// are not the ground's (rays cast from them would start in the air, hit
+    /// the ground at once and darken a ring round every plant). In the harness
+    /// the points of the surfaces the scene holds lay within 2 mm plus 0.05%
+    /// of the distance of them. A held point is shaded from the ray's hit,
+    /// with the hit triangle's normal, or on a skinned mesh with the normal
+    /// the game drew there, read from the normals target's red and green, so a
+    /// character shades smooth as it is drawn. Of the two z that complete that
+    /// normal, it takes the one pointing away from the eye along the view axis
+    /// where that normal faces the eye's ray and the hit triangle's normal
+    /// points away too, else the one toward the eye: off the middle of a wide
+    /// view, a surface that faces the eye's ray can have its normal point away
+    /// along the axis.
+    ///
+    /// Each point casts four short rays weighted by their nearest hit's
+    /// distance, each 4x4 block of pixels covering 64 directions, which turn
+    /// each frame. A point casts fewer of the four where the last frame's
+    /// average at it, found as the filter pass finds it, holds eight frames or
+    /// more, has no skinned mesh near and is open: one ray from 0.98 open and
+    /// two from 0.92, the next of the four each frame. Rays seldom hit there,
+    /// so one ray's answer differs little from four rays' mean, and the same
+    /// average over the block's sixteen pixels and 32 frames settles on the
+    /// same value; a crease, a point near a character and a point new to the
+    /// view cast all four.
+    ///
+    /// A filter pass averages each block over the pixels at its depth and
+    /// blends that into the last frame's average at the same point, found
+    /// through both frames' view and projection matrices and read from the
+    /// four nearest pixels at its depth, keeping at most four frames where a
+    /// point or ray of the block meets a skinned mesh (its instance's custom
+    /// index bit), so a moving character leaves no trail. The skinned instance
+    /// has its own instance mask bit, and the rays from a point the eye's ray
+    /// finds on it trace only the static instances, so a character is darkened
+    /// by the world but not by its own limbs, its hair cards (traced as whole
+    /// quads) or another character. The occlusion's rays, its eye's ray
+    /// included, pass the leaves ([`cutout`]). HBAO+ sees only the depth
+    /// buffer, so it has no occluder the eye does not see; the rays find those
+    /// in the traced scene.
+    ///
+    /// At full resolution the target's colour times the open share, with
+    /// HBAO+'s scale and power, is blitted back over the target, so the passes
+    /// after it see it as they saw HBAO+'s. The colour is already fogged, so
+    /// the darkening is scaled by the share of it the fog leaves, which
+    /// [`fog_into_normals`] has the pixel shaders write into the normals
+    /// target (a pixel whose shader writes none there takes the whole
+    /// darkening); that takes the place of HBAO+'s depth threshold
+    /// ([`occlusion`]). With HBAO+ kept, the copied colour times the open
+    /// share is mixed with the colour HBAO+ darkened by the share of the four
+    /// nearest points at the pixel's depth that the traced scene holds.
     Occlusion { depth: ID3D11Texture2D, normals: ID3D11Texture2D, strength: f32 },
     /// The scene alone, for the shadow mask and the water reflections; HBAO+
     /// runs as the game runs it.
@@ -991,7 +1106,36 @@ enum Pass {
 }
 
 /// HBAO+'s inputs in its command's payload: the depth texture, the normals
-/// target, and the target it multiplies its occlusion into.
+/// target, the target it multiplies its occlusion into, and its strength.
+///
+/// # How it was found
+///
+/// Command 0x14 (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is
+/// drawn; ray tracing detours it ([`super::detour_hbao`]) and traces from that
+/// detour through [`around_hbao`]. Its payload holds the views of the depth
+/// texture (+0), the normals target (+8) and the target HBAO+ multiplies its
+/// occlusion into (+0x10; the game's leftover F7 debug key makes it
+/// overwrite), the frame's projection at +0x18 (row-major), which it copies
+/// into HBAO+'s depth input, the occlusion scale (+0x98) and a view depth
+/// (+0x9c). `Post_HbaoPlus` (0x140282720) records the projection from the
+/// scene's +0x1e18 and gives HBAO+ an identity world-to-view matrix (+0x58),
+/// as the normals are in view space; it takes the scale from the area's
+/// occlusion strength, and the depth from the area's active fog sets, the
+/// least of their distances, or 2000 where none is active. `Cmd14_HBAO` sets a
+/// radius of 2.0, at one meter per view-space unit, and a power of 1.5. With
+/// the depth below 1000 (84 in the field) it turns on HBAO+'s depth threshold
+/// at that depth with a sharpness of 1.0 (the `DepthThreshold` of
+/// `GFSDK_SSAO_Parameters`: enable 1, the depth, 1.0; otherwise disabled).
+/// HBAO+'s threshold pixel shaders then scale the occlusion by (1 - z / depth)
+/// times the sharpness, clamped to 0..1 (`mad`, `mul_sat`, `dp2`, `add_sat` at
+/// the end of their DXBC in `GFSDK_SSAO_D3D11.win64.dll`): by 1 - z / 84 in
+/// the field, 0.88 at 10 m, a half at 42 m and nothing from 84 m.
+///
+/// # Why it works
+///
+/// The traced occlusion takes the scale but not that depth: in its place, the
+/// composite scales the darkening by the share of the colour the fog leaves
+/// ([`Pass::Occlusion`]), as the colour it darkens is already fogged.
 unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
     let [depth, normals, target] = unsafe { read::<[usize; 3]>(payload) }.map(|p| p as *mut c_void);
     let depth = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&depth) }?;
@@ -2817,101 +2961,52 @@ impl Tracer {
     }
 }
 
-/// Captures the model draws of each frame and, while a ray-traced pass is on,
-/// ray traces them: Page Up's debug view in place of the scene, or Page
-/// Down's ambient occlusion in place of HBAO+'s.
+/// Hooks the game's command recording so that each frame's model draws are
+/// captured into the traced scene while any traced effect is on: the vertex
+/// constants as the game records them, the draws as it replays them, and the
+/// instance records of the grass shaders' group objects. Then installs the
+/// other hooks the traced effects need: the bone palettes ([`skin`]), the
+/// water ([`water`]), the fog in the normals target ([`fog_into_normals`]),
+/// the game's occlusion option ([`follow_switches_over_ao_option`]) and the
+/// sun shadows ([`shadow`]).
 ///
 /// # How it was found
 ///
 /// Model draws are command type 0 of the game's command stream, run by
 /// `Cmd00_DrawIndexed` (0x1400173a0, `RCX` the renderer, `[RDX+8]` the
-/// payload: index count +0, primitive byte +4, vertex stride +8, vertex
-/// offset +0xc, `ID3D11Buffer*` index buffer +0x10 and vertex buffer +0x18).
-/// Indices are 32-bit triangle lists from index 0; positions are three floats
-/// at the start of each vertex. The vertex shader's cb0 starts with the
-/// world, view and projection matrices (row-vector, translation in row 3);
-/// map meshes have an identity world matrix. The game writes cb0 into a
-/// mapped ring buffer and records the binding with `Gfx_RecordSetCB`
-/// (0x14001e8d0, `(R, stage, slot, firstConst, size)`), which reads the bound
-/// buffer from `g_CBForNextRecord` (0x1406a0ad0); `Gfx_AllocCB` (0x140023140)
-/// hands out `g_CurCBMapped` (0x14069f128) + offset. The ring is unmapped
-/// before the commands run. The bound vertex shader is entry `R+0x1ec8` of
-/// the shader table `**(R+0x4098)` (0x48 bytes per entry, file name first).
-/// The instance stream (`R+0x648f0`) is set for instanced foliage. Command 14
-/// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; ray
-/// tracing detours it ([`super::detour_hbao`]), and the view runs from that
-/// detour through [`around_hbao`]. Its payload holds the frame's projection at +0x18
-/// (row-major), which it copies into HBAO+'s depth input; `Post_HbaoPlus`
-/// (0x140282720) records it from the scene's +0x1e18, and gives HBAO+ an
-/// identity world-to-view matrix (+0x58), as the normals are in view space.
-/// The payload also holds the depth texture's view (+0), and the target
-/// (+0x10) HBAO+ multiplies its occlusion into (F7 makes it overwrite); its
-/// occlusion scale (+0x98) and the view depth past which it has none (+0x9c,
-/// used below 1000; 84 in the field). The traced occlusion takes the scale
-/// but not that depth: past it, HBAO+ cuts off at a line that moves with the
-/// camera. `Cmd14_HBAO` sets a radius of 2.0, at one meter per
-/// view-space unit, and a power of 1.5. The main pass draws into an MRT whose target 0
-/// is the scene colour (R8G8B8A8) and target 1 the normals; by the HBAO
-/// command a linear-depth pass has bound other targets, and other passes
-/// before it bind one target of other sizes, so the scene colour is target 0
-/// of captured draws that bind two. All of it was checked against RenderDoc captures: the
-/// matrices applied to the vertex buffers reproduce the vertex shaders' clip
-/// positions. Within one frame the draws' cb0 copies hold more than one
-/// view matrix, so no single one of them is the frame's camera.
-///
-/// The skinned vertex shaders write the view-space vertex normal for the
-/// pixel shaders: in `15b_vv`, TEXCOORD3 is the skinned normal turned by the
-/// world matrix (cb0 rows 0-2), normalized, turned by the view matrix (rows
-/// 4-6), normalized again. The view rows are the ones that take the world
-/// position to the point the projection (rows 8-11) places, so the normal is
-/// in the space the depth buffer's points are rebuilt in. The character pixel
-/// shaders (`15_p`, `17_p`, `166_p`, `00_p`, `32_p`) write it to the normals
-/// target as `(N.xy * 0.5 + 0.5, ..., 1)` where `zwrite` is above 0, and
-/// `(N * 0.5 + 0.5, 1)` where it is 8. Characters are coarse meshes that
-/// those normals shade smooth. In the harness, a character stood by a wall,
-/// barrels and a ship's deck. Traced over the hit triangle's normal, the
-/// occlusion showed each triangle of the arms, legs and face as a flat patch.
-/// Traced over the drawn normal, it showed smooth gradients with the same
-/// mean darkening.
-///
-/// Every model pixel shader samples its colour texture at slot 0 and discards
-/// the pixel when that alpha times the vertex alpha is below `altest`, the
-/// first float of its cb0 (DXBC of the `usershd` pixel shaders: `mad` of
-/// `t0.w` and `v.w` minus `cb0[0].x`, `lt`, `discard_nz`). `altest` is never
-/// zero for models: `Mesh_ApplyMaterialRenderState` (0x14002d020) turns the
-/// alpha test on for every material, `Gfx_SetRenderState(R, 2, 1, ref)`, with
-/// a reference of 15 or 240 of 255 (`R+0x644c0` / `R+0x644c4`, set in
-/// `C3DBase_InitDrawThread` 0x140023350) by the material's param 3, and
-/// `Mesh_BuildDrawConstants` (0x1403040b0) writes it as `ref / 255`. So the
-/// shader and its constants cannot tell a cut-out card from a solid wall; only
-/// the texture's alpha can. The same material code picks alpha blending
-/// (`SRC_ALPHA`, `INV_SRC_ALPHA`) unless the material is marked opaque and
-/// none of its textures has alpha (`Mesh_BindMaterialTextures` 0x14002fac0
-/// through `TexMgr_WaitSlotHasAlpha` 0x1403729a0), in which case blending is
-/// off and alpha only tests against the low reference.
-///
-/// The frame is bound by the GPU with the occlusion on (the GPU's frame time
-/// is the frame time), and the occlusion's trace is the largest part of the
-/// traced work. Timed with GPU timestamps at 7680x2160, the occlusion at
-/// 3840x1080, in a field with rocks, trees and a river: the trace takes
-/// 1.87 ms, 0.05 ms of it without any ray, 0.33 ms for the eye's ray and
-/// 1.50 ms for the four occlusion rays; with two occlusion rays it takes
-/// 1.12 ms, with one 0.75 ms. So each ray a pixel casts costs about 0.37 ms a
-/// frame, and the number of rays is what the trace's time follows: a top
-/// level built for a fast build instead of a fast trace makes the trace
-/// slower (1.88 to 2.39 ms), and leaving the undrawn instances out of it saves 0.01 ms. One ray where a
-/// point's average is merely old doubles the flicker in creases, and an
-/// average over more frames darkens whatever sways.
+/// payload: index count +0, primitive byte +4, vertex stride +8, vertex offset
+/// +0xc, `ID3D11Buffer*` index buffer +0x10 and vertex buffer +0x18). Indices
+/// are 32-bit triangle lists from index 0; positions are three floats at the
+/// start of each vertex. The vertex shader's cb0 starts with the world, view
+/// and projection matrices (row-vector, translation in row 3); map meshes have
+/// an identity world matrix. The game writes cb0 into a mapped ring buffer and
+/// records the binding with `Gfx_RecordSetCB` (0x14001e8d0, `(R, stage, slot,
+/// firstConst, size)`), which reads the bound buffer from `g_CBForNextRecord`
+/// (0x1406a0ad0); `Gfx_AllocCB` (0x140023140) hands out `g_CurCBMapped`
+/// (0x14069f128) + offset. The ring is unmapped before the commands run. The
+/// bound vertex shader is entry `R+0x1ec8` of the shader table `**(R+0x4098)`
+/// (0x48 bytes per entry, file name first). The main pass draws into an MRT
+/// whose target 0 is the scene colour (R8G8B8A8) and target 1 the normals; by
+/// the HBAO command a linear-depth pass has bound other targets, and other
+/// passes before it bind one target of other sizes, so the scene colour is
+/// target 0 of captured draws that bind two. All of it was checked against
+/// RenderDoc captures: the matrices applied to the vertex buffers reproduce
+/// the vertex shaders' clip positions. Within one frame the draws' cb0 copies
+/// hold more than one view matrix, so no single one of them is the frame's
+/// camera.
 ///
 /// The grass shaders' vertex shaders read a per-instance 4x3 from stream 1
 /// (`45_vv`: TEXCOORD5..7 times the vertex, then the world matrix); the
 /// replayed draw binds `R+0x648f0` (buffer), `+0x648f8` (stride, 0x34) and
 /// `+0x648fc` (instance count) for it, and map nodes bind
-/// `g_IdentityInstanceVB` 0x1406cb620 there. The records reach the buffer
-/// through `GpuBuffer_UpdateHolder` 0x14002faa0, whose three callers pass
-/// the identity stream's one record and the group objects' batches of at
-/// most 300 records (`GroupObj_DrawMap` 0x1404a83d0, right before it binds
-/// each holder).
+/// `g_IdentityInstanceVB` 0x1406cb620 there. Each 0x34-byte record holds three
+/// float4 columns of a 4x3 placement and an alpha that fades the instance out
+/// with distance. The records reach the buffer through
+/// `GpuBuffer_UpdateHolder` 0x14002faa0 (RDX the holder, whose first field is
+/// the buffer, R8 the records, R9D their size), whose three callers pass the
+/// identity stream's one record and the group objects' batches of at most 300
+/// records (`GroupObj_DrawMap` 0x1404a83d0, right before it binds each
+/// holder).
 ///
 /// # Why it works
 ///
@@ -2928,138 +3023,45 @@ impl Tracer {
 /// one, holding the pose of the frame before, is left out. The game draws only
 /// what its view frustum holds, so the instances, by mesh and world matrix,
 /// are kept after their last draw and placed by the current view: an occluder
-/// just outside the view still darkens the points near it as the camera
-/// turns. The host reads each new mesh's vertex bounds from the build input
-/// once the build is done. A kept instance is dropped when its bounds do not
-/// lie wholly outside the frustum and the game did not draw it, as the game's
-/// frustum test passes every mesh with a part in view, so it is hidden, gone
-/// or moved; when the game drew its mesh this frame within half the mesh's
-/// diagonal of it, as the same object moved, so a door or lift leaves no
-/// trail of poses; when the camera has moved for a minute in all since its
-/// last draw, as a still camera sees nothing kept again; when its mesh leaves
-/// the cache, which holds each mesh's buffers, so their addresses stay its
-/// own, and lets the mesh go once the game has released them; and, all of
-/// them, when the camera jumps 50 m, the traced frames pause for two seconds
-/// or the map changes. Past the top level's 16384 instances the least
-/// recently drawn go first. Skinned meshes, such as characters, join the scene
-/// from their bone palettes (see [`skin`]), never kept past the frame that
-/// drew them; instanced, shadow and 2D shaders are skipped. After HBAO+, a
-/// compute shader traces one ray per pixel from the eye with HBAO+'s
-/// projection into a texture of the scene colour's size, which a Vulkan blit
-/// then writes over the scene colour, converting it to the scene's format, so
-/// the late effects, post-processing and HUD still draw on top. With only a
-/// shadow mode on, the scene is built and nothing traced at the HBAO+ command,
-/// which runs as the game runs it. With the occlusion on, HBAO+
-/// does not run, unless Delete keeps it for the points the traced scene does
-/// not hold: then a Vulkan submission of its own first copies the target's
-/// colour, and HBAO+ darkens the target as usual. At half resolution the occlusion rebuilds
-/// each pixel's view-space point from the depth buffer and the same
-/// projection, and looks for the traced surface there, along the eye's ray
-/// within 1 cm plus 0.3% of the distance of the point: nearer, the scene
-/// holds back faces and near-clipped parts the depth buffer never got, and
-/// the depth buffer holds plants the scene leaves out, whose points a hand
-/// above the ground are not the ground's (rays cast from them would start in
-/// the air, hit the ground at once and darken a ring round every plant). In
-/// the harness the points of the surfaces the scene holds lay within 2 mm
-/// plus 0.05% of the distance of them. A held point is shaded from the
-/// ray's hit, with the hit triangle's normal, or on a skinned mesh with the
-/// normal the game drew there, read from the normals target (its z, left
-/// out there, points toward the eye), so a character shades smooth as it is
-/// drawn. Each casts four short rays weighted
-/// by their nearest hit's distance, each 4x4 block of pixels covering 64
-/// directions, which turn each frame. A point casts fewer of the four where
-/// the last frame's average at it, found as the filter pass finds it, holds
-/// eight frames or more, has no skinned mesh near and is open: one ray from
-/// 0.98 open and two from 0.92, the next of the four each frame. Rays seldom
-/// hit there, so one ray's answer differs little from four rays' mean, and
-/// the same average over the block's sixteen pixels and 32 frames settles on
-/// the same value; a crease, a point near a character and a point new to the
-/// view cast all four. A filter pass averages each block over
-/// the pixels at its depth and blends that into the last frame's average at
-/// the same point, found through both frames' view and projection matrices
-/// and read from the four nearest pixels at its depth, keeping at most four
-/// frames where a point or ray of the block meets a skinned mesh (its
-/// instance's custom index bit), so a moving character leaves no trail. The
-/// skinned instance has its own instance mask bit, and the rays from a point
-/// the eye's ray finds on it trace only the static instances, so a character
-/// is darkened by the world but not by its own limbs, its hair cards (traced
-/// as whole quads) or another character. HBAO+ sees only the depth buffer, so
-/// it misses those hidden occluders too. At
-/// full resolution the target's colour times the open share, with HBAO+'s scale and power, is
-/// blitted back over the target, so the passes after it see it as they saw
-/// HBAO+'s. The colour is already fogged, so the darkening is scaled by the
-/// share of it the fog leaves, which [`fog_into_normals`] has the pixel
-/// shaders write into the normals target (a pixel whose shader writes none
-/// there takes the whole darkening); with HBAO+ kept, the copied colour
-/// times the open share is mixed
-/// with the colour HBAO+ darkened by the share of the four nearest points at
-/// the pixel's depth that the traced scene holds. Water draws go to a scene
-/// of their own, for the reflections; other draws that write no depth, and
-/// two-sided static ones that are not leaves (below) are left out of the
-/// scene (a character's two-sided parts, cloth and some skin, are in it), so
-/// points on them, as on grass, get no occlusion
-/// unless HBAO+ is kept. So are draws with a colour texture more than a
-/// twentieth of whose texels are see-through, below half alpha if the draw
-/// blends and below the alpha-test reference if it does not, and that are
-/// not leaves (below): their alpha cuts the quads the scene would hold
-/// whole, which would darken the ground around them. Each such texture is
-/// measured once on the GPU, a count over one of its small mip levels, and
-/// carries the result as D3D11 private data, which dies with it; until then
-/// its draws are left out.
+/// just outside the view still darkens the points near it as the camera turns.
+/// The host reads each new mesh's vertex bounds from the build input once the
+/// build is done. A kept instance is dropped when its bounds do not lie wholly
+/// outside the frustum and the game did not draw it, as the game's frustum
+/// test passes every mesh with a part in view, so it is hidden, gone or moved;
+/// when the game drew its mesh this frame, at a pose it did not draw the frame
+/// before, within half the mesh's diagonal of it, as the same object moved, so
+/// a door or lift leaves no trail of poses; when the camera has moved for a
+/// minute in all since its last draw, as a still camera sees nothing kept
+/// again; when its mesh leaves the cache, which holds each mesh's buffers, so
+/// their addresses stay its own, and lets the mesh go once the game has
+/// released them; and, all of them, when the camera jumps 50 m, the traced
+/// frames pause for two seconds or the map changes. Past the top level's 16384
+/// instances the least recently drawn go first. Skinned meshes, such as
+/// characters, join the scene from their bone palettes (see [`skin`]), never
+/// kept past the frame that drew them.
 ///
-/// A cut-out draw of the `04`, `19` and `23` shaders and their `r` variants
-/// (not their `u` variants, which move the texture coordinates by a
-/// constant) with the 88-byte vertex, two-sided or not, joins the scene as a
-/// leaf instead: an instance with its own mask bit, 0x04, and
-/// `FORCE_NO_OPAQUE`, so a ray whose mask holds the bit gets each of its
-/// triangles as a candidate, and its shader decides by the texture's alpha
-/// there whether the triangle blocks it. The sun's rays
-/// do (see [`shadow`]) and the reflections' (see [`water`]); the occlusion's
-/// and the eye's rays have mask 0x03 and pass the leaves, as leaves that
-/// occlude darken the ground round every plant (0.3 to 0.6 ms more at
-/// 7680x2160 besides).
+/// The scene takes the static, skinned and grass shaders' draws; shadow and 2D
+/// shaders, and instanced shaders other than the grass ones (below), are
+/// skipped. Water draws go to a scene of their own, for the reflections
+/// ([`water`]). Other draws that write no depth, and two-sided static ones
+/// that are not leaves, are left out (a character's two-sided parts, cloth and
+/// some skin, are in it), and so are draws whose colour texture cuts their
+/// surface away and that are not leaves ([`cutout`]): points on them, as on
+/// grass, get no traced occlusion, only HBAO+'s where it is kept.
 ///
-/// The grass shaders, `45` and `45r`, are leaves too, whatever the measure
-/// of their texture says, as a small mip level blurs thin blades into alpha
-/// above the reference. They always draw instanced: a map node with the
-/// one-instance identity stream ([`grass_shadows::identity_buffer`]), which
-/// is one leaf; a group object (grass clumps, blades, palms) with a stream
-/// of its own, 0x34-byte records of three float4 columns of a 4x3 placement
-/// and an alpha that fades the instance out with distance. The game writes
-/// those records through `GpuBuffer_UpdateHolder` 0x14002faa0 (RDX the
-/// holder, whose first field is the buffer, R8 the records, R9D their
-/// size), and the hook there keeps a copy per buffer, since the buffer
-/// itself is write-only. A group draw of `45` then becomes one instance per
-/// record whose alpha is at least a half, each the record's placement times
-/// the draw's world matrix, all sharing the draw's mesh and leaf record; at
-/// most 4096 a frame, in the room the other instances leave, the nearest
-/// the eye first. Group draws are captured only while the game draws
-/// grass into its shadow map ([`grass_shadows::casting`]), and `45r`'s never,
-/// as the game casts no shadow from them otherwise.
-///
-/// The copy is taken at the write the draw reads, so an instance's box in
-/// the scene is where its triangles are drawn; one bottom-level structure
-/// serves every instance of a group. A ray's shader never reads the game's
-/// textures or buffers. The alpha of a leaf's texture is copied once, from
-/// its first mip level no larger than 512, into an entry of a 64 MB table
-/// in device memory, one byte per texel; the texture's private data names
-/// the entry and the entry's generation, so a texture whose entry went to
-/// another finds the generation changed and takes a new one, and a kept
-/// leaf whose entry went waits for its next draw. A new texture takes the
-/// entry no leaf of the last two scenes used, least recently used first;
-/// with none free, its draws are left out. The leaf's vertices and indices
-/// are copied once from DXVK's buffers into blocks of device memory, freed
-/// with the mesh. Each scene's leaf instances carry as custom index their
-/// place in a table of records, each the addresses of the vertices, the
-/// indices and the alpha entry and the alpha's size, which the frame's
-/// command buffer writes, when it differs from the last, before it builds
-/// the top level: the passes submitted before it trace the last top level
-/// with the last records, and those after it the new ones.
-///
-/// Numpad 6, a debug switch, traces and averages the occlusion at a third
-/// of the resolution instead of half, for less than half the rays: creases come out softer and lighter, as each occlusion
-/// pixel and each averaged block then covers one and a half times the
-/// screen in each direction.
+/// The grass shaders always draw instanced: a map node with the one-instance
+/// identity stream ([`grass_shadows::identity_buffer`]), which is one leaf,
+/// and a group object (grass clumps, blades, palms) with a stream of its own.
+/// The hook on `GpuBuffer_UpdateHolder` keeps a copy of each buffer's records,
+/// since the buffer itself is write-only; the copy is taken at the write the
+/// draw reads, so an instance's box in the scene is where its triangles are
+/// drawn. A group draw of `45` then becomes one instance per record whose
+/// alpha is at least a half, each the record's placement times the draw's
+/// world matrix, all sharing the draw's mesh, bottom level and leaf record; at
+/// most 4096 a frame, in the room the other instances leave, the nearest the
+/// eye first. Group draws are captured only while the game draws grass into
+/// its shadow map ([`grass_shadows::casting`]), and `45r`'s never, as the game
+/// casts no shadow from them otherwise.
 pub fn capture_scene(module: &ModuleInfo) {
     const RECORD_CB_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    41 56    48 83 EC 40    44 8B 54 24 70    \
          4C 8B D9    41 81 C2 FF 00 00 00    80 3D ?? ?? ?? ?? 00    74 0E    41 8B C2    25 00 FF FF FF    01 05 ?? ?? ?? ??    \
