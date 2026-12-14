@@ -148,7 +148,7 @@ fn main(this_module: HMODULE) {
         if !config.hud.enable {
             log("main: hud.enable is false in the config, the HUD is stretched across the screen");
             report("hud (fit rect)", fixes::hud::fill_fit_rect(&module, h as f32 / w as f32));
-            report("scene (title and map aspect)", fixes::scene::fix_shared_3d_aspect(&module, aspect));
+            report("scene (title aspect)", fixes::scene::fix_title_aspect(&module, aspect));
             return;
         }
         if !fixes::commands::init(&module) {

@@ -523,7 +523,8 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
 /// rolls to a fresh buffer when the next batch does not fit, but writes each
 /// batch contiguously, so a batch larger than the buffer overruns it. Vanilla
 /// always has 16/9 here, so feeding this one load 16/9 restores the vanilla mesh
-/// size, which is also what the map's 16:9 layout expects. The field's other
+/// size, which covers the map's own 30/17 view; [`crate::fixes::full_map`]
+/// enlarges it for a map drawn across the screen. The field's other
 /// readers, the sun shafts (`FUN_140282000`) and light-direction quads
 /// (`FUN_140277b80`), keep the wide aspect.
 pub fn fix_map_fog_extent(module: &ModuleInfo) -> bool {
