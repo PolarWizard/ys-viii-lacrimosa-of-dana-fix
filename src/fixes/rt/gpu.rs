@@ -31,6 +31,19 @@ pub fn wait(d: &ash::Device, fence: vk::Fence, what: &'static str) -> Res<()> {
     }
 }
 
+/// Whether the 256 bytes every acceleration structure build aligns its
+/// scratch address to, and pads its scratch buffer by, satisfy the GPU; an
+/// error names the alignment it asks for.
+pub fn check_scratch_alignment(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> Res<()> {
+    let mut structures = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut structures);
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties) };
+    match structures.min_acceleration_structure_scratch_offset_alignment {
+        0..=256 => Ok(()),
+        more => Err(format!("the GPU aligns build scratch to {more} bytes, over the 256 used")),
+    }
+}
+
 /// A buffer with a device address. `mapped` is its host address when it is
 /// host-visible, else 0.
 pub struct Buffer {

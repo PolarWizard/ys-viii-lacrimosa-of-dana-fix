@@ -3,7 +3,7 @@
 use ash::vk;
 
 use super::Interop;
-use super::gpu::{Buffer, Res, err, wait};
+use super::gpu::{Buffer, Res, check_scratch_alignment, err, wait};
 
 const SHADER: &[u8] = include_bytes!("shaders/selftest.spv");
 
@@ -82,6 +82,8 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
     let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
     let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_.device) };
     let accel = ash::khr::acceleration_structure::Device::new(&instance, &device);
+    // The scene's builds are not made without this run passing.
+    check_scratch_alignment(&instance, vk_.physical_device)?;
     let memory = unsafe { instance.get_physical_device_memory_properties(vk_.physical_device) };
     let mut gpu = Gpu { device: device.clone(), accel: accel.clone(), memory, structures: Vec::new(), buffers: Vec::new() };
     let d = &device;
