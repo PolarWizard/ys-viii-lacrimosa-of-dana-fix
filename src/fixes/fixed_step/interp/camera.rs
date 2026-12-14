@@ -209,7 +209,7 @@ fn motion(prev: &Shot, cur: &Shot) -> (f32, f32) {
 fn cut(prev: &Shot, cur: &Shot, before: (f32, f32)) -> Option<Cut> {
     match (prev.prescam, cur.prescam) {
         (Some(_), None) => return Some(Cut { what: "prescam", detail: "PreSCam released".into() }),
-        (before, Some((mode, frames))) if before.map(|(m, _)| m) != Some(mode) && frames <= 0 => {
+        (was, Some((mode, frames))) if was.map(|(m, _)| m) != Some(mode) && frames <= 0 => {
             return Some(Cut { what: "prescam", detail: format!("PreSCam {mode} started without an ease") });
         }
         _ => {}
