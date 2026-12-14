@@ -620,6 +620,8 @@ fn execute(line: &str, shots: &Path) {
             super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
             super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);
         }
+        "nokept" => super::rt::view::TEST_NO_KEPT.store(arg(0, 1) == 1, Relaxed),
+        "late" => super::rt::view::TEST_LOG_LATE.store(true, Relaxed),
         "waterleaves" => super::rt::view::water::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
         "grass" => {
             use super::grass_shadows as g;
@@ -659,7 +661,7 @@ fn execute(line: &str, shots: &Path) {
                 *MOVE_TO.lock().unwrap() = Some([x, y, z]);
             }
         }
-        "warp" => warp(args.first().copied().unwrap_or("list")),
+        "warp" => warp(&args),
         "map" | "worldmap" => {
             let request = if command == "map" { AREA_MAP_REQUEST } else { WORLD_MAP_REQUEST };
             match in_game(CGLOBAL.load(Relaxed)) {
@@ -721,6 +723,8 @@ fn execute(line: &str, shots: &Path) {
                     super::rt::view::LAST_LEAVES.load(Relaxed),
                     super::rt::view::LAST_GROUPED.load(Relaxed)
                 );
+                let [late, only, back, soon] = super::rt::view::LAST_LATE.each_ref().map(|n| n.load(Relaxed));
+                line += &format!(", {late} late static draws ({only} late only), {back} instances dropped in view drawn again ({soon} within 120 frames)");
                 let [measure, blas, tlas, ao, filter, composite, save, cpu, sync, wait] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
                 line += &format!(
                     ", rt gpu ms: measure {measure:.3} blas {blas:.3} tlas {tlas:.3} ao {ao:.3} filter {filter:.3} composite {composite:.3} save {save:.3}, rt cpu {cpu:.3} ms (GPU wait {wait:.3}, DXVK sync {sync:.3})"
@@ -803,8 +807,10 @@ fn execute(line: &str, shots: &Path) {
 /// `warp list` logs the fast-travel table. `warp <id>` travels to a crystal
 /// this save has touched and returns once the party stands there and
 /// SF_ENTRY is back to 0, or after 90 s of waiting for the warp to start or
-/// 90 s of waiting for it to finish.
-fn warp(arg: &str) {
+/// 90 s of waiting for it to finish. `warp <id> <map path> x y z [yaw]`
+/// travels as to that crystal but lands on the given map and spot instead.
+fn warp(args: &[&str]) {
+    let arg = args.first().copied().unwrap_or("list");
     let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) else {
         return log_error("autotest: warp: not in gameplay");
     };
@@ -819,9 +825,19 @@ fn warp(arg: &str) {
         return;
     }
     let id = number(Some(arg), -1) as i32;
-    let Some(row) = rows.into_iter().find(|r| r.id == id) else {
+    let Some(mut row) = rows.into_iter().find(|r| r.id == id) else {
         return log_error(&format!("autotest: warp: no row has id {arg}"));
     };
+    if let [_, path, place @ ..] = args
+        && let [Some(x), Some(y), Some(z)] = [0, 1, 2].map(|i| place.get(i).and_then(|s| s.parse::<f32>().ok()))
+    {
+        // The path fills the warp block up to the place at +0x104.
+        if path.len() >= 0x104 {
+            return log_error("autotest: warp: map path too long");
+        }
+        row.path = path.to_string();
+        row.place = [x, y, z, place.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0)];
+    }
     if !touched.contains(&id) {
         return log_error(&format!("autotest: warp {id}: this save has not touched that crystal"));
     }

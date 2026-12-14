@@ -137,6 +137,24 @@ pub static LAST_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 pub static LAST_GROUPED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static TEST_NO_GROUPS: AtomicBool = AtomicBool::new(false);
+/// For the test harness: leave out of the scene the instances the game did
+/// not draw this frame.
+#[cfg(feature = "autotest")]
+pub static TEST_NO_KEPT: AtomicBool = AtomicBool::new(false);
+/// For the test harness, at the last traced frame: the static draws the late
+/// passes recorded with another camera than the frame's, and those of them
+/// the frame's own passes did not draw too; then, since the start, the
+/// instances dropped as undrawn in view that the game drew again at the same
+/// pose, and those of them it drew again within 120 frames.
+#[cfg(feature = "autotest")]
+pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// For the test harness: logs the next frame's late-only static draws.
+#[cfg(feature = "autotest")]
+pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
+/// For the test harness: the instances dropped as undrawn in view, and the
+/// frame that dropped each.
+#[cfg(feature = "autotest")]
+static TEST_HIDDEN: LazyLock<Mutex<HashMap<Instance, u32>>> = LazyLock::new(Default::default);
 /// Whether the map changed since the last traced frame, which then empties
 /// the kept instances: set by the hook on the HBAO+ strength check, which
 /// runs once per 3D frame with GameMain in RSI, when the map path at
@@ -957,6 +975,20 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     #[cfg(feature = "autotest")]
     let total = draws.len();
     let view = shared_view(&draws);
+    #[cfg(feature = "autotest")]
+    if let Some(view) = view {
+        let fixed = |d: &&Draw| !d.foliage && d.bones.is_none() && d.group.is_none();
+        let on_time: std::collections::HashSet<Instance> = draws.iter().filter(fixed).filter(|d| d.matrices[16..32] == view).map(Draw::instance).collect();
+        let late: Vec<&Draw> = draws.iter().filter(fixed).filter(|d| d.matrices[16..32] != view).collect();
+        let only: Vec<&&Draw> = late.iter().filter(|d| !on_time.contains(&d.instance())).collect();
+        LAST_LATE[0].store(late.len() as u32, Relaxed);
+        LAST_LATE[1].store(only.len() as u32, Relaxed);
+        if !only.is_empty() && TEST_LOG_LATE.swap(false, Relaxed) {
+            for d in only.iter().take(24) {
+                log(&format!("rt: late-only static draw: {} indices, stride {}, at {:?}, leaf only {}, texture {}", d.indices, d.stride, &d.matrices[12..15], d.leaf_only, d.texture.is_some()));
+            }
+        }
+    }
     if let Some(view) = view {
         draws.retain(|d| d.bones.is_none() || d.matrices[16..32] == view);
     }
@@ -1836,8 +1868,20 @@ impl Tracer {
             _ => true,
         };
         let new_map = MAP_CHANGED.swap(false, Relaxed);
+        #[cfg(feature = "autotest")]
+        if new_map {
+            log(&format!("rt: map change: {} kept instances, camera cut {cut}", self.kept.len()));
+            for (draw, ..) in self.kept.values().take(8) {
+                let bounds = self.meshes.get(&draw.key()).and_then(|m| m.bounds);
+                log(&format!("rt: kept at the map change: {} indices at {:?}, bounds {bounds:?}, skinned {}", draw.indices, &draw.matrices[12..15], draw.bones.is_some()));
+            }
+        }
         let cut = cut || new_map;
+        #[cfg(feature = "autotest")]
+        let mut hidden = lock(&TEST_HIDDEN);
         if cut {
+            #[cfg(feature = "autotest")]
+            hidden.clear();
             self.kept.clear();
             // A map change frees the group objects' buffers; the game writes
             // the records again before each draw.
@@ -1855,12 +1899,17 @@ impl Tracer {
             if draw.group.is_none() {
                 drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
             }
+            #[cfg(feature = "autotest")]
+            if let Some(at) = hidden.remove(&draw.instance()) {
+                LAST_LATE[2].fetch_add(1, Relaxed);
+                LAST_LATE[3].fetch_add(u32::from(frame.wrapping_sub(at) < 120), Relaxed);
+            }
             self.kept.insert(draw.instance(), (draw, frame, self.moving));
         }
         let to_clip = multiply(&wide(view), &wide(projection));
         let meshes = &self.meshes;
         let moving = self.moving;
-        self.kept.retain(|_, (draw, last, moved)| {
+        self.kept.retain(|_instance, (draw, last, moved)| {
             if *last == frame {
                 return true;
             }
@@ -1871,7 +1920,12 @@ impl Tracer {
                 Some(Mesh { bounds: Some(bounds), .. }) => {
                     let world = wide(&draw.matrices[..16]);
                     let moved = drawn.get(&draw.key()).is_some_and(|poses| poses.iter().any(|at| near(bounds, &world, at)));
-                    !moved && outside(bounds, &multiply(&world, &to_clip))
+                    let out = outside(bounds, &multiply(&world, &to_clip));
+                    #[cfg(feature = "autotest")]
+                    if !moved && !out {
+                        hidden.insert(*_instance, frame);
+                    }
+                    !moved && out
                 }
                 Some(_) => true,
                 None => false,
@@ -2153,6 +2207,9 @@ impl Tracer {
             };
             #[cfg(feature = "autotest")]
             if *_last != frame {
+                if TEST_NO_KEPT.load(Relaxed) {
+                    continue;
+                }
                 kept += 1;
             }
             // A group object's instances share its leaf record.
