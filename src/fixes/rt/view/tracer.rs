@@ -28,7 +28,7 @@ use super::math::{flips_facing, instance_transform, invert, multiply, near, outs
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
 use super::{HBAO_KEPT, MAP_CHANGED, Pass, THIRD, cutout, fog_in_normals, harness_views, leaves_traced, shadow, skin, water};
-use crate::utils::{lock, log, log_error, log_warn};
+use crate::utils::{lock, log, log_error, log_warn, read};
 
 const VIEW_SHADER: &[u8] = include_bytes!("../shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("../shaders/ao.spv");
@@ -652,7 +652,7 @@ impl Tracer {
         for (key, at, stride, vertices) in self.pending.drain(..) {
             let mut bounds = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
             for i in 0..vertices as usize {
-                let p = unsafe { ((at + i * stride as usize) as *const [f32; 3]).read_unaligned() };
+                let p = unsafe { read::<[f32; 3]>(at + i * stride as usize) };
                 for axis in 0..3 {
                     bounds[axis] = bounds[axis].min(p[axis]);
                     bounds[axis + 3] = bounds[axis + 3].max(p[axis]);
