@@ -534,12 +534,9 @@ fn at_count(ctx: &mut Context) {
     }
     let steps = s.plan(frame);
     let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
-    // The game's count is above 1 only in fast-forward (x8 or x16 of 1).
-    (s.count, s.paid) = match (vanilla > 1, steps > 0) {
-        (true, true) => (vanilla, 1),
-        (true, false) => (0, 0),
-        (false, _) => (steps, steps),
-    };
+    // The game's count is above 1 only in fast-forward (x8 or x16 of 1): each owed step runs a whole batch.
+    s.count = if vanilla > 1 { vanilla.saturating_mul(steps) } else { steps };
+    s.paid = steps;
     unsafe { write(cglobal + STEP_COUNT, s.count) };
 }
 
@@ -667,8 +664,9 @@ where
 }
 
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
-/// frame, while frames are drawn at up to `cap` a second, or as fast as they
-/// can be with `cap` 0. On from the first frame if `on`; off, the game's own
+/// frame (in fast-forward, 0 to 4 batches of the game's 8 or 16 steps),
+/// while frames are drawn at up to `cap` a second, or as fast as they can
+/// be with `cap` 0. On from the first frame if `on`; off, the game's own
 /// loop runs as it does without the fix, and the hooks still go in, as the
 /// frame hook also runs quick start. F8 switches it off and on while the game
 /// window is in front. The camera, the models and the actors are drawn
@@ -777,9 +775,11 @@ where
 ///   waits until it adds up to a whole step, so a 60 Hz display runs one step
 ///   per frame and a steady rate near 60 still keeps real time. Whole frames
 ///   become the count, at most 4: the rest is dropped, and the game slows
-///   down as it does past 100 ms. A game count above 1 is fast-forward: a
-///   frame that owes a step keeps that count and pays one. A map load empties
-///   the accumulator.
+///   down as it does past 100 ms. A game count above 1 is fast-forward: each
+///   owed step becomes a batch of that count, as each vanilla frame at 60 FPS
+///   is, and is paid, so fast-forward, the play time, the pad poll and the
+///   draw side keep their speed below 60 FPS. A map load empties the
+///   accumulator.
 /// - D, every step: R+0x64510 = 1.0 and R+0x64514 = 0.5, the times of an
 ///   exact 60 FPS frame, so every value the step derives is the 60 FPS one.
 ///   F puts the measured times back for the per-Present readers and takes
@@ -805,10 +805,10 @@ where
 ///   and that reset settles the debt.
 /// - Play time: P hands `FUN_1401b6920` the sum of GameMain+0x185740 over the
 ///   steps the accumulator paid for since the last P, so the clocks gain wall
-///   time. A fast-forward frame adds one step's value, as in vanilla, and the
-///   extra step that the menu update `FUN_1400e69a0` requests by raising the
-///   count inside the loop (0x1400e6a31) adds nothing. C puts the last step's
-///   value back.
+///   time. A fast-forward frame adds one step's value per batch, as vanilla
+///   at 60 FPS adds one per frame, and the extra step that the menu update
+///   `FUN_1400e69a0` requests by raising the count inside the loop
+///   (0x1400e6a31) adds nothing. C puts the last step's value back.
 /// - G: with no step this frame, RAX = 0 makes the `JZ` skip the post slot,
 ///   so events and scripts run once per step.
 /// - Presents outside the frame's own: the Present count R+0x24, noted at P
@@ -1004,7 +1004,7 @@ mod tests {
         // A catch-up frame pays 2 of 2.5 steps; past the cap the rest is dropped.
         assert_eq!(alphas(2.5, 1), [0.5]);
         assert_eq!(alphas(6.25, 1), [0.25]);
-        // A fast-forward frame pays one step of several owed.
+        // Past a whole step owed, the weight is 1.
         let mut s = State::new();
         s.owed = 3.5;
         assert_eq!(s.alpha(), 1.0);

@@ -439,9 +439,10 @@ fn mencap_fade(ctx: &mut Context, k: f32) {
 ///   stands for. At 60 FPS vanilla draws once per paid step, so a clock that
 ///   gains K draw advances per draw gains one per paid step. A frame without
 ///   a step advances nothing, and a catch-up frame advances 2 to 4. A
-///   fast-forward frame pays for one step, and the extra step that closing a
-///   menu requests (0x1400e6a31, 0x1402892f1) pays for none: vanilla at 60
-///   FPS draws once for each of those batches. K = 1, or a smooth K of
+///   fast-forward frame pays for one step per batch of the game's count it
+///   runs, and the extra step that closing a menu requests (0x1400e6a31,
+///   0x1402892f1) pays for none: vanilla at 60 FPS draws once for each of
+///   those batches. K = 1, or a smooth K of
 ///   exactly 1, leaves the draw's own code alone. Off the main thread (the
 ///   loading screen draws from its own) and inside a yes/no box's frames
 ///   (bit 0x200 of CGame+0x2ebbb0), which run their own steps at 60, every
