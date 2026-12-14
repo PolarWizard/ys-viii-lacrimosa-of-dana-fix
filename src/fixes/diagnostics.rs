@@ -1,14 +1,28 @@
 //! What the game reports when something goes wrong: the engine's own
-//! warnings and the dump its crash handler writes.
+//! warnings, the dump its crash handler writes, and a dump of a panic in
+//! this fix's hooks.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, readable, write_code};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+use windows::core::{s, w};
+
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, readable, write_code};
 
 /// The longest message written, in bytes, and the longest string read for it.
 const MAX_LINE: usize = 512;
+/// The type of every dump: `MiniDumpWithDataSegs | MiniDumpWithUnloadedModules
+/// | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo`
+/// (see [`write_full_crash_dumps`]).
+const DUMP_TYPE: u32 = 0x1061;
 /// Lines written for one format before the repeat summary takes over.
 const FIRST_LINES: u32 = 5;
 /// After the first lines, the shortest time between two lines of one format.
@@ -216,13 +230,11 @@ pub fn log_engine_messages(module: &ModuleInfo) -> bool {
 /// adds the environment block and command line, the second handle names with
 /// user-profile paths, and the crash handler copies the dump folder's path to
 /// the clipboard (`SetClipboardData` in `FUN_14003aed0`) for the player to
-/// send the dump on. The immediate is read only while
-/// the game crashes, so play is unaffected. It applies at every aspect
-/// ratio.
+/// send the dump on. The immediate is read only while the game crashes, so
+/// play is unaffected. It applies at every aspect ratio.
 pub fn write_full_crash_dumps(module: &ModuleInfo) -> bool {
     const DUMP_TYPE_SIG: &str = "41 B9 01 00 00 00    4C 8B C6    8B D7    48 8B C8    E8";
     const IMMEDIATE: usize = 2;
-    const DUMP_TYPE: u32 = 0x1061;
 
     let tag = "diagnostics (crash dumps)";
     let Some(immediate) = find(module, &SignatureHook { tag, signature: DUMP_TYPE_SIG, offset: IMMEDIATE }) else {
@@ -231,6 +243,41 @@ pub fn write_full_crash_dumps(module: &ModuleInfo) -> bool {
     write_code(immediate, &DUMP_TYPE.to_le_bytes());
     log(&format!("{tag} : dump type {DUMP_TYPE:#x} @ {}+{:x}", module.name, module.rva(immediate)));
     true
+}
+
+/// Writes a minidump of this process to `path`, of the crash dumps' type,
+/// for a panic in a hook. Only the first panic writes it: the abort that
+/// follows panics again ("panic in a function that cannot unwind") and runs
+/// the panic hook a second time.
+///
+/// A panic cannot unwind out of the `extern` function a hook runs in, so
+/// Rust aborts with `__fastfail`, which skips every exception handler: the
+/// game's crash filter `FUN_14003aed0` never runs and writes no dump of its
+/// own. `MiniDumpWriteDump` comes from the `dbghelp.dll` that ys8.exe
+/// imports, so nothing is loaded while the process is failing.
+pub fn dump_panic(path: &Path) {
+    static WRITTEN: AtomicBool = AtomicBool::new(false);
+    if WRITTEN.swap(true, Relaxed) {
+        return;
+    }
+    match write_dump(path) {
+        Ok(()) => log_error(&format!("panic: wrote {}", path.display())),
+        Err(e) => log_error(&format!("panic: no dump written: {e}")),
+    }
+}
+
+/// Writes a minidump of this process, every thread's stack included.
+fn write_dump(path: &Path) -> Result<(), String> {
+    type MiniDumpWriteDump =
+        unsafe extern "system" fn(isize, u32, isize, u32, *const c_void, *const c_void, *const c_void) -> i32;
+    let dbghelp = unsafe { GetModuleHandleW(w!("dbghelp.dll")) }.map_err(|e| e.to_string())?;
+    let write = unsafe { GetProcAddress(dbghelp, s!("MiniDumpWriteDump")) }.ok_or("no MiniDumpWriteDump")?;
+    let write: MiniDumpWriteDump = unsafe { std::mem::transmute(write) };
+    let file = File::create(path).map_err(|e| e.to_string())?;
+    let ok = unsafe {
+        write(GetCurrentProcess().0 as isize, GetCurrentProcessId(), file.as_raw_handle() as isize, DUMP_TYPE, std::ptr::null(), std::ptr::null(), std::ptr::null())
+    };
+    if ok == 0 { Err("MiniDumpWriteDump failed".into()) } else { Ok(()) }
 }
 
 #[cfg(test)]

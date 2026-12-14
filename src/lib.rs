@@ -4,19 +4,22 @@ mod utils;
 
 use std::ffi::c_void;
 use std::panic::catch_unwind;
+use std::path::PathBuf;
 
 use utils::{ModuleInfo, init_log_file, log, log_error};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
+/// The file `name` beside this DLL, or in the working directory if this
+/// DLL's own directory cannot be resolved.
+fn beside_dll(this_module: HMODULE, name: &str) -> PathBuf {
+    config::module_dir(this_module).map_or_else(|| name.into(), |dir| dir.join(name))
+}
+
 /// Opens the log next to this DLL and records what is being patched.
 fn log_open(this_module: HMODULE, module: &ModuleInfo) {
-    let name = "ys_viii_lacrimosa_of_dana_fix.log";
-    match config::module_dir(this_module) {
-        Some(dir) => init_log_file(dir.join(name)),
-        None => init_log_file(name),
-    }
+    init_log_file(beside_dll(this_module, "ys_viii_lacrimosa_of_dana_fix.log"));
 
     // The features name a test build left installed, whose keys and save guard are live.
     let features = [
@@ -64,8 +67,11 @@ fn hud_region(w: i32, h: i32) -> (i32, i32, i32, i32) {
 /// the loader lock: no `LoadLibrary`, no waiting on other threads; only file
 /// I/O, a display-mode query, pattern scans, byte patches and hook installs.
 ///
-/// Panics are isolated and captured so if one is thrown it does not crash the
-/// process and it is logged for debugging.
+/// A panic while the fixes are applied is caught and logged, and the fixes
+/// after it are skipped. A panic inside a hook at run time ends the process,
+/// because Rust cannot unwind out of the `extern` functions the hooks run
+/// in; the panic hook logs it first and writes a minidump beside the log
+/// ([`fixes::diagnostics::dump_panic`]).
 fn main(this_module: HMODULE) {
     // Route a panic's message and location to the log file rather than letting it vanish.
     std::panic::set_hook(Box::new(|info| log_error(&format!("panic: {info}"))));
@@ -201,6 +207,13 @@ fn main(this_module: HMODULE) {
     if result.is_err() {
         log_error("main: panicked -- see the panic line above in this log for details");
     }
+
+    // From here a panic comes from a hook, which ends the process: keep a dump of it as well.
+    let dump = beside_dll(this_module, "ys_viii_lacrimosa_of_dana_fix.dmp");
+    std::panic::set_hook(Box::new(move |info| {
+        log_error(&format!("panic: {info}"));
+        fixes::diagnostics::dump_panic(&dump);
+    }));
 }
 
 /// Entry point of the DLL.
