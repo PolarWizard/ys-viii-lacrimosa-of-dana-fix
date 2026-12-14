@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
-use super::super::gpu::{Buffer, Res, bytes, bytes_of, err, wait};
+use super::super::gpu::{Buffer, Res, bytes, bytes_of, compute_pipeline, err, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent, vulkan};
 use super::capture::{Draw, GROUPS, Instance, MeshKey};
@@ -537,16 +537,7 @@ impl Tracer {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("pipeline layout"))?;
-        let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
-            let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-            let pipeline = unsafe {
-                d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
-            };
-            unsafe { d.destroy_shader_module(module, None) };
-            Ok(pipeline.map_err(|(_, e)| format!("compute pipeline: {e:?}"))?[0])
-        };
+        let pipeline = |spv| compute_pipeline(d, layout, spv, None, "compute pipeline");
         let pipelines = [pipeline(VIEW_SHADER)?, pipeline(AO_SHADER)?, pipeline(FILTER_SHADER)?, pipeline(COMPOSITE_SHADER)?];
         let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("sampler"))?;
 

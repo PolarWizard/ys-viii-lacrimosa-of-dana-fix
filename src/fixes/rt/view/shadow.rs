@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, 
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
-use super::super::gpu::{Res, bytes_of, err, wait};
+use super::super::gpu::{Res, bytes_of, compute_pipeline, err, wait};
 use super::super::{INTEROP, Interop};
 use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
 use super::math::{invert, multiply};
@@ -638,17 +638,9 @@ impl Masker {
         .map_err(err("shadow pipeline layout"))?;
         // The blur's axis is its specialisation constant 0.
         let pipeline = |spv: &[u8], axis: i32| -> Res<vk::Pipeline> {
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
-            let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
             let entries = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
             let data = axis.to_le_bytes();
-            let special = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main").specialization_info(&special);
-            let pipeline = unsafe {
-                d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
-            };
-            unsafe { d.destroy_shader_module(module, None) };
-            Ok(pipeline.map_err(|(_, e)| format!("shadow pipeline: {e:?}"))?[0])
+            compute_pipeline(d, layout, spv, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "shadow pipeline")
         };
         let pipelines = [pipeline(TRACE_SHADER, 0)?, pipeline(BLUR_SHADER, 0)?, pipeline(BLUR_SHADER, 1)?, pipeline(ENCODE_SHADER, 0)?];
         let command_pool = unsafe {

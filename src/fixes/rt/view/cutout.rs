@@ -49,7 +49,7 @@ use ash::vk;
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 use windows::core::{GUID, Interface};
 
-use super::super::gpu::{Buffer, Res, err};
+use super::super::gpu::{Buffer, Res, compute_pipeline, err};
 use super::capture::Draw;
 use super::tracer::Surface;
 use crate::utils::{log, log_warn};
@@ -263,16 +263,7 @@ impl Cutouts {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("cut-out pipeline layout"))?;
-        let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
-            let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-            let pipeline = unsafe {
-                d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
-            };
-            unsafe { d.destroy_shader_module(module, None) };
-            Ok(pipeline.map_err(|(_, e)| format!("cut-out pipeline: {e:?}"))?[0])
-        };
+        let pipeline = |spv| compute_pipeline(d, layout, spv, None, "cut-out pipeline");
         let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?];
         let counts = Buffer::new(d, memory, u64::from(MAX_MEASURED) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
         Ok(Cutouts {

@@ -22,6 +22,23 @@ pub fn bytes_of<T: Copy>(v: &T) -> &[u8] {
     bytes(std::slice::from_ref(v))
 }
 
+/// A compute pipeline of `layout` that runs the SPIR-V in `spv`, with
+/// `special` as its specialisation constants. An error of the pipeline's
+/// creation starts with `what`.
+pub fn compute_pipeline(d: &ash::Device, layout: vk::PipelineLayout, spv: &[u8], special: Option<&vk::SpecializationInfo>, what: &str) -> Res<vk::Pipeline> {
+    let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
+    let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
+    let mut shader = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    if let Some(special) = special {
+        shader = shader.specialization_info(special);
+    }
+    let pipeline = unsafe {
+        d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
+    };
+    unsafe { d.destroy_shader_module(module, None) };
+    Ok(pipeline.map_err(|(_, e)| format!("{what}: {e:?}"))?[0])
+}
+
 /// Waits for `fence`, however long the GPU takes. A wait that times out says
 /// only that the work is not done yet, so it is logged once and waited for
 /// again: the objects the work uses can be neither reused nor freed before

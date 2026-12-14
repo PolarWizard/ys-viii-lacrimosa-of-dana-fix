@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
-use super::super::gpu::{Buffer, Res, bytes_of, err, wait};
+use super::super::gpu::{Buffer, Res, bytes_of, compute_pipeline, err, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::capture::Draw;
@@ -893,16 +893,7 @@ impl Water {
         let entries: [_; 3] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: 4 * i as u32, size: 4 });
         let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let pipeline = |spv: &[u8]| -> Res<vk::Pipeline> {
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
-            let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-            let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main").specialization_info(&specialization);
-            let pipeline = unsafe {
-                d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
-            };
-            unsafe { d.destroy_shader_module(module, None) };
-            Ok(pipeline.map_err(|(_, e)| format!("water pipeline: {e:?}"))?[0])
-        };
+        let pipeline = |spv| compute_pipeline(d, layout, spv, Some(&specialization), "water pipeline");
         let pipelines = [pipeline(SKY_SHADER)?, pipeline(RECALL_SHADER)?, pipeline(WATER_SHADER)?];
 
         let pool = unsafe {

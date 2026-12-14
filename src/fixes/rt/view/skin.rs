@@ -98,7 +98,7 @@ use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 
-use super::super::gpu::{Buffer, Res, bytes_of, err};
+use super::super::gpu::{Buffer, Res, bytes_of, compute_pipeline, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
 use super::tracer::vulkan_buffer;
@@ -325,14 +325,7 @@ impl Skins {
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None) }
             .map_err(err("skin pipeline layout"))?;
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(SKIN_SHADER)).map_err(|e| format!("shader: {e}"))?;
-        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-        let shader = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-        let pipeline = unsafe {
-            d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
-        };
-        unsafe { d.destroy_shader_module(module, None) };
-        let pipeline = pipeline.map_err(|(_, e)| format!("skin pipeline: {e:?}"))?[0];
+        let pipeline = compute_pipeline(d, layout, SKIN_SHADER, None, "skin pipeline")?;
         Ok(Skins {
             pipeline,
             layout,

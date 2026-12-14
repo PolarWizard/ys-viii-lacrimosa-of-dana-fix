@@ -3,7 +3,7 @@
 use ash::vk;
 
 use super::Interop;
-use super::gpu::{Buffer, Res, bytes, check_scratch_alignment, err, wait};
+use super::gpu::{Buffer, Res, bytes, check_scratch_alignment, compute_pipeline, err, wait};
 
 const SHADER: &[u8] = include_bytes!("shaders/selftest.spv");
 
@@ -161,13 +161,9 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
         vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&result_info),
     ];
     unsafe { d.update_descriptor_sets(&writes, &[]) };
-    let code = ash::util::read_spv(&mut std::io::Cursor::new(SHADER)).map_err(|e| format!("shader: {e}"))?;
-    let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
     let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]), None) }
         .map_err(err("pipeline layout"))?;
-    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-    let pipeline = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None) }
-        .map_err(|(_, e)| format!("compute pipeline: {e:?}"))?[0];
+    let pipeline = compute_pipeline(d, layout, SHADER, None, "compute pipeline")?;
 
     // Record: build both levels, trace, make the results visible to the host.
     let command_pool = unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family), None) }
@@ -227,7 +223,6 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
         d.destroy_command_pool(command_pool, None);
         d.destroy_pipeline(pipeline, None);
         d.destroy_pipeline_layout(layout, None);
-        d.destroy_shader_module(module, None);
         d.destroy_descriptor_pool(pool, None);
         d.destroy_descriptor_set_layout(set_layout, None);
     }
