@@ -1,6 +1,7 @@
-//! GPU work the game spends on pictures nobody reads, behind one development
-//! key (F1) that cycles the fixes so each can be timed against the vanilla
-//! frame with the profiler.
+//! GPU work the game spends on a shadow-map colour target nobody samples and
+//! on redrawing the minimap on frames that follow no game step, behind one
+//! development key (F1) that cycles the fixes so each can be timed against
+//! the vanilla frame with the profiler.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
@@ -116,6 +117,9 @@ fn install_shadow(module: &ModuleInfo) -> bool {
         })
 }
 
+/// Installs both fixes, the depth-only shadow map (`install_shadow`) and the
+/// minimap drawn on step frames only (`install_minimap`), each whatever the
+/// other's result; true when both are in.
 pub fn install(module: &ModuleInfo) -> bool {
     install_shadow(module) & install_minimap(module)
 }
