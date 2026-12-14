@@ -288,7 +288,8 @@ type Command = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
 static HBAO: OnceLock<Option<Command>> = OnceLock::new();
 
 unsafe extern "system" fn hbao(renderer: usize, entry: usize, c: usize, d: usize) -> usize {
-    let original = HBAO.get().copied().flatten().expect("rt: detour called before its install finished");
+    // A command replayed while the install still runs waits for it to store the original.
+    let original = HBAO.wait().expect("rt: detoured without an original");
     super::profile::time_hbao(|| view::around_hbao(renderer, entry, || unsafe { original(renderer, entry, c, d) }))
 }
 
