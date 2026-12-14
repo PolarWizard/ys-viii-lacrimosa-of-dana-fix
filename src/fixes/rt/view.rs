@@ -465,7 +465,10 @@ fn fog_into_normals(module: &ModuleInfo) {
 /// `Post_HbaoPlus` keeps the player's option in [`AO_OPTION`] and logs each
 /// change. It runs every 3D frame before the command is recorded, so the
 /// command replays later in the frame under the option it was recorded
-/// with.
+/// with. The four hooks change the option only once all four are in: with
+/// the one in `Post_HbaoPlus` alone, the SSAO option would darken the scene
+/// twice under the traced occlusion, and with the SSAO ones alone it would
+/// darken nothing, as no command would be recorded to trace from.
 ///
 /// While anything traces, the hook on the strength's `JNC` sets the carry
 /// flag, as `COMISS` does when the strength is above 0, so the command is
@@ -484,7 +487,14 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
     /// Whether the area's occlusion strength, as the hook last read it, is 0
     /// or below.
     static NO_STRENGTH: AtomicBool = AtomicBool::new(false);
-    // shortcut: with a signature missing its check is not hooked, so at SSAO or Off, or in an area of strength 0, no HBAO+ command runs: the shadows stay the game's, but the water reflects the last traced scene; gate tracing() on both if a game update ever breaks one.
+    /// Whether all four option checks are hooked.
+    static OPTION_HOOKED: AtomicBool = AtomicBool::new(false);
+    // shortcut: unless all four option checks are hooked, none changes the
+    // option, so at SSAO or Off no HBAO+ command runs: the shadows stay the
+    // game's and the water reflects the last traced scene. The strength
+    // hook is on its own, with the same result in an area of strength 0
+    // when it is missing. Gate tracing() on both if a game update breaks
+    // one.
     let tag = "rt (HBAO+ strength check)";
     // The JNC, after the MOVSS and the COMISS.
     if let Some(at) = find(module, &SignatureHook { tag, signature: STRENGTH_CHECK_SIG, offset: 11 }) {
@@ -515,28 +525,26 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
         ("rt (SSAO composite option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    E8"),
     ]
     .map(|(tag, signature)| (tag, find(module, &SignatureHook { tag, signature, offset: 0 })));
-    let [(tag, Some(hbao)), ssao @ ..] = sites else { return };
-    if ssao.iter().any(|(_, at)| at.is_none()) {
-        return;
-    }
-    hook_at(module, tag, hbao, |ctx| {
+    let [(tag, Some(hbao)), (tag1, Some(at1)), (tag2, Some(at2)), (tag3, Some(at3))] = sites else { return };
+    let mut hooked = hook_at(module, tag, hbao, |ctx| {
         let option = unsafe { read::<u32>(ctx.rax as usize + 0x4c) };
         if AO_OPTION.swap(option, Relaxed) != option {
             let name = ["off", "SSAO", "HBAO+"].get(option as usize).unwrap_or(&"unknown");
             let traced = if AO.load(Relaxed) { "; the traced occlusion replaces it" } else { "" };
             log(&format!("rt: the game's Ambient Occlusion option is {name}{traced}"));
         }
-        if tracing() {
+        if OPTION_HOOKED.load(Relaxed) && tracing() {
             ctx.rax = AO_STAND_INS[2].as_ptr() as u64;
         }
     });
-    for (tag, at) in ssao {
-        hook_at(module, tag, at.unwrap(), |ctx| {
-            if AO.load(Relaxed) {
+    for (tag, at) in [(tag1, at1), (tag2, at2), (tag3, at3)] {
+        hooked &= hook_at(module, tag, at, |ctx| {
+            if OPTION_HOOKED.load(Relaxed) && AO.load(Relaxed) {
                 ctx.rax = AO_STAND_INS[0].as_ptr() as u64;
             }
         });
     }
+    OPTION_HOOKED.store(hooked, Relaxed);
 }
 
 /// Copies the matrices a vertex shader's cb0 starts with while the game
