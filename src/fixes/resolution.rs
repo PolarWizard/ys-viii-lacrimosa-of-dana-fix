@@ -51,8 +51,8 @@ pub fn force_resolution(module: &ModuleInfo, w: u32, h: u32) -> bool {
     inject_hook(module, &sig, move |ctx| {
         let settings = ctx.rax as usize;
         unsafe {
-            *((settings + 0x8) as *mut u32) = w;
-            *((settings + 0xc) as *mut u32) = h;
+            write(settings + 0x8, w);
+            write(settings + 0xc, h);
         }
         log(&format!("force_resolution: rendering at {w}x{h}"));
     })

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use crate::fixes::commands::CANVAS_SCALE;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, read, rip_target, write};
 
 /// `FUN_1400b9390(menu, layer)`: the journal's page-curl draw.
 type PageCurlFn = unsafe extern "system" fn(u64, u64);
@@ -16,12 +16,11 @@ unsafe extern "system" fn page_curl(menu: u64, layer: u64) {
     let (Some(original), Some(&(global, width))) = (PAGE_CURL.get(), CURL_WIDTH.get()) else {
         return;
     };
-    let output_width = global as *mut i32;
     unsafe {
-        let saved = output_width.read();
-        output_width.write(width);
+        let saved = read::<i32>(global);
+        write(global, width);
         original(menu, layer);
-        output_width.write(saved);
+        write(global, saved);
     }
 }
 
@@ -87,7 +86,7 @@ pub fn fix_journal_page_turn(module: &ModuleInfo, h: i32) -> bool {
     if !(hook_at(module, create.tag, create_at + AFTER_CREATE_LOADS, move |ctx| ctx.rcx = width as u64)
         && hook_at(module, bind.tag, bind_at, move |ctx| {
             ctx.r9 = width as u64;
-            unsafe { *((ctx.rbx as usize + CANVAS_SCALE) as *mut f32) = 1920.0 / width as f32 };
+            unsafe { write(ctx.rbx as usize + CANVAS_SCALE, 1920.0 / width as f32) };
         }))
     {
         return false;

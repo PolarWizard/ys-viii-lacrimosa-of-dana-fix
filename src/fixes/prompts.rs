@@ -1,6 +1,6 @@
 //! Button prompts.
 
-use crate::utils::{ModuleInfo, SignatureHook, find, inject_hook, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, find, inject_hook, read, rip_target};
 
 /// GuideType values: the `pspbtn.itp` row blocks for Xbox and PlayStation glyphs.
 static XBOX: u32 = 2;
@@ -60,12 +60,12 @@ pub fn match_controller(module: &ModuleInfo) -> bool {
 
     let sig = SignatureHook { tag: "prompts", signature: GUIDE_TYPE_SIG, offset: 0 };
     inject_hook(module, &sig, move |ctx| {
-        let cglobal = unsafe { *(cglobal_slot as *const usize) };
+        let cglobal = unsafe { read::<usize>(cglobal_slot) };
         // Settings screens can read GuideType before CGlobal exists.
         if cglobal == 0 {
             return;
         }
-        let [xbox_pad, playstation_pad] = unsafe { *((cglobal + PAD_FLAGS) as *const [u8; 2]) };
+        let [xbox_pad, playstation_pad] = unsafe { read::<[u8; 2]>(cglobal + PAD_FLAGS) };
         if xbox_pad != 0 {
             ctx.rcx = xbox;
         } else if playstation_pad != 0 {

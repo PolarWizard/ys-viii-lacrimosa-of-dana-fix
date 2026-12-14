@@ -130,10 +130,10 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
 
     let sig = SignatureHook { tag, signature: PROJECT_SIG, offset: 0 };
     inject_hook(module, &sig, move |ctx| {
-        let rect = unsafe { *(ctx.r8 as *const [f32; 4]) };
+        let rect = unsafe { read::<[f32; 4]>(ctx.r8 as usize) };
         // The wrapper builds r/b as size * (1920/size), so allow float rounding.
         let canvas = rect[0] == 0.0 && rect[1] == 0.0 && (rect[2] - 1920.0).abs() < 0.5 && (rect[3] - 1080.0).abs() < 0.5;
-        let field_camera = unsafe { *(game_main as *const usize) } + FIELD_CAMERA;
+        let field_camera = unsafe { read::<usize>(game_main) } + FIELD_CAMERA;
         if canvas && ctx.r9 as usize == field_camera {
             ctx.r8 = if SCOPE.load(Relaxed) == PROJECTED_INSIDE { screen_rect } else { wide_rect };
         }

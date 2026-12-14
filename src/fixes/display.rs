@@ -68,7 +68,7 @@ unsafe extern "system" fn create_device(
         create_device_on_preferred(adapter, driver_type, software, flags, levels, num_levels, sdk, device, level, context)
     };
     if hr.is_ok() && !device.is_null() {
-        super::rt::after_device_creation(unsafe { *(device as *const *mut c_void) });
+        super::rt::after_device_creation(unsafe { read::<*mut c_void>(device as usize) });
     }
     hr
 }

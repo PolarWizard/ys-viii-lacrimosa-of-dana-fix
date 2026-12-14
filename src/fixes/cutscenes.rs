@@ -175,7 +175,7 @@ pub fn stretch_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32
     let Some(before) = find(module, &sig) else {
         return false;
     };
-    let renderer = |ctx: &Context| unsafe { *((ctx.rbx as usize + 0x20) as *const usize) };
+    let renderer = |ctx: &Context| unsafe { read::<usize>(ctx.rbx as usize + 0x20) };
     commands::full_screen_between(module, sig.tag, before, before + AFTER_DRAW, renderer, (w, h), region)
 }
 
@@ -356,7 +356,7 @@ unsafe extern "system" fn portrait_quad(
         return result;
     }
 
-    let texture_manager = unsafe { *((game + 0x38) as *const usize) };
+    let texture_manager = unsafe { read::<usize>(game + 0x38) };
     let side = x as f32 * 1920.0 / w as f32;
     commands::record_viewport(renderer, 0, 0, w, h);
     unsafe {

@@ -196,7 +196,10 @@ fn shadow_group_draw(ctx: &mut Context) {
             return; // a map node, not a group object
         }
         if blades {
-            lower_depth(&mut *((ctx.rbp as usize + SHADOW_MATRIX) as *mut [f32; 16]), recv);
+            let at = ctx.rbp as usize + SHADOW_MATRIX;
+            let mut matrix = read::<[f32; 16]>(at);
+            lower_depth(&mut matrix, recv);
+            write(at, matrix);
             #[cfg(feature = "autotest")]
             COUNTS[4].fetch_add(1, Relaxed);
             return;

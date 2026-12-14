@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME;
 
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, read, write};
 
 /// Whether characters stay drawn near the camera; Home switches back to the
 /// game's fades to compare.
@@ -32,9 +32,8 @@ pub fn poll_key() {
 
 unsafe extern "system" fn forced_fade(actor: usize) -> u64 {
     unsafe {
-        if KEEP.load(Relaxed) && *((actor + FORCE_FADE_OUT) as *const u8) == 0 {
-            let alpha = (actor + NEAR_FADE) as *mut f32;
-            *alpha = (*alpha + 0.2).clamp(0.0, 1.0);
+        if KEEP.load(Relaxed) && read::<u8>(actor + FORCE_FADE_OUT) == 0 {
+            write(actor + NEAR_FADE, (read::<f32>(actor + NEAR_FADE) + 0.2).clamp(0.0, 1.0));
             return 1;
         }
         FORCED_FADE.get().map_or(0, |original| original(actor))
