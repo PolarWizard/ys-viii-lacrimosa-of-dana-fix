@@ -81,7 +81,7 @@ impl Buffer {
     }
 
     /// Frees the buffer and its memory; the GPU must be done with them.
-    pub unsafe fn destroy(&self, d: &ash::Device) {
+    pub unsafe fn destroy(self, d: &ash::Device) {
         #[cfg(feature = "autotest")]
         {
             LIVE[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

@@ -26,7 +26,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        for b in &self.buffers {
+        for b in self.buffers.drain(..) {
             unsafe { b.destroy(&self.device) };
         }
     }
