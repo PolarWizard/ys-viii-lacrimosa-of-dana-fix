@@ -267,7 +267,7 @@ pub fn dump_panic(path: &Path) {
 }
 
 /// Writes a minidump of this process, every thread's stack included.
-fn write_dump(path: &Path) -> Result<(), String> {
+pub fn write_dump(path: &Path) -> Result<(), String> {
     type MiniDumpWriteDump =
         unsafe extern "system" fn(isize, u32, isize, u32, *const c_void, *const c_void, *const c_void) -> i32;
     let dbghelp = unsafe { GetModuleHandleW(w!("dbghelp.dll")) }.map_err(|e| e.to_string())?;

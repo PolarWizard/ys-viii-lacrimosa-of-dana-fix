@@ -74,11 +74,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
-use windows::core::{s, w};
+use windows::core::w;
 use windows::core::Interface;
 
 use crate::utils::{ModuleInfo, SignatureHook, find, find_import, log, log_error, read, rip_target, write, write_code};
@@ -890,7 +889,7 @@ fn execute(line: &str, shots: &Path) {
         }
         "dump" => {
             let Some(path) = in_shots(shots, &format!("{}.dmp", args.first().copied().unwrap_or("hang"))) else { return };
-            match dump(&path) {
+            match super::diagnostics::write_dump(&path) {
                 Ok(()) => log(&format!("autotest: wrote {}", path.display())),
                 Err(e) => log_error(&format!("autotest: dump failed: {e}")),
             }
@@ -980,22 +979,6 @@ fn warp(args: &[&str]) {
         narrow((game_main + MAP_PATH) as *const u8),
         &row.place[..3]
     ));
-}
-
-/// Writes a minidump of this process, every thread's stack included.
-fn dump(path: &Path) -> Result<(), String> {
-    use std::os::windows::io::AsRawHandle;
-    type MiniDumpWriteDump =
-        unsafe extern "system" fn(isize, u32, isize, u32, *const c_void, *const c_void, *const c_void) -> i32;
-    let dbghelp = unsafe { LoadLibraryW(w!("dbghelp.dll")) }.map_err(|e| e.to_string())?;
-    let write = unsafe { GetProcAddress(dbghelp, s!("MiniDumpWriteDump")) }.ok_or("no MiniDumpWriteDump")?;
-    let write: MiniDumpWriteDump = unsafe { std::mem::transmute(write) };
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    // MiniDumpWithThreadInfo | MiniDumpWithDataSegs
-    let ok = unsafe {
-        write(GetCurrentProcess().0 as isize, GetCurrentProcessId(), file.as_raw_handle() as isize, 0x1001, std::ptr::null(), std::ptr::null(), std::ptr::null())
-    };
-    if ok == 0 { Err("MiniDumpWriteDump failed".into()) } else { Ok(()) }
 }
 
 /// Before `IDXGISwapChain::Present`: copies the back buffer for a pending
