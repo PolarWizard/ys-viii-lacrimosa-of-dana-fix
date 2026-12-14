@@ -79,7 +79,7 @@ pub fn evict_oldest_rehit(module: &ModuleInfo) -> bool {
     const ZF: u64 = 1 << 6;
 
     let sig = SignatureHook { tag: "combat (re-hit eviction)", signature: SLOT_RESET_SIG, offset: 0 };
-    inject_hook(true, module, &sig, |ctx| {
+    inject_hook(module, &sig, |ctx| {
         let carried = ctx.xmm7.f32()[0];
         ctx.xmm7 = ctx.xmm8.clone();
         if ctx.rflags & ZF == 0 {
@@ -149,7 +149,7 @@ pub fn orb_blocks_curses(module: &ModuleInfo) -> bool {
     const RESISTS: usize = 0x116;
 
     let sig = SignatureHook { tag: "combat (Earth Orb curses)", signature: POISON_RESIST_SIG, offset: 0 };
-    inject_hook(true, module, &sig, |ctx| {
+    inject_hook(module, &sig, |ctx| {
         let at = ctx.rsi as usize + RESISTS;
         unsafe {
             let before = read::<[i8; 7]>(at);

@@ -48,7 +48,7 @@ pub fn force_resolution(module: &ModuleInfo, w: u32, h: u32) -> bool {
     const AFTER_FETCH: usize = 13;
 
     let sig = SignatureHook { tag: "force_resolution", signature: SETTINGS_FETCH_SIG, offset: AFTER_FETCH };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         let settings = ctx.rax as usize;
         unsafe {
             *((settings + 0x8) as *mut u32) = w;
@@ -203,7 +203,7 @@ pub fn restore_window_position(module: &ModuleInfo) -> bool {
     const BLOCK_READS_SIG: &str = "8B 4B 04    0F B6 53 10    44 8B 4B 0C    44 8B 43 08";
 
     let sig = SignatureHook { tag: "restore_window_position", signature: BLOCK_READS_SIG, offset: 0 };
-    inject_hook(true, module, &sig, |ctx| {
+    inject_hook(module, &sig, |ctx| {
         let block = ctx.rbx as usize;
         let [x, y, w, h] = unsafe { read::<[i32; 4]>(block) };
         let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };

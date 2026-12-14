@@ -138,7 +138,7 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce
 /// view, and they stretch across the screen together like the rest of the 2D.
 pub fn fix_title_aspect(module: &ModuleInfo, aspect: f32) -> bool {
     let sig = SignatureHook { tag: "title_aspect", signature: TITLE_ASPECT_SIG, offset: AFTER_ASPECT_LOAD };
-    inject_hook(true, module, &sig, move |ctx| ctx.xmm2.f32()[0] = aspect)
+    inject_hook(module, &sig, move |ctx| ctx.xmm2.f32()[0] = aspect)
 }
 
 /// Makes COPY2FULLSCREEN, the composite of the scene render target onto the
@@ -186,7 +186,7 @@ pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const AFTER_BIND: usize = 13;
 
     let sig = SignatureHook { tag: "scene_viewport", signature: SCENE_BIND_SIG, offset: AFTER_BIND };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         let game_object = unsafe { *((ctx.r14 as usize + 0x1e00) as *const usize) };
         let full_map_open = unsafe { *((game_object + 0x2c7100) as *const i32) } == 1;
         if !full_map_open || WIDE_MAP.load(Relaxed) {
@@ -225,7 +225,7 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const AFTER_LOADS: usize = 26;
 
     let sig = SignatureHook { tag: "screen_copy_uv", signature: FIT_LOADS_SIG, offset: AFTER_LOADS };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         ctx.rsi = 0;
         ctx.r14 = 0;
         ctx.r15 = w as u64;
@@ -279,7 +279,7 @@ pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const CGAME: usize = 0x172168;
 
     let sig = SignatureHook { tag: "screen_captures", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         let destination = unsafe { *(ctx.rdi as *const usize) };
         let buffer = |offset: usize| unsafe { *((ctx.r13 as usize + offset) as *const usize) };
         let map_open = || unsafe { *((buffer(CGAME) + 0x2c7100) as *const i32) } == 1;

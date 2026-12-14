@@ -51,7 +51,7 @@ pub fn reset_entry_on_load(module: &ModuleInfo) -> bool {
     const TIMER: usize = 0x19a400;
 
     let sig = SignatureHook { tag: "events (pending map entry)", signature: LOAD_SIG, offset: 0 };
-    inject_hook(true, module, &sig, |ctx| unsafe {
+    inject_hook(module, &sig, |ctx| unsafe {
         write(ctx.rcx as usize + PENDING_ENTRY, -1i32);
         write(ctx.rcx as usize + TIMER, 0.0f32);
     })

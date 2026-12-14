@@ -60,7 +60,7 @@ pub fn match_controller(module: &ModuleInfo) -> bool {
     let playstation = &raw const PLAYSTATION as u64 - GUIDE_TYPE;
 
     let sig = SignatureHook { tag: "prompts", signature: GUIDE_TYPE_SIG, offset: 0 };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         let cglobal = unsafe { *(cglobal_slot as *const usize) };
         // Settings screens can read GuideType before CGlobal exists.
         if cglobal == 0 {

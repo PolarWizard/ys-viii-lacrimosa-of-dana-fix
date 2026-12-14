@@ -359,25 +359,15 @@ pub fn find(module: &ModuleInfo, sh: &SignatureHook) -> Option<usize> {
 }
 
 /// Installs a mid-function hook permanently at a fixed `offset` from
-/// `module`'s base, bypassing signature scanning. A no-op if `enable` is
-/// false.
+/// `module`'s base, bypassing signature scanning.
 ///
 /// Useful for investigations that need to probe an address before it is worth
 /// a signature at all. No shipped fix should call this.
 #[allow(dead_code)]
-pub fn inject_hook_at<F>(
-    enable: bool,
-    module: &ModuleInfo,
-    tag: &str,
-    offset: usize,
-    callback: F,
-) -> bool
+pub fn inject_hook_at<F>(module: &ModuleInfo, tag: &str, offset: usize, callback: F) -> bool
 where
     F: FnMut(&mut Context) + Send + 'static,
 {
-    if !enable {
-        return false;
-    }
     let hook_addr = (module.address.0 as usize + offset) as *mut u8;
     match MidHook::install(hook_addr, callback) {
         Ok(_hook) => {
@@ -393,15 +383,11 @@ where
 
 /// Scans `module` for `sh.signature` and, if found, installs a mid-function
 /// hook permanently for the duration of the main process at the address plus
-/// `sh.offset` that jumps to the `callback`. A no-op if `enable` is false.
-#[allow(dead_code)]
-pub fn inject_hook<F>(enable: bool, module: &ModuleInfo, sh: &SignatureHook, callback: F) -> bool
+/// `sh.offset` that jumps to the `callback`.
+pub fn inject_hook<F>(module: &ModuleInfo, sh: &SignatureHook, callback: F) -> bool
 where
     F: FnMut(&mut Context) + Send + 'static,
 {
-    if !enable {
-        return false;
-    }
     match find(module, sh) {
         Some(addr) => hook_at(module, sh.tag, addr, callback),
         None => false,

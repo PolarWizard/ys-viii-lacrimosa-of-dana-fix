@@ -192,7 +192,7 @@ pub fn keep_held_buttons_held(module: &ModuleInfo) -> bool {
     const BEFORE_PRESSES: usize = 11;
 
     let sh = SignatureHook { tag: "input (held buttons)", signature: BEFORE_PRESSES_SIG, offset: BEFORE_PRESSES };
-    inject_hook(true, module, &sh, |ctx| {
+    inject_hook(module, &sh, |ctx| {
         let state = ctx.rdi as usize;
         let (previous, mask) = unsafe { (read::<u32>(state), read::<u32>(ctx.r14 as usize)) };
         let kept = kept_buttons(previous, LAST_MASK.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed), mask);

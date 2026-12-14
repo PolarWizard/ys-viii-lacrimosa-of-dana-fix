@@ -41,7 +41,7 @@ pub fn widen_loading_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const AFTER_BIND: usize = 23;
 
     let sig = SignatureHook { tag: "loading", signature: SCREEN_BIND_SIG, offset: AFTER_BIND };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         commands::record_viewport(ctx.rbx as usize, 0, 0, w, h);
     })
 }
@@ -106,7 +106,7 @@ pub fn wait_for_loading_thread(module: &ModuleInfo) -> bool {
     const THREAD: usize = 0x648d8;
 
     let sig = SignatureHook { tag: "loading (thread stop)", signature: CLOSE_SIG, offset: 0 };
-    inject_hook(true, module, &sig, |ctx| unsafe {
+    inject_hook(module, &sig, |ctx| unsafe {
         let thread = read::<usize>(ctx.rbx as usize + THREAD);
         WaitForSingleObject(HANDLE(thread as *mut _), 2000);
     })

@@ -63,7 +63,7 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
 
     let (x, y, w, h) = region;
     let sig = SignatureHook { tag: "hud_viewport", signature: HUD_PASS_SIG, offset: 0 };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         let renderer = commands::game_renderer(ctx.rcx as usize);
         RENDERER.store(renderer, Relaxed);
         commands::record_viewport(renderer, x, y, w, h);
@@ -131,7 +131,7 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     let screen_rect = screen_rect.as_ptr() as u64;
 
     let sig = SignatureHook { tag: "world_anchored_ui", signature: PROJECT_SIG, offset: 0 };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         let rect = unsafe { *(ctx.r8 as *const [f32; 4]) };
         // The wrapper builds r/b as size * (1920/size), so allow float rounding.
         let canvas = rect[0] == 0.0 && rect[1] == 0.0 && (rect[2] - 1920.0).abs() < 0.5 && (rect[3] - 1080.0).abs() < 0.5;
@@ -469,7 +469,7 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
 
     let ratio = f32::from_bits(height_over_width.to_bits() + 1);
     let sig = SignatureHook { tag: "fill_fit_rect", signature: FIT_ASPECT_SIG, offset: AFTER_LOAD };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         ctx.xmm2.f32()[0] = ratio;
     })
 }
@@ -514,7 +514,7 @@ pub fn fix_map_fog_extent(module: &ModuleInfo) -> bool {
     const AFTER_LOAD: usize = 8;
 
     let sig = SignatureHook { tag: "map_fog_extent", signature: FOG_ASPECT_SIG, offset: AFTER_LOAD };
-    inject_hook(true, module, &sig, move |ctx| {
+    inject_hook(module, &sig, move |ctx| {
         ctx.xmm6.f32()[0] = 16.0 / 9.0;
     })
 }

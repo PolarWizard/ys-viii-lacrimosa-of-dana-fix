@@ -78,7 +78,7 @@ pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
     const BEFORE_FILL: usize = 22;
 
     let sig = SignatureHook { tag: "heap (arena fill)", signature: ARENA_FILL_SIG, offset: BEFORE_FILL };
-    inject_hook(true, module, &sig, |ctx| {
+    inject_hook(module, &sig, |ctx| {
         let (arena, size) = (ctx.rax as usize, ctx.r8 as usize);
         let info = query(arena);
         if untouched_allocation(arena, size, &info) {
