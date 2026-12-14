@@ -431,6 +431,11 @@ impl Skins {
                         skip();
                         continue;
                     }
+                    // Before its copies are queued: no job would read them.
+                    if layout.len() == MAX_DRAWS || vertex_total + vertices > MAX_VERTICES {
+                        skip();
+                        continue;
+                    }
                     let vb_size = u64::from(vertices * draw.stride);
                     let vb_at = input_size;
                     let ib_at = (vb_at + vb_size).next_multiple_of(256);
