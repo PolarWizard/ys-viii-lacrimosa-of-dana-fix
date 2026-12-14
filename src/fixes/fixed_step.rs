@@ -192,11 +192,10 @@ impl State {
             // The frame before ran the game's own steps: one draw's worth for K.
             self.paid = 1;
             self.stats = Stats::new(Some(Instant::now()));
-            let limit = self.limit();
             log(&format!(
                 "fixed step: on (F8), 60 Hz steps, frames {}, \
                  interpolation on (F5), models on (F9), effects on (F4), hud on (F3)",
-                if limit < UNCAPPED { format!("limited to {limit} Hz") } else { "uncapped".to_string() }
+                self.limit_text()
             ));
         } else {
             log("fixed step: off (F8)");
@@ -210,6 +209,12 @@ impl State {
             cap => f64::from(cap),
         };
         self.cap.map_or(target, |cap| target.min(cap))
+    }
+
+    /// The frame limit as the log gives it.
+    fn limit_text(&self) -> String {
+        let limit = self.limit();
+        if limit < UNCAPPED { format!("limited to {limit} Hz") } else { "uncapped".to_string() }
     }
 
     /// The last step's weight in the next draw: what `owed` holds past the
@@ -249,7 +254,7 @@ impl State {
         log(&format!(
             "fixed step: {:.1} s: {} frames, {} steps, steps per frame 0:{s0} 1:{s1} 2:{s2} 3:{s3} 4:{s4} more:{more}, \
              {} movie frames, {} steps with a nested Present, {} frames with prelude Presents, \
-             {} frames with Presents after the step loop, {} resets paid, {} map loads, limit {} Hz, \
+             {} frames with Presents after the step loop, {} resets paid, {} map loads, frames {}, \
              frame times {:.1} measured by the game and {:.1} taken, \
              {} actor ramp steps, interpolation {}, models {}, effects {}, hud {}, {}",
             s.since.map_or(0.0, |t| t.elapsed().as_secs_f32()),
@@ -261,7 +266,7 @@ impl State {
             s.after_loop,
             s.resets_paid,
             s.map_loads,
-            self.limit(),
+            self.limit_text(),
             s.game_time,
             s.wall_time,
             s.ramps,
