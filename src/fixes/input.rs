@@ -152,8 +152,9 @@ fn kept_buttons(previous: u32, last: u32, kept: u32, mask: u32) -> u32 {
 /// CALL FUN_1401d71b0            ; presses = mask & ~[RDI], then [RDI] = mask
 /// ```
 ///
-/// While HUD+0x19a9c1, CGame+0x2c7064 or the countdown CGame+0x2c7280 (3
-/// updates after a load) is set, or the save worker runs, the frame function
+/// While GameMain+0x19a9c1 (GameMain at CGame+0x251bf8, read at
+/// 0x1401c66d1), CGame+0x2c7064 or the countdown CGame+0x2c7280 (3 updates
+/// after a load) is set, or the save worker runs, the frame function
 /// `FUN_1401c5ec0` wipes the pad state before every update step:
 ///
 /// ```text
