@@ -33,7 +33,9 @@ trait Channel: Send {
     /// B: writes back what A wrote over, if A wrote.
     fn close(&mut self, cglobal: usize);
     /// Interpolation switched on or off: nothing kept from before is valid.
-    fn forget(&mut self);
+    /// A channel with its own switch drops its state in its `enable` instead,
+    /// which turns it off whenever interpolation goes off.
+    fn forget(&mut self) {}
 }
 
 struct Window {

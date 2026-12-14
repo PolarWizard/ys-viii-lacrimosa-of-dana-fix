@@ -134,9 +134,14 @@ impl State {
     }
 }
 
-/// Called before every frame with F4's value while interpolation runs.
+/// Called before every frame with whether the channel runs; switched off,
+/// it drops what it kept.
 pub(super) fn enable(on: bool) {
-    ENABLED.store(on, Relaxed);
+    if ENABLED.swap(on, Relaxed) && !on {
+        let mut w = weather();
+        w.prev.clear();
+        w.stats = Stats::default();
+    }
 }
 
 /// The counts of the last draw, for the fixed step's summary.
@@ -175,12 +180,6 @@ impl Channel for Weather {
         if let Some(l) = LAYOUT.get() {
             weather().close(l);
         }
-    }
-
-    fn forget(&mut self) {
-        let mut w = weather();
-        w.prev.clear();
-        w.stats = Stats::default();
     }
 }
 

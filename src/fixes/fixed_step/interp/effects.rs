@@ -497,9 +497,15 @@ impl State {
     }
 }
 
-/// Called before every frame with F4's value while interpolation runs.
+/// Called before every frame with whether the channel runs; switched off,
+/// it drops what it kept.
 pub(super) fn enable(on: bool) {
-    ENABLED.store(on, Relaxed);
+    if ENABLED.swap(on, Relaxed) && !on {
+        let mut e = effects();
+        e.prev.clear();
+        e.hold = 0;
+        e.stats = Stats::default();
+    }
 }
 
 /// A discontinuity for every element: a party placement or a pose that
@@ -549,13 +555,6 @@ impl Channel for Effects {
         if IN_DRAW.swap(false, Relaxed) {
             effects().with_entries(cglobal, |e, entries| unsafe { e.restore(entries) });
         }
-    }
-
-    fn forget(&mut self) {
-        let mut e = effects();
-        e.prev.clear();
-        e.hold = 0;
-        e.stats = Stats::default();
     }
 }
 

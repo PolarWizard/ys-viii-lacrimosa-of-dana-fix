@@ -388,7 +388,7 @@ struct State {
     /// A discontinuity of the window: nothing is blended until the next D.
     hold: bool,
     /// What A wrote over: GameMain with the floats in it, the popups'
-    /// positions, and the debris as the step left it.
+    /// positions, and the debris and the orbs as the step left them.
     open_gm: usize,
     open_floats: Vec<(usize, f32)>,
     open_popups: Vec<(usize, [f32; 4])>,
@@ -599,7 +599,6 @@ impl State {
     fn forget(&mut self) {
         self.prev = None;
         self.hold = false;
-        self.open_orbs.clear();
         self.tweens().clear();
         self.stats = Stats::default();
     }
@@ -615,7 +614,8 @@ fn at_track_store(slot: usize, bits: u32, vm: usize, flags: u64) {
     hud().tweens().store(slot, bits, action, unsafe { read(action + ACTION_TIME) });
 }
 
-/// Called before every frame with F3's value while interpolation runs.
+/// Called before every frame with whether the channel runs; switched off,
+/// it drops what it kept.
 pub(super) fn enable(on: bool) {
     if ENABLED.swap(on, Relaxed) && !on {
         hud().forget();
@@ -660,10 +660,6 @@ impl Channel for Hud {
             objects.sort_unstable();
             unsafe { h.restore(game_main(cglobal), &popups, &objects) };
         }
-    }
-
-    fn forget(&mut self) {
-        hud().forget();
     }
 }
 

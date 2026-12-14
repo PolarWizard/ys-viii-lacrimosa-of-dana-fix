@@ -528,7 +528,8 @@ fn at_ik_reset(node: usize) {
     }
 }
 
-/// Called before every frame with F9's value while interpolation runs.
+/// Called before every frame with whether the channel runs; switched off,
+/// it drops what it kept.
 pub(super) fn enable(on: bool) {
     if ENABLED.swap(on, Relaxed) && !on {
         IN_STEP.store(false, Relaxed);
@@ -605,11 +606,6 @@ impl Channel for Models {
         if IN_DRAW.swap(false, Relaxed) {
             with(|m| unsafe { m.restore(&actor_list()) });
         }
-    }
-
-    fn forget(&mut self) {
-        IN_STEP.store(false, Relaxed);
-        with(Registry::clear);
     }
 }
 
