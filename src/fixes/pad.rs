@@ -116,9 +116,9 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
     true
 }
 
-/// Gives the second co-op player's sticks the XInput default dead zone, 7849
-/// of 32768 (24%), instead of 12800 (39%) that left them at three quarters of
-/// the first player's speed.
+/// Gives the second co-op player's sticks XInput's left-stick default dead
+/// zone, 7849 of 32768 (24%), on all four axes, instead of 12800 (39%), so a
+/// full deflection reaches 120 of the first player's 127 instead of 96.
 ///
 /// # How it was found
 ///
@@ -142,7 +142,9 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
 /// # Why it works
 ///
 /// The dead zone immediate becomes -7849, so a deflection past 24% moves the
-/// partner, and a full deflection reaches 120.
+/// partner, and a full deflection reaches 120; the divisor stays. The right
+/// stick's two getters get the same value, a little under XInput's
+/// right-stick default of 8689.
 /// Only the 32-bit immediate changes, so every instruction keeps its length.
 /// Nothing here depends on the aspect ratio.
 pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
@@ -158,7 +160,7 @@ pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
     for &site in &sites {
         write_code(site + 2, &(-XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE).to_le_bytes());
     }
-    log(&format!("pad (partner dead zone): {GETTERS} sticks set to 7849 @ {}+{:x}", module.name, module.rva(sites[0])));
+    log(&format!("pad (partner dead zone): {GETTERS} stick-axis dead zones set to 7849 @ {}+{:x}", module.name, module.rva(sites[0])));
     true
 }
 
