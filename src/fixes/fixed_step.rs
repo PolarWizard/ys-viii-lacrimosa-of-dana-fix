@@ -59,6 +59,8 @@ const UNCAPPED: f64 = 1.0e6;
 /// From the config: whether the step starts on, and the frame cap (0: none).
 static START_ON: AtomicBool = AtomicBool::new(true);
 static CAP: AtomicU32 = AtomicU32::new(0);
+/// Set once the limiter hook is in.
+static FRAME_HOOK: AtomicBool = AtomicBool::new(false);
 /// Set once every hook of the step is in; until then the limiter hook runs
 /// only the other modules' per-frame work.
 static READY: AtomicBool = AtomicBool::new(false);
@@ -386,6 +388,11 @@ fn next_cap(cap: Option<f64>) -> Option<f64> {
 /// the last drawn frame showed. False with the fixed step off.
 pub fn idle_frame() -> bool {
     draw_side::idle_frame()
+}
+
+/// Whether the limiter hook, which runs quick start's per-frame step, is in.
+pub fn frame_hook_in() -> bool {
+    FRAME_HOOK.load(Relaxed)
 }
 
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
@@ -953,6 +960,7 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
     if !hook_at(module, tag, limiter, at_limiter) {
         return false;
     }
+    FRAME_HOOK.store(true, Relaxed);
     let (
         Some(reset),
         Some(input),

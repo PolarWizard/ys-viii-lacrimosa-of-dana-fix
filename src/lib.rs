@@ -100,9 +100,6 @@ fn main(this_module: HMODULE) {
             log("main: super_enable is false in the config, mod not applied");
             return;
         }
-        if config.quick_start.enable || cfg!(feature = "quickboot") {
-            report("quick start", fixes::quickboot::install(&module));
-        }
         let Some((w, h)) = config::resolve_resolution(&config) else {
             log_error("main: no resolution to work with, the remaining fixes are not applied");
             return;
@@ -125,6 +122,10 @@ fn main(this_module: HMODULE) {
         }
         report("window (background input)", fixes::window::ignore_input_unfocused(&module));
         report("fixed step", fixes::fixed_step::install(&module, config.decoupled_rendering.enable, config.decoupled_rendering.cap));
+        // Quick start's per-frame step runs from the fixed step's limiter hook; without it nothing is skipped.
+        if config.quick_start.enable || cfg!(feature = "quickboot") {
+            report("quick start", fixes::fixed_step::frame_hook_in() && fixes::quickboot::install(&module));
+        }
         report("window (debug keys)", fixes::window::ignore_debug_keys(&module));
         report("pad (rumble strength)", fixes::pad::fix_rumble_strength(&module));
         report("pad (trigger threshold)", fixes::pad::apply_trigger_threshold(&module));
