@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, 
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
-use super::super::gpu::{Res, err};
+use super::super::gpu::{Res, err, wait};
 use super::super::{INTEROP, Interop};
 use super::{Image, MeshKey, STATIC_FAMILIES, Surface, TRACER, copy_mapped, invert, lock, multiply};
 use crate::fixes::window::{dev_key, game_in_front};
@@ -646,7 +646,7 @@ impl Masker {
     fn settle(&mut self, i: usize) -> Res<()> {
         let (d, slot) = (&self.device, &mut self.slots[i]);
         if slot.in_flight {
-            unsafe { d.wait_for_fences(&[slot.fence], true, 2_000_000_000) }.map_err(err("shadow wait"))?;
+            wait(d, slot.fence, "shadow wait")?;
             unsafe { d.reset_fences(&[slot.fence]) }.map_err(err("shadow reset fence"))?;
             slot.in_flight = false;
             let mut ticks = [0u64; STAMPS as usize];

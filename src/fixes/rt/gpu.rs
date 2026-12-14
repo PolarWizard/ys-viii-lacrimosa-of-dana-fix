@@ -12,6 +12,25 @@ pub fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e:?}")
 }
 
+/// Waits for `fence`, however long the GPU takes. A wait that times out says
+/// only that the work is not done yet, so it is logged once and waited for
+/// again: the objects the work uses can be neither reused nor freed before
+/// it ends, and a GPU that never ends it has stopped the game's own frames
+/// too. An error is a lost device or a wait the driver could not start.
+pub fn wait(d: &ash::Device, fence: vk::Fence, what: &'static str) -> Res<()> {
+    let mut logged = false;
+    loop {
+        match unsafe { d.wait_for_fences(&[fence], true, 2_000_000_000) } {
+            Err(vk::Result::TIMEOUT) => {
+                if !std::mem::replace(&mut logged, true) {
+                    crate::utils::log_warn(&format!("rt: {what}: the GPU is not done after 2 s, still waiting"));
+                }
+            }
+            done => return done.map_err(err(what)),
+        }
+    }
+}
+
 /// A buffer with a device address. `mapped` is its host address when it is
 /// host-visible, else 0.
 pub struct Buffer {

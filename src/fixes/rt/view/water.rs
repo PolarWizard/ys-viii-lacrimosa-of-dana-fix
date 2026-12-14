@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
-use super::super::gpu::{Buffer, Res, err};
+use super::super::gpu::{Buffer, Res, err, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::{Draw, Mesh, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply, tracing};
@@ -702,7 +702,7 @@ impl Slot {
     /// views.
     fn settle(&mut self, d: &ash::Device, timing: Option<&mut Timing>) -> Res<()> {
         if self.in_flight {
-            unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("water wait"))?;
+            wait(d, self.fence, "water wait")?;
             unsafe { d.reset_fences(&[self.fence]) }.map_err(err("water reset fence"))?;
             self.in_flight = false;
             let mut stamps = [0u64; 2];

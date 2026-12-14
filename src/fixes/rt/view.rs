@@ -1657,7 +1657,7 @@ impl Tracer {
     fn wait(&mut self) -> Res<()> {
         if self.in_flight {
             let waited = Instant::now();
-            unsafe { self.device.wait_for_fences(&[self.fence], true, 2_000_000_000) }.map_err(err("wait"))?;
+            super::gpu::wait(&self.device, self.fence, "wait")?;
             let waited = waited.elapsed();
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
