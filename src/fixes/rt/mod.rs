@@ -8,7 +8,6 @@ mod vulkan;
 
 #[cfg(feature = "autotest")]
 pub use gpu::LIVE;
-pub use view::around_hbao;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -20,7 +19,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, interface, w};
 
-use crate::utils::{ModuleInfo, log, log_error, log_warn};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, log_error, log_warn};
 
 /// DXVK's interface for running Vulkan work on the device behind a D3D11
 /// device, with its methods in vtable order.
@@ -266,6 +265,61 @@ pub fn after_device_creation(device: *mut c_void) {
         Err(e) => return log_error(&format!("rt: self-test failed: {e}")),
     }
     if let Ok(exe) = unsafe { GetModuleHandleW(None) } {
-        view::capture_scene(&ModuleInfo::new(exe));
+        let module = ModuleInfo::new(exe);
+        if !detour_hbao(&module) {
+            return log_error("rt: the HBAO+ command is not detoured, ray tracing off -- see the lines above");
+        }
+        view::capture_scene(&module);
     }
+}
+
+type Command = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+
+/// `Cmd14_HBAO` past the detour; none when the detour did not go in.
+static HBAO: OnceLock<Option<Command>> = OnceLock::new();
+
+unsafe extern "system" fn hbao(renderer: usize, entry: usize, c: usize, d: usize) -> usize {
+    let original = HBAO.get().copied().flatten().expect("rt: detour called before its install finished");
+    super::profile::time_hbao(|| view::around_hbao(renderer, entry, || unsafe { original(renderer, entry, c, d) }))
+}
+
+/// Detours the game's HBAO+ command, once, so every replayed command of type
+/// 0x14 goes through [`view::around_hbao`]: the traced passes run there, and
+/// the water markers are taken there. Returns whether the detour is in. No
+/// other ray-tracing hook goes in without it.
+///
+/// # How it was found
+///
+/// `CmdCue_Execute` (0x14001dd70) replays the recorded commands on the
+/// render thread and has the one call of `Cmd14_HBAO` (0x1400175e0,
+/// `ys8.exe+0x175e0`), at 0x14001e5cf, for each command of type 0x14, with
+/// the renderer in RCX and the command's entry in RDX. `Cmd14_HBAO` reads
+/// the payload through `[RDX+8]` (0x1400175fa) and takes the payload's first
+/// eight bytes as the depth view it hands to HBAO+ (`MOV RAX,[RBX]` at
+/// 0x1400176d3), with the normals view, the target and the matrices up to
+/// payload +0x9c after it. `Post_HbaoPlus` (0x140282720) records the command
+/// once per 3D frame, after the main pass's draws and before the late
+/// passes, so at replay the main pass is drawn and its depth and normals are
+/// complete. The signature is the function's first four instructions and
+/// matches once in `.text`; no branch lands inside them.
+///
+/// # Why it works
+///
+/// The water markers are commands of type 0x14 with a 16-byte payload that
+/// starts with a non-canonical value; `Cmd14_HBAO` itself would hand that
+/// value to HBAO+ as a view and read past the payload. With the detour in,
+/// [`view::around_hbao`] takes each marker and never passes it on, and the
+/// game's own command reaches `Cmd14_HBAO` only where HBAO+ is to run. The
+/// hooks that record markers, capture the draws and stand in for the Ambient
+/// Occlusion option are installed only after this returns true, so without
+/// the detour the game records and runs what it does unmodified.
+pub fn detour_hbao(module: &ModuleInfo) -> bool {
+    const HBAO_SIG: &str = "48 89 5C 24 08 48 89 7C 24 10 55 48 8D AC 24 F0 FE FF FF";
+    let tag = "rt (HBAO+ command)";
+    HBAO.get_or_init(|| {
+        let at = find(module, &SignatureHook { tag, signature: HBAO_SIG, offset: 0 })?;
+        let original = detour_at(module, tag, at, hbao as *const u8)?;
+        Some(unsafe { std::mem::transmute::<usize, Command>(original) })
+    })
+    .is_some()
 }

@@ -20,7 +20,7 @@ use windows::core::Interface;
 use super::super::gpu::{Buffer, Res, err, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
-use super::{Draw, Mesh, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply, tracing};
+use super::{Draw, Mesh, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply};
 use crate::fixes::commands;
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
@@ -305,9 +305,9 @@ fn record(ctx: &Context, kind: i32) {
 /// Records a marker of `kind` while a traced pass reflects, and returns
 /// whether it did.
 fn record_marker(ctx: &Context, kind: i32) -> bool {
-    // A traced pass is on only once the HBAO+ detour, which takes the
-    // markers, has run.
-    let on = REFLECT.load(Relaxed) && tracing();
+    // The hooks that call this go in only once the HBAO+ command's detour,
+    // which takes the markers, is in.
+    let on = reflecting();
     if on {
         record(ctx, kind);
     }

@@ -85,11 +85,10 @@ const DRAW_3D_FN: usize = 1;
 const CLOSE_FN: usize = 2;
 const EXECUTE_FN: usize = 3;
 const PENDING_BIND_FN: usize = 4;
-const HBAO_FN: usize = 5;
-const FLUSH_FN: usize = 6;
-const STEP_FN: usize = 7;
-const POST_FN: usize = 8;
-const DETOURS: usize = 9;
+const FLUSH_FN: usize = 5;
+const STEP_FN: usize = 6;
+const POST_FN: usize = 7;
+const DETOURS: usize = 8;
 
 static ORIGINALS: [OnceLock<Fn4>; DETOURS] = [const { OnceLock::new() }; DETOURS];
 static LIMITER: OnceLock<LimiterFn> = OnceLock::new();
@@ -898,8 +897,10 @@ unsafe extern "system" fn pending_bind(a: usize, b: usize, c: usize, d: usize) -
     unsafe { original(PENDING_BIND_FN)(a, b, c, d) }
 }
 
-/// Also where the ray-traced passes run, in place of HBAO+ or after it. The
-/// HBAO+ bucket's timestamps bracket the whole command: the tracer submits
+/// Runs `command`, the replay of an HBAO+ command, between two GPU
+/// timestamps of the HBAO+ bucket; called by ray tracing's detour of
+/// `FUN_1400175e0`, where the ray-traced passes run in place of HBAO+ or
+/// after it. The timestamps bracket the whole command: the tracer submits
 /// its Vulkan work between DXVK's flush of the work before it and the work
 /// after, on the same queue, so the bucket holds the traced passes too. It
 /// is an upper bound on them: the closing mark runs only once DXVK submits
@@ -907,12 +908,12 @@ unsafe extern "system" fn pending_bind(a: usize, b: usize, c: usize, d: usize) -
 /// the traced passes counts here (and, with Delete keeping HBAO+, the idle
 /// while the game thread records HBAO+ and the tracer's frame). The `rt gpu:`
 /// line holds the passes alone; the two agree when the verdict is gpu.
-unsafe extern "system" fn hbao(a: usize, b: usize, c: usize, d: usize) -> usize {
+pub fn time_hbao(command: impl FnOnce() -> usize) -> usize {
     let on = ON.load(Relaxed);
     if on {
         with(|p| p.mark((HBAO_LABEL, HBAO)));
     }
-    let result = super::rt::around_hbao(a, b, || unsafe { original(HBAO_FN)(a, b, c, d) });
+    let result = command();
     if on {
         with(|p| p.mark(p.tag));
     }
@@ -1061,7 +1062,6 @@ pub fn install(module: &ModuleInfo) -> bool {
     const CLOSE_SIG: &str = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 63 DA 33 F6";
     const EXECUTE_SIG: &str = "40 55 41 57 48 8D 6C 24 F8";
     const PENDING_BIND_SIG: &str = "48 89 5C 24 18 55 56 57 48 8B EC";
-    const HBAO_SIG: &str = "48 89 5C 24 08 48 89 7C 24 10 55 48 8D AC 24 F0 FE FF FF";
     const FLUSH_SIG: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 8B 81 48 1F 00 00";
     const STEP_SIG: &str = "48 89 5C 24 18 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 20 FF FF FF";
     const POST_SIG: &str = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 \
@@ -1085,7 +1085,6 @@ pub fn install(module: &ModuleInfo) -> bool {
         Some(close_at),
         Some(execute_at),
         Some(pending_bind_at),
-        Some(hbao_at),
         Some(flush_at),
         Some(step_at),
         Some(post_at),
@@ -1103,7 +1102,6 @@ pub fn install(module: &ModuleInfo) -> bool {
         site(CLOSE_SIG),
         site(EXECUTE_SIG),
         site(PENDING_BIND_SIG),
-        site(HBAO_SIG),
         site(FLUSH_SIG),
         site(STEP_SIG),
         site(POST_SIG),
@@ -1124,6 +1122,10 @@ pub fn install(module: &ModuleInfo) -> bool {
         return false;
     }
     let _ = TICKS_PER_MS.set(hz as f64 / 1000.0);
+    // Ray tracing's own detour, which calls `time_hbao`; without ray tracing nothing else installs it.
+    if !super::rt::detour_hbao(module) {
+        return false;
+    }
     let _ = CONTEXT_LOCK.set(unsafe {
         (std::mem::transmute::<usize, LockFn>(lock), std::mem::transmute::<usize, LockFn>(unlock))
     });
@@ -1133,7 +1135,6 @@ pub fn install(module: &ModuleInfo) -> bool {
         (CLOSE_FN, close_at, close as Fn4),
         (EXECUTE_FN, execute_at, execute as Fn4),
         (PENDING_BIND_FN, pending_bind_at, pending_bind as Fn4),
-        (HBAO_FN, hbao_at, hbao as Fn4),
         (FLUSH_FN, flush_at, flush as Fn4),
         (STEP_FN, step_at, step as Fn4),
         (POST_FN, post_at, post as Fn4),

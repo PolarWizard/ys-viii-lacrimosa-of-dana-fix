@@ -930,7 +930,8 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
 /// with the debug view on, the frame's model draws are traced over the scene
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
-/// The profiler's detour of `Cmd14_HBAO` calls this around the original.
+/// Ray tracing's detour of `Cmd14_HBAO` ([`super::detour_hbao`]) calls this
+/// around the original.
 /// While anything traces, the command is recorded whatever the game's
 /// Ambient Occlusion option and the area's occlusion strength
 /// ([`follow_switches_over_ao_option`]), so `pass` runs only while that
@@ -2640,9 +2641,9 @@ impl Tracer {
 /// before the commands run. The bound vertex shader is entry `R+0x1ec8` of
 /// the shader table `**(R+0x4098)` (0x48 bytes per entry, file name first).
 /// The instance stream (`R+0x648f0`) is set for instanced foliage. Command 14
-/// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; the
-/// profiler already detours it, so the view runs from that detour through
-/// [`around_hbao`]. Its payload holds the frame's projection at +0x18
+/// (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is drawn; ray
+/// tracing detours it ([`super::detour_hbao`]), and the view runs from that
+/// detour through [`around_hbao`]. Its payload holds the frame's projection at +0x18
 /// (row-major), which it copies into HBAO+'s depth input; `Post_HbaoPlus`
 /// (0x140282720) records it from the scene's +0x1e18, and gives HBAO+ an
 /// identity world-to-view matrix (+0x58), as the normals are in view space.
