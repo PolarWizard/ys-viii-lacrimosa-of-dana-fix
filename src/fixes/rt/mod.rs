@@ -10,7 +10,7 @@ mod vulkan;
 pub use gpu::LIVE;
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -213,8 +213,8 @@ pub fn enable(occlusion: bool, shadows: bool, reflections: bool) {
 /// installs the Vulkan hooks that add ray tracing to the device DXVK is about
 /// to create.
 pub fn before_device_creation() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
         if ENABLED.load(Relaxed) && d3d11_is_wrapped() {
             vulkan::install();
         }
