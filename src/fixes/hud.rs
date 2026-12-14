@@ -1,6 +1,7 @@
 //! Keeping the 2D pass in the fit rect, placing world-anchored UI over what it
-//! belongs to, also in the side areas, and the one 2D element whose geometry
-//! depends on the camera aspect: the full-screen map's fog of war.
+//! belongs to, also in the side areas, drawing the fishing speed lines across
+//! the whole screen, and the one 2D element whose geometry depends on the
+//! camera aspect: the full-screen map's fog of war.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
@@ -343,6 +344,112 @@ pub fn show_world_ui_in_side_areas(module: &ModuleInfo, w: i32, h: i32, region: 
         && scope(sights + SIGHTS_OPEN, sights + SIGHTS_CLOSE, PROJECTED_INSIDE)
 }
 
+/// One vertex of the fishing speed lines: ARGB colour, canvas x and y, and a
+/// word the draw does not change.
+#[repr(C)]
+struct RayVertex {
+    colour: u32,
+    x: f32,
+    y: f32,
+    _rest: u32,
+}
+
+/// Moves the speed-line triangles onto a full-screen viewport `aspect` times
+/// as wide as the fit rect, so that each ray keeps its size in pixels around
+/// the screen centre, and pushes the far end of each ray out along its own
+/// triangle, with the alpha the ray reaches there, until it clears the
+/// screen's corners.
+fn widen_rays(rays: &mut [RayVertex], aspect: f32) {
+    // Rays run from 0.375 to 2 half-sizes out and are at most 8 degrees wide,
+    // so a far edge is at least 2 cos 4 = 1.995 half-sizes out.
+    let reach = (((aspect * aspect + 1.0).sqrt() - 0.375) / (1.995 - 0.375)).max(1.0);
+    for ray in rays.as_chunks_mut::<3>().0 {
+        let (x0, y0) = (ray[0].x, ray[0].y);
+        for v in &mut ray[1..] {
+            v.x = x0 + (v.x - x0) * reach;
+            v.y = y0 + (v.y - y0) * reach;
+            let alpha = ((v.colour >> 24) as f32 * reach).round().min(255.0) as u32;
+            v.colour = v.colour & 0xff_ffff | alpha << 24;
+        }
+        for v in ray {
+            v.x = 960.0 + (v.x - 960.0) / aspect;
+        }
+    }
+}
+
+/// Draws the fishing speed lines, the white rays that wash over the screen
+/// while the player reels a fish in, across the whole screen at their 16:9
+/// size.
+///
+/// # How it was found
+///
+/// `FUN_1401525e0` runs every fishing step and, while the rays' alpha at
+/// fishing manager +0x326c is above 0, fills the buffer at +0x3260 (count
+/// +0x3268) with up to 360 triangles around the full circle, each with its
+/// apex 0.375 half-sizes from the canvas centre (960, 540) at alpha 0 and
+/// its far edge 2 half-sizes out at alpha 0x20, between 1 and 8 degrees
+/// wide. `FUN_140159f20`, the fishing GUI draw in the HUD (RSI the fishing
+/// manager), allocates a copy in the frame arena with `FUN_1400169b0`,
+/// copies the buffer into it with `FUN_140530d30` and draws the copy with
+/// `FUN_1401d9b50`, so the fit-rect viewport cuts the rays off at the side
+/// areas. RDI holds the copy and R8D the triangle count; the global the
+/// draw loads holds the object whose +0x10 is the renderer (the draw passes
+/// that +0x10 to the render-state setter `FUN_14002d430`):
+///
+/// ```text
+/// CALL FUN_1400169b0             ; (0x140159f7e) frame-arena allocation, RAX the copy
+/// ...
+/// MOV  RDX,[RSI+0x3260]          ; the rays
+/// MOV  RDI,RAX
+/// ...
+/// CALL FUN_140530d30             ; (0x140159fbc) memcpy of the rays into the copy
+/// ...
+/// MOV  RCX,[DAT_1406ca9d0]
+/// ...
+/// MOV  dword ptr [RSP+0x20],EBP  <- hook (0x14015a00d): rays, full-screen viewport
+/// MOV  RDX,RDI
+/// CALL FUN_1401d9b50             ; draws the copy
+/// LEA  RDI,[RSI+0x25d0]          <- hook (0x14015a019): fit-rect viewport (also the no-rays branch target)
+/// ```
+///
+/// # Why it works
+///
+/// The 2D vertices are converted relative to the viewport active at replay,
+/// so under a full-screen viewport the canvas spans the screen, `aspect` =
+/// screen width / fit-rect width times wider than in the fit rect. Pulling
+/// every x towards 960 by that factor puts each ray where it was in pixels,
+/// centred on the screen. The far edges then end inside the corners of a
+/// screen wider than about 3:1, so they are pushed out by scaling each far
+/// vertex away from its triangle's apex; the colour is interpolated linearly
+/// from the apex's alpha 0, so scaling the far alpha by the same factor keeps
+/// the alpha at every point that was drawn before. The copy is the frame's
+/// own, so the rays the game keeps are never changed. Re-recording the fit
+/// rect on frames without rays changes nothing.
+pub fn widen_fishing_speed_lines(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const RAYS_DRAW_SIG: &str = "48 8B 0D ?? ?? ?? ??    B8 56 55 55 55    F7 AE 68 32 00 00    89 6C 24 30    \
+         48 81 C1 90 87 06 00    44 8B C2    89 5C 24 28    41 C1 E8 1F    45 33 C9    44 03 C2    89 6C 24 20    \
+         48 8B D7    E8 ?? ?? ?? ??    48 8D BE D0 25 00 00";
+    const BEFORE_DRAW: usize = 46;
+    const AFTER_DRAW: usize = 58;
+
+    let sig = SignatureHook { tag: "fishing_speed_lines", signature: RAYS_DRAW_SIG, offset: 0 };
+    let Some(site) = find(module, &sig) else {
+        return false;
+    };
+    let global = rip_target(site, 3, 7);
+    let renderer = move || unsafe { read::<usize>(global) } + 0x10;
+    let (x, y, fit_w, fit_h) = region;
+    let aspect = w as f32 / fit_w as f32;
+    // The fit rect goes back in first, so a failed install never leaves the pass full-screen.
+    hook_at(module, sig.tag, site + AFTER_DRAW, move |_| {
+        commands::record_viewport(renderer(), x, y, fit_w, fit_h);
+    }) && hook_at(module, sig.tag, site + BEFORE_DRAW, move |ctx| {
+        let count = ctx.r8 as u32 as usize * 3;
+        widen_rays(unsafe { std::slice::from_raw_parts_mut(ctx.rdi as *mut RayVertex, count) }, aspect);
+        commands::record_viewport(renderer(), 0, 0, w, h);
+    })
+}
+
 /// Makes the fit rect span the whole screen (`[hud] enable = false`): 3D and
 /// 2D alike are drawn full-width, with the 2D stretched.
 ///
@@ -451,5 +558,36 @@ mod tests {
             }
         }
         assert_eq!(quad_centre(NO_SCOPE, 3840.0), None);
+    }
+
+    #[test]
+    fn speed_lines_keep_their_size_and_clear_the_corners() {
+        // Rays as FUN_1401525e0 builds them, 8 degrees wide, around the corner of 32:9 (2, 1 half-sizes).
+        let at = |angle: f32, r: f32, alpha: u32| RayVertex {
+            colour: alpha << 24 | 0xff_ffff,
+            x: (angle.cos() * r + 1.0) * 960.0,
+            y: (1.0 - angle.sin() * r) * 540.0,
+            _rest: 0,
+        };
+        let (w, fit_w) = (7680.0, 3840.0);
+        let corner = 1.0f32.atan2(2.0);
+        for step in 0..=8 {
+            let a = corner + (step as f32 - 8.0).to_radians();
+            let b = a + 8f32.to_radians();
+            let vanilla = [at(a, 0.375, 0), at(b, 2.0, 0x20), at(a, 2.0, 0x20)];
+            let mut rays = [at(a, 0.375, 0), at(b, 2.0, 0x20), at(a, 2.0, 0x20)];
+            widen_rays(&mut rays, w / fit_w);
+            // Full screen: 1920 canvas units span w pixels; fit rect: they span fit_w from (w - fit_w) / 2.
+            let apex = |v: &RayVertex| v.x * w / 1920.0;
+            assert!((apex(&rays[0]) - ((w - fit_w) / 2.0 + vanilla[0].x * fit_w / 1920.0)).abs() < 0.01);
+            assert_eq!(rays[0].y, vanilla[0].y);
+            for t in 0..=10 {
+                let t = t as f32 / 10.0;
+                let x = rays[1].x + (rays[2].x - rays[1].x) * t;
+                let y = rays[1].y + (rays[2].y - rays[1].y) * t;
+                assert!(!(0.0..=1920.0).contains(&x) || !(0.0..=1080.0).contains(&y));
+            }
+            assert_eq!(rays[1].colour >> 24, 37);
+        }
     }
 }
