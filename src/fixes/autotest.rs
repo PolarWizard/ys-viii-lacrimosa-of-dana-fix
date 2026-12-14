@@ -599,6 +599,18 @@ fn run(commands: &Path, shots: &Path) {
     }
 }
 
+/// `name` in the shots folder, or `None`, logged, unless it is a bare file
+/// name: this DLL's own files pass the save guard, which watches only
+/// ys8.exe's imports, and a joined absolute or `..` path would leave the
+/// folder.
+fn in_shots(shots: &Path, name: &str) -> Option<PathBuf> {
+    if Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)) {
+        return Some(shots.join(name));
+    }
+    log_error(&format!("autotest: not a bare file name: {name}"));
+    None
+}
+
 fn execute(line: &str, shots: &Path) {
     let mut words = line.split_whitespace();
     let command = words.next().unwrap_or("");
@@ -622,7 +634,8 @@ fn execute(line: &str, shots: &Path) {
         }
         "wait" => sleep(arg(0, 0)),
         "shadowmap" => {
-            let path = shots.join(args.first().copied().unwrap_or("shadow")).with_extension("raw");
+            let Some(path) = in_shots(shots, args.first().copied().unwrap_or("shadow")) else { return };
+            let path = path.with_extension("raw");
             *SHADOW_DUMP.lock().unwrap() = Some((path, arg(1, 1024).clamp(16, 8192) as u32));
             for _ in 0..500 {
                 sleep(20);
@@ -682,7 +695,7 @@ fn execute(line: &str, shots: &Path) {
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;
-            let prefix = shots.join(args.first().copied().unwrap_or("shot"));
+            let Some(prefix) = in_shots(shots, args.first().copied().unwrap_or("shot")) else { return };
             *BURST.lock().unwrap() = Some(Burst { prefix, frames, region, staged: Vec::new() });
             // A burst is written once its last frame is copied.
             for _ in 0..1000 {
@@ -840,7 +853,7 @@ fn execute(line: &str, shots: &Path) {
             ));
         }
         "dump" => {
-            let path = shots.join(format!("{}.dmp", args.first().copied().unwrap_or("hang")));
+            let Some(path) = in_shots(shots, &format!("{}.dmp", args.first().copied().unwrap_or("hang"))) else { return };
             match dump(&path) {
                 Ok(()) => log(&format!("autotest: wrote {}", path.display())),
                 Err(e) => log_error(&format!("autotest: dump failed: {e}")),
