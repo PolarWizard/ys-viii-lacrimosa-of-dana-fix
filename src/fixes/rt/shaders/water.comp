@@ -11,9 +11,9 @@
 // depth buffer holds the sky and no such water lies, a second ray looks for
 // the backdrop's sea, which the game draws before the main pass clears the
 // depth buffer, no farther than the backdrop's own depth there, so the sea
-// behind an island or the far shore is not found. Water mirrors
-// about world up, so the slightly tilted triangles of a level stretch mirror
-// one continuous image instead of one with a seam at each polygon edge. The
+// behind an island or the far shore is not found. Water mirrors about world
+// up, so the slightly tilted triangles of a level stretch mirror one
+// continuous image instead of one with a seam at each polygon edge. The
 // reflected ray goes into the static scene. A hit is mirrored only where the
 // screen shows it: it lies on screen, the depth buffer there is at its
 // distance, and it is clear of the screen's edges; it takes the scene colour
@@ -26,30 +26,30 @@
 // last saw in its direction, kept in the recall, where the surface seen there
 // lies at the hit, and else its pixel keeps the water's own; toward the
 // screen's edges the screen's colour gives way to the recall's, and the
-// weight fades at the depth tolerance, so those regions have no hard
-// borders. A miss takes the sky where its direction lies on screen, with the
-// far scenery the depth buffer holds as sky (the trees and hills past the
-// traced scene); else the sky the camera last saw in that direction, kept in
-// the recall too; else the running average of the sky seen since the last
-// camera cut. Toward the screen's edges one gives way to the next, so the
-// reflection of what the camera tilts off stays. Where none of the three
-// holds sky, in a cave or a room, the pixel keeps the water's own colour.
-// A miss whose start the eye cannot see takes none: at the foot of a
-// rock face rising from the water, the start lifted off the water can be
-// inside the rock, and the ray leaves the scene through its back; such a
-// pixel keeps the water's own colour, not a pale line of sky along the
-// shore. The eye's check passes back faces, as the game's rasterizer culls
-// them, so a rock's shell the camera sits inside hides no water the game
-// shows; the eye still meets a rock holding the start by its front. The
-// water's ripples, read as the slope of its own colour, tilt the mirror a
-// little, so it is not a sharp copy of upright things over moving water. The
-// reflection is blended in by Schlick's Fresnel for water (F0 0.02), weak
-// looking down and strong at grazing angles, and fades out as the
-// surface turns steep (rapids, falls), whose white water does not mirror.
-// With the debug view on, water is shown cyan instead. Only water pixels are
-// read and written: the output already holds the scene colour, copied into
-// it, so the rectangle copied back leaves every other pixel as it was. The
-// counts the test harness reads are kept only when COUNT is set.
+// weight fades at the depth tolerance, so those regions have no hard borders.
+// A miss takes the sky where its direction lies on screen, with the far
+// scenery the depth buffer holds as sky (the trees and hills past the traced
+// scene); else the sky the camera last saw in that direction, kept in the
+// recall too; else the running average of the sky seen since the last camera
+// cut. Toward the screen's edges one gives way to the next, so the reflection
+// of what the camera tilts off stays. Where none of the three holds sky, in a
+// cave or a room, the pixel keeps the water's own colour. A miss whose start
+// the eye cannot see takes none: at the foot of a rock face rising from the
+// water, the start lifted off the water can be inside the rock, and the ray
+// leaves the scene through its back; such a pixel keeps the water's own
+// colour, not a pale line of sky along the shore. The eye's check passes back
+// faces, as the game's rasterizer culls them, so a rock's shell the camera
+// sits inside hides no water the game shows; the eye still meets a rock
+// holding the start by its front. The water's ripples, read as the slope of
+// its own colour, tilt the mirror a little, so it is not a sharp copy of
+// upright things over moving water. The reflection is blended in by Schlick's
+// Fresnel for water (F0 0.02), weak looking down and strong at grazing
+// angles, and fades out as the surface turns steep (rapids, falls), whose
+// white water does not mirror. With the debug view on, water is shown cyan
+// instead. Only water pixels are read and written: the output already holds
+// the scene colour, copied into it, so the rectangle copied back leaves every
+// other pixel as it was. The counts the test harness reads are kept only when
+// COUNT is set.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
 layout(constant_id = 1) const int RECALL_WIDTH = 2048;
@@ -245,12 +245,14 @@ void main() {
         vec3 dir = normalize(ahead.xyz / ahead.w);
         // The ray stops at the surface the depth buffer holds, so water behind
         // it is not found, and most rays end before reaching the water at all
-        // (the sky is infinitely far). Past it only by the gap between the
-        // depth buffer's points and the traced surfaces they are on, as the
-        // water's vertex shaders draw its vertices unmoved: a rock face rising
-        // from the water is nearer than the water's plane behind it by little
-        // just above the waterline, and a longer stretch takes that rock for
-        // water, whose reflected ray starts behind the rock face.
+        // (the sky is infinitely far). Where a water draw tests depth and
+        // writes none, the depth buffer's point at its pixel is the bed
+        // behind the water. The ray reaches past that point only a
+        // little, for water that touches its bed and for water that does
+        // write depth: a rock face rising from the water is nearer than the
+        // water's plane behind it by little just above the waterline, and a
+        // longer reach takes that rock for water, whose reflected ray starts
+        // behind the rock face.
         float shown = shownDistance(px, size);
         rayQueryEXT q;
         rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, NEAR_WATER, vec3(0.0), 0.0, dir, shown < 0.0 ? 1.0e7 : shown * 1.003 + 0.01);
