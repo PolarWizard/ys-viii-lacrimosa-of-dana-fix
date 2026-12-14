@@ -92,7 +92,7 @@ fn main(this_module: HMODULE) {
             report("quick start", fixes::quickboot::install(&module));
         }
         let Some((w, h)) = config::resolve_resolution(&config) else {
-            log_error("main: no resolution to work with, mod not applied");
+            log_error("main: no resolution to work with, the remaining fixes are not applied");
             return;
         };
         report("resolution", fixes::resolution::force_resolution(&module, w, h));
@@ -143,7 +143,7 @@ fn main(this_module: HMODULE) {
         // At 16:9 and narrower the game's own layout is already right.
         let (w, h) = (w as i32, h as i32);
         if w * 9 <= h * 16 {
-            log(&format!("main: {w}x{h} is not wider than 16:9, only the resolution is forced"));
+            log(&format!("main: {w}x{h} is not wider than 16:9, the widescreen fixes are not needed"));
             return;
         }
         let aspect = w as f32 / h as f32;
