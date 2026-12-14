@@ -169,8 +169,11 @@ void main() {
     vec3 origin = surface + n * (0.01 + 0.002 * distance);
     uint cell = uint(h.x & 3) + 4u * uint(h.y & 3);
     float open = 0.0;
-    float lift = fract(float(frame) * 0.7548777);
-    float spin = fract(float(frame) * 0.5698403);
+    // The R2 point's fractions, frame times 0.7548777 and 0.5698403, as
+    // 32-bit integer products, which wrap exactly: a float product has no
+    // fraction bits left once the frame count nears 2^24.
+    float lift = float((frame * 3242174889u) >> 8) / 16777216.0;
+    float spin = float((frame * 2447445414u) >> 8) / 16777216.0;
     for (uint k = 0u; k < count; k++) {
         uint i = first + k * stride;
         // Ray i in quarter i, turned by the cell's sixteenth of a quarter
