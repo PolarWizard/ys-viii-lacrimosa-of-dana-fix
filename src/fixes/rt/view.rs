@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, offset_of};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -1352,6 +1352,16 @@ struct LeafRecord {
     size: [u16; 2],
     one_sided: u32,
 }
+
+// The shaders read these by fixed offsets: `leaf.glsl`'s `Leaf`; the push
+// constants, whose `fog` ends the composite's block and whose `records` the
+// debug view reads at `layout(offset = 168)`; and the 64-byte instances the
+// instance buffers are sized by.
+const _: () = {
+    assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24);
+    assert!(offset_of!(Params, fog) == 160 && offset_of!(Params, records) == 168 && size_of::<Params>() == 176);
+    assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
+};
 
 /// A mesh seen for the first time this frame, on its way into the cache.
 struct Fresh {
