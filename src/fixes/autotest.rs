@@ -40,9 +40,9 @@
 //!   ambient occlusion strength in memory, written again every frame and
 //!   after every map change; without a value it stops and puts back the
 //!   area's own.
-//! - `aoshow 0|1|2|3|4`: the scene, the occlusion alone, the frames
-//!   averaged, the points held, HBAO+ alone. `aofull 0|1`: 1 casts every
-//!   occlusion ray at every point.
+//! - `aoshow 0|1|2|3|4|5`: the scene, the occlusion alone, the frames
+//!   averaged, the points held, HBAO+ alone, the normals target's blue.
+//!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //! - `shsoft <degrees>`: the traced sun shadows' soft radius, 0 hard-edged.
 //!   `shscale <scale> <radius>`: their trace scale and sun radius in
 //!   degrees; 0 keeps the built-in ones. `shrows 1|4`: 1 forces one shadow

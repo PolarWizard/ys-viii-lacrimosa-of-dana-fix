@@ -1806,6 +1806,8 @@ impl Tracer {
             return;
         }
         drop(water::to_build());
+        #[cfg(feature = "autotest")]
+        LAST_POOL.iter().for_each(|stat| stat.store(0, Relaxed));
         unsafe {
             water::release(&d, &self.accel);
             shadow::release();
