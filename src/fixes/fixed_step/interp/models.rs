@@ -580,7 +580,7 @@ pub(super) fn take_summary() -> String {
     with(|m| {
         let s = std::mem::take(&mut m.stats);
         format!(
-            "{} model roots, {} roots with {} nodes and {} actors blended in the last draw, {} actor snaps{}, \
+            "{} model roots, {} roots with {} nodes and {} actors blended in the last draw, {} root snaps{}, \
              {} held by the move or turn limit, {} off-step poses, {} frees in the draw window, \
              largest root move {:.3}",
             m.roots.len(),
