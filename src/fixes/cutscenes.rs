@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use grapnel::Context;
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, read, rip_target};
 
 /// The renderer of the game manager (GameMain) a cutscene draw runs on:
 /// GameMain+0x1e00 is the game object, whose +0x28 is the renderer.
@@ -322,6 +322,9 @@ static SCRIPT_FADES: OnceLock<ScriptFades> = OnceLock::new();
 /// The portrait manager's offset in the game object, whose +0x28 is the
 /// renderer and +0x38 the texture manager.
 const PORTRAIT_MANAGER: usize = 0x2e92c0;
+/// A portrait slot's layer, in its entry in the manager, and the entry size.
+const PORTRAIT_LAYER: usize = 0x44;
+const PORTRAIT_ENTRY: usize = 0x90;
 
 #[allow(clippy::too_many_arguments)] // Mirrors the game function it replaces.
 unsafe extern "system" fn portrait_quad(
@@ -349,7 +352,8 @@ unsafe extern "system" fn portrait_quad(
     let draw =
         || unsafe { original(manager, slot, pass, x0, y0, x1, y1, u0, v0, u1, v1, depth, alpha, a14, a15, a16, a17) };
     let float = |arg: u64| f32::from_bits(arg as u32);
-    if !(x0 <= 0.0 && float(y0) <= 0.0 && float(x1) >= 1920.0 && float(y1) >= 1080.0) {
+    let layer = unsafe { read::<i32>(manager as usize + PORTRAIT_LAYER + slot as u32 as usize * PORTRAIT_ENTRY) };
+    if layer == 0 || !(x0 <= 0.0 && float(y0) <= 0.0 && float(x1) >= 1920.0 && float(y1) >= 1080.0) {
         return draw();
     }
     let game = manager as usize - PORTRAIT_MANAGER;
@@ -392,8 +396,12 @@ unsafe extern "system" fn portrait_quad(
 /// entry's alpha byte / 255; `FUN_14034df70` converts the quad with
 /// hard-coded 960/540, i.e. relative to the viewport. Its first argument is the
 /// portrait manager, which GameMain's init (`FUN_140291820`) passes as game
-/// object +0x2e92c0. Filled rects come from `FUN_140006eb0`, reached through
-/// the jump at the end of its integer wrapper `FUN_140006e80`:
+/// object +0x2e92c0, and its second the slot, whose entry (manager + slot *
+/// 0x90) holds the layer at +0x44. The 2D pass's `FUN_14034ece0(mgr, 0)` draws
+/// layers 1 to 20 and 999; the 3D pass draws layer 0 into the scene render
+/// target, through `FUN_14034ece0(mgr, 1)` at 0x14028ecb3 in `FUN_14028e4b0`.
+/// Filled rects come from `FUN_140006eb0`, reached through the jump at the end
+/// of its integer wrapper `FUN_140006e80`:
 ///
 /// ```text
 /// MOVD     XMM5,[RSP+0x28]     ; y1
@@ -406,8 +414,11 @@ unsafe extern "system" fn portrait_quad(
 ///
 /// # Why it works
 ///
-/// The detour acts only on quads covering the whole canvas. A fade card's
-/// UVs exceed 1, so it is drawn between a full-screen viewport and the fit rect
+/// Layer 0 is drawn as the game draws it: it lands in the scene render
+/// target, which already spans the screen, and a viewport recorded there would
+/// also squeeze the 3D pass's draws that follow it. Of the other layers the
+/// detour acts only on quads covering the whole canvas. A fade card's UVs
+/// exceed 1, so it is drawn between a full-screen viewport and the fit rect
 /// (the technique of [`commands::full_screen_between`]) and spans the screen.
 /// Art keeps the fit rect; under a full-screen viewport the side areas are
 /// canvas x 0..s and 1920-s..1920 with s = fit_x * 1920 / W, so two black
