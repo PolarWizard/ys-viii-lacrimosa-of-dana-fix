@@ -92,7 +92,7 @@ fn after_create(ctx: &mut Context) {
             )
         });
         log_warn(&format!(
-            "swap chain: flip model refused ({:#010x}); the game's own swap chain: {:#010x}",
+            "swap chain (flip model): refused ({:#010x}); the game's own swap chain: {:#010x}",
             hr.0 as u32, retry.0 as u32
         ));
         ctx.rax = u64::from(retry.0 as u32);
@@ -101,7 +101,7 @@ fn after_create(ctx: &mut Context) {
     let desc = unsafe { read::<DXGI_SWAP_CHAIN_DESC>(creation.desc) };
     let tearing = desc.Flags & ALLOW_TEARING != 0;
     log(&format!(
-        "swap chain: flip model, {} buffers, tearing {}",
+        "swap chain (flip model): {} buffers, tearing {}",
         desc.BufferCount,
         if tearing { "allowed while VSync is off in a window" } else { "not supported" }
     ));
@@ -115,9 +115,9 @@ fn after_create(ctx: &mut Context) {
         Ok(hook) => {
             let _ = PRESENT.set(unsafe { std::mem::transmute::<usize, PresentFn>(hook.original::<usize>()) });
             CHAIN.store(chain, Relaxed);
-            log(&format!("swap chain : Detoured IDXGISwapChain::Present @ {present_at:#x}"));
+            log(&format!("swap chain (flip model): Detoured IDXGISwapChain::Present @ {present_at:#x}"));
         }
-        Err(e) => log_error(&format!("swap chain : Failed to detour IDXGISwapChain::Present @ {present_at:#x}: {e}")),
+        Err(e) => log_error(&format!("swap chain (flip model): Failed to detour IDXGISwapChain::Present @ {present_at:#x}: {e}")),
     }
 }
 
@@ -139,7 +139,7 @@ unsafe extern "system" fn present(chain: *mut c_void, sync: u32, flags: DXGI_PRE
     };
     #[cfg(feature = "autotest")]
     super::autotest::present(chain);
-    let original = *PRESENT.get().expect("swap chain: Present detour called before its install finished");
+    let original = *PRESENT.get().expect("swap chain (flip model): Present detour called before its install finished");
     unsafe { original(chain, sync, flags) }
 }
 
@@ -224,7 +224,7 @@ pub fn use_flip_model(module: &ModuleInfo) -> bool {
     const AFTER_CREATE: usize = 0x15;
     const AT_RESIZE: usize = 0x1f;
 
-    let tag = "swap chain";
+    let tag = "swap chain (flip model)";
     let site = |signature| find(module, &SignatureHook { tag, signature, offset: 0 });
     let (Some(create), Some(resize)) = (site(CREATE_SIG), site(RESIZE_SIG)) else {
         return false;

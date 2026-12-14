@@ -87,7 +87,7 @@ unsafe extern "system" fn write_section(app: *const c_char, text: *const c_char,
     }
     let written = unsafe { WRITE_SECTION.get().unwrap()(app, text, file) };
     if written != 0 {
-        log(&format!("settings : wrote {}", unsafe { CStr::from_ptr(file) }.to_string_lossy()));
+        log(&format!("settings (written with the system save): wrote {}", unsafe { CStr::from_ptr(file) }.to_string_lossy()));
         *last = parts.map(<[u8]>::to_vec);
     }
     written
@@ -213,7 +213,7 @@ pub fn keep_beside_exe(module: &ModuleInfo) -> bool {
     let dir_len = path[..len].iter().rposition(|&b| b == b'\\');
     // A full buffer means a truncated path.
     let Some(dir_len) = dir_len.filter(|&n| n <= MAX_DIR && len < path.len()) else {
-        log_error(&format!("{tag} : exe folder unusable: {}", String::from_utf8_lossy(&path[..len])));
+        log_error(&format!("{tag}: exe folder unusable: {}", String::from_utf8_lossy(&path[..len])));
         return false;
     };
     let mut dir = path[..dir_len].to_vec();
@@ -224,7 +224,7 @@ pub fn keep_beside_exe(module: &ModuleInfo) -> bool {
     ) else {
         return false;
     };
-    log(&format!("{tag} : {}\\settings.ini", String::from_utf8_lossy(&dir[..dir_len])));
+    log(&format!("{tag}: {}\\settings.ini", String::from_utf8_lossy(&dir[..dir_len])));
     [load, save].into_iter().all(|site| {
         let dir = dir.clone();
         hook_at(module, tag, site, move |ctx| unsafe {

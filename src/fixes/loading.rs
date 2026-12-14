@@ -40,7 +40,7 @@ pub fn widen_loading_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
          45 33 C9    89 74 24 20    45 33 C0    8D 56 07";
     const AFTER_BIND: usize = 23;
 
-    let sig = SignatureHook { tag: "loading", signature: SCREEN_BIND_SIG, offset: AFTER_BIND };
+    let sig = SignatureHook { tag: "loading (full screen)", signature: SCREEN_BIND_SIG, offset: AFTER_BIND };
     inject_hook(module, &sig, move |ctx| {
         commands::record_viewport(ctx.rbx as usize, 0, 0, w, h);
     })

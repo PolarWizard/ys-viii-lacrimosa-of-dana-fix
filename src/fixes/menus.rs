@@ -75,9 +75,9 @@ pub fn fix_journal_page_turn(module: &ModuleInfo, h: i32) -> bool {
     const CURL_SIG: &str =
         "48 8B C4    55    56    57    41 54    41 55    41 56    41 57    48 8D A8 98 FD FF FF    48 81 EC 30 03 00 00";
 
-    let create = SignatureHook { tag: "journal_page_turn (create)", signature: CREATE_SIG, offset: 0 };
-    let bind = SignatureHook { tag: "journal_page_turn (bind)", signature: BIND_SIG, offset: AFTER_BIND_LOADS };
-    let curl = SignatureHook { tag: "journal_page_turn (curl)", signature: CURL_SIG, offset: 0 };
+    let create = SignatureHook { tag: "menus (journal page turn, create)", signature: CREATE_SIG, offset: 0 };
+    let bind = SignatureHook { tag: "menus (journal page turn, bind)", signature: BIND_SIG, offset: AFTER_BIND_LOADS };
+    let curl = SignatureHook { tag: "menus (journal page turn, curl)", signature: CURL_SIG, offset: 0 };
     let (Some(create_at), Some(bind_at), Some(curl_at)) = (find(module, &create), find(module, &bind), find(module, &curl))
     else {
         return false;

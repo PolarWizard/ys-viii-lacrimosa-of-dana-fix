@@ -88,7 +88,7 @@ pub fn remove_blob_shadows(module: &ModuleInfo) -> bool {
          E8 ?? ?? ?? ??    48 8B C8    E8 ?? ?? ?? ??    45 33 E4    84 C0    0F 85";
     const PC_SYSTEM_CALL: usize = 0xf;
 
-    let tag = "blob_shadows";
+    let tag = "shadows (blobs)";
     let (Some(draw), Some(call)) = (
         find(module, &SignatureHook { tag, signature: BLOB_DRAW_SIG, offset: 0 }),
         find(module, &SignatureHook { tag, signature: SHADOW_PASS_SIG, offset: PC_SYSTEM_CALL }),

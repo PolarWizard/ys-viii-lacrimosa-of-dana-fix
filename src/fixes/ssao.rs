@@ -112,24 +112,24 @@ pub fn match_render_size(module: &ModuleInfo) -> bool {
 
     let site = |tag, signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let (Some(descs), Some(generate_viewport), Some(generate_quad), Some(filter), Some(composite)) = (
-        site("ssao (targets)", DESCS_SIG, AFTER_DESCS),
-        site("ssao (generate viewport)", GENERATE_VIEWPORT_SIG, AFTER_VIEWPORT_ARGS),
-        site("ssao (generate quad)", GENERATE_QUAD_SIG, AFTER_QUAD_SIZE),
-        site("ssao (blur)", FILTER_VIEWPORT_SIG, AFTER_VIEWPORT_ARGS),
-        site("ssao (composite)", COMPOSITE_UV_SIG, AFTER_UV_STORES),
+        site("ssao (render size, targets)", DESCS_SIG, AFTER_DESCS),
+        site("ssao (render size, generate viewport)", GENERATE_VIEWPORT_SIG, AFTER_VIEWPORT_ARGS),
+        site("ssao (render size, generate quad)", GENERATE_QUAD_SIG, AFTER_QUAD_SIZE),
+        site("ssao (render size, blur)", FILTER_VIEWPORT_SIG, AFTER_VIEWPORT_ARGS),
+        site("ssao (render size, composite)", COMPOSITE_UV_SIG, AFTER_UV_STORES),
     ) else {
         return false;
     };
 
-    hook_at(module, "ssao (generate viewport)", generate_viewport, |ctx| {
+    hook_at(module, "ssao (render size, generate viewport)", generate_viewport, |ctx| {
         let ([w, h], _) = buffer_sizes();
         ctx.r9 = w as u64;
         unsafe { write(ctx.rsp as usize + VIEWPORT_HEIGHT_ARG, h) };
-    }) && hook_at(module, "ssao (generate quad)", generate_quad, |ctx| {
+    }) && hook_at(module, "ssao (render size, generate quad)", generate_quad, |ctx| {
         let ([w, h], _) = buffer_sizes();
         ctx.xmm0.f32()[0] = w as f32;
         ctx.xmm6.f32()[0] = h as f32;
-    }) && hook_at(module, "ssao (blur)", filter, |ctx| {
+    }) && hook_at(module, "ssao (render size, blur)", filter, |ctx| {
         let ([w, h], [half_w, half_h]) = buffer_sizes();
         ctx.r9 = half_w as u64;
         unsafe { write(ctx.rsp as usize + VIEWPORT_HEIGHT_ARG, half_h) };
@@ -137,14 +137,14 @@ pub fn match_render_size(module: &ModuleInfo) -> bool {
         ctx.xmm9.f32()[0] = half_h as f32;
         ctx.xmm11.f32()[0] = w as f32;
         ctx.xmm12.f32()[0] = h as f32;
-    }) && hook_at(module, "ssao (composite)", composite, |ctx| {
+    }) && hook_at(module, "ssao (render size, composite)", composite, |ctx| {
         let (_, [half_w, half_h]) = buffer_sizes();
         let corner = ctx.rsp as usize + UV_CORNER;
         unsafe {
             write(corner, half_w as f32);
             write(corner + 8, half_h as f32);
         }
-    }) && hook_at(module, "ssao (targets)", descs, |ctx| {
+    }) && hook_at(module, "ssao (render size, targets)", descs, |ctx| {
         let [w, h] = unsafe { read::<[i32; 2]>(ctx.rsi as usize + RENDER_SIZE_FIELD) };
         RENDER_SIZE[0].store(w, Relaxed);
         RENDER_SIZE[1].store(h, Relaxed);

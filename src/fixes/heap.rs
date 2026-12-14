@@ -83,10 +83,10 @@ pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
         let info = query(arena);
         if untouched_allocation(arena, size, &info) {
             ctx.r8 = 0;
-            log(&format!("heap (arena fill) : skipped, {} MB at {arena:#x} are fresh pages", size >> 20));
+            log(&format!("heap (arena fill): skipped, {} MB at {arena:#x} are fresh pages", size >> 20));
         } else {
             log(&format!(
-                "heap (arena fill) : kept, {} MB at {arena:#x} are not one fresh allocation (allocation {:#x}, \
+                "heap (arena fill): kept, {} MB at {arena:#x} are not one fresh allocation (allocation {:#x}, \
                  state {:#x}, type {:#x}, committed to {:#x}, first qword {:#x})",
                 size >> 20,
                 info.AllocationBase as usize,

@@ -47,14 +47,14 @@ pub fn force_resolution(module: &ModuleInfo, w: u32, h: u32) -> bool {
          E8 ?? ?? ?? ??    8B 44 24 ??    89 05 ?? ?? ?? ??";
     const AFTER_FETCH: usize = 13;
 
-    let sig = SignatureHook { tag: "force_resolution", signature: SETTINGS_FETCH_SIG, offset: AFTER_FETCH };
+    let sig = SignatureHook { tag: "resolution", signature: SETTINGS_FETCH_SIG, offset: AFTER_FETCH };
     inject_hook(module, &sig, move |ctx| {
         let settings = ctx.rax as usize;
         unsafe {
             write(settings + 0x8, w);
             write(settings + 0xc, h);
         }
-        log(&format!("force_resolution: rendering at {w}x{h}"));
+        log(&format!("resolution: rendering at {w}x{h}"));
     })
 }
 
@@ -85,7 +85,7 @@ unsafe extern "system" fn render_size(settings: usize, out: *mut [i32; 2]) -> *m
     let capped = cap_to_texture_limit(size);
     if capped != size {
         log_warn(&format!(
-            "cap_render_size: {}x{} exceeds {MAX_TEXTURE_SIDE} per side, rendering at {}x{}",
+            "resolution (render size cap): {}x{} exceeds {MAX_TEXTURE_SIDE} per side, rendering at {}x{}",
             size[0], size[1], capped[0], capped[1]
         ));
         unsafe { *out = capped };
@@ -132,7 +132,7 @@ unsafe extern "system" fn render_size(settings: usize, out: *mut [i32; 2]) -> *m
 pub fn cap_render_size(module: &ModuleInfo) -> bool {
     const RENDER_SIZE_SIG: &str = "48 8B 41 08    4C 8B C2    F2 0F 10 0D ?? ?? ?? ??    48 89 02    8B 51 14    85 D2";
 
-    let tag = "cap_render_size";
+    let tag = "resolution (render size cap)";
     let Some(entry) = find(module, &SignatureHook { tag, signature: RENDER_SIZE_SIG, offset: 0 }) else {
         return false;
     };
@@ -202,7 +202,7 @@ fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
 pub fn restore_window_position(module: &ModuleInfo) -> bool {
     const BLOCK_READS_SIG: &str = "8B 4B 04    0F B6 53 10    44 8B 4B 0C    44 8B 43 08";
 
-    let sig = SignatureHook { tag: "restore_window_position", signature: BLOCK_READS_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "resolution (window position)", signature: BLOCK_READS_SIG, offset: 0 };
     inject_hook(module, &sig, |ctx| {
         let block = ctx.rbx as usize;
         let [x, y, w, h] = unsafe { read::<[i32; 4]>(block) };
@@ -213,7 +213,7 @@ pub fn restore_window_position(module: &ModuleInfo) -> bool {
         let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let (cx, cy) = centered(screen, (w, h));
         unsafe { write(block, [cx, cy]) };
-        log_warn(&format!("restore_window_position: {x},{y} is on no monitor, opening the window at {cx},{cy}"));
+        log_warn(&format!("resolution (window position): {x},{y} is on no monitor, opening the window at {cx},{cy}"));
     })
 }
 

@@ -567,10 +567,10 @@ pub fn install(module: &ModuleInfo) -> bool {
     let _ = ORIGINALS.set(slots.map(|slot| unsafe { read::<usize>(slot) }));
     for (slot, (_, name, hook)) in slots.into_iter().zip(hooks) {
         write_code(slot, &hook.to_le_bytes());
-        log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
+        log(&format!("{tag}: Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
     }
     write_code(save, &[0xC3]);
-    log(&format!("{tag} : Game_SaveData returns at once @ {}+{:x}", module.name, module.rva(save)));
+    log(&format!("{tag}: Game_SaveData returns at once @ {}+{:x}", module.name, module.rva(save)));
     let _ = WARPS.set(Warps {
         alloc: unsafe { std::mem::transmute::<usize, _>(alloc) },
         count: rip_target(table + 3, 2, 6),

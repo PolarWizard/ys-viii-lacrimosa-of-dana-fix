@@ -65,10 +65,10 @@ pub fn unclamp_render_size(module: &ModuleInfo) -> Option<impl FnOnce() + '_> {
     const CLAMP_SIG: &str = "66 0F 2F 0D ?? ?? ?? ??    76 ??    C1 E1 04    B8 39 8E E3 38";
     const JBE_OFFSET: usize = 8;
 
-    let hit = find(module, &SignatureHook { tag: "render_size", signature: CLAMP_SIG, offset: 0 })?;
+    let hit = find(module, &SignatureHook { tag: "scene (render size)", signature: CLAMP_SIG, offset: 0 })?;
     Some(move || {
         write_code(hit + JBE_OFFSET, &[0xEB]);
-        log(&format!("render_size: 16:9 clamp disabled @ {}+{:x}", module.name, module.rva(hit + JBE_OFFSET)));
+        log(&format!("scene (render size): 16:9 clamp disabled @ {}+{:x}", module.name, module.rva(hit + JBE_OFFSET)));
     })
 }
 
@@ -105,13 +105,13 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce
 
     let hits = pattern_scan_all(module.address, ASPECT_STORE_SIG);
     if hits.is_empty() {
-        log_error("camera_aspect: 16/9 stores not found");
+        log_error("scene (camera aspect): 16/9 stores not found");
         return None;
     }
     Some(move || {
         for hit in hits {
             write_code(hit + IMM_OFFSET, &aspect.to_le_bytes());
-            log(&format!("camera_aspect: 16/9 -> {aspect:.4} @ {}+{:x}", module.name, module.rva(hit)));
+            log(&format!("scene (camera aspect): 16/9 -> {aspect:.4} @ {}+{:x}", module.name, module.rva(hit)));
         }
     })
 }
@@ -135,7 +135,7 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce
 /// 30/17: its terrain, fog of war, culling and icons are all laid out for that
 /// view, and they stretch across the screen together like the rest of the 2D.
 pub fn fix_title_aspect(module: &ModuleInfo, aspect: f32) -> bool {
-    let sig = SignatureHook { tag: "title_aspect", signature: TITLE_ASPECT_SIG, offset: AFTER_ASPECT_LOAD };
+    let sig = SignatureHook { tag: "scene (title aspect)", signature: TITLE_ASPECT_SIG, offset: AFTER_ASPECT_LOAD };
     inject_hook(module, &sig, move |ctx| ctx.xmm2.f32()[0] = aspect)
 }
 
@@ -183,7 +183,7 @@ pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
         "44 88 6C 24 20    48 8B CF    E8 ?? ?? ?? ??    45 33 C9    44 89 6C 24 20    41 8D 55 07";
     const AFTER_BIND: usize = 13;
 
-    let sig = SignatureHook { tag: "scene_viewport", signature: SCENE_BIND_SIG, offset: AFTER_BIND };
+    let sig = SignatureHook { tag: "scene (viewport)", signature: SCENE_BIND_SIG, offset: AFTER_BIND };
     inject_hook(module, &sig, move |ctx| {
         let cgame = unsafe { read::<usize>(ctx.r14 as usize + GM_CGAME) };
         let full_map_open = unsafe { read::<i32>(cgame + MAP_MODE) } == 1;
@@ -222,7 +222,7 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
         "E8 ?? ?? ?? ??    8B 15 ?? ?? ?? ??    8B 70 24    44 8B 70 28    44 8B 78 1C    44 8B 60 20";
     const AFTER_LOADS: usize = 26;
 
-    let sig = SignatureHook { tag: "screen_copy_uv", signature: FIT_LOADS_SIG, offset: AFTER_LOADS };
+    let sig = SignatureHook { tag: "scene (screen copy)", signature: FIT_LOADS_SIG, offset: AFTER_LOADS };
     inject_hook(module, &sig, move |ctx| {
         ctx.rsi = 0;
         ctx.r14 = 0;
@@ -275,7 +275,7 @@ pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const LOADING_BUFFER: usize = 0x648e0;
     const MENU_BUFFER: usize = 0x172180;
 
-    let sig = SignatureHook { tag: "screen_captures", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
+    let sig = SignatureHook { tag: "scene (screen captures)", signature: READBACK_CROP_SIG, offset: AFTER_CROP };
     inject_hook(module, &sig, move |ctx| {
         let destination = unsafe { read::<usize>(ctx.rdi as usize) };
         let buffer = |offset: usize| unsafe { read::<usize>(ctx.r13 as usize + offset) };
@@ -335,15 +335,15 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
 
     let site = |tag, signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let (Some(aspect_at), Some(begin), Some(end)) = (
-        site("title_aspect", TITLE_ASPECT_SIG, AFTER_ASPECT_LOAD),
-        site("title_scene", TITLE_3D_BEGIN_SIG, AFTER_BEGIN),
-        site("title_scene", TITLE_3D_END_SIG, AFTER_END),
+        site("scene (title, aspect)", TITLE_ASPECT_SIG, AFTER_ASPECT_LOAD),
+        site("scene (title)", TITLE_3D_BEGIN_SIG, AFTER_BEGIN),
+        site("scene (title)", TITLE_3D_END_SIG, AFTER_END),
     ) else {
         return false;
     };
     let renderer = |ctx: &Context| commands::game_renderer(ctx.rdi as usize);
-    commands::full_screen_between(module, "title_scene", begin, end, renderer, (w, h), region)
-        && hook_at(module, "title_aspect", aspect_at, move |ctx| ctx.xmm2.f32()[0] = aspect)
+    commands::full_screen_between(module, "scene (title)", begin, end, renderer, (w, h), region)
+        && hook_at(module, "scene (title, aspect)", aspect_at, move |ctx| ctx.xmm2.f32()[0] = aspect)
 }
 
 /// Draws the full-screen map's backdrop across the whole screen, and installs
@@ -396,8 +396,8 @@ pub fn fix_full_map(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32,
         "39 78 1C    66 0F 6E 58 24    0F 4F 50 1C    66 0F 6E 60 28    8B 40 20    3B C7    0F 5B DB    0F 4F C8    45 33 C0";
     const AFTER_RECT: usize = 28;
 
-    let backdrop = SignatureHook { tag: "full_map (terrain viewport)", signature: BACKDROP_SIG, offset: AFTER_BACKDROP };
-    let fog = SignatureHook { tag: "full_map (fog rect)", signature: FOG_RECT_SIG, offset: AFTER_RECT };
+    let backdrop = SignatureHook { tag: "scene (full-screen map, terrain viewport)", signature: BACKDROP_SIG, offset: AFTER_BACKDROP };
+    let fog = SignatureHook { tag: "scene (full-screen map, fog rect)", signature: FOG_RECT_SIG, offset: AFTER_RECT };
     let (Some(after_backdrop), Some(after_rect)) = (find(module, &backdrop), find(module, &fog)) else {
         return false;
     };

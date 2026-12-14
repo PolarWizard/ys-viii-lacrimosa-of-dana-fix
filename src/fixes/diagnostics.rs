@@ -239,7 +239,7 @@ pub fn write_full_crash_dumps(module: &ModuleInfo) -> bool {
         return false;
     };
     write_code(immediate, &DUMP_TYPE.to_le_bytes());
-    log(&format!("{tag} : dump type {DUMP_TYPE:#x} @ {}+{:x}", module.name, module.rva(immediate)));
+    log(&format!("{tag}: dump type {DUMP_TYPE:#x} @ {}+{:x}", module.name, module.rva(immediate)));
     true
 }
 

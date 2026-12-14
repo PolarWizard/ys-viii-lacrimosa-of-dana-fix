@@ -105,8 +105,8 @@ fn install_shadow(module: &ModuleInfo) -> bool {
     const CREATE_SIG: &str = "48 89 5C 24 08  48 89 74 24 10  57  48 83 EC 60  48 8B 79 28  48 8B F1  E8 ?? ?? ?? ??  \
          48 8B C8  E8";
 
-    let bind = SignatureHook { tag: "gpu (shadow bind)", signature: BIND_SIG, offset: 0 };
-    let create = SignatureHook { tag: "gpu (shadow create)", signature: CREATE_SIG, offset: 0 };
+    let bind = SignatureHook { tag: "gpu (shadow depth only)", signature: BIND_SIG, offset: 0 };
+    let create = SignatureHook { tag: "gpu (shadow depth only)", signature: CREATE_SIG, offset: 0 };
     let (Some(bind_at), Some(create_at)) = (find(module, &bind), find(module, &create)) else {
         return false;
     };

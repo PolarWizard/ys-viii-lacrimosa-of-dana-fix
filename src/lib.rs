@@ -215,7 +215,7 @@ fn main(this_module: HMODULE) {
         report("cutscenes (picture dim)", fixes::cutscenes::stretch_picture_dim(&module, w, h, region));
         report("cutscenes (fast-forward band)", fixes::cutscenes::stretch_fast_forward_band(&module, w, h, region));
         report("cutscenes (script fades)", fixes::cutscenes::stretch_script_fades(&module, w, h, region));
-        report("loading", fixes::loading::widen_loading_screen(&module, w, h));
+        report("loading (full screen)", fixes::loading::widen_loading_screen(&module, w, h));
     });
 
     if result.is_err() {

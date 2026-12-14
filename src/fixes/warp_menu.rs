@@ -269,7 +269,7 @@ pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const SOFT_RECT_SIG: &str = "48 89 5C 24 08    48 89 74 24 10    48 89 7C 24 18    4C 89 64 24 20    55    \
          41 56    41 57    48 8D AC 24 30 FE FF FF    48 81 EC D0 02 00 00    45 33 D2    0F 28 E3    0F 28 EA";
 
-    let tag = "warp_menu";
+    let tag = "menus (wide world map)";
     let layout = Layout::of(w, h);
     let _ = LAYOUT.set(layout);
     let aspect = layout.view.2 as f32 / h as f32;

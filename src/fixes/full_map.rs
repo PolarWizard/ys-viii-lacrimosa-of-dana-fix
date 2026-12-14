@@ -113,7 +113,7 @@ fn widen_terrain(module: &ModuleInfo, aspect: f32) -> bool {
     const CULL_SIG: &str = "F3 44 0F 10 0D ?? ?? ?? ??    F3 0F 5E FE    E8";
     const AFTER_LOAD: usize = 9;
 
-    let tag = "full_map (terrain aspect)";
+    let tag = "scene (full-screen map, terrain aspect)";
     let site = |signature| find(module, &SignatureHook { tag, signature, offset: 0 });
     let (Some(aspect_load), Some(cull_load)) = (site(ASPECT_SIG), site(CULL_SIG)) else {
         return false;
@@ -176,7 +176,7 @@ fn split_fog_draw(module: &ModuleInfo) -> bool {
     type DrawPoly3D =
         unsafe extern "system" fn(u64, i32, u64, u64, u64, usize, i32, i32, u64, u64, u64, i32) -> u64;
 
-    let sig = SignatureHook { tag: "full_map (fog draw)", signature: FOG_DRAW_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "scene (full-screen map, fog draw)", signature: FOG_DRAW_SIG, offset: 0 };
     let Some(site) = find(module, &sig) else {
         return false;
     };
@@ -231,7 +231,7 @@ fn widen_fog(module: &ModuleInfo, aspect: f32) -> bool {
         "E8 ?? ?? ?? ??    48 8B 05 ?? ?? ?? ??    41 8D 55 52    0F 28 C8    45 8B C5    F3 0F 10 45 88";
 
     let extent = fog_extent(aspect) * 1.2;
-    let sig = SignatureHook { tag: "full_map (fog extent)", signature: AFTER_EXTENT_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "scene (full-screen map, fog extent)", signature: AFTER_EXTENT_SIG, offset: 0 };
     let Some(site) = find(module, &sig) else {
         return false;
     };
@@ -329,7 +329,7 @@ fn widen_icons(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)
     const ICON_ORIGIN: usize = 0x64;
     const LAYOUT_WIDTH: usize = 0x34;
 
-    let tag = "full_map (wide canvas)";
+    let tag = "scene (full-screen map, wide canvas)";
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let (Some(open), Some(layout), Some(band), Some(close), Some(popup)) = (
         site(OPEN_SIG, 0),

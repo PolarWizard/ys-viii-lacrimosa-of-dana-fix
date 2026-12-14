@@ -50,7 +50,7 @@ pub fn stretch_subtitle_band(module: &ModuleInfo, w: i32, h: i32, region: (i32, 
          48 8B CE    C7 44 24 20 01 00 00 00    45 8D 41 04    E8 ?? ?? ?? ??    48 8D 8F 80 C3 01 00";
     const AFTER_DRAW: usize = 44;
 
-    let sig = SignatureHook { tag: "subtitle_band", signature: BAND_DRAW_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "cutscenes (subtitle band)", signature: BAND_DRAW_SIG, offset: 0 };
     let Some(before) = find(module, &sig) else {
         return false;
     };
@@ -94,8 +94,8 @@ pub fn stretch_pause_tint(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32
     const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    BF 00 00 00 FF    0F 29 B4 24 C0 02 00 00";
     const AFTER_DIM: usize = 5;
 
-    let begin = SignatureHook { tag: "pause_tint", signature: DIM_BEGIN_SIG, offset: 0 };
-    let end = SignatureHook { tag: "pause_tint", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let begin = SignatureHook { tag: "cutscenes (pause tint)", signature: DIM_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "cutscenes (pause tint)", signature: DIM_END_SIG, offset: AFTER_DIM };
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
@@ -138,8 +138,8 @@ pub fn widen_crossfade(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i
     const SPRITE_END_SIG: &str = "E8 ?? ?? ?? ??    44 8B CF    44 89 74 24 20    41 B8 01 00 00 00";
     const AFTER_SPRITE: usize = 5;
 
-    let begin = SignatureHook { tag: "crossfade", signature: SPRITE_BEGIN_SIG, offset: BEFORE_SPRITE };
-    let end = SignatureHook { tag: "crossfade", signature: SPRITE_END_SIG, offset: AFTER_SPRITE };
+    let begin = SignatureHook { tag: "cutscenes (crossfade)", signature: SPRITE_BEGIN_SIG, offset: BEFORE_SPRITE };
+    let end = SignatureHook { tag: "cutscenes (crossfade)", signature: SPRITE_END_SIG, offset: AFTER_SPRITE };
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
@@ -171,7 +171,7 @@ pub fn stretch_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32
     const FADE_DRAW_SIG: &str = "8B 53 10    44 8D 4F 02    48 8B 4B 28    4D 8B C7    89 7C 24 38             C7 44 24 30 FF FF FF FF    C7 44 24 28 01 00 00 00    89 7C 24 20    E8 ?? ?? ?? ??    4C 8B 7C 24 60";
     const AFTER_DRAW: usize = 43;
 
-    let sig = SignatureHook { tag: "fades", signature: FADE_DRAW_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "cutscenes (fades)", signature: FADE_DRAW_SIG, offset: 0 };
     let Some(before) = find(module, &sig) else {
         return false;
     };
@@ -208,8 +208,8 @@ pub fn stretch_pause_screen(module: &ModuleInfo, w: i32, h: i32, region: (i32, i
     const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    48 8B 9F 00 1E 00 00    B8 89 88 88 88";
     const AFTER_DIM: usize = 5;
 
-    let begin = SignatureHook { tag: "pause_screen", signature: DIM_BEGIN_SIG, offset: BEFORE_DIM };
-    let end = SignatureHook { tag: "pause_screen", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let begin = SignatureHook { tag: "cutscenes (pause screen)", signature: DIM_BEGIN_SIG, offset: BEFORE_DIM };
+    let end = SignatureHook { tag: "cutscenes (pause screen)", signature: DIM_END_SIG, offset: AFTER_DIM };
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
@@ -241,8 +241,8 @@ pub fn stretch_picture_dim(module: &ModuleInfo, w: i32, h: i32, region: (i32, i3
     const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    48 8B 86 F8 1B 25 00    83 B8 60 A9 19 00 FF";
     const AFTER_DIM: usize = 5;
 
-    let begin = SignatureHook { tag: "picture_dim", signature: DIM_BEGIN_SIG, offset: 0 };
-    let end = SignatureHook { tag: "picture_dim", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let begin = SignatureHook { tag: "cutscenes (picture dim)", signature: DIM_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "cutscenes (picture dim)", signature: DIM_END_SIG, offset: AFTER_DIM };
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
@@ -278,8 +278,8 @@ pub fn stretch_fast_forward_band(module: &ModuleInfo, w: i32, h: i32, region: (i
     const BAND_END_SIG: &str = "E8 ?? ?? ?? ??    F3 0F 10 4D 58    48 8D 4C 24 50    F3 0F 10 15";
     const AFTER_BAND: usize = 5;
 
-    let begin = SignatureHook { tag: "fast_forward_band", signature: BAND_BEGIN_SIG, offset: 0 };
-    let end = SignatureHook { tag: "fast_forward_band", signature: BAND_END_SIG, offset: AFTER_BAND };
+    let begin = SignatureHook { tag: "cutscenes (fast-forward band)", signature: BAND_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "cutscenes (fast-forward band)", signature: BAND_END_SIG, offset: AFTER_BAND };
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
@@ -417,8 +417,8 @@ pub fn stretch_script_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i
          0F 5B DB    0F 5B D2    0F 5B C9    F3 0F 11 6C 24 28    E9";
     const TAIL_JUMP: usize = 0x26;
 
-    let sig = SignatureHook { tag: "script_fades", signature: PORTRAIT_QUAD_SIG, offset: 0 };
-    let rect = SignatureHook { tag: "script_fades (rect)", signature: DRAW_RECT_INT_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "cutscenes (script fades)", signature: PORTRAIT_QUAD_SIG, offset: 0 };
+    let rect = SignatureHook { tag: "cutscenes (script fades, rect)", signature: DRAW_RECT_INT_SIG, offset: 0 };
     let (Some(addr), Some(wrapper)) = (find(module, &sig), find(module, &rect)) else {
         return false;
     };

@@ -115,7 +115,7 @@ pub fn install(module: &ModuleInfo) -> bool {
          C7 44 24 28 02 00 00 00    8B 48 18    C7 44 24 20 01 00 00 00    E8 ?? ?? ?? ??";
     const DLC_SCREEN_SIG: &str = "C7 80 80 C5 2E 00 2D 00 00 00    33 D2    44 8D 42 01    48 8B 8E 78 21 17 00    \
          E8 ?? ?? ?? ??    48 8B 8E 78 21 17 00    48 81 C1 18 06 2F 00";
-    let tag = "quickboot";
+    let tag = "quick start";
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let (Some(dlc_screen), Some(movie), Some(load)) = (site(DLC_SCREEN_SIG, 0x17), site(MOVIE_SIG, 0x2c), site(LOAD_SIG, 0x1f)) else {
         return false;
@@ -125,9 +125,9 @@ pub fn install(module: &ModuleInfo) -> bool {
         return false;
     }
     write_code(dlc_screen, &NOP5);
-    log(&format!("{tag} : Skipped the DLC check's loading screen @ {}+{:x}", module.name, module.rva(dlc_screen)));
+    log(&format!("{tag}: Skipped the DLC check's loading screen @ {}+{:x}", module.name, module.rva(dlc_screen)));
     write_code(movie, &NOP5);
-    log(&format!("{tag} : Skipped the logo movie @ {}+{:x}", module.name, module.rva(movie)));
+    log(&format!("{tag}: Skipped the logo movie @ {}+{:x}", module.name, module.rva(movie)));
     ARMED.store(true, Relaxed);
     true
 }
@@ -177,7 +177,7 @@ pub fn frame(cglobal: usize) {
     }
     let state = unsafe { read::<i32>(cgame + SCENE_STATE) };
     if state != TITLE_LOAD && FORCE.swap(false, Relaxed) {
-        log("quickboot: the title left its load step before the request, nothing forced");
+        log("quick start: the title left its load step before the request, nothing forced");
     }
     if !ARMED.load(Relaxed) {
         return;
@@ -186,7 +186,7 @@ pub fn frame(cglobal: usize) {
         // The logo scene: what its update does when the logo has finished.
         LOGO_SHOWN if unsafe { read::<usize>(cgame + LOGO) } != 0 => {
             unsafe { write(cgame + SCENE_STATE, LOGO_DONE) };
-            log("quickboot: skipped the publisher logo");
+            log("quick start: skipped the publisher logo");
         }
         0..=LOGO_DONE => {}
         TITLE_OPENING => {
@@ -198,7 +198,7 @@ pub fn frame(cglobal: usize) {
             let path = autosave_path();
             if let Some(why) = autosave_missing(&path) {
                 log(&format!(
-                    "quickboot: title menu kept, cannot use {} ({why}); game root {}",
+                    "quick start: title menu kept, cannot use {} ({why}); game root {}",
                     path.display(),
                     game_root(cglobal)
                 ));
@@ -210,11 +210,11 @@ pub fn frame(cglobal: usize) {
                 write(cgame + SCENE_STATE, TITLE_LOAD);
             }
             FORCE.store(true, Relaxed);
-            log(&format!("quickboot: loading {}", path.display()));
+            log(&format!("quick start: loading {}", path.display()));
         }
         _ => {
             ARMED.store(false, Relaxed);
-            log(&format!("quickboot: the title went on by itself (state {state:#x}), standing down"));
+            log(&format!("quick start: the title went on by itself (state {state:#x}), standing down"));
         }
     }
 }
@@ -239,7 +239,7 @@ fn at_load_request(ctx: &mut Context) {
     };
     if !ours || state != TITLE_LOAD || op != 0 || mode != DIALOG_MODE || slot != NO_SLOT {
         log_error(&format!(
-            "quickboot: load request left to the dialog (CGame match {ours}, state {state:#x}, operation {op}, mode {mode}, slot {slot})"
+            "quick start: load request left to the dialog (CGame match {ours}, state {state:#x}, operation {op}, mode {mode}, slot {slot})"
         ));
         return;
     }
@@ -247,5 +247,5 @@ fn at_load_request(ctx: &mut Context) {
         write(args + MODE_ARG, NAMED_MODE);
         write(args + SLOT_ARG, AUTOSAVE_SLOT);
     }
-    log(&format!("quickboot: requested slot {AUTOSAVE_SLOT} without the dialog"));
+    log(&format!("quick start: requested slot {AUTOSAVE_SLOT} without the dialog"));
 }

@@ -60,7 +60,7 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
          48 81 EC 00 03 00 00    48 8B F1    48 8D 15 ?? ?? ?? ??    48 8B 49 28";
 
     let (x, y, w, h) = region;
-    let sig = SignatureHook { tag: "hud_viewport", signature: HUD_PASS_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "hud (viewport)", signature: HUD_PASS_SIG, offset: 0 };
     inject_hook(module, &sig, move |ctx| {
         let renderer = commands::game_renderer(ctx.rcx as usize);
         RENDERER.store(renderer, Relaxed);
@@ -116,7 +116,7 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     const PROJECT_SIG: &str = "48 8B C4    55    48 8D 68 B9    48 81 EC D0 00 00 00    48 C7 45 0F FE FF FF FF             48 89 58 08    48 89 70 10    48 89 78 18";
     const FIELD_CAMERA: usize = 0x1e18;
 
-    let tag = "world_anchored_ui";
+    let tag = "hud (world-anchored UI)";
     let Some(hit) = find(module, &SignatureHook { tag, signature: GAME_MAIN_STORE_SIG, offset: 0 }) else {
         return false;
     };
@@ -295,7 +295,7 @@ pub fn show_world_ui_in_side_areas(module: &ModuleInfo, w: i32, h: i32, region: 
     const SIGHTS_OPEN: usize = 4;
     const SIGHTS_CLOSE: usize = 14;
 
-    let tag = "side_areas";
+    let tag = "hud (side areas)";
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let (Some(quad), Some(world_open), Some(world_close), Some(numbers), Some(sights)) = (
         site(QUAD_SIG, QUAD_HOOK),
@@ -412,7 +412,7 @@ pub fn widen_fishing_speed_lines(module: &ModuleInfo, w: i32, h: i32, region: (i
     const BEFORE_DRAW: usize = 46;
     const AFTER_DRAW: usize = 58;
 
-    let sig = SignatureHook { tag: "fishing_speed_lines", signature: RAYS_DRAW_SIG, offset: 0 };
+    let sig = SignatureHook { tag: "hud (fishing speed lines)", signature: RAYS_DRAW_SIG, offset: 0 };
     let Some(site) = find(module, &sig) else {
         return false;
     };
@@ -466,7 +466,7 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
     const AFTER_LOAD: usize = 35;
 
     let ratio = f32::from_bits(height_over_width.to_bits() + 1);
-    let sig = SignatureHook { tag: "fill_fit_rect", signature: FIT_ASPECT_SIG, offset: AFTER_LOAD };
+    let sig = SignatureHook { tag: "hud (fit rect)", signature: FIT_ASPECT_SIG, offset: AFTER_LOAD };
     inject_hook(module, &sig, move |ctx| {
         ctx.xmm2.f32()[0] = ratio;
     })
@@ -511,7 +511,7 @@ pub fn fix_map_fog_extent(module: &ModuleInfo) -> bool {
     const FOG_ASPECT_SIG: &str = "F3 0F 10 B0 48 26 00 00    41 8D 55 52    F3 0F 59 35";
     const AFTER_LOAD: usize = 8;
 
-    let sig = SignatureHook { tag: "map_fog_extent", signature: FOG_ASPECT_SIG, offset: AFTER_LOAD };
+    let sig = SignatureHook { tag: "hud (map fog)", signature: FOG_ASPECT_SIG, offset: AFTER_LOAD };
     inject_hook(module, &sig, move |ctx| {
         ctx.xmm6.f32()[0] = 16.0 / 9.0;
     })

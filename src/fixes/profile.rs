@@ -951,7 +951,7 @@ fn jump_to(module: &ModuleInfo, tag: &str, at: usize, target: *const u8) {
     let mut code = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     code[6..].copy_from_slice(&(target as usize).to_le_bytes());
     write_code(at, &code);
-    log(&format!("{tag} : Replaced stub @ {}+{:x}", module.name, module.rva(at)));
+    log(&format!("{tag}: Replaced stub @ {}+{:x}", module.name, module.rva(at)));
 }
 
 /// An in-game profiler that F11 switches on and off, with the game window in

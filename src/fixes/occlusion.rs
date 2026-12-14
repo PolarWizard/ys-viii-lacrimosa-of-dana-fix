@@ -233,7 +233,7 @@ pub fn read_late(module: &ModuleInfo) -> bool {
          45 8B AC 24 00 F8 FF FF";
     const AT_NOP: usize = 0x10;
 
-    let tag = "occlusion";
+    let tag = "occlusion (late queries)";
     let Some(at) = find(module, &SignatureHook { tag, signature: WAIT_LOOP_SIG, offset: AT_NOP }) else {
         return false;
     };

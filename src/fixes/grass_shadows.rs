@@ -404,7 +404,7 @@ pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     write_code(mask, &[0xff; 4]);
     SKIP.store(skip, Relaxed);
     write_code(skip, &NOP2);
-    log(&format!("grass shadows : group objects drawn in the shadow pass @ {}+{:x}", module.name, module.rva(skip)));
+    log(&format!("grass shadows: group objects drawn in the shadow pass @ {}+{:x}", module.name, module.rva(skip)));
     true
 }
 
