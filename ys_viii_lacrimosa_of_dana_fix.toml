@@ -3,6 +3,10 @@ super_enable = true
 
 # Enter your desired resolution. The game is forced to render at it.
 # A value of 0 in either width or height auto-detects your primary monitor's resolution.
+# It is read once at startup: to change the resolution, change it here and
+# restart the game. The in-game Resolution option and resizing the window
+# misplace the HUD and menus until the next start, which goes back to this
+# resolution.
 [resolution]
 width = 0
 height = 0
