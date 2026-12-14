@@ -41,10 +41,10 @@ const STEP_FACTOR: usize = 0x185740; // f32, the filtered frame factor of the la
 const PC_MOUSE: usize = 0x68; // in the PC system object
 const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limiter
 
-/// Steps run per drawn frame at most; the rest of a long frame is dropped.
-/// The game's own step takes at most 4 frames too:
-/// `GameMain_UpdateStepsAndFactors` 0x14029d9e0 takes min(R+0x64510,
-/// 1 << CGame+0x24ed10) (0x14029de89), and `CGame_Init` writes 2 there
+/// Steps run per drawn frame at most; the rest of a long frame is dropped. The
+/// game's own step takes at most 4 frames too:
+/// `GameMain_UpdateStepsAndFactors` 0x14029d9e0 takes min(R+0x64510, 1 <<
+/// CGame+0x24ed10) (0x14029de89), and `CGame_Init` 0x1401b9750 writes 2 there
 /// (0x1401b9a5a).
 const MAX_STEPS: f32 = 4.0;
 /// The lowest frame cap at which `MAX_STEPS` steps a frame keep real time.
@@ -854,18 +854,18 @@ where
 ///   always runs, as in vanilla. The batches left out stay paid, so only
 ///   fast-forward itself slows down, in a crowded map below 30 FPS.
 /// - The step's own code also takes any count above 1 as fast-forward, so a
-///   catch-up frame (below 60 FPS, or after a hitch) runs its 2 to 4 steps
-///   as vanilla's fast-forward runs its batch: `Field_UpdateEnvironment`
-///   0x1402794a0 takes a factor of 1.0 (0x14027982a) and, with that factor
-///   and the clock rate GameMain+0x185734 both 1.0, moves the map clock
-///   GameMain+0x185730 halfway to the nearest whole number on each step
-///   (0x14027984f); `CCharMgr::GetDrawAlpha`, called from the step
-///   (0x140221842, 0x1402254d6, 0x1402fff84), advances actor+0xcdc by the
-///   count while stop flag 0x8000 is set (0x14024303d), so that fade runs up
-///   to 4 times as fast per step; and the loop passes the update slot
-///   isLast = 0 on every step but the last (0x1401c669f..0x1401c66aa), which
-///   `GameMain_Update` 0x140288610 hands to `Actors_UpdateAll` and the menu
-///   updates, and on which it skips its no-menu camera block.
+///   catch-up frame (below 60 FPS, or after a hitch) runs its 2 to 4 steps as
+///   vanilla's fast-forward runs its batch:
+///   `Field_UpdateEnvironment` 0x1402794a0 takes a factor of 1.0 (0x14027982a)
+///   and, with that factor and the clock rate GameMain+0x185734 both 1.0, moves
+///   the map clock GameMain+0x185730 halfway to the nearest whole number on
+///   each step (0x14027984f); `CCharMgr::GetDrawAlpha` 0x140242ff0, called from
+///   the step (0x140221842, 0x1402254d6, 0x1402fff84), advances actor+0xcdc by
+///   the count while stop flag 0x8000 is set (0x14024303d), so that fade runs
+///   up to 4 times as fast per step; and the loop passes the update slot isLast
+///   = 0 on every step but the last (0x1401c669f..0x1401c66aa), which
+///   `GameMain_Update` 0x140288610 hands to `Actors_UpdateAll` 0x140274120 and
+///   the menu updates, and on which it skips its no-menu camera block.
 /// - D, every step: R+0x64510 = 1.0 and R+0x64514 = 0.5, the times of an
 ///   exact 60 FPS frame, so every value the step derives is the 60 FPS one.
 ///   F puts the measured times back for the per-Present readers and takes

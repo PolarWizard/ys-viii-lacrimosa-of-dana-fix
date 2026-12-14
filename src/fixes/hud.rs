@@ -481,7 +481,7 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
 /// full-screen map crashes. The port's crash handler (`FUN_14003aed0`) leaves a
 /// minidump in `%TEMP%\Ys8\`: a write AV just past the end of the 1 MB dynamic
 /// vertex buffer, in the vertex builder `FUN_14001b9c0`, reached through
-/// TexMgr_Draw3DPrims (`FUN_1400066b0`) from the fog-of-war draw in the map HUD
+/// `TexMgr_DrawPoly3D` (0x1400066b0) from the fog-of-war draw in the map HUD
 /// function `FUN_1402b2a60`. That function sizes the fog's world rect from
 /// GameMain+0x2648, on both axes:
 ///

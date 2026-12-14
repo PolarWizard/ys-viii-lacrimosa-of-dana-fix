@@ -1,14 +1,14 @@
-//! Test-only remote control, built with the `autotest` cargo feature and
-//! never shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a
-//! virtual pad and keys, the ray-traced modes and screenshots, one command
-//! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
-//! after. Once it is installed the game never saves: `Game_SaveData` returns
+//! Test-only remote control, built with the `autotest` cargo feature and never
+//! shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a virtual
+//! pad and keys, the ray-traced modes and screenshots, one command at a time;
+//! each is logged as `autotest: #n` before and `autotest: #n done` after. Once
+//! it is installed the game never saves: `Game_SaveData` (0x1401c01d0) returns
 //! at once, every write ys8.exe makes under the save folders through its own
-//! imports is refused, and settings.ini is not written either. This DLL's
-//! own files (shots, shadow maps, dumps) go only into `%TEMP%\ys8-autotest`.
-//! A build that cannot put the save guard in place ends the process before
-//! the game starts; one the harness did not start installs nothing and ends
-//! the process when its message box is closed.
+//! imports is refused, and settings.ini is not written either. This DLL's own
+//! files (shots, shadow maps, dumps) go only into `%TEMP%\ys8-autotest`. A
+//! build that cannot put the save guard in place ends the process before the
+//! game starts; one the harness did not start installs nothing and ends the
+//! process when its message box is closed.
 //!
 //! Commands:
 //! - `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx> <ry>`:
@@ -105,11 +105,11 @@ type Change = Box<dyn FnOnce(usize) + Send>;
 static ON_MAIN: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 
 /// `[CGlobal+0x172178]` is CGame; its scene state at +0x251bf0 is 0x20 in
-/// gameplay, and GameMain is at +0x251bf8. The field camera is
-/// GameMain+0x1e18; `Camera_UpdateManualFollow` eases its yaw toward the goal
-/// at +0xb7c (degrees), and its pitch toward the goal at +0xb80, which it
-/// eases back only while Adol moves. Adol is the actor at CGame+0x2e61f8,
-/// placed at +0x400.
+/// gameplay, and GameMain is at +0x251bf8. The field camera is GameMain+0x1e18;
+/// `Camera_UpdateManualFollow` (0x140202790) eases its yaw toward the goal at
+/// +0xb7c (degrees), and its pitch toward the goal at +0xb80, which it eases
+/// back only while Adol moves. Adol is the actor at CGame+0x2e61f8, placed at
+/// +0x400.
 const SCENE_STATE: usize = 0x251bf0;
 const YAW_GOAL: usize = 0x1e18 + 0xb7c;
 const PITCH_GOAL: usize = 0x1e18 + 0xb80;
@@ -247,17 +247,19 @@ fn warp_blocker(cgame: usize, game_main: usize, id: i32) -> Option<&'static str>
 ///
 /// How it was found: `WarpMenu_RequestWarpToIcon` (0x140310cb0) allocates
 /// `Mem_AllocNamed(0x118, "warpinfo", 0, 0, 1, 0)` into GameMain+0x19a410,
-/// copies the row's map path to +0, `Vec4_Set`s x, y, z and yaw at +0x104,
-/// zeroes the step count at +0x114, then sets SF_ENTRY to 0x65 and CGame+0x2c6a5c
-/// to the warp id. `GameMain_Update` then counts +0x114 each step: in 0x65 it
+/// copies the row's map path to +0, sets x, y, z and yaw at +0x104 with
+/// `Vec4_Set` (0x140403790), zeroes the step count at +0x114, then sets
+/// SF_ENTRY to 0x65 and CGame+0x2c6a5c to the warp id.
+/// `GameMain_Update` (0x140288610) then counts +0x114 each step: in 0x65 it
 /// fades out, copies the path to GameMain+0x22920, queues the map load
 /// (`Deferred_Push(0xc)`) and moves to 0x66; in 0x66 the first step casts a
-/// segment 1.5 straight down from the row's position (`Collision_Segment`
-/// 0x1402c0030, called at 0x14028c699) and places the leader on its hit, or
-/// at the position itself when it hits nothing, from where he falls; it
-/// turns him to the row's yaw, the party behind him, and snaps the camera;
-/// step 5 fades in and step 0xf frees the block with `Mem_Free` and clears
-/// GameMain+0x19a410, after which the next step sets SF_ENTRY back to 0.
+/// segment 1.5 straight down from the row's position
+/// (`Collision_Segment` 0x1402c0030, called at 0x14028c699) and places the
+/// leader on its hit, or at the position itself when it hits nothing, from
+/// where he falls; it turns him to the row's yaw, the party behind him, and
+/// snaps the camera; step 5 fades in and step 0xf frees the block with
+/// `Mem_Free` (0x1403c6700) and clears GameMain+0x19a410, after which the next
+/// step sets SF_ENTRY back to 0.
 ///
 /// Why it works: these are the menu's own writes, made on the main thread
 /// between two frames, into a block from the allocator `Mem_Free` takes back.
@@ -528,11 +530,11 @@ pub fn refuse_outside_harness() -> bool {
 /// # Fast-travel table
 ///
 /// How it was found: the table loader (0x140323c90, called from
-/// `CGame_InitSystems`) reads `text/mapwarp.csv` once at startup and stores
-/// the row count, the rows and the string pool in three globals with three
-/// adjacent moves; the signature is the `ADD` before them and the moves.
-/// `Mem_AllocNamed` (0x1403c9110) has a unique prologue through its
-/// `CMP` of the allocator's lock state.
+/// `CGame_InitSystems` 0x1401ba150) reads `text/mapwarp.csv` once at startup
+/// and stores the row count, the rows and the string pool in three globals with
+/// three adjacent moves; the signature is the `ADD` before them and the moves.
+/// `Mem_AllocNamed` (0x1403c9110) has a unique prologue through its `CMP` of
+/// the allocator's lock state.
 pub fn install(module: &ModuleInfo) -> bool {
     let tag = "autotest";
     let dir = std::env::temp_dir().join("ys8-autotest");

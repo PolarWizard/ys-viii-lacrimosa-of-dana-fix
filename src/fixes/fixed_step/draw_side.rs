@@ -127,8 +127,8 @@ fn ramp(alpha: f32, target: f32, d: f32) -> f32 {
     if 0.001 > alpha { 0.0 } else { alpha }
 }
 
-/// The ramp in `CCharMgr::Draw` (RDI = actor, XMM6 = target): records the
-/// actor and makes the draw's own ramp a no-op.
+/// The ramp in `CCharMgr::Draw` 0x1402406b0 (RDI = actor, XMM6 = target):
+/// records the actor and makes the draw's own ramp a no-op.
 fn at_ramp(ctx: &mut Context) {
     if draw_steps().is_none() {
         return;

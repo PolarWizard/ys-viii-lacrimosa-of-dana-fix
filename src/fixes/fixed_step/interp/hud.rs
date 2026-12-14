@@ -600,8 +600,8 @@ impl State {
     }
 }
 
-/// The float store of `Rsf_EvalTracks` (RAX = slot, XMM5 = value, RDX = the
-/// VM context, R15D = the track's flags).
+/// The float store of `Rsf_EvalTracks` 0x14009eb70 (RAX = slot, XMM5 = value,
+/// RDX = the VM context, R15D = the track's flags).
 fn at_track_store(slot: usize, bits: u32, vm: usize, flags: u64) {
     if !ENABLED.load(Relaxed) || flags & MOVIE_VARIABLE != 0 {
         return;
@@ -677,17 +677,17 @@ impl Channel for Hud {
 ///   update adds +0x44 to +0x38 (0x140358346). `CStrPopup_DrawType`
 ///   0x140358a50 draws from +0x00. `Project_WorldToVirtual` passes 0 as
 ///   `ProjectToRect`'s cache argument, so it builds its matrix on the stack.
-/// - Popup owners: every creator passes the owner's vftable slot 18 result
-///   as the anchor, and that is `CCharMgr::GetPosition` 0x1400560f0, the
-///   actor's +0x400. `CCharMgr::~CCharMgr` 0x14020df50 calls
-///   `Actor_DetachAll` first (0x14020df71), which calls
+/// - Popup owners: every creator passes the owner's vftable slot 18 result as
+///   the anchor, and that is `CCharMgr::GetPosition` 0x1400560f0, the actor's
+///   +0x400. `CCharMgr::~CCharMgr` 0x14020df50 calls
+///   `Actor_DetachAll` 0x14023f020 first (0x14020df71), which calls
 ///   `StrPopupList_QueueRemoveByOwner` 0x1403589c0 (0x14023f15c). That zeroes
 ///   +0x3c and +0x20 of the owner's popups. `Deferred_Dispatch` 0x140275180
 ///   case 0x1c frees a popup, after the post slot.
-/// - Billboards: `GameMain_Update` writes the 0x40 bytes at
-///   GameMain+0x1857dc while CGame+0x2e61f8 is set: `Mtx44_Transpose3x3` of
-///   the view +0x1e98 (0x140289047), zeroes in the last row and column, and
-///   1.0 at +0x185818. Only `Debris2D_DrawBillboard` 0x1402dcad0 and
+/// - Billboards: `GameMain_Update` writes the 0x40 bytes at GameMain+0x1857dc
+///   while CGame+0x2e61f8 is set: `Mtx44_Transpose3x3` 0x140403ad0 of the view
+///   +0x1e98 (0x140289047), zeroes in the last row and column, and 1.0 at
+///   +0x185818. Only `Debris2D_DrawBillboard` 0x1402dcad0 and
 ///   `CRipple_DrawWorld` 0x140266800 read them, at draw.
 /// - Debris: the objects of the list `[CGame+0x2e61e0]` whose dword +0x78
 ///   has a zero low byte and a bit of 0xf0000 (`Actors_RunJob` 0x140274f15,
@@ -700,44 +700,45 @@ impl Channel for Hud {
 ///   +0x30, the drawn x and y +0x4c and +0x50, and the depth scale +0x60,
 ///   adds to the age +0x64 (0x14026b13a) and frees a slot by zeroing the kind
 ///   +0x00 (0x14026b12d). `DamageNum_DrawAll` 0x14026b6b0 only reads.
-/// - Map clock: `Field_UpdateEnvironment` 0x1402794a0 adds
-///   GameMain+0x185734 to +0x185730 per step (0x1402797d0). `Map_Load` and
-///   `GameMain_Init` store 0. The draw reads it in
-///   `Material_SetShaderConstants` (0x140309ca5), `Post_Copy2FullScreen`
-///   (0x14027d1ae) and `MapEntry_DrawExitStrips` (0x1402dd9e5).
+/// - Map clock: `Field_UpdateEnvironment` 0x1402794a0 adds GameMain+0x185734 to
+///   +0x185730 per step (0x1402797d0). `Map_Load` 0x1402f0580 and
+///   `GameMain_Init` 0x140291820 store 0. The draw reads it in
+///   `Material_SetShaderConstants` (0x140309ca5),
+///   `Post_Copy2FullScreen` (0x14027d1ae) and
+///   `MapEntry_DrawExitStrips` (0x1402dd9e5).
 /// - Bubble tails: 10 windows of 0xc30 bytes at GameMain+0x5ea0.
 ///   `MsgWin_Update` 0x14033b260 eases the tail's x +0xc08 toward the
 ///   projected owner +0x40 for types 4, 5, 6 and 9 (+0x28; store
 ///   0x14033b5bc). The box +0xc00 and +0xc04 is written at setup.
 ///   `MsgWin_Draw` 0x14033f220 reads +0xc08 (0x14033f6aa).
 /// - Flash tweens: `Rsf_EvalTracks` 0x14009eb70 runs only in the step
-///   (`Rsf_PlayAction`, `CRsf_Update` 0x14009eac0, `MainMenuEx_Update`,
-///   `GameMain_Update` 0x140289297). Per track it loads the flags into R15D
-///   (0x14009ec35) and pushes the target slot. With bit 15 clear the slot is
-///   property p of an instance, instance + 0x40 + 8p (0x14009ed53). With
-///   bit 15 set it is a movie variable, which scripts read (0x14009ec8e).
-///   When the slot's type is 2, the float in XMM5 is stored through RAX at
-///   0x14009ee13. Other types take the integer store at 0x14009eff2. The
-///   running action is at `[RDX+0xd860]`, and its time is the float +0xcc.
-///   Script writes (`RsfOp0f_Assign` 0x1400b6fe0) do not pass 0x14009ee13.
+///   (`Rsf_PlayAction` 0x14009f390, `CRsf_Update` 0x14009eac0,
+///   `MainMenuEx_Update` 0x1400e69a0, `GameMain_Update` 0x140289297). Per track
+///   it loads the flags into R15D (0x14009ec35) and pushes the target slot.
+///   With bit 15 clear the slot is property p of an instance, instance + 0x40 +
+///   8p (0x14009ed53). With bit 15 set it is a movie variable, which scripts
+///   read (0x14009ec8e). When the slot's type is 2, the float in XMM5 is stored
+///   through RAX at 0x14009ee13. Other types take the integer store at
+///   0x14009eff2. The running action is at `[RDX+0xd860]`, and its time is the
+///   float +0xcc. Script writes (`RsfOp0f_Assign` 0x1400b6fe0) do not pass
+///   0x14009ee13.
 /// - Flash instances are arrays of 0x228-byte objects, with the count 0x10
 ///   bytes below the array. `RsfObjectArray_Free` 0x1400b13c0 (RDX = array)
 ///   is the only function that releases one (0x1400b1420). Its callers run
 ///   in the step, the post slot and `Map_Load`.
 /// - Orbs: `BtlParticles_Update` 0x140260b50 (`GameMain_Update` 0x14028ce57)
-///   walks `g_HudOrbList` 0x1406cae98, an array of `g_HudOrbCount`
-///   0x1406caea0 pointers to 0x28-byte orbs, and adds velocity (+0x08,
-///   +0x0c) times the step to the position (+0x00, +0x04), the step to the
-///   age +0x24, and scales the size +0x14 and fades the alpha +0x18.
-///   `BtlParticles_Draw` 0x140263850 builds an axis-aligned quad per orb
-///   with a type (+0x10) other than -1 from x, y, size and alpha only
-///   (0x140263a00..); it reads both globals at 0x1402638b9 and 0x1402638c4,
-///   which the signature finds. No code is hooked for this. Besides the
-///   spawns in the step, orbs leave the list only in
+///   walks `g_HudOrbList` 0x1406cae98, an array of `g_HudOrbCount` 0x1406caea0
+///   pointers to 0x28-byte orbs, and adds velocity (+0x08, +0x0c) times the
+///   step to the position (+0x00, +0x04), the step to the age +0x24, and scales
+///   the size +0x14 and fades the alpha +0x18. `BtlParticles_Draw` 0x140263850
+///   builds an axis-aligned quad per orb with a type (+0x10) other than -1 from
+///   x, y, size and alpha only (0x140263a00..); it reads both globals at
+///   0x1402638b9 and 0x1402638c4, which the signature finds. No code is hooked
+///   for this. Besides the spawns in the step, orbs leave the list only in
 ///   `HudOrbList_PurgeFinished` 0x1402622c0 and the deferred executor
-///   `Deferred_Dispatch` 0x140275180, both run by `DeferredRelease_Tick`
-///   0x1401c16d0 from `CGlobal_RunFrame` after B (0x1401c6aa2) and from the
-///   post slot.
+///   `Deferred_Dispatch` 0x140275180, both run by
+///   `DeferredRelease_Tick` 0x1401c16d0 from `CGlobal_RunFrame` 0x1401c5ec0
+///   after B (0x1401c6aa2) and from the post slot.
 ///
 /// All five signatures match once in `.text`. No branch lands inside the
 /// bytes that the two hooks replace: the two `MOVSS` stores, 12 bytes at

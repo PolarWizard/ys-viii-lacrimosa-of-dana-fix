@@ -89,7 +89,7 @@ pub(super) fn jump() {
     lock(&WINDOW).jump = true;
 }
 
-/// `Map_Load`.
+/// `Map_Load` 0x1402f0580.
 pub(super) fn map_load() {
     jump();
     models::clear();

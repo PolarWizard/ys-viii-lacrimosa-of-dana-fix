@@ -36,7 +36,8 @@ const TITLE_LOAD: i32 = 0xb;
 /// The title menu accepts a confirm from this many updates on.
 const TITLE_MIN_UPDATES: i32 = 6;
 
-// `SaveData_RequestLoad`'s mode and slot, the 6th and 7th arguments, on the stack.
+// The mode and slot of `SaveData_RequestLoad` (0x140039120), the 6th and 7th
+// arguments, on the stack.
 const MODE_ARG: usize = 0x28;
 const SLOT_ARG: usize = 0x30;
 const DIALOG_MODE: i32 = 2;
@@ -71,9 +72,9 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// "Checking downloadable content"; it then reads the DLC info of
 /// `YS08JPDLC00N0000` to `0199` (`Dlc_GetAddContInfo` 0x14030a310), mounts the
 /// owned packs (0x1402fed20) and calls `Loading_Stop` (0x1401c00d0). That
-/// sleeps until 45 * 100 / 3 = 1500 ms have passed since the start, then
-/// waits for the loading thread's fade-out. The signature is the store of 45
-/// and the `Loading_Start` call after it.
+/// sleeps until 45 * 100 / 3 = 1500 ms have passed since the start, then waits
+/// for the loading thread's fade-out. The signature is the store of 45 and the
+/// `Loading_Start` (0x1401c0830) call after it.
 ///
 /// Why it works: the call becomes a NOP, so no loading thread starts and the
 /// loading flag CGame+0x2ec584 stays clear; `Loading_Stop` does nothing
@@ -88,10 +89,11 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// argument setup.
 ///
 /// Why it works: the call becomes a NOP, so no movie object is made. That is
-/// the state `Movie_Open` leaves itself when it cannot open the file: no
-/// movie at CGlobal+0x16bbb0, no BGM, no fade. The playback state then reads
-/// as finished, and the boot scene goes straight on to the publisher logo.
-/// The opening movie the idle title plays and script movies are other calls.
+/// the state `Movie_Open` (0x1401c6d80) leaves itself when it cannot open the
+/// file: no movie at CGlobal+0x16bbb0, no BGM, no fade. The playback state then
+/// reads as finished, and the boot scene goes straight on to the publisher
+/// logo. The opening movie the idle title plays and script movies are other
+/// calls.
 ///
 /// # Load request
 ///
@@ -161,8 +163,8 @@ fn game_root(cglobal: usize) -> String {
 /// How it was found: the scene state at CGame+0x251bf0 is 3 while the logo
 /// shows, and the logo's update writes 5 when the logo has faded out; the
 /// logo's post step then frees it and opens the title in state 6. The title
-/// menu's Load item writes title+0x510 = 1 and state 0xb, and state 0xb
-/// selects the load operation and calls `SaveSlot_LoadSelect`.
+/// menu's Load item writes title+0x510 = 1 and state 0xb, and state 0xb selects
+/// the load operation and calls `SaveSlot_LoadSelect` (0x1401bbf90).
 ///
 /// Why it works: both writes are the ones the game's own code makes, on the
 /// thread that runs the scenes, between two frames. The title is sent on
@@ -219,8 +221,9 @@ pub fn frame(cglobal: usize) {
     }
 }
 
-/// Before `SaveData_RequestLoad` in `SaveSlot_LoadSelect`: names the
-/// autosave instead of opening the dialog, for the request [`frame`] forced.
+/// Before `SaveData_RequestLoad` (0x140039120) in
+/// `SaveSlot_LoadSelect` (0x1401bbf90): names the autosave instead of opening
+/// the dialog, for the request [`frame`] forced.
 fn at_load_request(ctx: &mut Context) {
     if !FORCE.swap(false, Relaxed) {
         return;

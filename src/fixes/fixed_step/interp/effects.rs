@@ -574,11 +574,11 @@ impl Channel for Effects {
 /// - `EfxMgr_Init` 0x1403d9f00 allocates all 0x400 instances as one block of
 ///   0xd8000 bytes (0x1403da00c), 0x360 apart (0x1403da05d), and gives each
 ///   entry its instance. `App_Run` 0x1401c4910 runs it through
-///   `App_Setup_CreateGame` and `CGame_InitSystems` (0x1401c492d,
+///   `App_Setup_CreateGame` 0x1401c4b20 and `CGame_InitSystems` (0x1401c492d,
 ///   0x1401c5db0, 0x1401bb8d8) before its frame loop, which calls
-///   `CGlobal_RunFrame` (0x1401c4a03). Only `EfxMgr_Destroy` 0x1403dd860
-///   frees the block. Its callers are `App_Shutdown` (0x1401c7681), which
-///   `App_Run` calls after the loop, `EfxMgr_Init` itself (0x1403d9f35), and
+///   `CGlobal_RunFrame` (0x1401c4a03). Only `EfxMgr_Destroy` 0x1403dd860 frees
+///   the block. Its callers are `App_Shutdown` (0x1401c7681), which `App_Run`
+///   calls after the loop, `EfxMgr_Init` itself (0x1403d9f35), and
 ///   `Efx_ValidateIteFiles` 0x1403dfc90 (0x1403dfcfa) on a manager that it
 ///   allocates and initialises for itself (0x1403dfccf). No call, jump or
 ///   address in the exe names `Efx_ValidateIteFiles` outside `.pdata`.
@@ -596,14 +596,15 @@ impl Channel for Effects {
 /// - The same update builds the final matrix +0x000 (0x1403d2275) and copies
 ///   its translation to +0x1a0 (0x1403d22d7). It evaluates the keyed size
 ///   into +0x110..+0x11c from the instance time alone (default 0x1403d1b0c).
-/// - Owners: when bit 0 of the definition's +0x28 is set and +0x240 is not
-///   0, the update multiplies the element's local matrix by the matrix that
-///   +0x240 points at (0x1403d153b..0x1403d1553); bit 1 does the same with
-///   +0x248 (0x1403d1585..0x1403d159d). The spawn stores those pointers.
-///   `Coop_UpdatePartner` passes an actor's +0x3d0 (0x1401b62ab),
-///   `CEfxCont_UpdateAll` a node's world matrix +0x40 (0x14026a9a6), and
-///   `EffectBullet_Create` the bullet's own +0x00 and +0x40 (0x1401493d3,
-///   0x1401493d7; `Efx_SpawnOnActor` at 0x1401494cc).
+/// - Owners: when bit 0 of the definition's +0x28 is set and +0x240 is not 0,
+///   the update multiplies the element's local matrix by the matrix that +0x240
+///   points at (0x1403d153b..0x1403d1553); bit 1 does the same with +0x248
+///   (0x1403d1585..0x1403d159d). The spawn stores those pointers.
+///   `Coop_UpdatePartner` 0x1401b5f80 passes an actor's +0x3d0 (0x1401b62ab),
+///   `CEfxCont_UpdateAll` 0x14026a540 a node's world matrix +0x40
+///   (0x14026a9a6), and `EffectBullet_Create` 0x140148e00 the bullet's own
+///   +0x00 and +0x40 (0x1401493d3, 0x1401493d7; `Efx_SpawnOnActor` at
+///   0x1401494cc).
 /// - `libEfxDraw_DrawLayer` 0x1403d53b0 takes each entry's definition from
 ///   +0x00 (0x1403d56a6) and draws its instance while the byte +0x349 is set
 ///   (0x1403d5752). A sprite (definition types 1 and 3) is placed at +0x1a0
@@ -616,25 +617,25 @@ impl Channel for Effects {
 ///   +0x1a4 times 1/135 (0x1403d8660..0x1403d8689).
 /// - A model element (type 4) is drawn by `Node_Draw` 0x14037d060 from its
 ///   node's matrices (0x1403d5d18). The instance pointer that the draw passes
-///   as the second argument is not read. `Model_UpdateWorldMatrices` poses
-///   those nodes in the update, where the model channel registers them. A
-///   screen-space one is drawn with a matrix that the draw builds from +0x110,
-///   +0x114, +0x1a0 and +0x1a4 (0x1403d5b6e..0x1403d5c30, `Node_Draw` at
-///   0x1403d5cc3). Its update poses the nodes from the rotation of +0x000
-///   alone (`Mtx44_RotationOnly` at 0x1403d28c1, `Model_Update` at
-///   0x1403d291f).
-/// - The same update evaluates the look from the instance time alone, each
-///   as a `KeyAnime_Eval` of its key track or a fixed default: the sprite
-///   rotation +0x100 (0x1403d1b97, then +0x208 times 57.29578 is added for a
-///   definition whose byte +0x08 is 1, 0x1403d1c07), the colour multiplier
-///   +0x120..+0x12c (0x1403d1c51) and add +0x130..+0x13c (0x1403d1d45), the UV
-///   rectangle +0x190..+0x19c (0x1403d1e1d) and scroll +0x180/+0x184
-///   (0x1403d1fa9), and the glow +0x268 (0x1403d201c). Each write replaces
-///   the field, so none accumulates. The spin accumulators +0x200..+0x218
-///   grow without a wrap. The matrix +0x000 is built from those rotations,
-///   the scale and the owner's matrix by `Mat44_Mul` calls whose order
-///   `g_EfxAltRotationOrder` picks. `libEfxDraw_DrawLayer` reads the look and
-///   the matrix.
+///   as the second argument is not read.
+///   `Model_UpdateWorldMatrices` 0x140397da0 poses those nodes in the update,
+///   where the model channel registers them. A screen-space one is drawn with a
+///   matrix that the draw builds from +0x110, +0x114, +0x1a0 and +0x1a4
+///   (0x1403d5b6e..0x1403d5c30, `Node_Draw` at 0x1403d5cc3). Its update poses
+///   the nodes from the rotation of +0x000 alone (`Mtx44_RotationOnly` at
+///   0x1403d28c1, `Model_Update` at 0x1403d291f).
+/// - The same update evaluates the look from the instance time alone, each as a
+///   `KeyAnime_Eval` 0x1403b4340 of its key track or a fixed default: the
+///   sprite rotation +0x100 (0x1403d1b97, then +0x208 times 57.29578 is added
+///   for a definition whose byte +0x08 is 1, 0x1403d1c07), the colour
+///   multiplier +0x120..+0x12c (0x1403d1c51) and add +0x130..+0x13c
+///   (0x1403d1d45), the UV rectangle +0x190..+0x19c (0x1403d1e1d) and scroll
+///   +0x180/+0x184 (0x1403d1fa9), and the glow +0x268 (0x1403d201c). Each write
+///   replaces the field, so none accumulates. The spin accumulators
+///   +0x200..+0x218 grow without a wrap. The matrix +0x000 is built from those
+///   rotations, the scale and the owner's matrix by `Mat44_Mul` calls whose
+///   order `g_EfxAltRotationOrder` picks. `libEfxDraw_DrawLayer` reads the look
+///   and the matrix.
 /// - A trail (definition types 5 and 6) is drawn by `Locus_DrawRibbon`
 ///   0x1403d5110 from its ring of world-space samples alone. The update
 ///   pushes one sample each time the instance time passes a whole number,
@@ -652,11 +653,11 @@ impl Channel for Effects {
 ///   pushed outward, and a type 6 with both pointers null is built as a
 ///   type 5. The update tests `floor(+0x288) < floor(+0x26c)` with the time
 ///   at least 1.0 to push (0x1403d2b6b..0x1403d2b96).
-/// - `Efx_StopByDefId` 0x1403e0e30 and `EfxMgr_UnloadFile` 0x1403dd4f0
-///   update instances outside the update walk: monster, fishing and party
-///   code, `Map_Load` and the script commands, all outside the draw window.
-///   The script effect commands spawn from the post slot. One spawn runs
-///   inside the draw: the co-op partner change (`Efx_SpawnAtTransform` at
+/// - `Efx_StopByDefId` 0x1403e0e30 and `EfxMgr_UnloadFile` 0x1403dd4f0 update
+///   instances outside the update walk: monster, fishing and party code,
+///   `Map_Load` 0x1402f0580 and the script commands, all outside the draw
+///   window. The script effect commands spawn from the post slot. One spawn
+///   runs inside the draw: the co-op partner change (`Efx_SpawnAtTransform` at
 ///   0x1401b62ab).
 ///
 /// # Why it works
@@ -729,10 +730,11 @@ impl Channel for Effects {
 ///   the ends. An empty or full ring, a ring whose cursors look wrong, or a
 ///   non-finite edge is left alone. B restores only a ring that is still in
 ///   the same slot of the same instance with the cursor A left.
-/// - Discontinuities: a snapped draw of the window, `Party_SwitchLeader`,
-///   `Party_PlaceBehindLeader`, `Actors_ResetByFlags` and
-///   `Node_ResetIkHistory_Recurse` outside the window each hold every
-///   element for two steps: the step they came in, and the next, in which
+/// - Discontinuities: a snapped draw of the window,
+///   `Party_SwitchLeader` 0x14029f110, `Party_PlaceBehindLeader` 0x1402c6590,
+///   `Actors_ResetByFlags` 0x1402c5f00 and
+///   `Node_ResetIkHistory_Recurse` 0x1403991a0 outside the window each hold
+///   every element for two steps: the step they came in, and the next, in which
 ///   the elements attached to a moved actor follow it. `Map_Load` snaps the
 ///   window, and `EfxMgr_ClearInstances` leaves no handle to match.
 /// - With the step, the interpolation or this channel off, D keeps no prev,

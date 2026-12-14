@@ -15,8 +15,8 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_targ
 
 /// The `JNZ` that skips the group objects in the shadow pass, once found.
 static SKIP: AtomicUsize = AtomicUsize::new(0);
-/// The immediate `PcSettings_GetShadowFilterParam` returns for the widest
-/// Shadow Filtering setting, once patched in.
+/// The immediate `PcSettings_GetShadowFilterParam` (0x1401b58e0) returns for
+/// the widest Shadow Filtering setting, once patched in.
 static FILTER_AT: AtomicUsize = AtomicUsize::new(0);
 /// What Numpad 5 cycles through: `SHARP`, `SOFT` (group objects cast with
 /// the game's filter), `NONE` (the game's picture).
@@ -46,7 +46,8 @@ const STREAM: usize = 0x64908;
 static IDENTITY: AtomicUsize = AtomicUsize::new(0);
 
 /// Finds `g_IdentityInstanceVB` by the `LEA` at 0x140309420 that hands it to
-/// `Gfx_SetInstanceStream` in `Material_SetShaderConstants` (0x140308e50).
+/// `Gfx_SetInstanceStream` (0x14002ce10) in
+/// `Material_SetShaderConstants` (0x140308e50).
 pub fn find_identity(module: &ModuleInfo) -> bool {
     const IDENTITY_SIG: &str = "45 8D 46 01    48 8D 15 ?? ?? ?? ??    48 8B 4E 78    E8";
     if IDENTITY.load(Relaxed) == 0
@@ -71,11 +72,13 @@ pub fn casting() -> bool {
     SKIP.load(Relaxed) != 0 && MODE.load(Relaxed) != NONE
 }
 
-/// `Material_SetShaderConstants`' copy of the draw's projection, above its
-/// frame pointer; element 14 is the z translation, 15 the w.
+/// The copy of the draw's projection in `Material_SetShaderConstants`
+/// (0x140308e50), above its frame pointer; element 14 is the z translation, 15
+/// the w.
 const PROJ: usize = 0x90;
-/// `Material_SetShaderConstants`' copy of the shadow texture matrix, which
-/// takes a world position to the shadow map's UV and depth.
+/// The copy of the shadow texture matrix in `Material_SetShaderConstants`
+/// (0x140308e50), which takes a world position to the shadow map's UV and
+/// depth.
 const SHADOW_MATRIX: usize = 0xd0;
 /// How much nearer the sun grass is drawn into the shadow map, in depth
 /// units. `SOFT_PUSH` is below the 0.0005 its receivers subtract, so a blade
@@ -242,8 +245,8 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// 140284fb4  CALL GroupObj_DrawMap
 /// ```
 ///
-/// `GroupObj_DrawMap` passes `Node_Draw` a node mask, every node in the main
-/// pass and only the casts-shadow bit in the shadow pass:
+/// `GroupObj_DrawMap` passes `Node_Draw` (0x14037d060) a node mask, every node
+/// in the main pass and only the casts-shadow bit in the shadow pass:
 ///
 /// ```text
 /// 1404a84a4  CMP  dword [RBX+0x1dd48],0
@@ -275,7 +278,7 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// 1403091f1  MOVSS [RBP+0xc8],XMM1        ; element 14, the z translation
 /// 1403091f9  LEA   R8,[RBP-0x10]          <- hook
 /// 140309201  MOV   RCX,R15
-/// 140309204  CALL  Fog_ComputeDensity
+/// 140309204  CALL  Fog_ComputeDensity      ; 0x140308b30
 /// ```
 ///
 /// `Shader_SelectSlotVariant` (0x1401c08d0) gives grass (`45_vv`, slot 0x37)
@@ -289,7 +292,7 @@ fn shadow_group_draw(ctx: &mut Context) {
 ///
 /// ```text
 /// 1403093fe  MOV  RCX,[RSI+0x78]          ; the draw's render context
-/// 140309402  CALL Gfx_GetInstanceStream   ; its stream, context+0x64908
+/// 140309402  CALL Gfx_GetInstanceStream   ; 0x140022280, its stream, context+0x64908
 /// 14030940e  JNZ  ...                     ; one is bound: keep it
 /// 14030941c  LEA  R8D,[R14+0x1]
 /// 140309420  LEA  RDX,[g_IdentityInstanceVB]
@@ -298,11 +301,11 @@ fn shadow_group_draw(ctx: &mut Context) {
 ///
 /// `GroupObj_DrawMap` binds each batch's instance stream and draws it with the
 /// identity world matrix, each instance's placement in the stream; it is the
-/// only caller of `Gfx_SetInstanceStream` with a stream of its own, the others
-/// being `DrawQueue_Flush`, which replays a queued node's, and the two identity
-/// fallbacks above. The light's projection is a scaled orthographic one, [1, 0,
-/// 0, 0, 0, 1, 0, 0, 0, 0, 1.0345, 0, 0, 0, -10.345, 300], so the depth is
-/// (1.0345 z - 10.345) / 300.
+/// only caller of `Gfx_SetInstanceStream` (0x14002ce10) with a stream of its
+/// own, the others being `DrawQueue_Flush`, which replays a queued node's, and
+/// the two identity fallbacks above. The light's projection is a scaled
+/// orthographic one, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.0345, 0, 0, 0, -10.345,
+/// 300], so the depth is (1.0345 z - 10.345) / 300.
 ///
 /// In the main pass the same function copies the shadow texture matrix,
 /// `GameMain+0x24b8`, to RBP+0xd0 for every slot that receives shadows,

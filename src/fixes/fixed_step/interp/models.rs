@@ -52,15 +52,16 @@ static IN_STEP: AtomicBool = AtomicBool::new(false);
 static IN_DRAW: AtomicBool = AtomicBool::new(false);
 /// Interpolation on and F9 not off, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
-/// `Actor_PerFrameFlagReset`, the slot-13 function of the actor classes.
+/// `Actor_PerFrameFlagReset` 0x140250e60, the slot-13 function of the actor
+/// classes.
 static ACTOR_RESET: AtomicUsize = AtomicUsize::new(0);
 /// `g_ActorListCount`.
 static ACTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// `Model_Free` runs on the loading thread too, so the hooks share the
-/// registry through this lock. No hook calls into the game while it holds
-/// it. A and B take it while they hold the window's, and the effect
-/// channel's A while it holds the effect lock, never the other way round.
+/// `Model_Free` 0x140397fa0 runs on the loading thread too, so the hooks share
+/// the registry through this lock. No hook calls into the game while it holds
+/// it. A and B take it while they hold the window's, and the effect channel's A
+/// while it holds the effect lock, never the other way round.
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with<R: Default>(f: impl FnOnce(&mut Registry) -> R) -> R {
@@ -243,8 +244,8 @@ pub(in crate::fixes::fixed_step) fn objects(cglobal: usize) -> Vec<usize> {
     unsafe { pointers(read::<usize>(cglobal + CGAME) + ACTOR_LIST, ACTOR_COUNT.load(Relaxed), MAX_ACTORS) }
 }
 
-/// The actors in the game's object list: the entries whose vftable slot 13
-/// is `Actor_PerFrameFlagReset`.
+/// The actors in the game's object list: the entries whose vftable slot 13 is
+/// `Actor_PerFrameFlagReset` 0x140250e60.
 fn actor_list() -> Vec<usize> {
     let key = ACTOR_RESET.load(Relaxed);
     let mut actors = objects(draw_side::cglobal());
@@ -517,7 +518,7 @@ impl Registry {
     }
 }
 
-/// `Model_UpdateWorldMatrices` (RCX = node).
+/// `Model_UpdateWorldMatrices` 0x140397da0 (RCX = node).
 fn at_pose(root: usize) {
     if !ENABLED.load(Relaxed) || !draw_side::on_main_thread() || unsafe { read::<usize>(root + NODE_PARENT) } != 0 {
         return;
@@ -529,7 +530,7 @@ fn at_pose(root: usize) {
     with(|m| unsafe { m.pose(root, in_step) });
 }
 
-/// `Model_Free` (RCX = node), on any thread.
+/// `Model_Free` 0x140397fa0 (RCX = node), on any thread.
 fn at_free(node: usize) {
     with(|m| {
         if m.restore_if_open() {
@@ -539,7 +540,7 @@ fn at_free(node: usize) {
     });
 }
 
-/// `Node_ResetIkHistory_Recurse` (RCX = node).
+/// `Node_ResetIkHistory_Recurse` 0x1403991a0 (RCX = node).
 fn at_ik_reset(node: usize) {
     super::effects::jump();
     if ENABLED.load(Relaxed) && !IN_DRAW.load(Relaxed) {
@@ -556,7 +557,8 @@ pub(super) fn enable(on: bool) {
     }
 }
 
-/// `Map_Load`: its frees and placements leave nothing to blend from.
+/// `Map_Load` 0x1402f0580: its frees and placements leave nothing to blend
+/// from.
 pub(super) fn clear() {
     with(Registry::clear);
 }
@@ -637,15 +639,17 @@ impl Channel for Models {
 /// # How it was found
 ///
 /// - Every pose goes through `Model_UpdateWorldMatrices` 0x140397da0 (RCX =
-///   node): `Model_Update`, `Model_UpdateIntTime` for the `CSubAtari` parts,
-///   and the effects' model elements call it. It recurses from the root
-///   through `Node_UpdateWorldMatrix_Recurse` 0x140397250, which writes each
-///   node's world matrix at +0x40 (children `Node*[+0x134]` at +0x4b0, the
-///   parent at +0x4a8). A root with the byte +0x11c set and a flat list at
-///   +0x4d0 (count +0x140) instead poses each listed node without recursing,
-///   then runs `Node_UpdateSpringBone` on each. `Node_UpdateBonePalette`
-///   0x1403934d0 fills the bone palettes and calls the funnel again on the
-///   same root (0x14039365d). A `CSubAtari` root passes twice per step.
+///   node): `Model_Update` 0x140396410, `Model_UpdateIntTime` 0x1403963a0 for
+///   the `CSubAtari` parts, and the effects' model elements call it. It
+///   recurses from the root through
+///   `Node_UpdateWorldMatrix_Recurse` 0x140397250, which writes each node's
+///   world matrix at +0x40 (children `Node*[+0x134]` at +0x4b0, the parent at
+///   +0x4a8). A root with the byte +0x11c set and a flat list at +0x4d0 (count
+///   +0x140) instead poses each listed node without recursing, then runs
+///   `Node_UpdateSpringBone` 0x14039ac00 on each.
+///   `Node_UpdateBonePalette` 0x1403934d0 fills the bone palettes and calls the
+///   funnel again on the same root (0x14039365d). A `CSubAtari` root passes
+///   twice per step.
 /// - A mesh node's bone set is at +0x448 while the byte +0x11e is 0. The
 ///   palette update needs the set's byte +0x70 to be 0 and its int16 count
 ///   +0x78 above 0 (0x14039354a, 0x140393554), and writes count matrices of
@@ -653,22 +657,23 @@ impl Channel for Models {
 ///   another node draws that node's palette (`Node_Draw` 0x14037d060,
 ///   `DrawQueue_Flush` 0x14037e720): `Model_LinkSharedBonePalettes`
 ///   0x1403a45a0 points it at an earlier mesh node of the same model.
-/// - The draw copies what it reads as it records: `MeshSet_SetBoneMatrices`
-///   0x14002b540 copies the palette (calls at 0x14037d86b, 0x14037e0af) and
-///   `Mesh_RecordDraw` uploads the world matrix (0x14037da95, 0x14037e2a2).
-/// - `Model_Free` 0x140397fa0 (RCX = node) releases a node's buffers and
-///   bone set, passes each child through `Model_Free` and then frees it, and
-///   resets the node in place (`Node_ctor`, the parent +0x4a8 kept). Its
-///   caller frees or reuses the node. Every node passes the entry before any
-///   of its memory is released. `Node_RemoveChild` 0x14037c570 calls it on
-///   the sub-tree it unlinks.
-/// - The draw reaches `Model_Free` through the co-op partner. The draw2
-///   slot `Game_Draw2DPass` calls `BtlIF_DrawHUD` (0x14028defb), whose
-///   `BtlIF_DrawSkillRing` calls `Player_HasSkillPoints` (0x1402adbc4).
-///   That calls `Coop_UpdatePartner` (0x14023d282), which with the partner
-///   byte 0x1406c15d4 set can spawn an effect, and the effect spawn frees
-///   models (`Efx_UpdateInstance` 0x1403d05c1, `Model_LoadIt3`
-///   0x14038bbfe).
+/// - The draw copies what it reads as it records:
+///   `MeshSet_SetBoneMatrices` 0x14002b540 copies the palette (calls at
+///   0x14037d86b, 0x14037e0af) and `Mesh_RecordDraw` 0x14001c480 uploads the
+///   world matrix (0x14037da95, 0x14037e2a2).
+/// - `Model_Free` 0x140397fa0 (RCX = node) releases a node's buffers and bone
+///   set, passes each child through `Model_Free` and then frees it, and resets
+///   the node in place (`Node_ctor` 0x140398af0, the parent +0x4a8 kept). Its
+///   caller frees or reuses the node. Every node passes the entry before any of
+///   its memory is released. `Node_RemoveChild` 0x14037c570 calls it on the
+///   sub-tree it unlinks.
+/// - The draw reaches `Model_Free` through the co-op partner. The draw2 slot
+///   `Game_Draw2DPass` 0x14028d8e0 calls `BtlIF_DrawHUD` (0x14028defb), whose
+///   `BtlIF_DrawSkillRing` 0x1402ac9b0 calls
+///   `Player_HasSkillPoints` (0x1402adbc4). That calls
+///   `Coop_UpdatePartner` (0x14023d282), which with the partner byte
+///   0x1406c15d4 set can spawn an effect, and the effect spawn frees models
+///   (`Efx_UpdateInstance` 0x1403d05c1, `Model_LoadIt3` 0x14038bbfe).
 /// - `Node_ResetIkHistory_Recurse` 0x1403991a0 (RCX = node) follows a pose
 ///   that jumps: `ScrCmd_SetChrPos` (0x1404488a7, 0x1404488ea) and the party
 ///   model refresh (0x1400cac5a, 0x1400cac74). The menu character's draw
@@ -677,20 +682,20 @@ impl Channel for Models {
 ///   0x1402c6590 and `Actors_ResetByFlags` 0x1402c5f00 move actors at once.
 ///   The pose follows only at the next model pass.
 /// - The object list is `[CGame+0x2e61e0]`, and its count is the int32 that
-///   `Actors_ResetFrameFlags` loads at 0x140274aaa, at most 0x200. The list
-///   also holds debris, event and arrangement objects, which end before
-///   +0x3d0. Their vftable slot 13 (+0x68) is 0x140250e50. The slot of every
-///   actor class (162 vftables) is `Actor_PerFrameFlagReset` 0x140250e60.
+///   `Actors_ResetFrameFlags` 0x140274a90 loads at 0x140274aaa, at most 0x200.
+///   The list also holds debris, event and arrangement objects, which end
+///   before +0x3d0. Their vftable slot 13 (+0x68) is 0x140250e50. The slot of
+///   every actor class (162 vftables) is `Actor_PerFrameFlagReset` 0x140250e60.
 /// - An actor's root node is +0x790. `Actor_ModelPass` 0x14024e160 builds it
-///   from the world matrix +0x3d0, and for an attached actor from the
-///   parent actor +0x8b0 and its node +0x8b8, parent first. For an actor
-///   with both set, `Actor_BuildWorldMatrix` 0x14022c740 copies that node's
-///   world matrix +0x40 as the root's matrix and does not write +0x3d0.
-///   The draw reads the position +0x400 (`CCharMgr::Draw`,
-///   `Minimap_DrawHUD`) and with the ground point +0x5a0 places the blob
-///   shadow (`Actor_DrawBlobShadow` 0x140241150: 0x1402411e8, 0x1402414dc).
-///   The HP gauge reads the world matrix of the node at +0x290, a node of
-///   the actor's own tree (0x1402b074d).
+///   from the world matrix +0x3d0, and for an attached actor from the parent
+///   actor +0x8b0 and its node +0x8b8, parent first. For an actor with both
+///   set, `Actor_BuildWorldMatrix` 0x14022c740 copies that node's world matrix
+///   +0x40 as the root's matrix and does not write +0x3d0. The draw reads the
+///   position +0x400 (`CCharMgr::Draw` 0x1402406b0,
+///   `Minimap_DrawHUD` 0x1402b2a60) and with the ground point +0x5a0 places the
+///   blob shadow (`Actor_DrawBlobShadow` 0x140241150: 0x1402411e8,
+///   0x1402414dc). The HP gauge reads the world matrix of the node at +0x290, a
+///   node of the actor's own tree (0x1402b074d).
 /// - The menu character (`Rsf_DrawModel` 0x1400bbaa0), the fishing catch and
 ///   the title scene pose their roots from the draw. A yes/no box runs the
 ///   draw and the update from inside a step, the play-time call or the post

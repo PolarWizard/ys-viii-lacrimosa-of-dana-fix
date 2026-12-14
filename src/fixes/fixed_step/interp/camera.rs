@@ -96,7 +96,8 @@ pub(super) fn take_summary() -> String {
     format!("{} camera cuts{}", c.count, c.by_what)
 }
 
-/// `Camera_GetFov`: the window's FOV for its camera while A..B is open.
+/// `Camera_GetFov` 0x140205cf0: the window's FOV for its camera while A..B is
+/// open.
 unsafe extern "system" fn get_fov(camera: usize) -> f32 {
     if camera == FOV_CAMERA.load(Relaxed) {
         return f32::from_bits(FOV.load(Relaxed));
@@ -115,17 +116,18 @@ struct Shot {
     near_far: [f32; 2],
     aspect: f32,
     look_target: [f32; 4],
-    /// `Camera_GetFov`'s result.
+    /// The result of `Camera_GetFov` 0x140205cf0.
     fov: f32,
     /// The PreSCam mode and the updates its ease has left, while
-    /// `Camera_GetFov` uses the PreSCam formula.
+    /// `Camera_GetFov` 0x140205cf0 uses the PreSCam formula.
     prescam: Option<(i32, i32)>,
 }
 
 impl Shot {
     /// # Safety
     ///
-    /// `camera` is GameMain's camera, and `Camera_GetFov` is detoured.
+    /// `camera` is GameMain's camera, and `Camera_GetFov` 0x140205cf0 is
+    /// detoured.
     unsafe fn read(cglobal: usize, camera: usize) -> Self {
         unsafe {
             let mode = read::<i32>(camera + PRESCAM);
@@ -442,15 +444,16 @@ impl Channel for Camera {
 ///   copies it into the constant buffers as the draw records a mesh.
 /// - `Field_UpdateLightDirection` 0x14027be00, the only writer of
 ///   GameMain+0x1dbb4, runs in the step while GameMain+0x185768 is 0
-///   (`Field_UpdateEnvironment` tests it at 0x14027969e). It copies the light
-///   direction into +0x1dba4 (0x14027c19c), transforms it by the 3x3 part of
-///   the view +0x1e98 (`Vec3_TransformNormal` at 0x14027c19f, w = 1) and stores
-///   it times -1 at +0x1dbb4 (0x14027c1cd..0x14027c1de). `SceneConstants_Copy`
-///   0x14030ab30 and `SceneConstants_SetShadowFlag` 0x14030b070 copy +0x1dbb4
-///   into the scene constants at 0x1406cb670. The draw calls them
-///   (`Game_Draw3DPass` 0x14028e7d5, 0x14028e7e1, `Camera_SelectActive`
-///   0x140209419), and `Mesh_BuildDrawConstants` (0x1403040d3) reads the block
-///   as it records.
+///   (`Field_UpdateEnvironment` 0x1402794a0 tests it at 0x14027969e). It copies
+///   the light direction into +0x1dba4 (0x14027c19c), transforms it by the 3x3
+///   part of the view +0x1e98 (`Vec3_TransformNormal` at 0x14027c19f, w = 1)
+///   and stores it times -1 at +0x1dbb4 (0x14027c1cd..0x14027c1de).
+///   `SceneConstants_Copy` 0x14030ab30 and
+///   `SceneConstants_SetShadowFlag` 0x14030b070 copy +0x1dbb4 into the scene
+///   constants at 0x1406cb670. The draw calls them
+///   (`Game_Draw3DPass` 0x14028e7d5, 0x14028e7e1,
+///   `Camera_SelectActive` 0x140209419), and
+///   `Mesh_BuildDrawConstants` (0x1403040d3) reads the block as it records.
 /// - `ProjectToRect` 0x1401cfed0 with its last argument 1 reuses the matrix
 ///   at CGlobal+0x16bb38 while CGlobal+0x172110 equals R+0x644fc, which
 ///   each Present adds 1 to (0x14002f2f1). Otherwise it builds the matrix
@@ -460,17 +463,17 @@ impl Channel for Camera {
 ///   (`CBattlePopup_DrawAll` 0x1403468f8 and 0x14034693d, with the camera
 ///   GameMain+0x1e18). `MMapPopup_Project` 0x14033ad20 guards its own call:
 ///   it saves the key and the matrix, sets the key to 0, and puts both back.
-/// - Cuts: `Camera_UpdateFrame` with R8D = 1 and about 15 snap functions
-///   (`Camera_SnapToLeader`, `Camera_ApplyImmediate`, `Camera_CommitGoal`
-///   with 1, `Camera_SetOrbitView` with 0 frames, ...) from the step, the
-///   script queues in the post slot and the deferred work; the talk-zoom
+/// - Cuts: `Camera_UpdateFrame` 0x1401f9670 with R8D = 1 and about 15 snap
+///   functions (`Camera_SnapToLeader` 0x140207950,
+///   `Camera_ApplyImmediate` 0x140205980, `Camera_CommitGoal` 0x140205580 with
+///   1, `Camera_SetOrbitView` 0x1402047c0 with 0 frames, ...) from the step,
+///   the script queues in the post slot and the deferred work; the talk-zoom
 ///   snap of +0x840 (0x140289947, 0x140289ae7) changes only the FOV.
-///   `Camera_BeginPreSCam` 0x140207010 seeds the PreSCam FOV from the
-///   current one, and `Camera_UpdateFraming` 0x1401fd170 eases eye, target
-///   and FOV from the last output over state+0x28 updates, counting it down.
-///   The eases a cut test must pass: the follow resume after an event (0.35
-///   of the gap per update), +0x828 and +0x840 (0.25), actor zooms (10
-///   updates or more).
+///   `Camera_BeginPreSCam` 0x140207010 seeds the PreSCam FOV from the current
+///   one, and `Camera_UpdateFraming` 0x1401fd170 eases eye, target and FOV from
+///   the last output over state+0x28 updates, counting it down. The eases a cut
+///   test must pass: the follow resume after an event (0.35 of the gap per
+///   update), +0x828 and +0x840 (0.25), actor zooms (10 updates or more).
 ///
 /// Both signatures match once in `.text`. The `Camera_GetFov` detour
 /// replaces its first instruction, the 7-byte `CMP`, which no branch

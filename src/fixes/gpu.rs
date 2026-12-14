@@ -67,19 +67,20 @@ pub fn poll_key() {
 /// # How it was found
 ///
 /// `Shadow_CreateTarget` (0x14027ed00) makes the shadow map with
-/// `RenderTarget_Create`, which pairs a B8G8R8X8 colour texture with a D24S8
-/// depth buffer, and stores the record at CGame+0x251bb8. Its readers
-/// (`Mesh_BuildDrawConstants` 0x1403040b0, `Volumetrics_DrawBuffer`
-/// 0x140287f90) bind the depth texture only (record+0x10); nothing samples the
-/// colour. `Game_Draw3DPass` binds the record with `R_SetRenderTargetCached`
-/// before `Pass_ShadowMap` (0x1402988a0), whose first command is the clear
-/// (type 2, sub 0x16). On replay a bind (command 6) only stages the views in
-/// the renderer, and `R_ApplyPendingBindViewport` (0x1400141d0) issues
+/// `RenderTarget_Create` (0x1403a13f0), which pairs a B8G8R8X8 colour texture
+/// with a D24S8 depth buffer, and stores the record at CGame+0x251bb8. Its
+/// readers (`Mesh_BuildDrawConstants` 0x1403040b0,
+/// `Volumetrics_DrawBuffer` 0x140287f90) bind the depth texture only
+/// (record+0x10); nothing samples the colour. `Game_Draw3DPass` (0x14028e4b0)
+/// binds the record with `R_SetRenderTargetCached` (0x1401c22f0) before
+/// `Pass_ShadowMap` (0x1402988a0), whose first command is the clear (type 2,
+/// sub 0x16). On replay a bind (command 6) only stages the views in the
+/// renderer, and `R_ApplyPendingBindViewport` (0x1400141d0) issues
 /// `OMSetRenderTargets(count, R+0x64770, R+0x647b0)` before the next command
 /// that needs it; the clear then reads the bound views back with
-/// `OMGetRenderTargets` and clears each non-null colour view and the depth.
-/// The hook sits past the function's return when no bind is pending and past
-/// its lock, clear of the entry bytes the profiler detours:
+/// `OMGetRenderTargets` and clears each non-null colour view and the depth. The
+/// hook sits past the function's return when no bind is pending and past its
+/// lock, clear of the entry bytes the profiler detours:
 ///
 /// ```text
 /// 0x140014211  CALL RecursiveLock_Enter
@@ -140,12 +141,12 @@ static DRAWN: Mutex<(usize, i32)> = Mutex::new((0, 0));
 ///
 /// # How it was found
 ///
-/// `Game_Draw3DPass` (0x14028e4b0) calls `Pass_MinimapRender` (0x140285840,
-/// RCX = GameMain) every drawn frame. It binds the minimap record at
-/// CGame+0x2f2040, clears it, draws the map nodes, markers and fog into it
-/// and ends with a state counter at CGame+0x2f2048/+0x2f204a. The target is
-/// created once in `CGame_Init` and destroyed in the matching teardown; its
-/// only other users are `Minimap_DrawHUD` (0x1402b2a60), which reads its
+/// `Game_Draw3DPass` (0x14028e4b0) calls `Pass_MinimapRender` (0x140285840, RCX
+/// = GameMain) every drawn frame. It binds the minimap record at
+/// CGame+0x2f2040, clears it, draws the map nodes, markers and fog into it and
+/// ends with a state counter at CGame+0x2f2048/+0x2f204a. The target is created
+/// once in `CGame_Init` (0x1401b9750) and destroyed in the matching teardown;
+/// its only other users are `Minimap_DrawHUD` (0x1402b2a60), which reads its
 /// texture id and size to draw it in the HUD, and the layout readers of
 /// +0x2f2048, which read no pixels. Nothing else binds, clears or copies into
 /// it. With CGame+0x2c7100 = 1 (the full-screen map) the same pass draws

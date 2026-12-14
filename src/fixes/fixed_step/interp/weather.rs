@@ -223,12 +223,12 @@ impl Channel for Weather {
 ///   step left it, as is any entry that D did not see. A corner that moves
 ///   more than 8 units (a teleport, a camera cut) leaves its particle
 ///   unblended.
-/// - The builder writes six vertices per live entry. Only the update
-///   spawns (0x140267c21), and after its spawns it grows `DAT_1406cae50` to
-///   six vertices per entry; the purge only removes, and
-///   `WeatherParticles_Reset` and `WeatherParticles_Set` empty the list. So
-///   the buffer holds what the builder writes at A and B, as at the step's
-///   own call.
+/// - The builder writes six vertices per live entry. Only the update spawns
+///   (0x140267c21), and after its spawns it grows `DAT_1406cae50` to six
+///   vertices per entry; the purge only removes, and
+///   `WeatherParticles_Reset` 0x1402688d0 and
+///   `WeatherParticles_Set` 0x140268680 empty the list. So the buffer holds
+///   what the builder writes at A and B, as at the step's own call.
 /// - Nothing frees, spawns or moves a particle inside the window: the list
 ///   changes only in the step, the purge and the script commands, so B
 ///   writes to the entries A wrote to.

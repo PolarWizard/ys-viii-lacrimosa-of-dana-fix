@@ -16,7 +16,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, log, write_code};
 ///
 /// ```text
 /// MOVSS XMM0,[RSI+0x11dc]      ; sig start, 0x14022fac3
-/// CALL  Math_Atan2             ; XMM0 = a
+/// CALL  Math_Atan2             ; 0x14004c090, XMM0 = a
 /// MOVSS XMM6,[DAT_1405b24cc]
 /// MOVAPS XMM1,XMM8             ; XMM8 = pi    <- these 8 bytes become
 /// SUBSS XMM1,XMM0              ;                 MOVAPS XMM1,XMM0 (3 bytes)

@@ -84,7 +84,7 @@ pub fn install(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region: (i32, i
 /// LEA   RCX,[RBX+0x100]
 /// MOVSS XMM1,[0.01745]          ; fov, 1 degree
 /// MOVAPS XMM2,XMM9              ; aspect
-/// CALL  Mtx_Perspective43
+/// CALL  Mtx_Perspective43       ; 0x1401cef80
 /// ```
 ///
 /// `Camera_SelectActive` (0x140208e20) builds the cull planes of the same
@@ -94,7 +94,7 @@ pub fn install(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region: (i32, i
 /// MOVSS XMM9,[2.3529408]        ; cull aspect (0x14020905f)
 ///                               <- hook (0x140209068)
 /// DIVSS XMM7,XMM6               ; focal 0.75 / tan(0.5 deg)
-/// CALL  Balance_GetValue
+/// CALL  Balance_GetValue        ; 0x1400ea2f0
 /// ```
 ///
 /// # Why it works
@@ -199,15 +199,15 @@ fn split_fog_draw(module: &ModuleInfo) -> bool {
 ///
 /// # How it was found
 ///
-/// `Minimap_DrawHUD` sizes the fog's world square around the map's centre
-/// from one factor, kept in XMM6:
+/// `Minimap_DrawHUD` (0x1402b2a60) sizes the fog's world square around the
+/// map's centre from one factor, kept in XMM6:
 ///
 /// ```text
 /// MOVSS XMM6,[RAX+0x2648]       ; the field camera's aspect (0x1402b3018)
 /// LEA   EDX,[R13+0x52]
 /// MULSS XMM6,[1.2]
 ///                               <- hook (0x1402b302c)
-/// CALL  Balance_GetValue        ; range
+/// CALL  Balance_GetValue        ; 0x1400ea2f0, range
 /// ...
 /// MULSS XMM1,XMM6               ; half side = range * zoom * scale * 0.5 * XMM6
 /// ```
@@ -273,7 +273,7 @@ fn widen_fog(module: &ModuleInfo, aspect: f32) -> bool {
 ///                               <- hook: band width (0x1402b7057)
 /// MOVSS [RSP+0x28],XMM0
 /// MOVSS [RSP+0x20],XMM7
-/// CALL  Draw2D_SoftRect         ; top band
+/// CALL  Draw2D_SoftRect         ; 0x1401dbe50, top band
 /// ...
 /// CALL  Draw2D_SoftRect         ; bottom band, XMM7 again
 /// MOV   RSI,[R14+0x251bf8]      <- hook: close (0x1402b70d8)

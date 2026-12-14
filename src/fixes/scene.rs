@@ -351,18 +351,18 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
 ///
 /// # How it was found
 ///
-/// With the map open, `Game_Draw3DPass` composites the scene and then runs
-/// `Pass_MinimapRender` (0x140285840), which draws straight to the back buffer
-/// in the composite's viewport. Its first commands are two full-canvas quads
-/// (0, 0, 1920, 1080): the tint (the white texture, coloured by the dungeon
-/// clear colour) and the frozen "mencap" capture. Next come the terrain draws,
-/// whose projection is built for 16:9. The fog in `Minimap_DrawHUD` (0x1402b2a60)
-/// samples "mencap" in its `mmask` shader through a screen-to-texture rect
-/// built from the fit rect, `PcSystem` +0x24/+0x28 (x, y) and +0x1c/+0x20
-/// (w, h):
+/// With the map open, `Game_Draw3DPass` (0x14028e4b0) composites the scene and
+/// then runs `Pass_MinimapRender` (0x140285840), which draws straight to the
+/// back buffer in the composite's viewport. Its first commands are two
+/// full-canvas quads (0, 0, 1920, 1080): the tint (the white texture, coloured
+/// by the dungeon clear colour) and the frozen "mencap" capture. Next come the
+/// terrain draws, whose projection is built for 16:9. The fog in
+/// `Minimap_DrawHUD` (0x1402b2a60) samples "mencap" in its `mmask` shader
+/// through a screen-to-texture rect built from the fit rect, `PcSystem`
+/// +0x24/+0x28 (x, y) and +0x1c/+0x20 (w, h):
 ///
 /// ```text
-/// CALL Draw2D_TexQuad          ; mencap backdrop (0x140285c94)
+/// CALL Draw2D_TexQuad          ; 0x140006860, mencap backdrop (0x140285c94)
 ///                              <- hook: fit-rect viewport
 /// MOV  [RSP+0x20],EDI          ; render states, then the terrain
 /// ...
