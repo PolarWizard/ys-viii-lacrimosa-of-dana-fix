@@ -1255,9 +1255,14 @@ fn volume(m: &[f32]) -> f32 {
 /// others.
 fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
     let most = |foliage: bool| {
-        let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
+        // A frame's draws share two or three views: a list, compared by bits.
+        let mut counts: Vec<([u32; 16], usize)> = Vec::new();
         for draw in draws.iter().filter(|d| d.foliage == foliage) {
-            *counts.entry(std::array::from_fn(|i| draw.matrices[16 + i].to_bits())).or_default() += 1;
+            let bits: [u32; 16] = std::array::from_fn(|i| draw.matrices[16 + i].to_bits());
+            match counts.iter_mut().find(|(view, _)| *view == bits) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((bits, 1)),
+            }
         }
         counts.into_iter().max_by_key(|(_, n)| *n).map(|(bits, _)| bits.map(f32::from_bits))
     };
@@ -2021,10 +2026,10 @@ impl Tracer {
         }
         // Where the frame drew each mesh, so a mesh that moves leaves no
         // trail of its earlier poses.
-        let mut drawn: HashMap<MeshKey, Vec<[f64; 3]>> = HashMap::new();
+        let mut drawn: Vec<(MeshKey, [f64; 3])> = Vec::with_capacity(draws.len());
         for draw in draws {
             if draw.group.is_none() {
-                drawn.entry(draw.key()).or_default().push(std::array::from_fn(|i| f64::from(draw.matrices[12 + i])));
+                drawn.push((draw.key(), std::array::from_fn(|i| f64::from(draw.matrices[12 + i]))));
             }
             #[cfg(feature = "autotest")]
             if let Some(at) = hidden.remove(&draw.instance()) {
@@ -2033,6 +2038,7 @@ impl Tracer {
             }
             self.kept.insert(draw.instance(), (draw, frame, self.moving));
         }
+        drawn.sort_unstable_by_key(|&(key, _)| key);
         let to_clip = multiply(&wide(view), &wide(projection));
         let meshes = &self.meshes;
         let moving = self.moving;
@@ -2046,7 +2052,9 @@ impl Tracer {
             match meshes.get(&draw.key()) {
                 Some(Mesh { bounds: Some(bounds), .. }) => {
                     let world = wide(&draw.matrices[..16]);
-                    let moved = drawn.get(&draw.key()).is_some_and(|poses| poses.iter().any(|at| near(bounds, &world, at)));
+                    let key = draw.key();
+                    let poses = &drawn[drawn.partition_point(|&(drawn, _)| drawn < key)..];
+                    let moved = poses.iter().take_while(|&&(drawn, _)| drawn == key).any(|(_, at)| near(bounds, &world, at));
                     let out = outside(bounds, &multiply(&world, &to_clip));
                     #[cfg(feature = "autotest")]
                     if !moved && !out {
