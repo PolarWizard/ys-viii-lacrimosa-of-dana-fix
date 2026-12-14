@@ -3,14 +3,16 @@
 use ash::vk;
 
 use super::Interop;
-use super::gpu::{Buffer, Res, err};
+use super::gpu::{Buffer, Res, err, wait};
 
 const SHADER: &[u8] = include_bytes!("shaders/selftest.spv");
 
-/// The self-test's buffers, freed when it ends.
+/// The self-test's acceleration structures and buffers, freed when it ends.
 struct Gpu {
     device: ash::Device,
+    accel: ash::khr::acceleration_structure::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
+    structures: Vec<vk::AccelerationStructureKHR>,
     buffers: Vec<Buffer>,
 }
 
@@ -26,6 +28,10 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // Each structure before the buffer that backs it.
+        for s in self.structures.drain(..) {
+            unsafe { self.accel.destroy_acceleration_structure(s, None) };
+        }
         for b in self.buffers.drain(..) {
             unsafe { b.destroy(&self.device) };
         }
@@ -37,12 +43,10 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 /// Makes an acceleration structure of type `ty` for the one primitive of
-/// `geometry`, with its backing and scratch buffers, and adds it to
-/// `structures`. Returns it with the build that fills it.
+/// `geometry`, with its backing and scratch buffers, all `gpu`'s. Returns it
+/// with the build that fills it.
 fn build<'a>(
-    accel: &ash::khr::acceleration_structure::Device,
     gpu: &mut Gpu,
-    structures: &mut Vec<vk::AccelerationStructureKHR>,
     ty: vk::AccelerationStructureTypeKHR,
     geometry: &'a [vk::AccelerationStructureGeometryKHR<'a>],
 ) -> Res<(vk::AccelerationStructureKHR, vk::AccelerationStructureBuildGeometryInfoKHR<'a>)> {
@@ -52,11 +56,11 @@ fn build<'a>(
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
         .geometries(geometry);
     let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-    unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[1], &mut sizes) };
+    unsafe { gpu.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[1], &mut sizes) };
     let backing = gpu.buffer(sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, &[])?;
     let scratch = gpu.buffer(sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, &[])?;
     let structure = unsafe {
-        accel.create_acceleration_structure(
+        gpu.accel.create_acceleration_structure(
             &vk::AccelerationStructureCreateInfoKHR::default()
                 .buffer(gpu.buffers[backing].buffer)
                 .size(sizes.acceleration_structure_size)
@@ -65,20 +69,21 @@ fn build<'a>(
         )
     }
     .map_err(err("create acceleration structure"))?;
-    structures.push(structure);
+    gpu.structures.push(structure);
     let scratch_address = (gpu.buffers[scratch].address + 255) & !255;
     Ok((structure, info.dst_acceleration_structure(structure).scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_address })))
 }
 
 /// Builds an acceleration structure for one triangle, traces four rays at it
 /// from a compute shader and returns their hit distances (-1 for a miss).
+// shortcut: the pipeline, pools and layouts made before a failing step are not freed, a one-off leak when the self-test cannot run.
 pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> {
     let static_fn = ash::StaticFn { get_instance_proc_addr: gipa };
     let instance = unsafe { ash::Instance::load(&static_fn, vk_.instance) };
     let device = unsafe { ash::Device::load(instance.fp_v1_0(), vk_.device) };
     let accel = ash::khr::acceleration_structure::Device::new(&instance, &device);
     let memory = unsafe { instance.get_physical_device_memory_properties(vk_.physical_device) };
-    let mut gpu = Gpu { device: device.clone(), memory, buffers: Vec::new() };
+    let mut gpu = Gpu { device: device.clone(), accel: accel.clone(), memory, structures: Vec::new(), buffers: Vec::new() };
     let d = &device;
 
     let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
@@ -98,8 +103,7 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
         .flags(vk::GeometryFlagsKHR::OPAQUE)];
-    let mut structures = Vec::new();
-    let (blas, blas_build) = build(&accel, &mut gpu, &mut structures, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, &blas_geometry)?;
+    let (blas, blas_build) = build(&mut gpu, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, &blas_geometry)?;
     let blas_address = unsafe {
         accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(blas))
     };
@@ -121,7 +125,7 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
             instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
                 .data(vk::DeviceOrHostAddressConstKHR { device_address: gpu.buffers[instances].address }),
         })];
-    let (tlas, tlas_build) = build(&accel, &mut gpu, &mut structures, vk::AccelerationStructureTypeKHR::TOP_LEVEL, &tlas_geometry)?;
+    let (tlas, tlas_build) = build(&mut gpu, vk::AccelerationStructureTypeKHR::TOP_LEVEL, &tlas_geometry)?;
 
     // The compute pipeline: binding 0 the scene, binding 1 the results.
     let bindings = [
@@ -207,12 +211,19 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
     let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
     let cmds = [cmd];
     let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) });
-    let waited = submitted.and_then(|_| unsafe { d.wait_for_fences(&[fence], true, 2_000_000_000) });
+    if submitted.is_ok()
+        && let Err(e) = wait(d, fence, "self-test wait")
+    {
+        // shortcut: leaks everything the batch uses, which may still be running; a one-off leak when the wait fails.
+        std::mem::forget(gpu);
+        return Err(e);
+    }
     let mut t = [0f32; 4];
-    if waited.is_ok() {
+    if submitted.is_ok() {
         unsafe { std::ptr::copy_nonoverlapping(gpu.buffers[results].mapped as *const f32, t.as_mut_ptr(), 4) };
     }
 
+    // Nothing is in flight: the batch is done, or was never submitted.
     unsafe {
         d.destroy_fence(fence, None);
         d.destroy_command_pool(command_pool, None);
@@ -221,10 +232,7 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
         d.destroy_shader_module(module, None);
         d.destroy_descriptor_pool(pool, None);
         d.destroy_descriptor_set_layout(set_layout, None);
-        for s in structures {
-            accel.destroy_acceleration_structure(s, None);
-        }
     }
-    waited.map_err(err("submit or wait"))?;
+    submitted.map_err(err("submit"))?;
     Ok(t)
 }
