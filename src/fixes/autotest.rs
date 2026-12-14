@@ -75,7 +75,10 @@ static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 /// The field camera's yaw goal turn per frame, in degrees, as `f32` bits.
 static PAN: AtomicU32 = AtomicU32::new(0);
 static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
-static MOVE_TO: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+/// A game write the command thread hands to the main thread, made with CGlobal.
+type Change = Box<dyn FnOnce(usize) + Send>;
+/// The changes the next [`frame`] makes, between two of the game's updates.
+static ON_MAIN: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 
 /// `[CGlobal+0x172178]` is CGame; its scene state at +0x251bf0 is 0x20 in
 /// gameplay, and GameMain is at +0x251bf8. The field camera is
@@ -273,10 +276,15 @@ fn in_game(cglobal: usize) -> Option<(usize, usize)> {
     (game_main != 0).then_some((cgame, game_main))
 }
 
-/// On the main thread before every frame: starts a requested fast travel
-/// once the game allows it, moves Adol, turns the camera by the pan.
+/// On the main thread before every frame: makes the writes the command
+/// thread handed over, starts a requested fast travel once the game allows
+/// it, holds the area's ambient occlusion strength, turns the camera by the
+/// pan.
 pub fn frame(cglobal: usize) {
     CGLOBAL.store(cglobal, Relaxed);
+    for change in ON_MAIN.lock().unwrap().drain(..) {
+        change(cglobal);
+    }
     let mut warp_to = WARP_TO.lock().unwrap();
     if let Some(row) = warp_to.as_ref() {
         let why = match in_game(cglobal) {
@@ -302,14 +310,6 @@ pub fn frame(cglobal: usize) {
     let strength = f32::from_bits(HELD_AO_STRENGTH.load(Relaxed));
     if !strength.is_nan() && let Some((_, game_main)) = in_game(cglobal) {
         unsafe { write(area(game_main) + AO_STRENGTH, strength) };
-    }
-    if let Some(at) = MOVE_TO.lock().unwrap().take()
-        && let Some((cgame, _)) = in_game(cglobal)
-    {
-        let leader = unsafe { read::<usize>(cgame + LEADER) };
-        if leader != 0 {
-            unsafe { write(leader + 0x400, at) };
-        }
     }
     let pan = f32::from_bits(PAN.load(Relaxed));
     if pan != 0.0 && let Some((_, game_main)) = in_game(cglobal) {
@@ -564,6 +564,19 @@ fn sleep(ms: i64) {
     std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
 }
 
+/// Hands `change` to the main thread, whose updates read and write the same
+/// fields, and waits up to 2 s for the next frame to make it, so a command
+/// is done once the game can see its write.
+fn on_main(change: impl FnOnce(usize) + Send + 'static) {
+    ON_MAIN.lock().unwrap().push(Box::new(change));
+    for _ in 0..200 {
+        if ON_MAIN.lock().unwrap().is_empty() {
+            return;
+        }
+        sleep(10);
+    }
+}
+
 fn run(commands: &Path, shots: &Path) {
     let mut done = 0;
     loop {
@@ -613,23 +626,22 @@ fn execute(line: &str, shots: &Path) {
                 }
             }
         }
-        "filter" => match super::settings::pc_system() {
-            Some(pc) => unsafe { write(pc + 0x110, arg(0, 2) as i32) },
-            None => log_error("autotest: no PC system"),
-        },
-        "aoopt" => match super::settings::pc_system() {
-            Some(pc) => unsafe { write(pc + 0x124, arg(0, 2) as i32) },
-            None => log_error("autotest: no PC system"),
-        },
+        "filter" | "aoopt" => {
+            let (field, value) = (if command == "filter" { 0x110 } else { 0x124 }, arg(0, 2) as i32);
+            on_main(move |_| match super::settings::pc_system() {
+                Some(pc) => unsafe { write(pc + field, value) },
+                None => log_error("autotest: no PC system"),
+            });
+        }
         "aostr" => match args.first().and_then(|x| x.parse::<f32>().ok()) {
             Some(strength) => HELD_AO_STRENGTH.store(strength.to_bits(), Relaxed),
-            None => {
+            None => on_main(|cglobal| {
                 HELD_AO_STRENGTH.store(u32::MAX, Relaxed);
-                if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
+                if let Some((_, game_main)) = in_game(cglobal) {
                     let area = area(game_main);
                     unsafe { write(area + AO_STRENGTH, read::<f32>(area + AREA_AO_STRENGTH)) };
                 }
-            }
+            }),
         },
         "shscale" => {
             use super::rt::view::shadow as s;
@@ -684,34 +696,41 @@ fn execute(line: &str, shots: &Path) {
         "pos" => {
             let at = [0, 1, 2].map(|i| args.get(i).and_then(|s| s.parse::<f32>().ok()));
             if let [Some(x), Some(y), Some(z)] = at {
-                *MOVE_TO.lock().unwrap() = Some([x, y, z]);
+                on_main(move |cglobal| {
+                    let leader = in_game(cglobal).map_or(0, |(cgame, _)| unsafe { read::<usize>(cgame + LEADER) });
+                    if leader != 0 {
+                        unsafe { write(leader + 0x400, [x, y, z]) };
+                    }
+                });
             }
         }
         "warp" => warp(&args),
         "map" | "worldmap" => {
             let request = if command == "map" { AREA_MAP_REQUEST } else { WORLD_MAP_REQUEST };
-            match in_game(CGLOBAL.load(Relaxed)) {
+            on_main(move |cglobal| match in_game(cglobal) {
                 Some((_, game_main)) => unsafe { write(game_main + request, 1i32) },
                 None => log_error("autotest: not in gameplay"),
-            }
+            });
         }
-        "fish" => match in_game(CGLOBAL.load(Relaxed)) {
-            Some((cgame, game_main)) => match (args.as_slice(), args.get(1).and_then(|x| x.parse::<f32>().ok())) {
-                ([], _) => unsafe { write(game_main + FISHING_REQUEST, 1i32) },
-                (["rays", _], Some(rate)) => unsafe { write(cgame + FISHING + 0x3270, rate) },
-                _ => log_error("autotest: fish [rays <alpha per step>]"),
-            },
-            None => log_error("autotest: not in gameplay"),
-        },
-        "yaw" => {
-            if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
-                unsafe { write(game_main + YAW_GOAL, arg(0, 0) as f32) };
-            }
+        "fish" => {
+            let rate = match (args.as_slice(), args.get(1).and_then(|x| x.parse::<f32>().ok())) {
+                ([], _) => None,
+                (["rays", _], Some(rate)) => Some(rate),
+                _ => return log_error("autotest: fish [rays <alpha per step>]"),
+            };
+            on_main(move |cglobal| match (in_game(cglobal), rate) {
+                (Some((_, game_main)), None) => unsafe { write(game_main + FISHING_REQUEST, 1i32) },
+                (Some((cgame, _)), Some(rate)) => unsafe { write(cgame + FISHING + 0x3270, rate) },
+                (None, _) => log_error("autotest: not in gameplay"),
+            });
         }
-        "pitch" => {
-            if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
-                unsafe { write(game_main + PITCH_GOAL, arg(0, 0) as f32) };
-            }
+        "yaw" | "pitch" => {
+            let (goal, degrees) = (if command == "yaw" { YAW_GOAL } else { PITCH_GOAL }, arg(0, 0) as f32);
+            on_main(move |cglobal| {
+                if let Some((_, game_main)) = in_game(cglobal) {
+                    unsafe { write(game_main + goal, degrees) };
+                }
+            });
         }
         "state" => {
             let cglobal = CGLOBAL.load(Relaxed);
