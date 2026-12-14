@@ -171,25 +171,34 @@ pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 static TEST_HIDDEN: LazyLock<Mutex<HashMap<Instance, u32>>> = LazyLock::new(Default::default);
 /// Whether the map changed since the last traced frame, which then empties
-/// the kept instances: set by the hook on the HBAO+ strength check, which
-/// runs once per 3D frame with GameMain in RSI, when the map path at
-/// GameMain+0x22920 is not the frame before's.
+/// the kept instances and takes none of the late passes' draws recorded
+/// before it: set by the hook on the HBAO+ strength check, which runs once
+/// per 3D frame with GameMain in RSI, when the map path at GameMain+0x22920
+/// is not the frame before's.
 ///
 /// # How it was found
 ///
-/// `Map_Load` (0x1402f0580, `ys8.exe+0x2f0580`) releases the old map and
-/// then copies the new map's `.arg` path to GameMain+0x22920. Walking from
-/// Nostalgia Cape (`mp1116`) into `mp2106`, a load of 1.8 s that leaves the
-/// camera some 12 m from where it was, cut nothing: three instances whose
-/// buffers outlive the map (24 triangles each, at the world's origin) stayed
-/// in the scene, while the rest left as the game freed their buffers.
+/// GameMain+0x22920 holds the path of the map's `.arg` file.
+/// `GameMain_Update` (0x140288610) writes the next map's path there and
+/// queues its load: in step 1 of a map transition (the step is at
+/// CGame+0x2c7068), and for fast travel in step 0x65, once the screen has
+/// faded out. `Map_Load` (0x1402f0580, `ys8.exe+0x2f0580`), which the queue
+/// runs, releases the old map and copies the path it loads to the same
+/// field. Walking from Nostalgia Cape (`mp1116`) into `mp2106` is a load of
+/// 1.8 s that leaves the camera some 12 m from where it was, so no camera
+/// cut. At the first traced frame after it three instances were still kept:
+/// meshes of 72 indices with an identity world matrix, boxes of about
+/// 2 x 2 x 0.5 m at the world's origin. The rest had left as the game freed
+/// their buffers. After loads with a camera cut none was kept at that frame.
 ///
 /// # Why it works
 ///
-/// The buffers a map shares with the next one are not freed, so their
-/// instances would stay at the old map's poses unless the load is long or
-/// the camera lands far away. The path differs between any two maps, so its
-/// change empties them however short the load.
+/// An instance whose buffers the game does not free at the load stays kept
+/// unless the load is long or the camera lands far away. The path differs
+/// between any two maps, so its change empties the kept instances however
+/// short the load. In each load measured, the first traced frame to see the
+/// new path came after `Map_Load` had freed the old map's buffers, as the
+/// counts above show.
 static MAP_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the group objects' draws are captured: while the game draws them
@@ -478,12 +487,18 @@ fn fog_into_normals(module: &ModuleInfo) {
 /// leaves it, while the sun shadows and the water reflections trace. The
 /// SSAO passes keep their own strength checks. The hook logs each time the
 /// strength crosses 0.
+///
+/// As it runs once per 3D frame with GameMain in RSI, the strength hook
+/// also compares the map path at GameMain+0x22920 with the one it last read
+/// and sets [`MAP_CHANGED`] when they differ.
 fn follow_switches_over_ao_option(module: &ModuleInfo) {
     const STRENGTH_CHECK_SIG: &str = "F3 0F 10 BF D0 02 00 00    0F 2F F7    0F 83";
     const CF: u64 = 1;
-    /// GameMain's map path, the `.arg` file `Map_Load` last loaded.
+    /// GameMain's map path: the current map's `.arg` file, or the next
+    /// map's while its load is queued.
     const MAP_PATH: usize = 0x22920;
-    static MAP: Mutex<[u8; 32]> = Mutex::new([0; 32]);
+    // The hook runs on the one thread that records the 3D pass.
+    thread_local!(static MAP: std::cell::Cell<[u8; 32]> = const { std::cell::Cell::new([0; 32]) });
     /// Whether the area's occlusion strength, as the hook last read it, is 0
     /// or below.
     static NO_STRENGTH: AtomicBool = AtomicBool::new(false);
@@ -500,9 +515,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
     if let Some(at) = find(module, &SignatureHook { tag, signature: STRENGTH_CHECK_SIG, offset: 11 }) {
         hook_at(module, tag, at, |ctx| {
             let map = unsafe { read::<[u8; 32]>(ctx.rsi as usize + MAP_PATH) };
-            let mut last = lock(&MAP);
-            if *last != map {
-                *last = map;
+            if MAP.replace(map) != map {
                 MAP_CHANGED.store(true, Relaxed);
             }
             let none = ctx.xmm7.f32()[0] <= 0.0;
