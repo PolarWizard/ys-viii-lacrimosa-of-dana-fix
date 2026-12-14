@@ -316,8 +316,7 @@ fn poll_keys() {
     }
 }
 
-/// Turns on those of the occlusion, the sun shadows and the water
-/// reflections asked for; each runs once its hooks are in.
+/// Turns on each requested effect; each runs once its hooks are in.
 pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool) {
     AO.store(occlusion, Relaxed);
     shadow::TRACED.store(shadows, Relaxed);

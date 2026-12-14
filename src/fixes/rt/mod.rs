@@ -1,4 +1,10 @@
 //! Ray tracing on DXVK's Vulkan device, when the game runs on DXVK.
+//!
+//! The compute shaders in `shaders/` are embedded compiled. Each
+//! `<name>.spv` is its `<name>.comp` built by glslang 16.7:
+//! `glslang -V --target-env vulkan1.2 <name>.comp -o <name>.spv`.
+//! `leaf.glsl` is only included by them. The build compiles no shader, so
+//! a changed `.comp` takes effect only once its `.spv` is rebuilt.
 
 mod gpu;
 mod selftest;
@@ -193,9 +199,10 @@ fn d3d11_is_wrapped() -> bool {
 /// device is created as DXVK asks.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Called from the config before the device-creation hook goes in: ray
-/// tracing on DXVK's device, with those of the occlusion, the sun shadows
-/// and the water reflections asked for on from the first frame they can run.
+/// Called from main with the config's `[ray_tracing]` switches, before the
+/// device-creation hook goes in. Enables ray tracing on DXVK's device and
+/// turns on each requested effect (occlusion, sun shadows, water
+/// reflections) from the first frame it can run.
 pub fn enable(occlusion: bool, shadows: bool, reflections: bool) {
     ENABLED.store(true, Relaxed);
     view::switch_on(occlusion, shadows, reflections);
