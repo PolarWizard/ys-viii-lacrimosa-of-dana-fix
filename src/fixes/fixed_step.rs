@@ -462,13 +462,11 @@ fn at_limiter(ctx: &mut Context) {
     if s.stats.since.is_some_and(|t| t.elapsed() >= SUMMARY_PERIOD) {
         s.summarise();
     }
-    unsafe {
-        write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0);
-        if !movie {
-            ctx.xmm1.f64()[0] = s.limit();
-        } else {
-            s.stats.movie_frames += 1;
-        }
+    unsafe { write::<f64>(ctx.rax as usize + LIMITER_OVERRIDE, 0.0) };
+    if !movie {
+        ctx.xmm1.f64()[0] = s.limit();
+    } else {
+        s.stats.movie_frames += 1;
     }
 }
 

@@ -410,48 +410,46 @@ impl State {
     /// `entries` are entries of the effect manager.
     unsafe fn give_heads(&mut self, entries: &[Entry], held: &[usize]) {
         for (index, entry) in entries.iter().enumerate() {
-            unsafe {
-                // A free entry's definition is null or stale: read it only for a live instance.
-                let Some(cur) = Pose::read(*entry) else { continue };
-                let kind = read::<u8>(entry.def + DEF_TYPE);
-                if !(TRAIL_EDGE..=TRAIL_ATTACHED).contains(&kind) || cur.screen {
-                    continue;
-                }
-                let slot = read::<i32>(entry.inst + LOCUS);
-                if !(0..LOCUS_SLOTS).contains(&slot)
-                    || self.prev.get(index).copied().flatten().is_none_or(|p| p.handle != cur.handle)
-                {
-                    continue;
-                }
-                let block = read::<usize>(self.loci + slot as usize * 8);
-                let attach = read::<[usize; 2]>(entry.inst + ATTACH);
-                let target = if kind == TRAIL_ATTACHED && attach != [0, 0] {
-                    let origin = |at: usize| match at {
-                        0 => Some(read::<[f32; 3]>(entry.inst + POSITION)),
-                        at => readable(at + MATRIX_ORIGIN, 12).then(|| read::<[f32; 3]>(at + MATRIX_ORIGIN)),
-                    };
-                    let (Some(a), Some(b)) = (origin(attach[0]), origin(attach[1])) else { continue };
-                    // A widened trail has ends that only the update knows.
-                    if read::<i32>(entry.def + DEF_SIZE_GATE) != 0 || attach.iter().any(|at| held.contains(at)) {
-                        continue;
-                    }
-                    Target::Edges([a, b])
-                } else if self.open.iter().any(|&(i, _)| i == index) {
-                    Target::Place(cur.position)
-                } else {
-                    continue;
+            // A free entry's definition is null or stale: read it only for a live instance.
+            let Some(cur) = (unsafe { Pose::read(*entry) }) else { continue };
+            let kind = unsafe { read::<u8>(entry.def + DEF_TYPE) };
+            if !(TRAIL_EDGE..=TRAIL_ATTACHED).contains(&kind) || cur.screen {
+                continue;
+            }
+            let slot = unsafe { read::<i32>(entry.inst + LOCUS) };
+            if !(0..LOCUS_SLOTS).contains(&slot)
+                || self.prev.get(index).copied().flatten().is_none_or(|p| p.handle != cur.handle)
+            {
+                continue;
+            }
+            let block = unsafe { read::<usize>(self.loci + slot as usize * 8) };
+            if block == 0 {
+                continue;
+            }
+            let attach = unsafe { read::<[usize; 2]>(entry.inst + ATTACH) };
+            let target = if kind == TRAIL_ATTACHED && attach != [0, 0] {
+                let origin = |at: usize| match at {
+                    0 => Some(unsafe { read::<[f32; 3]>(entry.inst + POSITION) }),
+                    at => readable(at + MATRIX_ORIGIN, 12).then(|| unsafe { read::<[f32; 3]>(at + MATRIX_ORIGIN) }),
                 };
-                // The last update pushed a sample, at the place it left the
-                // element in, whenever the time passed a whole number.
-                let (time, before) = (read::<f32>(entry.inst + TIME), read::<f32>(entry.inst + TIME_BEFORE));
-                let replace = time >= 1.0 && before.floor() < time.floor();
-                if block == 0 {
+                let (Some(a), Some(b)) = (origin(attach[0]), origin(attach[1])) else { continue };
+                // A widened trail has ends that only the update knows.
+                if unsafe { read::<i32>(entry.def + DEF_SIZE_GATE) } != 0 || attach.iter().any(|at| held.contains(at)) {
                     continue;
                 }
-                if let Some((first, saved, write, moved)) = give_head(block, replace, target) {
-                    self.heads.push(Head { index, handle: cur.handle, block, first, saved, write, moved });
-                    self.stats.trails += 1;
-                }
+                Target::Edges([a, b])
+            } else if self.open.iter().any(|&(i, _)| i == index) {
+                Target::Place(cur.position)
+            } else {
+                continue;
+            };
+            // The last update pushed a sample, at the place it left the
+            // element in, whenever the time passed a whole number.
+            let (time, before) = unsafe { (read::<f32>(entry.inst + TIME), read::<f32>(entry.inst + TIME_BEFORE)) };
+            let replace = time >= 1.0 && before.floor() < time.floor();
+            if let Some((first, saved, write, moved)) = unsafe { give_head(block, replace, target) } {
+                self.heads.push(Head { index, handle: cur.handle, block, first, saved, write, moved });
+                self.stats.trails += 1;
             }
         }
     }
