@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 
 use grapnel::Context;
 
-use crate::utils::{ModuleInfo, hook_at, log, log_error, pattern_scan, rip_target};
+use crate::utils::{ModuleInfo, hook_at, log, log_error, pattern_scan, read, rip_target};
 
 /// `FUN_140012180(renderer, type, size, payload)`.
 type RecordCommandFn = unsafe extern "C" fn(renderer: usize, kind: i32, size: u32, payload: *const i32);
@@ -51,6 +51,12 @@ pub fn init(module: &ModuleInfo) -> bool {
     let _ = RECORD_COMMAND.set(unsafe { std::mem::transmute::<usize, RecordCommandFn>(recorder) });
     log(&format!("commands: recorder @ {}+{:x}", module.name, module.rva(recorder)));
     true
+}
+
+/// The renderer of the game object (CGame): its +0x28, which DRAW_GAME2D
+/// (`FUN_14028d8e0`) loads as `MOV RCX,[RCX+0x28]`.
+pub fn game_renderer(game: usize) -> usize {
+    unsafe { read(game + 0x28) }
 }
 
 /// Records a viewport command for `(x, y, w, h)` into `renderer`'s command list.

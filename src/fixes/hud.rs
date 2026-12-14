@@ -68,7 +68,7 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
     let (x, y, w, h) = region;
     let sig = SignatureHook { tag: "hud_viewport", signature: HUD_PASS_SIG, offset: 0 };
     inject_hook(true, module, &sig, move |ctx| {
-        let renderer = unsafe { *((ctx.rcx as usize + 0x28) as *const usize) };
+        let renderer = commands::game_renderer(ctx.rcx as usize);
         RENDERER.store(renderer, Relaxed);
         commands::record_viewport(renderer, x, y, w, h);
     })

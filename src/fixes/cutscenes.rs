@@ -8,15 +8,12 @@ use std::sync::OnceLock;
 use grapnel::Context;
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, read, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, rip_target};
 
 /// The renderer of the game manager (GameMain) a cutscene draw runs on:
 /// GameMain+0x1e00 is the game object, whose +0x28 is the renderer.
 fn renderer_of(game_main: u64) -> usize {
-    unsafe {
-        let game = *((game_main as usize + 0x1e00) as *const usize);
-        *((game + 0x28) as *const usize)
-    }
+    commands::game_renderer(unsafe { read(game_main as usize + 0x1e00) })
 }
 
 /// Stretches the subtitle band, the dark gradient behind cutscene subtitles,
@@ -57,13 +54,8 @@ pub fn stretch_subtitle_band(module: &ModuleInfo, w: i32, h: i32, region: (i32, 
     let Some(before) = find(module, &sig) else {
         return false;
     };
-    let (x, y, rw, rh) = region;
-    // The fit rect goes back in first, so a failed install never leaves the pass full-screen.
-    hook_at(module, "subtitle_band (fit rect)", before + AFTER_DRAW, move |ctx| {
-        commands::record_viewport(renderer_of(ctx.rdi), x, y, rw, rh);
-    }) && hook_at(module, "subtitle_band (full screen)", before, move |ctx| {
-        commands::record_viewport(renderer_of(ctx.rdi), 0, 0, w, h);
-    })
+    let renderer = |ctx: &Context| renderer_of(ctx.rdi);
+    commands::full_screen_between(module, sig.tag, before, before + AFTER_DRAW, renderer, (w, h), region)
 }
 
 /// Stretches the grey tint behind yes/no prompts across the whole screen.
@@ -102,18 +94,13 @@ pub fn stretch_pause_tint(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32
     const DIM_END_SIG: &str = "E8 ?? ?? ?? ??    BF 00 00 00 FF    0F 29 B4 24 C0 02 00 00";
     const AFTER_DIM: usize = 5;
 
-    let begin = SignatureHook { tag: "pause_tint (full screen)", signature: DIM_BEGIN_SIG, offset: 0 };
-    let end = SignatureHook { tag: "pause_tint (fit rect)", signature: DIM_END_SIG, offset: AFTER_DIM };
+    let begin = SignatureHook { tag: "pause_tint", signature: DIM_BEGIN_SIG, offset: 0 };
+    let end = SignatureHook { tag: "pause_tint", signature: DIM_END_SIG, offset: AFTER_DIM };
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
-    let renderer = |game: u64| unsafe { *((game as usize + 0x28) as *const usize) };
-    let (x, y, rw, rh) = region;
-    hook_at(module, end.tag, after, move |ctx| {
-        commands::record_viewport(renderer(ctx.r14), x, y, rw, rh);
-    }) && hook_at(module, begin.tag, before, move |ctx| {
-        commands::record_viewport(renderer(ctx.r14), 0, 0, w, h);
-    })
+    let renderer = |ctx: &Context| commands::game_renderer(ctx.r14 as usize);
+    commands::full_screen_between(module, begin.tag, before, after, renderer, (w, h), region)
 }
 
 /// Widens the camera-cut crossfade to the whole screen: the outgoing frame,
@@ -259,7 +246,7 @@ pub fn stretch_picture_dim(module: &ModuleInfo, w: i32, h: i32, region: (i32, i3
     let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
         return false;
     };
-    let renderer = |ctx: &Context| unsafe { *((ctx.rsi as usize + 0x28) as *const usize) };
+    let renderer = |ctx: &Context| commands::game_renderer(ctx.rsi as usize);
     commands::full_screen_between(module, begin.tag, before, after, renderer, (w, h), region)
 }
 
@@ -357,7 +344,7 @@ unsafe extern "system" fn portrait_quad(
         return draw();
     }
     let game = manager as usize - PORTRAIT_MANAGER;
-    let renderer = unsafe { *((game + 0x28) as *const usize) };
+    let renderer = commands::game_renderer(game);
     let (w, h) = setup.screen;
     let (x, y, rw, rh) = setup.region;
 

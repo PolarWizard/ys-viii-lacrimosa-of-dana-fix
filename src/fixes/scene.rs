@@ -328,7 +328,7 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
     const TITLE_3D_END_SIG: &str = "E8 ?? ?? ?? ??    E8 ?? ?? ?? ??    F3 0F 10 3D ?? ?? ?? ??    F3 0F 11 BD 08 02 00 00";
     const AFTER_END: usize = 10;
 
-    let renderer = |game_object: u64| unsafe { *((game_object as usize + 0x28) as *const usize) };
+    let renderer = |game_object: u64| commands::game_renderer(game_object as usize);
 
     let sig = SignatureHook { tag: "title_aspect", signature: TITLE_ASPECT_SIG, offset: AFTER_ASPECT_LOAD };
     let aspect_set = inject_hook(true, module, &sig, move |ctx| {

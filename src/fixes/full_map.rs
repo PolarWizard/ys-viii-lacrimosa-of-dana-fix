@@ -346,7 +346,7 @@ fn widen_icons(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)
     let (x, y, fit_w, fit_h) = region;
     let side = x as f32 * 1920.0 / fit_w as f32;
     let span = 1920.0 + 2.0 * side;
-    let renderer = |cgame: u64| unsafe { read::<usize>(cgame as usize + 0x28) };
+    let renderer = |cgame: u64| commands::game_renderer(cgame as usize);
 
     hook_at(module, tag, close, move |ctx| {
         if SCOPE_OPEN.swap(false, Relaxed) {
