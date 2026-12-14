@@ -125,7 +125,7 @@ pub fn filter() -> f32 {
 /// Lowers by `by` the depth (z / w) the row-vector matrix `m` gives every
 /// point, whatever its w.
 fn lower_depth(m: &mut [f32; 16], by: f32) {
-    for row in m.chunks_exact_mut(4) {
+    for row in m.as_chunks_mut::<4>().0 {
         row[2] -= by * row[3];
     }
 }
