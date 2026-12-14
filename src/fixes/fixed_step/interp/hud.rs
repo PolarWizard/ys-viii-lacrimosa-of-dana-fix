@@ -69,7 +69,9 @@ const ORB_KIND: usize = 0x10; // i32, -1 in a dead orb
 const ORB_SIZE: usize = 0x14;
 const ORB_ALPHA: usize = 0x18;
 const ORB_AGE: usize = 0x24;
-const MAX_ORBS: i32 = 0x3ff;
+/// A spawn adds an orb while the count is 0x3ff or less (0x1402603a0), so
+/// the list, an array of 0x401 pointers, holds at most 0x400.
+const MAX_ORBS: i32 = 0x400;
 /// An orb that moves further than this (virtual pixels) in one step is
 /// drawn as the step left it; the fastest travel about 60.
 const ORB_MAX_MOVE: f32 = 200.0;
