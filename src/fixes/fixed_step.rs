@@ -18,7 +18,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_targ
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
 const RENDERER: usize = 0x10;
 const INPUT_MODE: usize = 0x30; // R+0x20, the touch update's second argument
-const PRESENT_COUNT: usize = 0x34; // R+0x24, u32, +1 per Present; moves 3 or more between two Cs
+const PRESENT_COUNT: usize = 0x34; // R+0x24, u32, +1 per Present
 const PRESENT_STAMP: usize = 0x64518; // R+0x64508, f64 ms of the last Present
 const FRAME_TIME: usize = 0x64520; // R+0x64510, f32, time since the last Present in 60 FPS frames
 const HALF_FRAME_TIME: usize = 0x64524; // R+0x64514
@@ -42,6 +42,10 @@ const PC_MOUSE: usize = 0x68; // in the PC system object
 const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limiter
 
 /// Steps run per drawn frame at most; the rest of a long frame is dropped.
+/// The game's own step takes at most 4 frames too:
+/// `GameMain_UpdateStepsAndFactors` 0x14029d9e0 takes min(R+0x64510,
+/// 1 << CGame+0x24ed10) (0x14029de89), and `CGame_Init` writes 2 there
+/// (0x1401b9a5a).
 const MAX_STEPS: f32 = 4.0;
 /// The lowest frame cap at which `MAX_STEPS` steps a frame keep real time.
 const MIN_CAP: u32 = 15;
@@ -800,12 +804,26 @@ where
 ///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
 ///   waits until it adds up to a whole step, so a 60 Hz display runs one step
 ///   per frame and a steady rate near 60 still keeps real time. Whole frames
-///   become the count, at most 4: the rest is dropped, and the game slows
-///   down as it does past 100 ms. A game count above 1 is fast-forward: each
+///   become the count, at most 4: the rest is dropped, and past 66.7 ms the
+///   game slows down as vanilla does, whose step takes at most 4 frames
+///   (`MAX_STEPS`). A game count above 1 is fast-forward: each
 ///   owed step becomes a batch of that count, as each vanilla frame at 60 FPS
 ///   is, and is paid, so fast-forward, the play time, the pad poll and the
 ///   draw side keep their speed below 60 FPS. A map load empties the
 ///   accumulator.
+/// - The step's own code also takes any count above 1 as fast-forward, so a
+///   catch-up frame (below 60 FPS, or after a hitch) runs its 2 to 4 steps
+///   as vanilla's fast-forward runs its batch: `Field_UpdateEnvironment`
+///   0x1402794a0 takes a factor of 1.0 (0x14027982a) and, with that factor
+///   and the clock rate GameMain+0x185734 both 1.0, moves the map clock
+///   GameMain+0x185730 halfway to the nearest whole number on each step
+///   (0x14027984f); `CCharMgr::GetDrawAlpha`, called from the step
+///   (0x140221842, 0x1402254d6, 0x1402fff84), advances actor+0xcdc by the
+///   count while stop flag 0x8000 is set (0x14024303d), so that fade runs up
+///   to 4 times as fast per step; and the loop passes the update slot
+///   isLast = 0 on every step but the last (0x1401c669f..0x1401c66aa), which
+///   `GameMain_Update` 0x140288610 hands to `Actors_UpdateAll` and the menu
+///   updates, and on which it skips its no-menu camera block.
 /// - D, every step: R+0x64510 = 1.0 and R+0x64514 = 0.5, the times of an
 ///   exact 60 FPS frame, so every value the step derives is the 60 FPS one.
 ///   F puts the measured times back for the per-Present readers and takes

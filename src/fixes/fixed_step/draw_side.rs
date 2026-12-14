@@ -244,7 +244,8 @@ fn is_sub_part(actor: usize) -> bool {
     }
 }
 
-// The clock sites: K is never 1 here, the draw's own advance.
+// The clock sites. Each hook below makes the draw's advance K advances; at
+// K = 1, the draw's own pacing, the hooks do not call them.
 
 /// How a clock site advances: by the integer K, or by the smooth sites' K.
 #[derive(Clone, Copy)]
@@ -400,8 +401,7 @@ fn mencap_fade(ctx: &mut Context, k: f32) {
 ///   (0x1402b04c7), so only 0..7 move. Apart from an HP clamp to the
 ///   maximum, which the step applies too, only the step writes the fields
 ///   the gates read.
-/// - Twenty clock sites, each advanced once per draw and read only by the
-///   draw:
+/// - Twenty clock sites, each advanced once per draw:
 ///   - the fishing catch animation in `FUN_140157800`: its dt XMM1 at the
 ///     call 0x1401579a2;
 ///   - the pause fade GM+0x19a8fc += GM+0x18573c (XMM0, 0x1402b9506);
