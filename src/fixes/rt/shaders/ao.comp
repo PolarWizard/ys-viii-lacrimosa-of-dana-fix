@@ -64,7 +64,7 @@ const uint RAYS = 4u;
 const float SETTLED_FRAMES = 8.0;
 const float ONE_RAY_OPEN = 0.98;
 const float TWO_RAYS_OPEN = 0.92;
-vec3 at(ivec2 p, ivec2 size, mat4 unproject) {
+vec3 at(ivec2 p, ivec2 size) {
     p = clamp(p, ivec2(0), size - 1);
     vec4 v = unproject * vec4(ndcOf(p, size), texelFetch(depth, p, 0).r, 1.0);
     return v.xyz / v.w;
@@ -81,8 +81,7 @@ void main() {
     // coordinates.
     ivec2 dp = min(int(scale) * h, dsize - 1);
     float z = texelFetch(depth, dp, 0).r;
-    mat4 unproject = inverse(proj);
-    vec3 p = at(dp, dsize, unproject);
+    vec3 p = at(dp, dsize);
     // The sky, at either end of the depth range, is open. Far points are
     // traced too: the traced scene holds every surface drawn, near or far.
     if (isSky(z)) {
@@ -150,10 +149,10 @@ void main() {
     // Settled if it holds enough frames and no skinned mesh was near.
     uint count = RAYS;
     if (history != 0u && !moving && (full & 1u) == 0u) {
-        vec3 l = at(dp - ivec2(1, 0), dsize, unproject);
-        vec3 r = at(dp + ivec2(1, 0), dsize, unproject);
-        vec3 u = at(dp - ivec2(0, 1), dsize, unproject);
-        vec3 d = at(dp + ivec2(0, 1), dsize, unproject);
+        vec3 l = at(dp - ivec2(1, 0), dsize);
+        vec3 r = at(dp + ivec2(1, 0), dsize);
+        vec3 u = at(dp - ivec2(0, 1), dsize);
+        vec3 d = at(dp + ivec2(0, 1), dsize);
         float sx = dp.x == 0 || (dp.x < dsize.x - 1 && abs(r.z - p.z) < abs(p.z - l.z)) ? r.z - p.z : p.z - l.z;
         float sy = dp.y == 0 || (dp.y < dsize.y - 1 && abs(d.z - p.z) < abs(p.z - u.z)) ? d.z - p.z : p.z - u.z;
         float slope = float(scale) * (abs(sx) + abs(sy));

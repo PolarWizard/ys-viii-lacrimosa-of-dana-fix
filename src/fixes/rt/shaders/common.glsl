@@ -37,8 +37,10 @@ vec3 recallDir(vec2 uv) {
 // The push constants of the occlusion's passes and the debug view.
 layout(push_constant) uniform Params {
     // The game's projection, row-vector, which GLSL's column-major mat4
-    // reads as its transpose, so clip = proj * view position here.
+    // reads as its transpose, so clip = proj * view position here; and its
+    // inverse, read the same way.
     mat4 proj;
+    mat4 unproject;
     // Current clip position (NDC and depth) to the previous frame's clip
     // position.
     mat4 reproject;
@@ -65,7 +67,7 @@ layout(push_constant) uniform Params {
     // 1 if the normals target's blue holds the fog's share.
     uint fog;
     // The device address of the scene's leaf records.
-    layout(offset = 168) uvec2 records;
+    layout(offset = 232) uvec2 records;
 };
 
 // A point's average in the previous frame, from `previous`, the filter

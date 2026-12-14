@@ -20,7 +20,7 @@ void main() {
     if (any(greaterThanEqual(px, size))) {
         return;
     }
-    vec4 ahead = inverse(proj) * vec4(ndcOf(px, size), 0.5, 1.0);
+    vec4 ahead = unproject * vec4(ndcOf(px, size), 0.5, 1.0);
     vec3 dir = normalize(ahead.xyz / ahead.w);
 
     rayQueryEXT q;

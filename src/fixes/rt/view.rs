@@ -1423,7 +1423,7 @@ pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
 // the instance masks and the skinned index bit under their own names.
 const _: () = {
     assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24 && offset_of!(LeafRecord, one_sided) == 28);
-    assert!(offset_of!(Params, reproject) == 64 && offset_of!(Params, radius) == 128 && offset_of!(Params, fog) == 160 && size_of::<Params>() == 176);
+    assert!(offset_of!(Params, reproject) == 128 && offset_of!(Params, radius) == 192 && offset_of!(Params, fog) == 224 && size_of::<Params>() == 240);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
     let common = include_str!("shaders/common.glsl");
     assert!(glsl_uint(common, "layout(offset = ") as usize == offset_of!(Params, records));
@@ -1639,10 +1639,12 @@ struct Tracer {
 }
 
 /// The shaders' push constants, `Params` in `common.glsl`; the debug view
-/// reads only the projection and the leaf records' device address.
+/// reads only the projection's inverse and the leaf records' device address.
 #[repr(C)]
 struct Params {
     projection: [f32; 16],
+    /// The projection's inverse, worked out in f64.
+    unproject: [f32; 16],
     reproject: [f32; 16],
     radius: f32,
     strength: f32,
@@ -2727,6 +2729,7 @@ impl Tracer {
         };
         let params = Params {
             projection: *projection,
+            unproject: invert(&projection.map(f64::from)).unwrap_or_default().map(|x| x as f32),
             reproject: reproject.unwrap_or_default(),
             radius: AO_RADIUS,
             strength,

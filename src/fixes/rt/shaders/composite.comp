@@ -33,7 +33,7 @@ void main() {
     ivec2 dsize = textureSize(depth, 0);
     ivec2 dp = px * dsize / size;
     float z = texelFetch(depth, dp, 0).r;
-    vec4 v = inverse(proj) * vec4(ndcOf(dp, dsize), z, 1.0);
+    vec4 v = unproject * vec4(ndcOf(dp, dsize), z, 1.0);
     float viewZ = abs(v.z / v.w);
     bool alone = show != 0u;
     if (isSky(z)) {
