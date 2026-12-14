@@ -18,7 +18,7 @@ use ash::vk;
 use grapnel::Context;
 use range_alloc::RangeAllocator;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BLEND_DESC, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
     D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Buffer, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
@@ -37,9 +37,9 @@ use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read, rip_target};
 
 mod cutout;
+pub mod shadow;
 pub mod skin;
 pub mod water;
-pub mod shadow;
 
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("shaders/ao.spv");
