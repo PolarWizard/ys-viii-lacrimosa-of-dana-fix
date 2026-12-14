@@ -26,8 +26,6 @@ struct Layout {
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
 /// Interpolation on and F4 not off, set before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
-/// A sets it and B clears it.
-static IN_DRAW: AtomicBool = AtomicBool::new(false);
 
 /// No other thread takes it. A and B take it while they hold the window's.
 static WEATHER: Mutex<State> = Mutex::new(State::NEW);
@@ -166,7 +164,6 @@ impl Channel for Weather {
 
     fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
         if let Some(l) = LAYOUT.get().filter(|_| ENABLED.load(Relaxed)) {
-            IN_DRAW.store(true, Relaxed);
             let mut w = weather();
             if snap {
                 w.prev.clear();
@@ -177,7 +174,7 @@ impl Channel for Weather {
     }
 
     fn close(&mut self, _cglobal: usize) {
-        if let Some(l) = LAYOUT.get().filter(|_| IN_DRAW.swap(false, Relaxed)) {
+        if let Some(l) = LAYOUT.get() {
             weather().close(l);
         }
     }
