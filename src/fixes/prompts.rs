@@ -55,18 +55,18 @@ pub fn match_controller(module: &ModuleInfo) -> bool {
         log_error("prompts: keyboard/pad switch not found");
         return false;
     };
-    let cglobal = rip_target(hit, 3, 7);
+    let cglobal_slot = rip_target(hit, 3, 7);
     let xbox = &raw const XBOX as u64 - GUIDE_TYPE;
     let playstation = &raw const PLAYSTATION as u64 - GUIDE_TYPE;
 
     let sig = SignatureHook { tag: "prompts", signature: GUIDE_TYPE_SIG, offset: 0 };
     inject_hook(true, module, &sig, move |ctx| {
-        let game = unsafe { *(cglobal as *const usize) };
-        // Settings screens can read GuideType before the game object exists.
-        if game == 0 {
+        let cglobal = unsafe { *(cglobal_slot as *const usize) };
+        // Settings screens can read GuideType before CGlobal exists.
+        if cglobal == 0 {
             return;
         }
-        let [xbox_pad, playstation_pad] = unsafe { *((game + PAD_FLAGS) as *const [u8; 2]) };
+        let [xbox_pad, playstation_pad] = unsafe { *((cglobal + PAD_FLAGS) as *const [u8; 2]) };
         if xbox_pad != 0 {
             ctx.rcx = xbox;
         } else if playstation_pad != 0 {
