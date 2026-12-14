@@ -19,7 +19,7 @@ use windows::core::Interface;
 use self::capture::Instance;
 use self::capture::{Draw, capture, record_constants, record_group};
 use self::math::shared_view;
-use self::tracer::Tracer;
+use self::tracer::{Camera, Tracer};
 use super::INTEROP;
 use super::gpu::Res;
 use crate::fixes::grass_shadows;
@@ -732,7 +732,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
                 result = hbao();
                 hbao_time = hbao_started.elapsed();
             }
-            tracer.frame(interop, frame, draws, view, &projection, &target, &work)?;
+            tracer.frame(interop, &Camera { frame, view, projection }, draws, &target, &work)?;
             if let Some(timing) = &mut tracer.timing {
                 timing.cpu(started.elapsed().saturating_sub(hbao_time));
             }
