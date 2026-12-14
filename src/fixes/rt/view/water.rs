@@ -525,16 +525,19 @@ pub(super) fn install(module: &ModuleInfo) {
     // Past the backdrop's CALL.
     const AFTER_BACKDROP: usize = 0x11;
     let site = |tag, signature| find(module, &SignatureHook { tag, signature, offset: AFTER_CALL });
-    let (Some(first), Some(second)) = (site("rt (water, layer 1)", AFTER_LAYER_1_SIG), site("rt (water, layer 2)", AFTER_LAYER_2_SIG)) else {
-        return;
+    let sites = (site("rt (water, layer 1)", AFTER_LAYER_1_SIG), site("rt (water, layer 2)", AFTER_LAYER_2_SIG));
+    let hooked = if let (Some(first), Some(second)) = sites {
+        commands::init(module)
+            && hook_at(module, "rt (water, layer 1)", first, |ctx| after_flush(ctx, true))
+            && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false))
+    } else {
+        false
     };
-    if !commands::init(module) {
-        return;
-    }
-    if !(hook_at(module, "rt (water, layer 1)", first, |ctx| after_flush(ctx, true))
-        && hook_at(module, "rt (water, layer 2)", second, |ctx| after_flush(ctx, false)))
-    {
-        return;
+    if !hooked {
+        // Only these hooks run the pass and empty the batch: with the switch
+        // left on, water draws would be captured and held, and the scene built, for nothing.
+        REFLECT.store(false, Relaxed);
+        return log_error("rt: water reflections off, their hooks are not in -- see the lines above");
     }
     log("rt: water reflections ready (Numpad 4)");
     let Some(backdrop) = find(module, &SignatureHook { tag: "rt (water, backdrop)", signature: BACKDROP_SIG, offset: 0 }) else { return };
