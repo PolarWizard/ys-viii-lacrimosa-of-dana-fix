@@ -46,8 +46,13 @@
 //! Uploads are not copied while the skinned meshes or the tracing are off,
 //! so then every copy is dropped: a draw recorded in that time finds no
 //! palette, never another draw's older one under its key. Copies more than
-//! eight frames old are dropped too, so the map stays small. A draw whose
-//! palette is missing, as on the first frame traced, is skipped.
+//! eight frames old are dropped too, so the map stays small. The frames are
+//! counted where the scene is traced, so the copies do not age while the
+//! game draws skinned models without that; then the ring's every offset
+//! would add a copy, so the map is emptied each time it holds
+//! [`MAX_PALETTES`], which eight frames of the most draws skinned stay
+//! under. A draw whose palette is missing, as on the first frame traced, is
+//! skipped.
 //!
 //! The skinning is the vertex shader's, run in a compute shader on copies of
 //! the draw's vertex and index buffers, so DXVK's own buffers are only ever
@@ -132,6 +137,10 @@ const MAX_PALETTE: u32 = 256 * 64;
 /// Frames a palette copy stays for.
 const PALETTE_FRAMES: u32 = 8;
 
+/// The most palette copies kept: as many as the draws skinned in the frames
+/// they stay for.
+const MAX_PALETTES: usize = PALETTE_FRAMES as usize * MAX_DRAWS;
+
 /// The frame count, which stamps each palette copy.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
@@ -191,7 +200,12 @@ unsafe fn record(ctx: &Context) {
     let mut rows = vec![[0f32; 4]; size as usize / 16];
     unsafe { std::ptr::copy_nonoverlapping(ctx.r14 as *const u8, rows.as_mut_ptr().cast::<u8>(), size as usize) };
     let generation = GENERATION.load(Relaxed);
-    lock(&PALETTES).insert((ctx.rbp as usize, ctx.rbx as u32), (generation, rows.into()));
+    let mut palettes = lock(&PALETTES);
+    if palettes.len() >= MAX_PALETTES {
+        palettes.clear();
+    }
+    palettes.insert((ctx.rbp as usize, ctx.rbx as u32), (generation, rows.into()));
+    drop(palettes);
     RECORDED.fetch_add(1, Relaxed);
     LARGEST.fetch_max(size, Relaxed);
     SMALLEST.fetch_min(size, Relaxed);
