@@ -1,4 +1,6 @@
-//! Vulkan buffers for the ray-tracing work, each with its own memory.
+//! The Vulkan pieces the ray-traced passes share: buffers with their own
+//! memory, top-level acceleration structures, compute pipelines, image views
+//! and the barrier and fence wait between their steps.
 
 use ash::vk;
 
