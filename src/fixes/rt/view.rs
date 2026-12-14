@@ -237,6 +237,8 @@ struct Draw {
     /// Whether the draw's rasterizer state takes counter-clockwise triangles
     /// as front faces.
     front_ccw: bool,
+    /// Whether the draw's rasterizer state culls no face.
+    two_sided: bool,
 }
 
 impl Draw {
@@ -776,12 +778,13 @@ unsafe fn capture(r: usize, entry: usize) {
         // character's cloth and some of its skin (4 of a party of three's 31
         // draws), solid like the rest of it; left out, the occlusion would
         // not hold those parts.
-        let mut front_ccw = false;
+        let (mut front_ccw, mut two_sided) = (false, false);
         let mut leaf_only = foliage;
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
-            if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned && !sea {
+            two_sided = desc.CullMode == D3D11_CULL_NONE;
+            if two_sided && !is_water && !skinned && !sea {
                 if !leafy {
                     return;
                 }
@@ -834,7 +837,7 @@ unsafe fn capture(r: usize, entry: usize) {
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, leaf_only, foliage, group, bones, front_ccw };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, leaf_only, foliage, group, bones, front_ccw, two_sided };
         if far {
             return water::push_far(draw, context, colour);
         }
@@ -1257,8 +1260,9 @@ struct Mesh {
 
 /// What a ray reads at a leaf instance, whose custom index is its record's
 /// place in the scene's records: the device addresses of the mesh's vertices
-/// and indices and of its texture's alpha, and the alpha grid's width and
-/// height. `Leaf` in `leaf.glsl` holds the same layout.
+/// and indices and of its texture's alpha, the alpha grid's width and
+/// height, and whether the game culls the leaf's back faces. `Leaf` in
+/// `leaf.glsl` holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 struct LeafRecord {
@@ -1266,7 +1270,7 @@ struct LeafRecord {
     indices: vk::DeviceAddress,
     alpha: vk::DeviceAddress,
     size: [u16; 2],
-    unused: u32,
+    one_sided: u32,
 }
 
 /// A mesh seen for the first time this frame, on its way into the cache.
@@ -2171,7 +2175,8 @@ impl Tracer {
         // queue's flush 0x14037e720 sets for models of render type 2), or
         // culls nothing (mode 1). Two-sided draws are left out when captured,
         // but for leaves; a leaf's instances, like the skinned one, cull no
-        // face.
+        // face, and keep the facing for the sun's rays, which pass the
+        // front of a one-sided leaf.
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
         // The skinned meshes, already in view space; without a view there are no
@@ -2208,7 +2213,7 @@ impl Tracer {
                 (Some(leaf), Some((_, _, vertices, indices))) => {
                     // Its alpha entry went to another texture: it waits for its next draw.
                     let Some(alpha) = self.cutouts.alpha(leaf) else { continue };
-                    records.push(LeafRecord { vertices, indices, alpha, size: leaf.size, unused: 0 });
+                    records.push(LeafRecord { vertices, indices, alpha, size: leaf.size, one_sided: u32::from(!draw.two_sided) });
                     (records.len() as u32 - 1, LEAF_MASK, facing | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE)
                 }
                 // Its vertices could not be copied.
@@ -2226,7 +2231,7 @@ impl Tracer {
             for world in draw.group.as_deref().unwrap_or(&single) {
                 let w = multiply(&world.map(f64::from), &wide_view);
                 let t = w.map(|x| x as f32);
-                let flags = if draw.leaf.is_none() && (volume(&t) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
+                let flags = if (volume(&t) < 0.0) != draw.front_ccw { flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING } else { flags };
                 let instance = vk::AccelerationStructureInstanceKHR {
                     transform: vk::TransformMatrixKHR { matrix: [t[0], t[4], t[8], t[12], t[1], t[5], t[9], t[13], t[2], t[6], t[10], t[14]] },
                     instance_custom_index_and_mask: vk::Packed24_8::new(index, mask),

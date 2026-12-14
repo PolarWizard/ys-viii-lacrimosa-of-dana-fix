@@ -15,7 +15,8 @@ struct Leaf {
     // zero address is a leaf solid all over.
     uvec2 alpha;
     uint size;
-    uint unused;
+    // Whether the game draws the leaf with its back faces culled.
+    uint oneSided;
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
 

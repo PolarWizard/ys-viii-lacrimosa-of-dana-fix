@@ -15,7 +15,8 @@
 // not hold, such as a see-through surface, so those keep their shadows
 // while the scene's casters cast traced ones. The scene's leaves, cards cut
 // out by their texture's alpha, block the sun ray only where that alpha is
-// solid.
+// solid, and a one-sided leaf only through its back, as the game's shadow
+// pass culls the faces turned from the sun.
 // With soft edges (mode 2) the map's share joins the traced visibility
 // before the blur, with a width set by its occluders' distance the same
 // way, so the shadows of the casters only the map holds soften alike.
@@ -178,6 +179,11 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     vec3 origin = hit + n * (0.02 + 0.002 * t);
     rayQueryInitializeEXT(sun, scene, gl_RayFlagsNoneEXT, leaves ? SOLID_INSTANCES | LEAF_INSTANCES : SOLID_INSTANCES, origin, 0.0, light.xyz, 1.0e4);
     while (rayQueryProceedEXT(sun)) {
+        // A one-sided leaf whose front the ray meets has its back to the
+        // sun: the game's shadow pass culls it, so it casts nothing.
+        if (Leaves(records).l[rayQueryGetIntersectionInstanceCustomIndexEXT(sun, false)].oneSided != 0u && rayQueryGetIntersectionFrontFaceEXT(sun, false)) {
+            continue;
+        }
         float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(sun, false),
             rayQueryGetIntersectionPrimitiveIndexEXT(sun, false), rayQueryGetIntersectionBarycentricsEXT(sun, false));
         if (alpha >= LEAF_SOLID) {

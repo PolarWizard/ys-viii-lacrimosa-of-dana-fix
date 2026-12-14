@@ -1197,6 +1197,28 @@ pub fn after_main_pass(renderer: usize) {
 /// one, the map's share stays. A leaf's own surface keeps the game's shadow
 /// map: the eye's ray passes it, so the mask at its pixels is of the
 /// surface behind.
+/// A leaf the game draws with its back faces culled blocks the sun ray only
+/// where the ray meets its back, the face turned from the sun being its
+/// front then. The shadow pass draws the map's nodes with each material's
+/// own cull mode, in the sun's view: `Pass_ShadowMap` (0x1402988a0) calls
+/// `Map_DrawModels` (0x140284830), whose `Node_Draw` (0x14037d060) calls
+/// pass no cull mode (-1), so `Mesh_ApplyMaterialRenderState` (0x14002d020)
+/// sets render state 6, the cull mode, to none only for a material whose
+/// param 4 (+0x10) is 2 or 3. A one-sided surface whose back is to the sun
+/// is therefore not in the shadow map, and casts nothing in the game.
+/// The jungle map mp2301 hangs such a surface over all of it: its `tenjyou`
+/// node, 24 packs of the grass shader `45` with a leaf texture, one-sided,
+/// front down, 27 to 46 m up, a ceiling seen from below. With it hidden
+/// (node flag 0x20) the game's map does not change at Adol (60, 60), yaw
+/// 120 (0.6 % of the pixels differ by more than 24 of 255, the level of two
+/// shots of the same state), while a trace that takes its triangles from
+/// both sides shades the dappled grass there nearly whole (4.6 % differ
+/// from the map; 1.2 % with the facing test). The leaf's record tells the
+/// shader which leaves are one-sided, and the leaves' instances carry the
+/// facing flip the solid ones do, so the front the ray query reports is the
+/// one the game's rasterizer draws. Every other leaf there, grass, bushes
+/// and canopies, is drawn two-sided and blocks through both faces. The
+/// trace's time does not change (1.07 ms a mask pass with and without).
 /// The mask has a texel per pixel across and, where it then fits in D3D11's
 /// largest texture, four texel rows per pixel row, padded so every pixel's
 /// centre falls on a texel corner within the band the shaders' edge fade
