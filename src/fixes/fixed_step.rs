@@ -45,7 +45,6 @@ const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limi
 const MAX_STEPS: f32 = 4.0;
 /// A measured frame this close to one 60 FPS frame counts as exactly one.
 const SNAP: f32 = 0.05;
-const VANILLA_RATE: f64 = 60.0;
 /// The limiter target with no cap: a frame period of a microsecond, which no
 /// frame waits for.
 const UNCAPPED: f64 = 1.0e6;
@@ -118,7 +117,6 @@ struct State {
     drawn_alpha: f32,
     /// The last C.
     at_c: Option<Instant>,
-    target: f64,
     stats: Stats,
 }
 
@@ -176,7 +174,6 @@ impl State {
             dialog_count: None,
             drawn_alpha: 0.0,
             at_c: None,
-            target: VANILLA_RATE,
             stats: Stats::new(None),
         }
     }
@@ -192,10 +189,6 @@ impl State {
             self.hud = true;
             // The frame before ran the game's own steps: one draw's worth for K.
             self.paid = 1;
-            self.target = match CAP.load(Relaxed) {
-                0 => UNCAPPED,
-                cap => f64::from(cap),
-            };
             self.stats = Stats::new(Some(Instant::now()));
             let limit = self.limit();
             log(&format!(
@@ -210,7 +203,11 @@ impl State {
 
     /// The frame limit while the fixed step runs.
     fn limit(&self) -> f64 {
-        self.cap.map_or(self.target, |cap| self.target.min(cap))
+        let target = match CAP.load(Relaxed) {
+            0 => UNCAPPED,
+            cap => f64::from(cap),
+        };
+        self.cap.map_or(target, |cap| target.min(cap))
     }
 
     /// The last step's weight in the next draw: what `owed` holds past the
