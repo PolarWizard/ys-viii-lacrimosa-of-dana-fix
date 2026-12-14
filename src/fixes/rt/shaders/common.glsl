@@ -21,6 +21,17 @@ bool isSky(float z) {
     return z <= 0.0 || z >= 1.0;
 }
 
+// The normal, not of unit length, of the triangle with corners p in its
+// mesh's space, in the space `place` puts the mesh in: the cross product of
+// its edges as placed. The mesh's own normal times the matrix is the same
+// direction only while the matrix scales every axis alike; scaled unevenly,
+// it leans toward the axis stretched most. A placement that mirrors turns
+// the normal round, so a caller turns it to face its ray.
+vec3 facet(mat4x3 place, vec3 p[3]) {
+    mat3 m = mat3(place);
+    return cross(m * (p[1] - p[0]), m * (p[2] - p[0]));
+}
+
 // The reflections' recall is a grid over all world directions, azimuth
 // about world up across it and elevation up it: where in it unit world
 // direction d lies, 0 to 1 each way, and the direction at uv.

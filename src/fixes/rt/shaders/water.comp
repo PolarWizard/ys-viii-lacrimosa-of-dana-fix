@@ -257,7 +257,7 @@ void main() {
             vec4 c = texelFetch(before, px, 0);
             vec3 v[3];
             rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, v);
-            vec3 n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * cross(v[1] - v[0], v[2] - v[0]));
+            vec3 n = normalize(facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), v));
             if (dot(n, dir) > 0.0) {
                 n = -n;
             }
