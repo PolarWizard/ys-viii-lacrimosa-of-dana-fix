@@ -14,6 +14,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use grapnel::Context;
+
 use crate::fixes::{commands, full_map};
 use crate::utils::{
     ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, pattern_scan_all, rip_target,
@@ -320,7 +322,10 @@ pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
 ///
 /// Same viewport technique as [`fix_scene_viewport`], bracketing the backdrop.
 /// The aspect is replaced in XMM2 after the load rather than in `.rdata`, so the
-/// full-screen map camera keeps 30/17 for its fit-rect layout.
+/// full-screen map camera keeps 30/17 for its fit-rect layout. All three sites
+/// are found before any hook goes in, the fit-rect hook first and the aspect
+/// last, so a missing site never leaves the logo and menu full-screen or the
+/// backdrop at the wrong aspect.
 pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
     const AFTER_ASPECT_LOAD: usize = 22;
     const TITLE_3D_BEGIN_SIG: &str = "E8 ?? ?? ?? ??    48 8B 87 50 20 2F 00    48 8D 48 18    66 0F 6E 80 FC 04 00 00";
@@ -328,24 +333,17 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
     const TITLE_3D_END_SIG: &str = "E8 ?? ?? ?? ??    E8 ?? ?? ?? ??    F3 0F 10 3D ?? ?? ?? ??    F3 0F 11 BD 08 02 00 00";
     const AFTER_END: usize = 10;
 
-    let renderer = |game_object: u64| commands::game_renderer(game_object as usize);
-
-    let sig = SignatureHook { tag: "title_aspect", signature: TITLE_ASPECT_SIG, offset: AFTER_ASPECT_LOAD };
-    let aspect_set = inject_hook(true, module, &sig, move |ctx| {
-        ctx.xmm2.f32()[0] = aspect;
-    });
-
-    let sig = SignatureHook { tag: "title_scene_begin", signature: TITLE_3D_BEGIN_SIG, offset: AFTER_BEGIN };
-    let widened = inject_hook(true, module, &sig, move |ctx| {
-        commands::record_viewport(renderer(ctx.rdi), 0, 0, w, h);
-    });
-
-    let (x, y, rw, rh) = region;
-    let sig = SignatureHook { tag: "title_scene_end", signature: TITLE_3D_END_SIG, offset: AFTER_END };
-    let boxed = inject_hook(true, module, &sig, move |ctx| {
-        commands::record_viewport(renderer(ctx.rdi), x, y, rw, rh);
-    });
-    aspect_set && widened && boxed
+    let site = |tag, signature, offset| find(module, &SignatureHook { tag, signature, offset });
+    let (Some(aspect_at), Some(begin), Some(end)) = (
+        site("title_aspect", TITLE_ASPECT_SIG, AFTER_ASPECT_LOAD),
+        site("title_scene", TITLE_3D_BEGIN_SIG, AFTER_BEGIN),
+        site("title_scene", TITLE_3D_END_SIG, AFTER_END),
+    ) else {
+        return false;
+    };
+    let renderer = |ctx: &Context| commands::game_renderer(ctx.rdi as usize);
+    commands::full_screen_between(module, "title_scene", begin, end, renderer, (w, h), region)
+        && hook_at(module, "title_aspect", aspect_at, move |ctx| ctx.xmm2.f32()[0] = aspect)
 }
 
 /// Draws the full-screen map's backdrop across the whole screen, and installs
