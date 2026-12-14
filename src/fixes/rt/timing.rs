@@ -1,4 +1,4 @@
-//! GPU and CPU time of the ray-traced passes, always on while they run.
+//! GPU and CPU time of the tracer's frame, always on while it runs.
 //!
 //! The tracer's frame command buffer writes Vulkan timestamps at the start
 //! and after each part: the cut-out texture measure, the bottom-level builds
@@ -9,16 +9,21 @@
 //! (`BOTTOM_OF_PIPE`), and the parts are separated by barriers, so the
 //! difference of two neighbours is the part between them. The tracer waits
 //! for its frame's fence before recording the next one, so the results are
-//! read then, without waiting. Every 5 s the means are logged as one
-//! `rt gpu:` line with the CPU time `around_hbao` spends on the tracer's
-//! build, record and submit, and two shares of it that are waiting, not the
-//! tracer's own work: the wait for the last frame's fence, which is the GPU
-//! still running the frame before, and the hand-over to DXVK:
-//! `FlushRenderingCommands` waits for DXVK's CS thread to run all recorded
-//! D3D11 work and `LockSubmissionQueue` for its submission thread to drain,
-//! so that share is the game thread waiting out DXVK's backlog, not the
-//! tracer's own work. The water passes stamp their own command buffers, read
-//! once their fences are, and join the line as their mean per pass.
+//! read then, without waiting.
+//!
+//! Every 5 s the means are logged as one `rt gpu:` line, with the CPU time
+//! `around_hbao` spends on the tracer's build, record and submit. Two shares
+//! of that CPU time are waits. The fence wait is the GPU still running the
+//! frame before. The DXVK hand-over is `FlushRenderingCommands` waiting for
+//! DXVK's CS thread to run all recorded D3D11 work and `LockSubmissionQueue`
+//! waiting for its submission thread to drain.
+//!
+//! The line's `frame sum` adds the parts of the frame command buffer only.
+//! The water passes stamp their own command buffers, read once their fences
+//! are, and follow the sum as their mean per pass. The shadow mask pass is
+//! not in the line: it logs its own `rt shadow gpu:` line. The line's `cpu`
+//! leaves out the CPU time of those two passes' submits and of the draw
+//! hooks' capture.
 
 use std::time::{Duration, Instant};
 
