@@ -130,7 +130,7 @@ const MAP_MODE: usize = 0x2c7100; // CGame, i32: 1 = the full-screen map
 const MINIMAP_RECORD: usize = 0x2f2040; // CGame, the minimap's render-target record
 const RECORD_TEXTURE: usize = 0; // i32, the colour texture's id
 
-type MinimapFn = unsafe extern "C" fn(usize);
+type MinimapFn = unsafe extern "system" fn(usize);
 static MINIMAP_PASS: OnceLock<MinimapFn> = OnceLock::new();
 /// The minimap target (record, texture id) the last executed pass drew into,
 /// (0, 0) after a full-screen map pass.
@@ -194,7 +194,7 @@ fn skip_minimap(mode: u8, idle: bool, map: i32, target: (usize, i32), drawn: (us
     mode & MINIMAP != 0 && idle && map != 1 && target.0 != 0 && target == drawn
 }
 
-unsafe extern "C" fn minimap_pass(game_main: usize) {
+unsafe extern "system" fn minimap_pass(game_main: usize) {
     let cgame = unsafe { read::<usize>(game_main + GM_CGAME) };
     let record = unsafe { read::<usize>(cgame + MINIMAP_RECORD) };
     let target = (record, if record == 0 { 0 } else { unsafe { read::<i32>(record + RECORD_TEXTURE) } });

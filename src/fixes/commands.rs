@@ -47,7 +47,7 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_targ
 pub const CANVAS_SCALE: usize = 0x644e8;
 
 /// `FUN_140012180(renderer, type, size, payload)`.
-type RecordCommandFn = unsafe extern "C" fn(renderer: usize, kind: i32, size: u32, payload: *const i32);
+type RecordCommandFn = unsafe extern "system" fn(renderer: usize, kind: i32, size: u32, payload: *const i32);
 
 static RECORD_COMMAND: OnceLock<RecordCommandFn> = OnceLock::new();
 

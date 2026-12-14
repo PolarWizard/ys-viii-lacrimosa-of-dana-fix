@@ -174,7 +174,7 @@ fn split_fog_draw(module: &ModuleInfo) -> bool {
     const TEXTURE: usize = 0x1721e0;
     const VERTEX_SIZE: usize = 24;
     type DrawPoly3D =
-        unsafe extern "win64" fn(u64, i32, u64, u64, u64, usize, i32, i32, u64, u64, u64, i32) -> u64;
+        unsafe extern "system" fn(u64, i32, u64, u64, u64, usize, i32, i32, u64, u64, u64, i32) -> u64;
 
     let sig = SignatureHook { tag: "full_map (fog draw)", signature: FOG_DRAW_SIG, offset: 0 };
     let Some(site) = find(module, &sig) else {
