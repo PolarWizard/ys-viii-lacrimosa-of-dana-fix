@@ -167,9 +167,11 @@ impl Channel for Weather {
     fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {
         if let Some(l) = LAYOUT.get().filter(|_| ENABLED.load(Relaxed)) {
             IN_DRAW.store(true, Relaxed);
-            if !snap {
-                weather().open(l, alpha);
+            let mut w = weather();
+            if snap {
+                w.prev.clear();
             }
+            w.open(l, alpha);
         }
         None
     }
@@ -240,8 +242,9 @@ impl Channel for Weather {
 /// - Nothing frees, spawns or moves a particle inside the window: the list
 ///   changes only in the step, the purge and the script commands, so B
 ///   writes to the entries A wrote to.
-/// - A snapped draw shows cur. With the step, the interpolation or the
-///   effects off, D keeps nothing and A and B return at once.
+/// - A snapped draw drops prev, so it and every draw until the next D show
+///   cur. With the step, the interpolation or the effects off, D keeps
+///   nothing and A and B return at once.
 pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Weather> {
     const BUILD_SIG: &str = "48 89 5C 24 08    48 89 6C 24 10    48 89 74 24 18    48 89 7C 24 20    41 56    41 57    \
          4C 8B 35 ?? ?? ?? ??    48 8D 1D ?? ?? ?? ??    48 63 2D ?? ?? ?? ??    4C 8D 3D";
