@@ -53,7 +53,7 @@ struct Stats {
 }
 
 struct State {
-    /// Each particle at the last D, by address (at most 0x200: a scan is cheap).
+    /// Each particle at the last D, sorted by address.
     prev: Vec<(usize, Snap)>,
     /// The particles A wrote over, with their corners as the step left them.
     open: Vec<(usize, Corners)>,
@@ -104,7 +104,8 @@ impl State {
         self.stats = Stats::default();
         for at in unsafe { entries(l) } {
             let (kind, age, cur) = unsafe { (read::<i32>(at + KIND), read::<f32>(at + AGE), corners(at)) };
-            let Some(prev) = self.prev.iter().find(|(a, _)| *a == at).map(|(_, p)| p).filter(|p| p.kind == kind && p.age <= age) else {
+            let prev = self.prev.binary_search_by_key(&at, |&(a, _)| a).ok().map(|i| &self.prev[i].1);
+            let Some(prev) = prev.filter(|p| p.kind == kind && p.age <= age) else {
                 self.stats.new += 1;
                 continue;
             };
@@ -157,6 +158,7 @@ impl Channel for Weather {
             let snap = unsafe { Snap { kind: read(at + KIND), age: read(at + AGE), corners: corners(at) } };
             w.prev.push((at, snap));
         }
+        w.prev.sort_unstable_by_key(|&(at, _)| at);
     }
 
     fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) -> Option<Cut> {

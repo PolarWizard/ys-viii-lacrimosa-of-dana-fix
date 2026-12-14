@@ -364,6 +364,7 @@ struct Prev {
     popups: Vec<(usize, i32)>,
     numbers: Vec<Number>,
     tails: Vec<Tail>,
+    /// The debris and the orbs, sorted by address.
     debris: Vec<Debris>,
     orbs: Vec<Orb>,
     clock: f32,
@@ -447,6 +448,8 @@ impl State {
             prev.orbs.extend(orbs().into_iter().map(|orb| Orb::read(orb)));
             prev.clock = read(gm + CLOCK);
         }
+        prev.debris.sort_unstable_by_key(|debris| debris.object);
+        prev.orbs.sort_unstable_by_key(|orb| orb.object);
         self.prev = Some(prev);
     }
 
@@ -529,7 +532,8 @@ impl State {
             unsafe { self.put(gm + CLOCK, lerp(prev.clock, clock, alpha)) };
         }
         for cur in objects.iter().filter_map(|&object| unsafe { Debris::read(object) }) {
-            if let Some(was) = prev.debris.iter().find(|was| was.object == cur.object).filter(|was| cur.follows(was)) {
+            let was = prev.debris.binary_search_by_key(&cur.object, |was| was.object).ok().map(|i| &prev.debris[i]);
+            if let Some(was) = was.filter(|was| cur.follows(was)) {
                 unsafe {
                     write(cur.object + DEBRIS_POSITION, mix(was.position, cur.position, alpha));
                     write(cur.object + DEBRIS_GROUND, mix(was.ground, cur.ground, alpha));
@@ -540,7 +544,8 @@ impl State {
         self.stats.debris = self.open_debris.len();
         for orb in orbs() {
             let cur = unsafe { Orb::read(orb) };
-            if let Some(was) = prev.orbs.iter().find(|was| was.object == orb).filter(|was| cur.follows(was)) {
+            let was = prev.orbs.binary_search_by_key(&orb, |was| was.object).ok().map(|i| &prev.orbs[i]);
+            if let Some(was) = was.filter(|was| cur.follows(was)) {
                 for (j, at) in Orb::AT.into_iter().enumerate() {
                     unsafe { write(orb + at, lerp(was.shown[j], cur.shown[j], alpha)) };
                 }
