@@ -18,14 +18,16 @@ use crate::utils::{ModuleInfo, SignatureHook, find, log, write_code};
 /// MOVSS XMM0,[RSI+0x11dc]      ; sig start, 0x14022fac3
 /// CALL  Math_Atan2             ; XMM0 = a
 /// MOVSS XMM6,[DAT_1405b24cc]
-/// MOVAPS XMM1,XMM8             ; XMM8 = pi          <- MOVAPS XMM1,XMM0
-/// SUBSS XMM1,XMM0                                   <- 5-byte NOP
+/// MOVAPS XMM1,XMM8             ; XMM8 = pi    <- these 8 bytes become
+/// SUBSS XMM1,XMM0              ;                 MOVAPS XMM1,XMM0 (3 bytes)
+///                              ;                 and a 5-byte NOP
 /// MOVSS [RSI+0x90c],XMM1       ; yaw
 /// ```
 ///
 /// `pi - a` faces the toward-threat direction mirrored in x, so a fleeing
-/// monster runs away only when the player is level with it in x, towards the
-/// player when the player is ahead or behind, and sideways on diagonals.
+/// monster runs away only when the player is directly beside it along x,
+/// towards the player when the player is straight ahead or behind along y,
+/// and sideways on diagonals.
 ///
 /// # Why it works
 ///
