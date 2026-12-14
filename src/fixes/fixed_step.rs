@@ -23,6 +23,7 @@ const PRESENT_STAMP: usize = 0x64518; // R+0x64508, f64 ms of the last Present
 const FRAME_TIME: usize = 0x64520; // R+0x64510, f32, time since the last Present in 60 FPS frames
 const HALF_FRAME_TIME: usize = 0x64524; // R+0x64514
 const LOADING_CALLBACK: usize = 0x64628; // R+0x64618, nonzero while the loading thread runs
+const FRAME_ARENA: usize = 0x686f8; // R+0x686e8: u64 size, then u64 bytes free
 const PAD_STATE: usize = 0x120448;
 const TOUCH: usize = 0x123eb0;
 const CPAD: usize = 0x16b2d0;
@@ -105,6 +106,8 @@ struct State {
     paid: u8,
     /// The step count written for this frame; 0 skips the post slot.
     count: i8,
+    /// The game's fast-forward count this frame; 0 outside fast-forward.
+    batch: u8,
     /// R+0x64510 and R+0x64514 as this frame's Present measured them.
     measured: (f32, f32),
     steps_since_draw: u32,
@@ -168,6 +171,7 @@ impl State {
             drift: 0.0,
             paid: 0,
             count: 0,
+            batch: 0,
             measured: (0.0, 0.0),
             steps_since_draw: 0,
             map_loaded: false,
@@ -566,6 +570,7 @@ fn at_count(ctx: &mut Context) {
     let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
     // The game's count is above 1 only in fast-forward (x8 or x16 of 1): each owed step runs a whole batch.
     s.count = if vanilla > 1 { vanilla.saturating_mul(steps) } else { steps };
+    s.batch = if vanilla > 1 { vanilla as u8 } else { 0 };
     s.paid = steps as u8;
     unsafe { write(cglobal + STEP_COUNT, s.count) };
 }
@@ -621,6 +626,15 @@ fn at_step_end(ctx: &mut Context) {
         return;
     }
     s.stats.steps += 1;
+    // Between two batches of fast-forward: the next one runs only if the
+    // frame arena, with twice what a batch has taken so far, has room for it.
+    let (run, batch) = (s.steps_since_draw, u32::from(s.batch));
+    if batch > 1 && run.is_multiple_of(batch) && run < unsafe { read::<i8>(cglobal + STEP_COUNT) } as u32 {
+        let [size, free] = unsafe { read::<[u64; 2]>(cglobal + FRAME_ARENA) };
+        if free * u64::from(run / batch) < 2 * size.saturating_sub(free) {
+            unsafe { write(cglobal + STEP_COUNT, run as i8) };
+        }
+    }
     if unsafe { read::<u64>(cglobal + PRESENT_STAMP) } != s.stamp_at_step {
         s.stats.nested += 1;
         interp::jump();
@@ -693,7 +707,8 @@ where
 }
 
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
-/// frame (in fast-forward, 0 to 4 batches of the game's 8 or 16 steps),
+/// frame (in fast-forward, 0 to 4 batches of the game's 8 or 16 steps, as
+/// many as its frame arena has room for),
 /// while frames are drawn at up to `cap` a second, or as fast as they can
 /// be with `cap` 0. A `cap` below 15 is raised to 15: 4 steps a frame at a
 /// lower rate would run the game slower than real time. On from the first
@@ -786,6 +801,15 @@ where
 ///   loop that waits longer than that never gets out. With a cap of 10, 15,
 ///   16 or 20 the game stayed on the loading logo after a save's load, its
 ///   main thread in that wait; at 30 and uncapped it went on.
+/// - The steps take memory from the frame arena R+0x686e8 (0x4b000 bytes;
+///   size at +0, bytes free at +8), which only `FUN_1401c16d0` empties, once
+///   a frame after the post slot (0x1401c6aa2). `FUN_1403c8a40` returns 0
+///   when it is full, and `FUN_140274660`, called from the step, writes
+///   through the result unchecked (0x1402748dd). In Castaway Village, with
+///   191 actors, a batch of 16 steps takes 99 KB: two batches fit, and with
+///   64 steps a frame the game crashed there.
+/// - `FUN_1402f0580` loads a map, only after the post slot (from the deferred
+///   queue) or from a save load.
 ///
 /// Every signature below matches once in `.text`, and no branch lands inside
 /// the bytes a hook replaces. E hooks the 6-byte store alone: a longer patch
@@ -822,6 +846,13 @@ where
 ///   is, and is paid, so fast-forward, the play time, the pad poll and the
 ///   draw side keep their speed below 60 FPS. A map load empties the
 ///   accumulator.
+/// - E, between two batches: the loop reads the count again on every pass,
+///   so the count set to the steps run ends it. That happens when the frame
+///   arena's free bytes are less than twice what the batches so far took on
+///   average, counting all the arena holds as theirs: the next batch then
+///   leaves at least one batch's worth for the post slot. The first batch
+///   always runs, as in vanilla. The batches left out stay paid, so only
+///   fast-forward itself slows down, in a crowded map below 30 FPS.
 /// - The step's own code also takes any count above 1 as fast-forward, so a
 ///   catch-up frame (below 60 FPS, or after a hitch) runs its 2 to 4 steps
 ///   as vanilla's fast-forward runs its batch: `Field_UpdateEnvironment`
