@@ -1081,6 +1081,8 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
         result = pass.take().map_or(0, |pass| pass());
     }
     let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    // The next frame records about as many, so its list grows once, not from empty.
+    DRAWS.with(|d| d.borrow_mut().reserve(draws.len()));
     // Draws after the last HBAO pass, in the late passes, were recorded with
     // the camera of the frame before. A static one lies where its world
     // matrix puts it whichever camera recorded it, unless the map changed
