@@ -1368,7 +1368,7 @@ struct LeafRecord {
 // debug view reads at `layout(offset = 168)`; and the 64-byte instances the
 // instance buffers are sized by.
 const _: () = {
-    assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24);
+    assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24 && offset_of!(LeafRecord, one_sided) == 28);
     assert!(offset_of!(Params, fog) == 160 && offset_of!(Params, records) == 168 && size_of::<Params>() == 176);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
 };
