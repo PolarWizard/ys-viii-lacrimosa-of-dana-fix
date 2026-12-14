@@ -3,14 +3,14 @@
 //! development key (F1) that cycles the fixes so each can be timed against
 //! the vanilla frame with the profiler.
 
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
 
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::fixes::fixed_step::idle_frame;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, write};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, lock, log, log_error, read, write};
 
 // The renderer R (CGame+0x28) and its pending render-target bind.
 const TARGET_COUNT: usize = 0x647c0; // i32, render-target views in the pending bind
@@ -198,7 +198,7 @@ unsafe extern "C" fn minimap_pass(game_main: usize) {
     let cgame = unsafe { read::<usize>(game_main + GM_CGAME) };
     let record = unsafe { read::<usize>(cgame + MINIMAP_RECORD) };
     let target = (record, if record == 0 { 0 } else { unsafe { read::<i32>(record + RECORD_TEXTURE) } });
-    let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut drawn = lock(&DRAWN);
     let map = unsafe { read::<i32>(cgame + MAP_MODE) };
     if skip_minimap(MODE.load(Relaxed), idle_frame(), map, target, *drawn) {
         return;

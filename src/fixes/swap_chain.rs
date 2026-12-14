@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use grapnel::{Context, InlineHook};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{BOOL, HRESULT, Interface};
 
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read, write};
 
 const BUFFERS: u32 = 3;
 const DESC_SIZE: usize = size_of::<DXGI_SWAP_CHAIN_DESC>();
@@ -64,7 +64,7 @@ fn before_create(ctx: &mut Context) {
         desc.Flags |= ALLOW_TEARING;
     }
     unsafe { write(desc_at, desc) };
-    *CREATION.lock().unwrap_or_else(PoisonError::into_inner) = Some(Creation {
+    *lock(&CREATION) = Some(Creation {
         factory: ctx.rcx as usize,
         device: ctx.rdx as usize,
         desc: desc_at,
@@ -76,7 +76,7 @@ fn before_create(ctx: &mut Context) {
 /// After the call (EAX = its result): on failure, the game's own chain; on
 /// success with tearing, the Present detour.
 fn after_create(ctx: &mut Context) {
-    let Some(creation) = CREATION.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+    let Some(creation) = lock(&CREATION).take() else {
         return;
     };
     let hr = HRESULT(ctx.rax as i32);

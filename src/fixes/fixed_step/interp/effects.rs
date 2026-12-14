@@ -2,11 +2,11 @@
 //! effect element and projectile.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use super::super::CGAME;
 use super::{Channel, distance, lerp, mix, models};
-use crate::utils::{read, readable, write};
+use crate::utils::{lock, read, readable, write};
 
 // CGame fields.
 const MANAGER: usize = 0x190;
@@ -74,10 +74,6 @@ static IN_DRAW: AtomicBool = AtomicBool::new(false);
 /// never the other way round, and A takes the model registry's while it
 /// holds this one.
 static EFFECTS: Mutex<State> = Mutex::new(State::NEW);
-
-fn effects() -> MutexGuard<'static, State> {
-    EFFECTS.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// An entry of the effect manager: its definition and its instance.
 #[derive(Clone, Copy)]
@@ -502,7 +498,7 @@ impl State {
 /// it drops what it kept.
 pub(super) fn enable(on: bool) {
     if ENABLED.swap(on, Relaxed) && !on {
-        let mut e = effects();
+        let mut e = lock(&EFFECTS);
         e.prev.clear();
         e.hold = 0;
         e.stats = Stats::default();
@@ -513,13 +509,13 @@ pub(super) fn enable(on: bool) {
 /// jumps. One that arrives inside the draw window belongs to the draw.
 pub(super) fn jump() {
     if ENABLED.load(Relaxed) && !IN_DRAW.load(Relaxed) {
-        effects().hold = HOLD_STEPS;
+        lock(&EFFECTS).hold = HOLD_STEPS;
     }
 }
 
 /// The counts since the last call, for the fixed step's summary.
 pub(super) fn take_summary() -> String {
-    let s = std::mem::take(&mut effects().stats);
+    let s = std::mem::take(&mut lock(&EFFECTS).stats);
     let snaps = s.new + s.far + s.owner;
     let what = if snaps == 0 { String::new() } else { format!(" (new {}, far {}, owner {})", s.new, s.far, s.owner) };
     format!(
@@ -533,7 +529,7 @@ pub(super) struct Effects;
 
 impl Channel for Effects {
     fn snapshot(&mut self, cglobal: usize) {
-        let mut e = effects();
+        let mut e = lock(&EFFECTS);
         if ENABLED.load(Relaxed) {
             e.with_entries(cglobal, |e, entries| unsafe { e.step(entries) });
         } else {
@@ -543,7 +539,7 @@ impl Channel for Effects {
 
     fn open(&mut self, cglobal: usize, alpha: f32, snap: bool) {
         if ENABLED.load(Relaxed) {
-            let mut e = effects();
+            let mut e = lock(&EFFECTS);
             if snap {
                 e.hold = HOLD_STEPS;
             }
@@ -554,7 +550,7 @@ impl Channel for Effects {
 
     fn close(&mut self, cglobal: usize) {
         if IN_DRAW.swap(false, Relaxed) {
-            effects().with_entries(cglobal, |e, entries| unsafe { e.restore(entries) });
+            lock(&EFFECTS).with_entries(cglobal, |e, entries| unsafe { e.restore(entries) });
         }
     }
 }

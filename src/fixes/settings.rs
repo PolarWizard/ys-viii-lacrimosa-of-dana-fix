@@ -2,13 +2,13 @@
 //! graphics options.
 
 use std::ffi::{CStr, c_char};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::System::LibraryLoader::GetModuleFileNameA;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::utils::{
-    ModuleInfo, SignatureHook, detour_at, find, hook_at, hook_import, log, log_error, read, rip_target, write,
+    ModuleInfo, SignatureHook, detour_at, find, hook_at, hook_import, lock, log, log_error, read, rip_target, write,
 };
 
 /// `FUN_140303900(game)`: merges progress into the system save and writes it.
@@ -76,7 +76,7 @@ unsafe fn multi_string<'a>(ptr: *const c_char) -> &'a [u8] {
 /// call, which opens it inside kernel32.
 unsafe extern "system" fn write_section(app: *const c_char, text: *const c_char, file: *const c_char) -> i32 {
     let parts = unsafe { [CStr::from_ptr(app).to_bytes(), CStr::from_ptr(file).to_bytes(), multi_string(text)] };
-    let mut last = LAST_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = lock(&LAST_WRITE);
     if last.iter().map(Vec::as_slice).eq(parts) {
         return 1;
     }

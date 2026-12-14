@@ -8,14 +8,14 @@ use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::core::{s, w};
 
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, readable, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, read, readable, write_code};
 
 /// The longest message written, in bytes, and the longest string read for it.
 const MAX_LINE: usize = 512;
@@ -177,7 +177,7 @@ pub fn log_engine_messages(module: &ModuleInfo) -> bool {
         // A format built at run time has no fixed address: its call site stands in for it.
         let key = if image.contains(&(ctx.rcx as usize)) { ctx.rcx } else { unsafe { read::<u64>(ctx.rsp as usize) } };
         let now = Instant::now();
-        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = lock(&SEEN);
         let Some(calls) = seen.entry(key).or_insert_with(|| Repeats::new(now)).admit(now) else { return };
         drop(seen);
         let Some(format) = read_c_string(ctx.rcx as usize, MAX_LINE) else {

@@ -2,10 +2,10 @@
 //! the field and leaves on its own.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read, write};
 
 /// Set on the game thread while lines are on screen but the popup is no
 /// longer updated; the sound thread pauses or resumes the voices to match.
@@ -92,7 +92,7 @@ unsafe fn voice_list_plays(mode: i32, rsf: usize, work: usize) {
 /// them back up. A repeated call within a pass finds nothing to change.
 unsafe fn apply(sound: usize) {
     let pause = PAUSE.load(Relaxed);
-    let mut applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut applied = lock(&APPLIED);
     if applied.0 != pause {
         *applied = (pause, pause.then(Instant::now));
         for voice in unsafe { voices(sound) } {

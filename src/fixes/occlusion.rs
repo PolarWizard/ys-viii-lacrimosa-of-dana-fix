@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use grapnel::Context;
 use windows::Win32::Foundation::S_OK;
@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_F2;
 use windows::core::Interface;
 
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read};
 
 // The renderer R, which RBX holds in the command executor.
 const CONTEXT: usize = 0x1cc8; // the immediate ID3D11DeviceContext*
@@ -148,7 +148,7 @@ fn late_queries() -> bool {
 
 /// The wait loop's head, past `MOV R14D,0x200` (RBX = R).
 fn at_wait_loop(ctx: &mut Context) {
-    let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut late = lock(&LATE);
     if !late_queries() {
         late.pending.clear();
         return;

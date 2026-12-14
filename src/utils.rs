@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use grapnel::{Context, InlineHook, MidHook};
 use memchr::memmem;
@@ -201,6 +201,11 @@ pub fn patch(address: usize, pattern: &str) {
         .map(|b| u8::from_str_radix(b, 16).expect("invalid byte in patch pattern"))
         .collect();
     write_code(address, &bytes);
+}
+
+/// Locks `m`, taking the guard even if a thread panicked while holding it.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Reads a `T` at `address`, which need not be aligned.

@@ -7,13 +7,13 @@ mod hud;
 mod models;
 mod weather;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use grapnel::Context;
 
 pub(super) use models::objects;
 use super::game_main;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read};
 
 /// State that the draw reads and the step writes, shown between two steps.
 ///
@@ -64,15 +64,11 @@ impl Stats {
 static WINDOW: Mutex<Window> =
     Mutex::new(Window { active: false, alpha: 0.0, jump: false, channels: Vec::new(), stats: Stats::NEW });
 
-fn window() -> MutexGuard<'static, Window> {
-    WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Called by the limiter hook before every frame: `active` with the fixed
 /// step and F5 both on, `models` with F9 on, `effects` with F4 on, `hud`
 /// with F3 on.
 pub(super) fn begin_frame(active: bool, models: bool, effects: bool, hud: bool, alpha: f32) {
-    let mut w = window();
+    let mut w = lock(&WINDOW);
     if active != w.active {
         w.channels.iter_mut().for_each(|c| c.forget());
         w.jump = true;
@@ -89,7 +85,7 @@ pub(super) fn begin_frame(active: bool, models: bool, effects: bool, hud: bool, 
 /// A discontinuity for every channel: the next draw shows the last step
 /// unless another step runs first.
 pub(super) fn jump() {
-    window().jump = true;
+    lock(&WINDOW).jump = true;
 }
 
 /// `Map_Load`.
@@ -105,20 +101,20 @@ pub(super) fn at_loop_exit() {
 
 /// D, while interpolation runs.
 pub(super) fn at_step(cglobal: usize) {
-    let mut w = window();
+    let mut w = lock(&WINDOW);
     w.jump = false;
     w.channels.iter_mut().for_each(|c| c.snapshot(cglobal));
 }
 
 /// E, while interpolation runs.
 pub(super) fn at_step_end(cglobal: usize) {
-    window().channels.iter_mut().for_each(|c| c.step_end(cglobal));
+    lock(&WINDOW).channels.iter_mut().for_each(|c| c.step_end(cglobal));
 }
 
 /// The counts since the last call or since interpolation switched on, for
 /// the fixed step's summary.
 pub(super) fn take_summary() -> String {
-    let s = std::mem::take(&mut window().stats);
+    let s = std::mem::take(&mut lock(&WINDOW).stats);
     let (camera, models, effects) = (camera::take_summary(), models::take_summary(), effects::take_summary());
     let (hud, weather) = (hud::take_summary(), weather::take_summary());
     format!("{} frames blended, {} snapped, {camera}, {models}, {effects}, {hud}, {weather}", s.blended, s.snapped)
@@ -127,7 +123,7 @@ pub(super) fn take_summary() -> String {
 /// A, before the draw (RDI = CGlobal).
 fn at_draw_start(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
-    let mut w = window();
+    let mut w = lock(&WINDOW);
     if !w.active {
         return;
     }
@@ -142,7 +138,7 @@ fn at_draw_start(ctx: &mut Context) {
 /// B, after the draw (RDI = CGlobal).
 fn at_draw_end(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
-    window().channels.iter_mut().rev().for_each(|c| c.close(cglobal));
+    lock(&WINDOW).channels.iter_mut().rev().for_each(|c| c.close(cglobal));
 }
 
 /// `a + (b - a) t`: `a` at t = 0, and `a` again for any t when `b == a`.
@@ -287,7 +283,7 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
     let Some(weather) = weather::install(module, tag) else {
         return false;
     };
-    window().channels.extend([
+    lock(&WINDOW).channels.extend([
         Box::new(camera) as Box<dyn Channel>,
         Box::new(models),
         Box::new(effects::channel()),

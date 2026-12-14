@@ -2,13 +2,13 @@
 //! drawn frame.
 
 use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use grapnel::Context;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use super::{CGAME, GAME_MAIN, STEP_COUNT, STOP_FLAGS, STOPFLAG_YESNO};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read, rip_target, write};
 
 // Actor fields.
 const TARGET_ALPHA: usize = 0x5dc; // f32, the targeting fade
@@ -55,10 +55,6 @@ static CLEAR_SIGHTS: OnceLock<unsafe extern "system" fn(i32)> = OnceLock::new();
 /// The actors the last draw would have ramped, each with its target. D
 /// replays them once per paid step and F clears them.
 static RAMPS: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
-
-fn ramps() -> MutexGuard<'static, Vec<(usize, f32)>> {
-    RAMPS.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Called by the limiter hook before every frame: `steps` is K and the
 /// smooth sites' K, or `None` while the fixed step is off.
@@ -139,7 +135,7 @@ fn at_ramp(ctx: &mut Context) {
     }
     let actor = ctx.rdi as usize;
     let target = ctx.xmm6.f32()[0];
-    let mut ramps = ramps();
+    let mut ramps = lock(&RAMPS);
     match ramps.iter_mut().find(|r| r.0 == actor) {
         Some(r) => r.1 = target,
         None => ramps.push((actor, target)),
@@ -162,7 +158,7 @@ pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
         return 0;
     }
     let d = unsafe { read::<f32>(gm + WORLD_STEP) } * 0.1;
-    let mut ramps = ramps();
+    let mut ramps = lock(&RAMPS);
     if !ramps.is_empty() {
         let live = super::interp::objects(cglobal);
         ramps.retain(|(actor, _)| live.contains(actor));
@@ -184,7 +180,7 @@ pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
 
 /// F: the batch is over.
 pub(super) fn end_batch() {
-    ramps().clear();
+    lock(&RAMPS).clear();
 }
 
 /// The HUD pass's ailment hand-off, under the gates the draw tests on the

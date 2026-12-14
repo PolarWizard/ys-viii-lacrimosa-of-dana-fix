@@ -5,11 +5,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use super::super::CGAME;
 use super::{Channel, distance, game_main, lerp, mix, models, pointers};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read, rip_target, write};
 
 // GameMain fields.
 const CAMERA: usize = 0x1e18; // the projection; the view is +0x80
@@ -99,10 +99,6 @@ static PROJECT: OnceLock<ProjectFn> = OnceLock::new();
 /// The Flash hooks take it alone. A and B take it while they hold the
 /// window's, never the other way round.
 static HUD: Mutex<State> = Mutex::new(State::NEW);
-
-fn hud() -> MutexGuard<'static, State> {
-    HUD.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The view's 3x3 part transposed, as the step builds the billboard matrix.
 fn basis(view: &[f32; 16]) -> [f32; 16] {
@@ -611,20 +607,20 @@ fn at_track_store(slot: usize, bits: u32, vm: usize, flags: u64) {
         return;
     }
     let action = unsafe { read::<usize>(vm + VM_ACTION) };
-    hud().tweens().store(slot, bits, action, unsafe { read(action + ACTION_TIME) });
+    lock(&HUD).tweens().store(slot, bits, action, unsafe { read(action + ACTION_TIME) });
 }
 
 /// Called before every frame with whether the channel runs; switched off,
 /// it drops what it kept.
 pub(super) fn enable(on: bool) {
     if ENABLED.swap(on, Relaxed) && !on {
-        hud().forget();
+        lock(&HUD).forget();
     }
 }
 
 /// The last draw's counts, for the fixed step's summary.
 pub(super) fn take_summary() -> String {
-    let s = std::mem::take(&mut hud().stats);
+    let s = std::mem::take(&mut lock(&HUD).stats);
     format!(
         "hud {} popups, {} tails, {} debris, {} numbers, {} tweens, {} orbs",
         s.popups, s.tails, s.debris, s.numbers, s.tweens, s.orbs
@@ -637,7 +633,7 @@ impl Channel for Hud {
     fn snapshot(&mut self, cglobal: usize) {
         let gm = game_main(cglobal);
         if ENABLED.load(Relaxed) && gm != 0 {
-            unsafe { hud().step(gm, &popups(), &models::objects(cglobal)) };
+            unsafe { lock(&HUD).step(gm, &popups(), &models::objects(cglobal)) };
         }
     }
 
@@ -645,12 +641,12 @@ impl Channel for Hud {
         let gm = game_main(cglobal);
         if ENABLED.load(Relaxed) && gm != 0 {
             let leader = unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + LEADER) } != 0;
-            unsafe { hud().blend(gm, leader, &popups(), &models::objects(cglobal), alpha, snap) };
+            unsafe { lock(&HUD).blend(gm, leader, &popups(), &models::objects(cglobal), alpha, snap) };
         }
     }
 
     fn close(&mut self, cglobal: usize) {
-        let mut h = hud();
+        let mut h = lock(&HUD);
         // The lists only for what A wrote: the billboard matrix opens every field frame.
         let popups = if h.open_popups.is_empty() { Vec::new() } else { popups() };
         let mut objects = if h.open_debris.is_empty() { Vec::new() } else { models::objects(cglobal) };
@@ -841,7 +837,7 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Hud> {
     (hook_at(module, tag, array_free, |ctx| {
         let array = ctx.rdx as usize;
         let count = unsafe { read::<u32>(array - ARRAY_COUNT) } as usize;
-        hud().tweens().free(array, count * INSTANCE_SIZE);
+        lock(&HUD).tweens().free(array, count * INSTANCE_SIZE);
     }) && hook_at(module, tag, track_store, |ctx| {
         at_track_store(ctx.rax as usize, ctx.xmm5.u32()[0], ctx.rdx as usize, ctx.r15);
     }))

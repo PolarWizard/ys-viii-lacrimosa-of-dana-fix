@@ -1,10 +1,10 @@
 //! The weather channel: the four corners of every rain, snow and spore quad.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use super::{Channel, distance, mix, pointers};
-use crate::utils::{ModuleInfo, SignatureHook, find, read, rip_target, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, lock, read, rip_target, write};
 
 // Particle fields.
 const KIND: usize = 0x00; // i32
@@ -30,10 +30,6 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// No other thread takes it. A and B take it while they hold the window's.
 static WEATHER: Mutex<State> = Mutex::new(State::NEW);
-
-fn weather() -> MutexGuard<'static, State> {
-    WEATHER.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 type Corners = [[f32; 3]; 4];
 
@@ -138,7 +134,7 @@ impl State {
 /// it drops what it kept.
 pub(super) fn enable(on: bool) {
     if ENABLED.swap(on, Relaxed) && !on {
-        let mut w = weather();
+        let mut w = lock(&WEATHER);
         w.prev.clear();
         w.stats = Stats::default();
     }
@@ -146,7 +142,7 @@ pub(super) fn enable(on: bool) {
 
 /// The counts of the last draw, for the fixed step's summary.
 pub(super) fn take_summary() -> String {
-    let s = std::mem::take(&mut weather().stats);
+    let s = std::mem::take(&mut lock(&WEATHER).stats);
     format!("{} weather quads blended in the last draw ({} new, {} far)", s.blended, s.new, s.far)
 }
 
@@ -154,7 +150,7 @@ pub(super) struct Weather;
 
 impl Channel for Weather {
     fn snapshot(&mut self, _cglobal: usize) {
-        let mut w = weather();
+        let mut w = lock(&WEATHER);
         w.prev.clear();
         let Some(l) = LAYOUT.get().filter(|_| ENABLED.load(Relaxed)) else {
             return;
@@ -168,7 +164,7 @@ impl Channel for Weather {
 
     fn open(&mut self, _cglobal: usize, alpha: f32, snap: bool) {
         if let Some(l) = LAYOUT.get().filter(|_| ENABLED.load(Relaxed)) {
-            let mut w = weather();
+            let mut w = lock(&WEATHER);
             if snap {
                 w.prev.clear();
             }
@@ -178,7 +174,7 @@ impl Channel for Weather {
 
     fn close(&mut self, _cglobal: usize) {
         if let Some(l) = LAYOUT.get() {
-            weather().close(l);
+            lock(&WEATHER).close(l);
         }
     }
 }

@@ -3,10 +3,10 @@
 //! projection the battle popups cache from it.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use super::{Channel, Tally, distance, game_main, lerp, mix};
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, read, write};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, lock, log, read, write};
 
 // GameMain fields.
 const CAMERA: usize = 0x1e18;
@@ -74,10 +74,6 @@ impl Cuts {
     const NEW: Self = Self { count: 0, by_what: Tally::NEW };
 }
 
-fn cuts() -> MutexGuard<'static, Cuts> {
-    CUTS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The camera's discontinuity between `prev` and `cur`.
 struct Cut {
     what: &'static str,
@@ -86,7 +82,7 @@ struct Cut {
 
 /// Counts a cut, and logs the first `LOGGED_CUTS` of a period.
 fn count(cut: &Cut) {
-    let mut c = cuts();
+    let mut c = lock(&CUTS);
     c.count += 1;
     c.by_what.add(cut.what);
     if c.count <= LOGGED_CUTS {
@@ -96,7 +92,7 @@ fn count(cut: &Cut) {
 
 /// The cuts since the last call, for the fixed step's summary.
 pub(super) fn take_summary() -> String {
-    let c = std::mem::replace(&mut *cuts(), Cuts::NEW);
+    let c = std::mem::replace(&mut *lock(&CUTS), Cuts::NEW);
     format!("{} camera cuts{}", c.count, c.by_what)
 }
 
@@ -401,7 +397,7 @@ impl Channel for Camera {
         self.prev = None;
         self.at_step = None;
         self.upload_view = None;
-        *cuts() = Cuts::NEW;
+        *lock(&CUTS) = Cuts::NEW;
     }
 }
 

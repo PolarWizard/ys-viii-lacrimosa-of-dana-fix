@@ -3,11 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use super::super::{CGAME, draw_side};
 use super::{Channel, Tally, distance, mix, pointers};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, rip_target, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read, rip_target, write};
 
 // Node fields.
 const WORLD: usize = 0x40;
@@ -62,12 +62,8 @@ static ACTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// channel's A while it holds the effect lock, never the other way round.
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
-fn registry() -> MutexGuard<'static, Option<Registry>> {
-    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn with<R: Default>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    registry().as_mut().map(f).unwrap_or_default()
+    lock(&REGISTRY).as_mut().map(f).unwrap_or_default()
 }
 
 /// The bone set of a mesh node, as the walk found it.
@@ -797,7 +793,7 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Models> 
     };
     ACTOR_RESET.store(actor_reset, Relaxed);
     ACTOR_COUNT.store(rip_target(actor_count + 10, 3, 7), Relaxed);
-    *registry() = Some(Registry::default());
+    *lock(&REGISTRY) = Some(Registry::default());
     let party = |at| {
         hook_at(module, tag, at, |_| {
             super::effects::jump();

@@ -6,14 +6,14 @@ mod draw_side;
 mod interp;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use grapnel::Context;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
 
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
 
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
 const RENDERER: usize = 0x10;
@@ -322,10 +322,6 @@ impl Stats {
     }
 }
 
-fn state() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// GameMain, or 0 outside the game.
 fn game_main(cglobal: usize) -> usize {
     unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) }
@@ -410,7 +406,7 @@ fn at_limiter(ctx: &mut Context) {
     if !READY.load(Relaxed) {
         return;
     }
-    let mut s = state();
+    let mut s = lock(&STATE);
     if !s.started {
         s.started = true;
         if START_ON.load(Relaxed) {
@@ -505,7 +501,7 @@ fn at_play_time(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
     let (poll, dialog_count) = {
-        let mut s = state();
+        let mut s = lock(&STATE);
         s.steps_since_draw = 0;
         s.presents_at_p = unsafe { read::<u32>(cglobal + PRESENT_COUNT) };
         let sum = std::mem::take(&mut s.play_sum);
@@ -546,7 +542,7 @@ fn dialog_frames(owed: f32, since: Option<f32>) -> (i8, f32) {
 /// C, after the Present: plans this frame's steps.
 fn at_count(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
-    let mut s = state();
+    let mut s = lock(&STATE);
     if let Some((gm, value)) = s.play_saved.take()
         && game_main(cglobal) == gm
     {
@@ -587,7 +583,7 @@ fn at_step(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
     let cgame = unsafe { read::<usize>(cglobal + CGAME) };
     let (reset, poll, draw_side, interp) = {
-        let mut s = state();
+        let mut s = lock(&STATE);
         let reset = std::mem::take(&mut s.reset_owed);
         if s.on {
             unsafe {
@@ -607,13 +603,13 @@ fn at_step(ctx: &mut Context, game: &Game) {
     }
     if let Some(catch_up) = draw_side {
         let ramps = draw_side::at_step(cglobal, catch_up);
-        state().stats.ramps += ramps;
+        lock(&STATE).stats.ramps += ramps;
     }
     // Off, a debt exists only if the key went off before a step paid it.
     let gm = if reset { unsafe { read::<usize>(cgame + GAME_MAIN) } } else { 0 };
     if gm != 0 {
         unsafe { (game.reset_frame_flags)(gm) };
-        state().stats.resets_paid += 1;
+        lock(&STATE).stats.resets_paid += 1;
     }
     if let Some(half_frame_time) = poll {
         game.poll_input(cglobal, half_frame_time);
@@ -624,7 +620,7 @@ fn at_step(ctx: &mut Context, game: &Game) {
 fn at_step_end(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let gm = game_main(cglobal);
-    let mut s = state();
+    let mut s = lock(&STATE);
     if gm != 0 && (!s.on || s.paid_step()) {
         s.play_sum += unsafe { read::<f32>(gm + STEP_FACTOR) };
     }
@@ -656,7 +652,7 @@ fn at_loop_exit(ctx: &mut Context) {
     draw_side::end_batch();
     interp::at_loop_exit();
     let cglobal = ctx.rdi as usize;
-    let mut s = state();
+    let mut s = lock(&STATE);
     if !s.on {
         return;
     }
@@ -673,7 +669,7 @@ fn at_loop_exit(ctx: &mut Context) {
 
 /// G, after the post slot's load into RAX.
 fn at_post_slot(ctx: &mut Context) {
-    let s = state();
+    let s = lock(&STATE);
     if s.on && s.count == 0 {
         ctx.rax = 0;
     }
@@ -684,7 +680,7 @@ fn at_reset(ctx: &mut Context, game: &Game) {
     let gm = ctx.rbp as usize;
     let yes_no = unsafe { read::<u32>(read::<usize>(gm + GM_CGAME) + STOP_FLAGS) } & STOPFLAG_YESNO != 0;
     {
-        let mut s = state();
+        let mut s = lock(&STATE);
         if s.on && !yes_no {
             s.reset_owed = true;
             return;
@@ -1014,7 +1010,7 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
         && hook_at(module, tag, loop_exit, at_loop_exit)
         && hook_at(module, tag, post_slot, at_post_slot)
         && hook_at(module, tag, map_load, |_| {
-            let mut s = state();
+            let mut s = lock(&STATE);
             s.map_loaded = true;
             s.stats.map_loads += 1;
             interp::map_load();
