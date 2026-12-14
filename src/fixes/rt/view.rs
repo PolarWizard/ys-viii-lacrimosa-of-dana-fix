@@ -712,7 +712,15 @@ unsafe fn shader_kind(r: usize) -> u8 {
     };
     seen.store(kind, Relaxed);
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    let label = ["", "shown", "skipped", "skinned", "water", "shown, its cut-outs as leaves", "traced as leaves, group objects too", "traced as leaves"][kind as usize];
+    let label = match kind {
+        STATIC => "traced",
+        SKINNED => "skinned",
+        WATER => "water",
+        LEAFY => "traced, its cut-outs as leaves",
+        FOLIAGE => "traced as leaves, group objects too",
+        FOLIAGE_UNLIT => "traced as leaves",
+        _ => "skipped",
+    };
     log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
     kind
 }
