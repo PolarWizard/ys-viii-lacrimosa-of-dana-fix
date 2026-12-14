@@ -2,37 +2,60 @@
 //! never shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a
 //! virtual pad and keys, the ray-traced modes and screenshots, one command
 //! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
-//! after. The game never saves: `Game_SaveData` returns at once, and every
-//! write under the save folders is refused; a build that cannot put both in
-//! place, or that the harness did not start, ends the process before the
-//! game starts.
+//! after. The game never saves: `Game_SaveData` returns at once, every write
+//! ys8.exe makes under the save folders through its own imports is refused,
+//! and settings.ini is not written either. This DLL's own files (shots,
+//! shadow maps, dumps) go only into `%TEMP%\ys8-autotest`. A build that
+//! cannot put the save guard in place, or that the harness did not start,
+//! ends the process before the game starts.
 //!
-//! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
-//! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
-//! `aoshow 0|1|2|3|4` (scene, occlusion alone, frames averaged, points held,
-//! HBAO+ alone), `aofull 0|1` (1: every occlusion ray at every point), `pos <x> <y>
-//! <z>` (moves Adol within the map), `warp list` (the fast-travel table, each row
-//! marked when this save has touched its crystal), `warp <id>` (fast travel to a
-//! touched crystal, on any map; returns once the party stands there), `map` and `worldmap` (ask the field to open the
-//! area map or the world map; `key 0x1b 50` closes either), `fish` (asks the
-//! field to start fishing), `fish rays <alpha per step>` (fades the fishing
-//! speed lines in or out), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
-//! `mem` (GPU heap use and budget, private bytes and working set, the fix's
-//! Vulkan buffers, the bottom-level pool at the last traced frame),
-//! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
-//! `filter 0|1|2` (the shadow filter in memory, PC-system +0x110; put the
-//! setting back before the session ends), `aoopt 0|1|2` (the Ambient
-//! Occlusion option in memory, PC-system +0x124: off, SSAO, HBAO+; put it
-//! back to 2 before the session ends), `aostr [strength]` (the current
-//! area's ambient occlusion strength in memory, written again every frame and
-//! after every map change; without a value it stops and puts back the
-//! area's own), `shsoft <degrees>` (the traced sun
-//! shadows' soft radius, 0 hard-edged), `shrows 1|4` (1 forces one shadow mask
-//! texel row per pixel row, 4 keeps the default), `shleaves 0|1|2` (whether the sun's
-//! rays test the leaves; 2 leaves the group objects' draws out of the scene),
-//! `waterleaves 0|1` (whether the reflections' rays test the leaves),
-//! `dump <name>` (a minidump of every thread), `log <text>`, `quit`. Buttons are XInput masks (A 0x1000,
-//! B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
+//! Commands:
+//! - `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx> <ry>`:
+//!   the virtual pad in XInput slot 0. Buttons are XInput masks (A 0x1000,
+//!   B 0x2000, X 0x4000, Y 0x8000, Start 0x10, Back 0x20, d-pad 1/2/4/8).
+//! - `key <vk> [ms]`: holds a virtual key; `wait <ms>`.
+//! - `pos <x> <y> <z>`: moves Adol within the map.
+//! - `yaw <degrees>`, `pitch <degrees>`: the field camera's goals;
+//!   `pan <degrees per frame>` turns the yaw goal every frame.
+//! - `warp list`: the fast-travel table, each row marked when this save has
+//!   touched its crystal. `warp <id>`: fast travel to a touched crystal, on
+//!   any map; returns once the party stands there. `warp <id> <map path> x y
+//!   z [yaw]`: the same travel, landing on the given map and spot. Only
+//!   ground up to 1.5 below z catches the party; from higher it falls, and a
+//!   long fall kills it.
+//! - `map`, `worldmap`: ask the field to open the area map or the world map;
+//!   `key 0x1b 50` closes either. `fish`: asks the field to start fishing;
+//!   `fish rays <alpha per step>` fades the fishing speed lines in or out.
+//! - `shot <name> [frames] [x y w h]`: bitmaps of the back buffer;
+//!   `shadowmap <name> [side]`: the shadow map's 24-bit depth around Adol;
+//!   `dump <name>`: a minidump of every thread. Names are bare file names.
+//! - `state`: the scene state, Adol, the map and the ray tracer's last
+//!   counts and times. `mem`: GPU heap use and budget, private bytes and
+//!   working set, the fix's Vulkan buffers, the bottom-level pool at the
+//!   last traced frame.
+//! - `filter 0|1|2`: Shadow Filtering in memory (PC-system +0x110).
+//!   `aoopt 0|1|2`: the Ambient Occlusion option in memory (PC-system
+//!   +0x124: off, SSAO, HBAO+). `aostr [strength]`: the current area's
+//!   ambient occlusion strength in memory, written again every frame and
+//!   after every map change; without a value it stops and puts back the
+//!   area's own.
+//! - `aoshow 0|1|2|3|4`: the scene, the occlusion alone, the frames
+//!   averaged, the points held, HBAO+ alone. `aofull 0|1`: 1 casts every
+//!   occlusion ray at every point.
+//! - `shsoft <degrees>`: the traced sun shadows' soft radius, 0 hard-edged.
+//!   `shscale <scale> <radius>`: their trace scale and sun radius in
+//!   degrees; 0 keeps the built-in ones. `shrows 1|4`: 1 forces one shadow
+//!   mask texel row per pixel row, 4 keeps the default. `shleaves 0|1|2`:
+//!   whether the sun's rays test the leaves; 2 also leaves the group
+//!   objects' draws out of the scene.
+//! - `waterleaves 0|1`: whether the reflections' rays test the leaves.
+//! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
+//!   out of the traced scene. `late`: logs the next frame's static draws
+//!   that only the late passes recorded.
+//! - `grass mode 0|1|2`: the grass shadows' mode (0 the game's picture, 1
+//!   cast with the game's filter, 2 sharp). `grass filter|push|recv
+//!   <value>`: the sharp mode's filter value, push and receiver values.
+//! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -229,11 +252,13 @@ fn warp_blocker(cgame: usize, game_main: usize, id: i32) -> Option<&'static str>
 /// zeroes the step count at +0x114, then sets SF_ENTRY to 0x65 and CGame+0x2c6a5c
 /// to the warp id. `GameMain_Update` then counts +0x114 each step: in 0x65 it
 /// fades out, copies the path to GameMain+0x22920, queues the map load
-/// (`Deferred_Push(0xc)`) and moves to 0x66; in 0x66 the first step places
-/// the leader on the ground below the row's position and turns him to its
-/// yaw, the party behind him, and snaps the camera; step 5 fades in and step
-/// 0xf frees the block with `Mem_Free` and clears GameMain+0x19a410, after
-/// which the next step sets SF_ENTRY back to 0.
+/// (`Deferred_Push(0xc)`) and moves to 0x66; in 0x66 the first step casts a
+/// segment 1.5 straight down from the row's position (`Collision_Segment`
+/// 0x1402c0030, called at 0x14028c699) and places the leader on its hit, or
+/// at the position itself when it hits nothing, from where he falls; it
+/// turns him to the row's yaw, the party behind him, and snaps the camera;
+/// step 5 fades in and step 0xf frees the block with `Mem_Free` and clears
+/// GameMain+0x19a410, after which the next step sets SF_ENTRY back to 0.
 ///
 /// Why it works: these are the menu's own writes, made on the main thread
 /// between two frames, into a block from the allocator `Mem_Free` takes back.
@@ -478,8 +503,8 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) 
 /// Why it works: a `RET` over the first byte starts no save worker, so the
 /// save-in-progress flag CGame+0x2c705c stays 0 and no file is opened.
 /// `SaveSystem_Tick` still clears the autosave request and its timer. The
-/// import hooks refuse any write under the save folders that does not come
-/// through here.
+/// hooks in ys8.exe's import table refuse any other write it makes under
+/// the save folders; other modules' calls do not pass through that table.
 ///
 /// # Fast-travel table
 ///
@@ -874,7 +899,9 @@ fn execute(line: &str, shots: &Path) {
 /// this save has touched and returns once the party stands there and
 /// SF_ENTRY is back to 0, or after 90 s of waiting for the warp to start or
 /// 90 s of waiting for it to finish. `warp <id> <map path> x y z [yaw]`
-/// travels as to that crystal but lands on the given map and spot instead.
+/// travels as to that crystal but lands on the given map and spot instead;
+/// the game catches the party only on ground up to 1.5 below z, so from
+/// higher it falls, and a long fall ends in a game over.
 fn warp(args: &[&str]) {
     let arg = args.first().copied().unwrap_or("list");
     let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) else {
