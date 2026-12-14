@@ -19,7 +19,8 @@ use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
     D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
@@ -304,6 +305,11 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     }
 }
 
+/// A matrix of the game's, widened.
+fn wide(m: &[f32]) -> [f64; 16] {
+    std::array::from_fn(|i| f64::from(m[i]))
+}
+
 /// The matrix taking a world position, as a row vector, to the mask's UV and
 /// a depth of one half, as the game's pixel shader reads its shadow
 /// coordinate, for a target of `target` pixels and a mask of `size` texels:
@@ -313,7 +319,6 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
 /// are the padding plus half a texel past the centres; with four, a pixel
 /// row's centre lands on the middle corner of its four rows.
 fn mask_matrix(view: &[f32], projection: &[f32], target: (u32, u32), size: (u32, u32)) -> [f32; 16] {
-    let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
     let rows = size.1 / padded(target.1);
     let axis = |n: u32, size: u32, rows: u32| {
         let half = if rows == 1 { 0.5 } else { 0.0 };
@@ -391,7 +396,6 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
 /// pixels, with the scene built in `scene_view`'s view space. Worked out in
 /// f64, as the world's points are far from its origin.
 fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, scene_view: &[f32; 16], target: (u32, u32)) -> Option<Params> {
-    let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
     let (view, shadow, scene_view) = (wide(view), wide(shadow), wide(scene_view));
     let unproject = multiply(&invert(&multiply(&view, &wide(projection)))?, &scene_view);
     let to_shadow = multiply(&invert(&scene_view)?, &shadow);
@@ -444,11 +448,15 @@ struct Tally {
 
 /// The state between two HBAO+ commands: the renderer's Present count at
 /// the last, which opens the window; the view and projection the mask was
-/// last written for; and the tallies.
+/// last written for, and the receivers' shadow matrix for them, once a swap
+/// has worked it out; the main pass's colour target and its size; and the
+/// tallies.
 #[derive(Default)]
 struct Window {
     opened: Option<u32>,
     camera: Option<[u32; 32]>,
+    matrix: Option<[f32; 16]>,
+    target: Option<(usize, (u32, u32))>,
     tally: Tally,
     /// Windows since a mode was switched on, for the periodic log line.
     count: u32,
@@ -458,7 +466,7 @@ struct Window {
 struct Swapped {
     vs: (Option<ID3D11Buffer>, u32, u32),
     ps: (Option<ID3D11Buffer>, u32, u32),
-    views: Vec<(u32, ID3D11ShaderResourceView)>,
+    views: [Option<(u32, ID3D11ShaderResourceView)>; 2],
 }
 
 /// The mask, a D3D11 texture the game's shaders read, written through its
@@ -482,6 +490,11 @@ struct Mask {
 impl Mask {
     fn images(&self) -> [&Image; 4] {
         [&self.mask, &self.traced, &self.across, &self.down]
+    }
+
+    /// Whether the mask is the one a target of `target` pixels takes.
+    fn covers(&self, target: (u32, u32)) -> bool {
+        self.target == target && (self.width, self.height) == mask_size(target.0, target.1) && self.trace == trace_size(target.0, target.1)
     }
 }
 
@@ -715,7 +728,7 @@ impl Masker {
     /// The mask for a target of `target` pixels, made again when the size
     /// changes.
     fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32)) -> Res<&Mask> {
-        if self.mask.as_ref().is_some_and(|m| m.target == target && (m.width, m.height) == mask_size(target.0, target.1) && m.trace == trace_size(target.0, target.1)) {
+        if self.mask.as_ref().is_some_and(|m| m.covers(target)) {
             return Ok(self.mask.as_ref().unwrap());
         }
         // DXVK does not see the mask passes, so they must be done before the
@@ -937,75 +950,11 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         // The shadow map is at t1, or t2 after a material's second texture.
         let mut views = [None, None];
         context.PSGetShaderResources(1, Some(&mut views));
-        let views: Vec<(u32, ID3D11ShaderResourceView)> =
-            (1..).zip(views).filter_map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v))).collect();
-        if views.is_empty() {
-            return vanilla();
-        }
+        let [t1, t2] = views;
+        let views = [(1, t1), (2, t2)].map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v)));
+        let Some((_, shadow_map)) = views.iter().flatten().next() else { return vanilla() };
 
-        let camera: [u32; 32] = std::array::from_fn(|i| m[16 + i].to_bits());
-        let presents = read::<u32>(r + PRESENTS);
-        let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
-        let written = MASKER.with(|slot| -> Res<bool> {
-            let mut slot = slot.borrow_mut();
-            let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
-            // The scene the HBAO+ command built last, and the view space it is in.
-            let Some((d, tlas, scene_view, records)) = TRACER
-                .with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (t.device.clone(), t.tlas, t.camera.map(|c| c.0), t.records.address))))
-            else {
-                return Ok(false);
-            };
-            if slot.is_none() {
-                *slot = Some(Masker::new(&d, vk_, &device)?);
-            }
-            let masker = slot.as_mut().unwrap();
-            let target = {
-                let texture: ID3D11Texture2D = colour.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                texture.GetDesc(&mut desc);
-                (desc.Width, desc.Height)
-            };
-            WINDOW.with(|w| -> Res<bool> {
-                let w = &mut *w.borrow_mut();
-                // Past the frame after the HBAO+ command, a frame drew without
-                // one: the scene and the mask are of an older frame.
-                if !w.opened.is_some_and(|at| presents.wrapping_sub(at) <= 1) {
-                    return Ok(false);
-                }
-                if w.camera == Some(camera) && masker.mask.as_ref().is_some_and(|m| m.target == target && (m.width, m.height) == mask_size(target.0, target.1)) {
-                    return Ok(true);
-                }
-                if !mask_fits(target.0, target.1) {
-                    if !TOO_LARGE.swap(true, Relaxed) {
-                        log(&format!("rt: a {}x{} target needs a shadow mask over D3D11's largest texture; its shadows stay the game's", target.0, target.1));
-                    }
-                    return Ok(false);
-                }
-                // Once the frame's HBAO+ command has run, at most two passes
-                // until the next: the main pass's camera, and the late
-                // passes' of the frame before.
-                if w.tally.passes >= 2 {
-                    return Ok(false);
-                }
-                let params = if CHECKER.load(Relaxed) {
-                    Params { info: [0, target.0, target.1, 0], ..Default::default() }
-                } else {
-                    let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &v, target)) else {
-                        return Ok(false);
-                    };
-                    let records = if leaves() { records } else { 0 };
-                    Params { records: [records as u32, (records >> 32) as u32], ..params }
-                };
-                let shadow_map: ID3D11Texture2D =
-                    views[0].1.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
-                masker.ensure_mask(&device, target)?;
-                w.tally.submit += masker.pass(vk_, &params, tlas, &shadow_map)?;
-                w.tally.passes += 1;
-                w.camera = Some(camera);
-                Ok(true)
-            })
-        });
-        match written {
+        match ensure_written(colour, &m, filter, read::<u32>(r + PRESENTS), shadow_map) {
             Ok(true) => {}
             Ok(false) => return vanilla(),
             Err(e) => {
@@ -1021,32 +970,112 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                 return Ok(());
             }
         }
-
-        MASKER.with(|slot| -> Res<()> {
-            let slot = slot.borrow();
-            let masker = slot.as_ref().unwrap();
-            let mask = masker.mask.as_ref().unwrap();
-            let s = mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height));
-            upload(context, &masker.vs, vs_copy, |cb| {
-                for (i, x) in s.iter().enumerate() {
-                    cb[SHADOW_MATRIX + i * 4..SHADOW_MATRIX + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
-                }
-            })?;
-            upload(context, &masker.ps, ps_copy, |cb| cb[FILTER_MODE..FILTER_MODE + 4].copy_from_slice(&1.0f32.to_le_bytes()))?;
-            context.VSSetConstantBuffers(0, Some(&[Some(masker.vs.clone())]));
-            context.PSSetConstantBuffers(0, Some(&[Some(masker.ps.clone())]));
-            for (slot, _) in &views {
-                context.PSSetShaderResources(*slot, Some(&[Some(mask.srv.clone())]));
-            }
-            WINDOW.with(|w| {
-                let tally = &mut w.borrow_mut().tally;
-                tally.swapped += 1;
-                tally.at_t2 += u32::from(views.iter().any(|(slot, _)| *slot == 2));
-            });
-            PENDING.with(|p| *p.borrow_mut() = Some(Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views }));
-            Ok(())
-        })
+        swap(context, &m, vs_copy, ps_copy, Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views })
     }
+}
+
+/// Whether the mask holds the shadows for the camera of a receiver's draw to
+/// `colour`, by the draw's vertex cb0 `m` and shadow `filter` value at a
+/// Present count of `presents`: writes it first, reading `shadow_map`, when
+/// the camera is not the one it was written for.
+unsafe fn ensure_written(colour: &ID3D11RenderTargetView, m: &[f32; 64], filter: f32, presents: u32, shadow_map: &ID3D11ShaderResourceView) -> Res<bool> {
+    let camera: [u32; 32] = std::array::from_fn(|i| m[16 + i].to_bits());
+    MASKER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        WINDOW.with(|w| unsafe {
+            let w = &mut *w.borrow_mut();
+            // Past the frame after the HBAO+ command, a frame drew without
+            // one: the scene and the mask are of an older frame.
+            if !w.opened.is_some_and(|at| presents.wrapping_sub(at) <= 1) {
+                return Ok(false);
+            }
+            let target = match w.target {
+                Some((view, size)) if view == colour.as_raw() as usize => size,
+                _ => {
+                    let texture: ID3D11Texture2D = colour.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    w.target.insert((colour.as_raw() as usize, (desc.Width, desc.Height))).1
+                }
+            };
+            if w.camera == Some(camera) && slot.as_ref().and_then(|masker| masker.mask.as_ref()).is_some_and(|mask| mask.covers(target)) {
+                return Ok(true);
+            }
+            if !mask_fits(target.0, target.1) {
+                if !TOO_LARGE.swap(true, Relaxed) {
+                    log(&format!("rt: a {}x{} target needs a shadow mask over D3D11's largest texture; its shadows stay the game's", target.0, target.1));
+                }
+                return Ok(false);
+            }
+            // Once the frame's HBAO+ command has run, at most two passes
+            // until the next: the main pass's camera, and the late
+            // passes' of the frame before.
+            if w.tally.passes >= 2 {
+                return Ok(false);
+            }
+            // The scene the HBAO+ command built last, and the view space it is in.
+            let Some((d, tlas, scene_view, records)) = TRACER.with(|t| {
+                t.try_borrow().ok().and_then(|t| {
+                    t.as_ref().map(|t| (slot.is_none().then(|| t.device.clone()), t.tlas, t.camera.map(|c| c.0), t.records.address))
+                })
+            }) else {
+                return Ok(false);
+            };
+            let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
+            let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
+            if let Some(d) = d {
+                *slot = Some(Masker::new(&d, vk_, &device)?);
+            }
+            let masker = slot.as_mut().unwrap();
+            let params = if CHECKER.load(Relaxed) {
+                Params { info: [0, target.0, target.1, 0], ..Default::default() }
+            } else {
+                let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &v, target)) else {
+                    return Ok(false);
+                };
+                let records = if leaves() { records } else { 0 };
+                Params { records: [records as u32, (records >> 32) as u32], ..params }
+            };
+            let shadow_map: ID3D11Texture2D = shadow_map.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
+            masker.ensure_mask(&device, target)?;
+            w.tally.submit += masker.pass(vk_, &params, tlas, &shadow_map)?;
+            w.tally.passes += 1;
+            (w.camera, w.matrix) = (Some(camera), None);
+            Ok(true)
+        })
+    })
+}
+
+/// Binds the mask in place of a receiver's shadow input, which is `game`:
+/// copies of its cb0s, `vs_copy` (read as `m`) with the mask's screen mapping
+/// as the shadow matrix and `ps_copy` with filter mode 1, and the mask at the
+/// shadow map's slots.
+unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped) -> Res<()> {
+    MASKER.with(|slot| unsafe {
+        let slot = slot.borrow();
+        let masker = slot.as_ref().unwrap();
+        let mask = masker.mask.as_ref().unwrap();
+        // The same for every receiver of the camera the mask was written for.
+        let s = WINDOW.with(|w| *w.borrow_mut().matrix.get_or_insert_with(|| mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height))));
+        upload(context, &masker.vs, vs_copy, |cb| {
+            for (i, x) in s.iter().enumerate() {
+                cb[SHADOW_MATRIX + i * 4..SHADOW_MATRIX + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        })?;
+        upload(context, &masker.ps, ps_copy, |cb| cb[FILTER_MODE..FILTER_MODE + 4].copy_from_slice(&1.0f32.to_le_bytes()))?;
+        context.VSSetConstantBuffers(0, Some(&[Some(masker.vs.clone())]));
+        context.PSSetConstantBuffers(0, Some(&[Some(masker.ps.clone())]));
+        for (slot, _) in game.views.iter().flatten() {
+            context.PSSetShaderResources(*slot, Some(&[Some(mask.srv.clone())]));
+        }
+        WINDOW.with(|w| {
+            let tally = &mut w.borrow_mut().tally;
+            tally.swapped += 1;
+            tally.at_t2 += u32::from(game.views.iter().flatten().any(|(slot, _)| *slot == 2));
+        });
+        PENDING.with(|p| *p.borrow_mut() = Some(game));
+        Ok(())
+    })
 }
 
 /// Puts back what [`before_draw`] swapped.
@@ -1059,7 +1088,7 @@ unsafe fn after_draw(r: usize) {
         context.VSSetConstantBuffers1(0, 1, Some(&vs), Some(&vs_first), Some(&vs_num));
         let (ps, ps_first, ps_num) = swapped.ps;
         context.PSSetConstantBuffers1(0, 1, Some(&ps), Some(&ps_first), Some(&ps_num));
-        for (slot, view) in swapped.views {
+        for (slot, view) in swapped.views.into_iter().flatten() {
             context.PSSetShaderResources(slot, Some(&[Some(view)]));
         }
     }
@@ -1105,7 +1134,7 @@ pub fn after_main_pass(renderer: usize) {
             ));
         }
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
-        w.camera = None;
+        (w.camera, w.matrix, w.target) = (None, None, None);
     });
 }
 
