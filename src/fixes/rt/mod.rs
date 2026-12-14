@@ -3,8 +3,10 @@
 //! The compute shaders in `shaders/` are embedded compiled. Each
 //! `<name>.spv` is its `<name>.comp` built by glslang 16.7:
 //! `glslang -V --target-env vulkan1.2 <name>.comp -o <name>.spv`.
-//! `leaf.glsl` is only included by them. The build compiles no shader, so
-//! a changed `.comp` takes effect only once its `.spv` is rebuilt.
+//! `common.glsl` and `leaf.glsl` are only included by them. The build
+//! compiles no shader, so a changed `.comp` or include takes effect only
+//! once the `.spv` of every shader it reaches is rebuilt; what the build
+//! does compare is the constants both sides hold, read from the sources.
 
 mod gpu;
 mod selftest;
