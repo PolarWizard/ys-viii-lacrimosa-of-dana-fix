@@ -97,7 +97,7 @@ struct State {
     /// What the snapped frames measured beyond 1.0, short of a whole step.
     drift: f32,
     /// Steps the loop exit takes off `owed`.
-    paid: i8,
+    paid: u8,
     /// The step count written for this frame; 0 skips the post slot.
     count: i8,
     /// R+0x64510 and R+0x64514 as this frame's Present measured them.
@@ -222,6 +222,11 @@ impl State {
     /// count, and grows on a frame without a step.
     fn alpha(&self) -> f32 {
         self.owed.clamp(0.0, 1.0)
+    }
+
+    /// Whether the running step is one the accumulator paid for.
+    fn paid_step(&self) -> bool {
+        self.steps_since_draw < u32::from(self.paid)
     }
 
     /// Adds one measured frame, in 60 FPS frames, to `owed`.
@@ -427,7 +432,7 @@ fn at_limiter(ctx: &mut Context) {
         s.cap_key_down = down;
     }
     // K: the vanilla draws the last batch stands for, one per paid step.
-    let k = s.steps_since_draw.min(s.paid as u32);
+    let k = s.steps_since_draw.min(u32::from(s.paid));
     // With the blend on, the steps the drawn picture moves by: K plus the
     // change in the blend weight.
     let alpha = s.alpha();
@@ -545,7 +550,7 @@ fn at_count(ctx: &mut Context) {
     let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
     // The game's count is above 1 only in fast-forward (x8 or x16 of 1): each owed step runs a whole batch.
     s.count = if vanilla > 1 { vanilla.saturating_mul(steps) } else { steps };
-    s.paid = steps;
+    s.paid = steps as u8;
     unsafe { write(cglobal + STEP_COUNT, s.count) };
 }
 
@@ -565,9 +570,8 @@ fn at_step(ctx: &mut Context, game: &Game) {
         }
         let poll = s.on && s.steps_since_draw == 0 && !game.save_dialog_open(cgame);
         // The draw side runs on paid steps. A catch-up step is a paid one with no draw since the step before.
-        let paid_step = i64::from(s.steps_since_draw) < i64::from(s.paid);
         let catch_up = s.steps_since_draw > 0;
-        let draw_side = (s.on && paid_step).then_some(catch_up);
+        let draw_side = (s.on && s.paid_step()).then_some(catch_up);
         (reset, poll.then_some(0.5 * f32::from(s.paid)), draw_side, s.on && s.interp)
     };
     if interp {
@@ -593,7 +597,7 @@ fn at_step_end(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     let gm = unsafe { read::<usize>(read::<usize>(cglobal + CGAME) + GAME_MAIN) };
     let mut s = state();
-    if gm != 0 && (!s.on || i64::from(s.steps_since_draw) < i64::from(s.paid)) {
+    if gm != 0 && (!s.on || s.paid_step()) {
         s.play_sum += unsafe { read::<f32>(gm + STEP_FACTOR) };
     }
     s.steps_since_draw += 1;
