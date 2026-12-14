@@ -8,8 +8,7 @@ use windows::Win32::System::LibraryLoader::GetModuleFileNameA;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::utils::{
-    ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, log_error, read, rip_target, write,
-    write_code,
+    ModuleInfo, SignatureHook, detour_at, find, hook_at, hook_import, log, log_error, read, rip_target, write,
 };
 
 /// `FUN_140303900(game)`: merges progress into the system save and writes it.
@@ -154,9 +153,10 @@ pub fn save_with_system_save(module: &ModuleInfo) -> bool {
     ) else {
         return false;
     };
-    let Some(slot) = find_import(module, tag, "KERNEL32.dll", "WritePrivateProfileSectionA") else {
+    let hook = write_section as WriteSectionFn;
+    if !hook_import(module, tag, "KERNEL32.dll", "WritePrivateProfileSectionA", hook, &WRITE_SECTION) {
         return false;
-    };
+    }
     let _ = GAME.set(Game {
         main_thread: unsafe { GetCurrentThreadId() },
         pc_system: unsafe { std::mem::transmute::<usize, PcSystemFn>(rip_target(close, 1, 5)) },
@@ -164,10 +164,6 @@ pub fn save_with_system_save(module: &ModuleInfo) -> bool {
             std::mem::transmute::<usize, SaveSettingsFn>(rip_target(close + SAVE_SETTINGS_CALL, 1, 5))
         },
     });
-    // The original must be in place before the slot sends calls to the hook.
-    let _ = WRITE_SECTION.set(unsafe { std::mem::transmute::<usize, WriteSectionFn>(read::<usize>(slot)) });
-    write_code(slot, &(write_section as WriteSectionFn as usize).to_le_bytes());
-    log(&format!("{tag} : Hooked import WritePrivateProfileSectionA @ {}+{:x}", module.name, module.rva(slot)));
     let Some(original) = detour_at(module, tag, system_save_fn, system_save as *const u8) else {
         return false;
     };

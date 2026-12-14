@@ -450,6 +450,28 @@ pub fn find_import(module: &ModuleInfo, tag: &str, dll: &str, name: &str) -> Opt
     }
 }
 
+/// Points `module`'s import slot for `dll!name` at `hook` for the rest of the
+/// process, after storing the slot's current target in `next` for the hook
+/// to call, so the original is in place before the slot sends a call to the
+/// hook. `F` is the hook's function pointer type.
+pub fn hook_import<F: Copy>(
+    module: &ModuleInfo,
+    tag: &str,
+    dll: &str,
+    name: &str,
+    hook: F,
+    next: &OnceLock<F>,
+) -> bool {
+    const { assert!(size_of::<F>() == size_of::<usize>()) };
+    let Some(slot) = find_import(module, tag, dll, name) else {
+        return false;
+    };
+    let _ = next.set(unsafe { std::mem::transmute_copy(&read::<usize>(slot)) });
+    write_code(slot, &unsafe { std::mem::transmute_copy::<F, usize>(&hook) }.to_le_bytes());
+    log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
+    true
+}
+
 /// Detours the function at `addr`, an address inside `module` found by an
 /// earlier scan, to `detour` for the rest of the process. Returns the address
 /// that runs the original function (grapnel's trampoline: the relocated

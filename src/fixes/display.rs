@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HRESULT, Interface};
 
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, find_import, log, log_error, log_warn, read, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_import, log, log_error, log_warn, read};
 
 /// `D3D11CreateDevice`, with every pointer argument passed through untyped.
 type CreateDeviceFn = unsafe extern "system" fn(
@@ -156,15 +156,8 @@ unsafe fn create_device_on_preferred(
 /// which takes its Vulkan handles. Ray tracing therefore needs this install
 /// to succeed.
 pub fn prefer_high_performance_gpu(module: &ModuleInfo) -> bool {
-    let tag = "display (GPU)";
-    let Some(slot) = find_import(module, tag, "d3d11.dll", "D3D11CreateDevice") else {
-        return false;
-    };
-    // The original must be in place before the slot sends calls to the hook.
-    let _ = CREATE_DEVICE.set(unsafe { std::mem::transmute::<usize, CreateDeviceFn>(read::<usize>(slot)) });
-    write_code(slot, &(create_device as CreateDeviceFn as usize).to_le_bytes());
-    log(&format!("{tag} : Hooked import D3D11CreateDevice @ {}+{:x}", module.name, module.rva(slot)));
-    true
+    let hook = create_device as CreateDeviceFn;
+    hook_import(module, "display (GPU)", "d3d11.dll", "D3D11CreateDevice", hook, &CREATE_DEVICE)
 }
 
 /// `FUN_1401b2d60(pc_system, mode, w, h, x, y, remember)`, the display-mode

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixes::window::game_in_front;
 use crate::utils::{
-    ModuleInfo, SignatureHook, find, find_import, hook_at, log, log_error, pattern_scan_all, read, write_code,
+    ModuleInfo, SignatureHook, find, hook_at, hook_import, log, log_error, pattern_scan_all, read, write_code,
 };
 
 /// Gives pad rumble the strength the game asks for, instead of a scrambled
@@ -298,15 +298,8 @@ unsafe extern "system" fn xinput_get_state(slot: u32, state: *mut c_void) -> u32
 /// plugged in is found within a second. A connected slot is read on every
 /// call as before. Nothing here depends on the aspect ratio.
 pub fn skip_empty_slots(module: &ModuleInfo) -> bool {
-    let tag = "pad (empty slots)";
-    let Some(slot) = find_import(module, tag, "XINPUT9_1_0.dll", "XInputGetState") else {
-        return false;
-    };
-    // The original must be in place before the slot sends calls to the wrapper.
-    let _ = XINPUT_GET_STATE.set(unsafe { std::mem::transmute::<usize, XInputGetStateFn>(read::<usize>(slot)) });
-    write_code(slot, &(xinput_get_state as *const () as usize).to_le_bytes());
-    log(&format!("{tag} : Hooked import XInputGetState @ {}+{:x}", module.name, module.rva(slot)));
-    true
+    let hook = xinput_get_state as XInputGetStateFn;
+    hook_import(module, "pad (empty slots)", "XINPUT9_1_0.dll", "XInputGetState", hook, &XINPUT_GET_STATE)
 }
 
 /// `IDirectInput8::EnumDevices(this, type, callback, context, flags)`.

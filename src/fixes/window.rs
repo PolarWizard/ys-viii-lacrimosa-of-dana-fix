@@ -6,7 +6,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, read, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, hook_import, log, write_code};
 
 /// Keeps the game running and audible while its window is in the background.
 ///
@@ -114,19 +114,6 @@ unsafe extern "system" fn get_async_key_state(key: i32) -> i16 {
     unsafe { GET_ASYNC_KEY_STATE.get().unwrap()(key) }
 }
 
-/// Points the game's import slot for `USER32.dll!name` at `hook`, after
-/// storing the slot's current target in `next` for the hook to call.
-fn hook_key_import(module: &ModuleInfo, tag: &str, name: &str, hook: KeyStateFn, next: &OnceLock<KeyStateFn>) -> bool {
-    let Some(slot) = find_import(module, tag, "USER32.dll", name) else {
-        return false;
-    };
-    // The original must be in place before the slot sends calls to the hook.
-    let _ = next.set(unsafe { std::mem::transmute::<usize, KeyStateFn>(read::<usize>(slot)) });
-    write_code(slot, &(hook as usize).to_le_bytes());
-    log(&format!("{tag} : Hooked import {name} @ {}+{:x}", module.name, module.rva(slot)));
-    true
-}
-
 /// Ignores the keyboard, the pads and the mouse buttons while another
 /// application's window is in front, so typing or using a controller
 /// elsewhere does not play the game in the background.
@@ -194,8 +181,9 @@ pub fn ignore_input_unfocused(module: &ModuleInfo) -> bool {
         return false;
     };
     let _ = READ_PAD.set(unsafe { std::mem::transmute::<usize, ReadPadFn>(original) });
-    if !hook_key_import(module, tag, "GetKeyState", get_key_state, &GET_KEY_STATE)
-        || !hook_key_import(module, tag, "GetAsyncKeyState", get_async_key_state, &GET_ASYNC_KEY_STATE)
+    let (key_state, async_key_state) = (get_key_state as KeyStateFn, get_async_key_state as KeyStateFn);
+    if !hook_import(module, tag, "USER32.dll", "GetKeyState", key_state, &GET_KEY_STATE)
+        || !hook_import(module, tag, "USER32.dll", "GetAsyncKeyState", async_key_state, &GET_ASYNC_KEY_STATE)
     {
         return false;
     }
@@ -263,7 +251,8 @@ unsafe extern "system" fn get_async_key_state_no_debug(key: i32) -> i16 {
 /// its import slot, so other modules in the process are unaffected. Nothing
 /// here depends on the aspect ratio.
 pub fn ignore_debug_keys(module: &ModuleInfo) -> bool {
-    hook_key_import(module, "window (debug keys)", "GetAsyncKeyState", get_async_key_state_no_debug, &ASYNC_KEY_STATE_NEXT)
+    let hook = get_async_key_state_no_debug as KeyStateFn;
+    hook_import(module, "window (debug keys)", "USER32.dll", "GetAsyncKeyState", hook, &ASYNC_KEY_STATE_NEXT)
 }
 
 #[cfg(test)]
