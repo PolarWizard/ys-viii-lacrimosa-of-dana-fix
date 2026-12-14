@@ -65,7 +65,8 @@ fn hud_region(w: i32, h: i32) -> (i32, i32, i32, i32) {
 /// plugin before the game reaches them (the settings hook fires at startup), so
 /// patching here guarantees they are in place. Nothing here is unsafe under
 /// the loader lock: no `LoadLibrary`, no waiting on other threads; only file
-/// I/O, a display-mode query, pattern scans, byte patches and hook installs.
+/// I/O, a display-mode query, pattern scans, byte patches, hook installs
+/// and, in an autotest build, thread starts.
 ///
 /// A panic while the fixes are applied is caught and logged, and the fixes
 /// after it are skipped. A panic inside a hook at run time ends the process,
@@ -81,6 +82,11 @@ fn main(this_module: HMODULE) {
         let module = ModuleInfo::new(handle);
         log_open(this_module, &module);
 
+        #[cfg(feature = "autotest")]
+        if fixes::autotest::refuse_outside_harness() {
+            log_error("main: nothing applied, the process ends when the message box is closed");
+            return;
+        }
         // An autotest build without its save guard must not reach the game's autosave.
         #[cfg(feature = "autotest")]
         if !fixes::autotest::install(&module) {

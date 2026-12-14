@@ -2,12 +2,13 @@
 //! never shipped. Lines appended to `%TEMP%\ys8-autotest\autotest.in` drive a
 //! virtual pad and keys, the ray-traced modes and screenshots, one command
 //! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
-//! after. The game never saves: `Game_SaveData` returns at once, every write
-//! ys8.exe makes under the save folders through its own imports is refused,
-//! and settings.ini is not written either. This DLL's own files (shots,
-//! shadow maps, dumps) go only into `%TEMP%\ys8-autotest`. A build that
-//! cannot put the save guard in place, or that the harness did not start,
-//! ends the process before the game starts.
+//! after. Once it is installed the game never saves: `Game_SaveData` returns
+//! at once, every write ys8.exe makes under the save folders through its own
+//! imports is refused, and settings.ini is not written either. This DLL's
+//! own files (shots, shadow maps, dumps) go only into `%TEMP%\ys8-autotest`.
+//! A build that cannot put the save guard in place ends the process before
+//! the game starts; one the harness did not start installs nothing and ends
+//! the process when its message box is closed.
 //!
 //! Commands:
 //! - `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx> <ry>`:
@@ -475,22 +476,42 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) 
     unsafe { original::<unsafe extern "system" fn(*const u16, u32) -> i32>(7)(p, attributes) }
 }
 
-/// Puts the virtual pad and the save guard in the game's import table, makes
-/// `Game_SaveData` return at once, finds the fast-travel table and starts
-/// reading commands from `%TEMP%\ys8-autotest\autotest.in`, emptied first;
-/// screenshots go beside it. Fails, leaving nothing hooked, unless the
-/// harness started the game, every signature and guarded import is found
-/// and the command file could be emptied.
-///
-/// # Harness launches
+/// Refuses a start the harness did not make, and returns whether it did.
 ///
 /// The harness writes `%TEMP%\ys8-autotest\armed` just before it starts
 /// ys8.exe. A start that finds no such file written in the last 120 s is a
 /// test build left in the game folder: it would play on with no saves and
 /// the first controller replaced by the virtual pad. It says so in a message
-/// box, shown before the game opens its window, and fails, which ends the
-/// process. 120 s also covers the second ys8.exe Steam starts when the exe is
-/// run directly, a few seconds after the first.
+/// box and ends the process when the box is closed. The box runs on a thread
+/// of its own, which starts once `DllMain` returns: a window made under the
+/// loader lock can deadlock on a DLL that the box or an overlay's window
+/// hook loads. Nothing of the fix is installed, so until the box is closed
+/// the game runs as it does without it. 120 s also covers the second ys8.exe
+/// Steam starts when the exe is run directly, a few seconds after the first.
+pub fn refuse_outside_harness() -> bool {
+    let armed = std::fs::metadata(std::env::temp_dir().join("ys8-autotest").join("armed")).and_then(|m| m.modified());
+    if armed.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(120))) {
+        return false;
+    }
+    log_error("autotest: started outside the harness; this test build never saves, install the release build");
+    std::thread::spawn(|| unsafe {
+        MessageBoxW(
+            None,
+            w!("This is a test build of the fix, started outside its test harness. It never saves and takes over the first controller, so the game will close.\n\nInstall the release build of the fix before playing."),
+            w!("Ys VIII fix: test build"),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+        let _ = TerminateProcess(GetCurrentProcess(), 1);
+    });
+    true
+}
+
+/// Puts the virtual pad and the save guard in the game's import table, makes
+/// `Game_SaveData` return at once, finds the fast-travel table and starts
+/// reading commands from `%TEMP%\ys8-autotest\autotest.in`, emptied first;
+/// screenshots go beside it. Fails, leaving nothing hooked, unless every
+/// signature and guarded import is found and the command file could be
+/// emptied.
 ///
 /// # Saves
 ///
@@ -517,19 +538,6 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) 
 pub fn install(module: &ModuleInfo) -> bool {
     let tag = "autotest";
     let dir = std::env::temp_dir().join("ys8-autotest");
-    let armed = std::fs::metadata(dir.join("armed")).and_then(|m| m.modified());
-    if !armed.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(120))) {
-        log_error("autotest: started outside the harness; this test build never saves, install the release build");
-        unsafe {
-            MessageBoxW(
-                None,
-                w!("This is a test build of the fix, started outside its test harness. It never saves and takes over the first controller, so the game will close.\n\nInstall the release build of the fix before playing."),
-                w!("Ys VIII fix: test build"),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-            )
-        };
-        return false;
-    }
     const SAVE_SIG: &str = "48 89 5C 24 10 55 57 41 56 48 83 EC 40 41 0F B6 F9 41 8B E8 4C 8B F2";
     const TABLE_SIG: &str = "48 03 D0 89 0D ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 89 15 ?? ?? ?? ??";
     const ALLOC_SIG: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 83 3D ?? ?? ?? ?? 00 49 8B F1";
