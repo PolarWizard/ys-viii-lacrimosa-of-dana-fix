@@ -64,8 +64,8 @@
 //! mesh are two geometries. The instance's custom index carries
 //! [`SKINNED_INDEX`], so the occlusion knows its hits move, and its own mask
 //! bit, [`SKINNED_MASK`], so the occlusion's rays from a point on a skinned
-//! mesh can pass it by. The copies of the
-//! game's buffers are held until the frame that reads them is done.
+//! mesh can pass it by. The copies of the game's buffers are held until the
+//! frame that reads them is done.
 //!
 //! While a frame lays out the same skinned draws as the last, in the same
 //! order, with the same meshes at the same places in the input buffer, the

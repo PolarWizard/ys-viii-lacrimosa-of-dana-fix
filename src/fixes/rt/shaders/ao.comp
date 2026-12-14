@@ -5,16 +5,17 @@
 #include "leaf.glsl"
 
 // Ambient occlusion by ray tracing, at half the depth buffer's resolution,
-// or a third with the debug switch. Each pixel's point is rebuilt in view space from the depth buffer,
-// and the eye's ray through it finds the traced surface there. Four short
-// rays leave that surface at the ray's hit, over the hit triangle's
-// hemisphere, a quarter turn apart and each in its own band of elevation, so
-// every pixel looks all round. The pixels of each 4x4 block turn theirs by
-// different sixteenths of a quarter, 64 directions in all, which the filter
-// pass averages over the block and over frames. Each frame turns the whole
-// pattern and shifts it within its bands by the next point of an R2
-// sequence, so the average over frames covers the hemisphere evenly and a
-// surface's occlusion does not depend on which pixels it lands on.
+// or a third with the debug switch. Each pixel's point is rebuilt in view
+// space from the depth buffer, and the eye's ray through it finds the traced
+// surface there. Four short rays leave that surface at the ray's hit, over
+// the hit triangle's hemisphere, a quarter turn apart and each in its own
+// band of elevation, so every pixel looks all round. The pixels of each 4x4
+// block turn theirs by different sixteenths of a quarter, 64 directions in
+// all, which the filter pass averages over the block and over frames. Each
+// frame turns the whole pattern and shifts it within its bands by the next
+// point of an R2 sequence, so the average over frames covers the hemisphere
+// evenly and a surface's occlusion does not depend on which pixels it lands
+// on.
 //
 // A point the traced scene does not hold, such as on grass, is marked so,
 // and gets HBAO+'s if it is kept. The scene holds a point only if a traced

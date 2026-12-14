@@ -143,7 +143,7 @@ fn measured(texture: &ID3D11Texture2D) -> Option<Mark> {
     Some(mark)
 }
 
-fn mark(texture: &ID3D11Texture2D, mark: Mark) {
+fn set_mark(texture: &ID3D11Texture2D, mark: Mark) {
     // A texture left unmarked is only measured again.
     let _ = unsafe { texture.SetPrivateData(&MEASURED, size_of::<Mark>() as u32, Some((&raw const mark).cast::<c_void>())) };
 }
@@ -237,13 +237,13 @@ impl Cutouts {
     /// Sorts `draws` by their colour textures. One of the grass shaders'
     /// draws is a leaf by its texture's alpha, measured or not: the measure
     /// counts a small mip level, where thin leaves blur into alpha above the
-    /// reference. Of the rest, a draw with a solid texture
-    /// stays, unless it is in the
-    /// scene only as a leaf; one with a cut-out texture becomes a leaf if it may and the
-    /// alpha table has room, else it is left out; one whose texture is not
-    /// measured yet is left out, and the texture queued. The first frame a
-    /// cut-out texture leaves draws out, this logs how many and their index
-    /// total, which shows a texture shared with large solid geometry.
+    /// reference. Of the rest, a draw with a solid texture stays, unless it
+    /// is in the scene only as a leaf; one with a cut-out texture becomes a
+    /// leaf if it may and the alpha table has room, else it is left out; one
+    /// whose texture is not measured yet is left out, and the texture queued.
+    /// The first frame a cut-out texture leaves draws out, this logs how many
+    /// and their index total, which shows a texture shared with large solid
+    /// geometry.
     pub(super) fn classify(&mut self, d: &ash::Device, draws: &mut Vec<Draw>) {
         self.left_out = 0;
         self.frame += 1;
@@ -296,7 +296,7 @@ impl Cutouts {
             unsafe { texture.GetDesc(&mut desc) };
             log(&format!("rt: cut-out texture {}x{} (format {}) leaves out {count} draws, {indices} indices", desc.Width, desc.Height, desc.Format.0));
             // A leaf of the same texture, sorted after its first draw left out, may have given it an entry.
-            mark(&texture, Mark { state: REPORTED, ..measured(&texture).unwrap_or(old) });
+            set_mark(&texture, Mark { state: REPORTED, ..measured(&texture).unwrap_or(old) });
         }
     }
 
@@ -329,14 +329,14 @@ impl Cutouts {
                 Ok((view, layout, ..)) => (view, layout),
                 Err(e) => {
                     log(&format!("rt: a cut-out texture's alpha cannot be read, its draws are left out: {e}"));
-                    mark(texture, Mark { entry: NEVER, ..old });
+                    set_mark(texture, Mark { entry: NEVER, ..old });
                     return None;
                 }
             };
             let generation = self.entries[free].generation + 1;
             self.entries[free].generation = generation;
             let entry = free as u16;
-            mark(texture, Mark { entry, generation, ..old });
+            set_mark(texture, Mark { entry, generation, ..old });
             self.copying.push(Copying { texture: texture.clone(), view, layout, entry, size });
             #[cfg(feature = "autotest")]
             log(&format!(
@@ -400,7 +400,7 @@ impl Cutouts {
                     if !LOGGED.swap(true, Relaxed) {
                         log(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
                     }
-                    mark(&texture, Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
+                    set_mark(&texture, Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
                     continue;
                 }
             };
@@ -462,7 +462,7 @@ impl Cutouts {
             let state = if share > CUT_SHARE { CUT_OUT } else { SOLID };
             // A grass shader's draw may have given it an entry since.
             let old = measured(&m.texture).unwrap_or(Mark { state, entry: NO_ENTRY, generation: 0 });
-            mark(&m.texture, Mark { state, ..old });
+            set_mark(&m.texture, Mark { state, ..old });
             if state == CUT_OUT {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { m.texture.GetDesc(&mut desc) };
