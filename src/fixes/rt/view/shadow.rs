@@ -1301,7 +1301,8 @@ pub(super) fn install(module: &ModuleInfo) {
         if on() {
             REPLAYED.store(true, Relaxed);
             if let Err(e) = unsafe { before_draw(ctx.rbx as usize, ctx.rsi as usize) } {
-                log_error(&format!("rt: shadow swap failed: {e}"));
+                log_error(&format!("rt: shadows off: {e}"));
+                off();
             }
         }
     });
