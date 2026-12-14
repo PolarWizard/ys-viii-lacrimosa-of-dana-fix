@@ -323,11 +323,11 @@ struct Game {
 }
 
 /// `FUN_1401d2cc0(pad state, R, CPad, level mask, R+0x64514)`.
-type InputUpdateFn = unsafe extern "C" fn(usize, usize, usize, usize, f32);
+type InputUpdateFn = unsafe extern "system" fn(usize, usize, usize, usize, f32);
 /// `FUN_1401d37c0(touch, R+0x20, pad state)`.
-type TouchUpdateFn = unsafe extern "C" fn(usize, i32, usize);
-type GetterFn = unsafe extern "C" fn() -> usize;
-type ObjectFn = unsafe extern "C" fn(usize);
+type TouchUpdateFn = unsafe extern "system" fn(usize, i32, usize);
+type GetterFn = unsafe extern "system" fn() -> usize;
+type ObjectFn = unsafe extern "system" fn(usize);
 
 impl Game {
     /// The four input producers, in the frame function's order, with the

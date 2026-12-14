@@ -2,7 +2,7 @@
 //! drawn frame.
 
 use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use grapnel::Context;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -50,7 +50,7 @@ static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 static GAME_COUNT: AtomicI8 = AtomicI8::new(0);
 
 /// `FUN_14026a100`, which clears the lock-on sights' shown flag +0x1c.
-static CLEAR_SIGHTS: AtomicUsize = AtomicUsize::new(0);
+static CLEAR_SIGHTS: OnceLock<unsafe extern "system" fn(i32)> = OnceLock::new();
 
 /// The actors the last draw would have ramped, each with its target. D
 /// replays them once per paid step and F clears them.
@@ -94,8 +94,7 @@ pub(super) fn idle_frame() -> bool {
 }
 
 fn clear_sights() {
-    let clear = CLEAR_SIGHTS.load(Relaxed);
-    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(clear)(-1) };
+    unsafe { CLEAR_SIGHTS.get().unwrap()(-1) };
 }
 
 /// At the draw's NOPed clear of the sights: the clear, where the draw keeps
@@ -227,7 +226,7 @@ fn hand_off_ailments(cgame: usize, gm: usize) {
 fn is_sub_part(actor: usize) -> bool {
     unsafe {
         let call = read::<usize>(read::<usize>(actor) + IS_SUB_PART);
-        std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> u32>(call)(actor) != 0
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(call)(actor) != 0
     }
 }
 
@@ -531,7 +530,8 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
     let (Some(ramp), Some(sights)) = (site(RAMP_SIG, 0x14), site(SIGHTS_SIG, 0xf)) else {
         return false;
     };
-    CLEAR_SIGHTS.store(rip_target(sights, 1, 5), Relaxed);
+    let clear_sights = rip_target(sights, 1, 5);
+    let _ = CLEAR_SIGHTS.set(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(i32)>(clear_sights) });
     let Some(sites) = clocks.iter().map(|&(signature, offset, _)| site(signature, offset)).collect::<Option<Vec<_>>>()
     else {
         return false;
