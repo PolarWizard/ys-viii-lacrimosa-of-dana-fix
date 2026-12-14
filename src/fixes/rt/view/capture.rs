@@ -66,6 +66,10 @@ pub(super) type Instance = (MeshKey, [u32; 16]);
 static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
 /// Set by each replayed draw, so the next record starts a new list's copies.
 static REPLAYED: AtomicBool = AtomicBool::new(false);
+/// Whether `CONSTANTS` was emptied since tracing went off. Nothing is copied
+/// while it is off, so copies left from before would pass for the cb0 of the
+/// draws replayed right after a dev key or harness switch turns it back on.
+static EMPTIED: AtomicBool = AtomicBool::new(false);
 
 /// The instance records the game last wrote into each instance stream's
 /// vertex buffer since the last camera cut, by the buffer.
@@ -123,7 +127,13 @@ static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
 /// records them: by the time the draw runs, that constant buffer is unmapped.
 pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
     unsafe { shadow::record(ctx, mapped, next) };
-    if !tracing() || ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
+    if !tracing() {
+        if !EMPTIED.swap(true, Relaxed) {
+            lock(&CONSTANTS).clear();
+        }
+        return;
+    }
+    if ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
         return;
     }
     unsafe {
@@ -143,6 +153,7 @@ pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: us
         if REPLAYED.swap(false, Relaxed) {
             constants.clear();
         }
+        EMPTIED.store(false, Relaxed);
         constants.insert((read::<usize>(next), first), matrices);
     }
 }
