@@ -1185,27 +1185,9 @@ impl Water {
         }
 
         // As the traced frame does: DXVK's pending work first, ours after it.
-        let ours = [(o.before.surface.this, o.before.surface.layout), (o.colour.surface.this, o.colour.surface.layout)];
-        let colour_aspect = vk::ImageAspectFlags::COLOR;
-        for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
-            vk_.transition(surface, colour_aspect, layout, general);
-        }
-        vk_.transition(dest.this, colour_aspect, dest.layout, general);
-        vk_.transition(depth.this, depth.aspects(), depth.layout, general);
-        if let Some((far, _)) = &far_depth {
-            vk_.transition(far.this, far.aspects(), far.layout, general);
-        }
-        vk_.flush();
-        let cmds = [cmd];
-        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], slot.fence) });
-        if let Some((far, _)) = &far_depth {
-            vk_.transition(far.this, far.aspects(), general, far.layout);
-        }
-        vk_.transition(depth.this, depth.aspects(), general, depth.layout);
-        vk_.transition(dest.this, colour_aspect, general, dest.layout);
-        for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
-            vk_.transition(surface, colour_aspect, general, layout);
-        }
+        let mut lent = vec![o.before.surface.lent(), o.colour.surface.lent(), dest.lent(), depth.lent()];
+        lent.extend(far_depth.as_ref().map(|(far, _)| far.lent()));
+        let (submitted, _) = vk_.submit_after_dxvk(d, cmd, slot.fence, &lent);
         submitted.map_err(err("water submit"))?;
         slot.in_flight = true;
         self.next ^= 1;

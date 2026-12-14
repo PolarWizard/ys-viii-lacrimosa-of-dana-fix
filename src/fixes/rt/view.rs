@@ -27,7 +27,7 @@ use windows::core::{GUID, HRESULT, Interface};
 
 use super::gpu::{Buffer, Res, err};
 use super::timing::{self, Timing};
-use super::{INTEROP, Interop};
+use super::{INTEROP, Interop, Lent};
 use crate::fixes::grass_shadows;
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read, rip_target};
@@ -1316,6 +1316,11 @@ impl Surface {
         Ok(surface)
     }
 
+    /// The image as a pass hands it to [`Interop::submit_after_dxvk`].
+    fn lent(&self) -> Lent {
+        Lent { surface: self.this, aspects: self.aspects(), layout: self.layout }
+    }
+
     /// The image's aspects, for layout changes.
     fn aspects(&self) -> vk::ImageAspectFlags {
         use vk::Format as F;
@@ -1877,9 +1882,9 @@ impl Tracer {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         let dest = unsafe { Surface::of(target) }?;
-        let (before, before_layout, image) = {
+        let (before, image) = {
             let o = self.ensure_output(target, desc.Width, desc.Height, true)?;
-            (o.before.surface.this, o.before.surface.layout, o.before.surface.image)
+            (o.before.surface.lent(), o.before.surface.image)
         };
         let (d, cmd, general) = (&self.device, self.before_cmd, vk::ImageLayout::GENERAL);
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
@@ -1903,22 +1908,10 @@ impl Tracer {
             }
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
-        let colour = vk::ImageAspectFlags::COLOR;
-        vk_.transition(dest.this, colour, dest.layout, general);
-        if before_layout != general {
-            vk_.transition(before, colour, before_layout, general);
-        }
-        let synced = Instant::now();
-        vk_.flush();
-        let cmds = [cmd];
-        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null()) });
+        let (submitted, synced) = vk_.submit_after_dxvk(d, cmd, vk::Fence::null(), &[dest.lent(), before]);
         if let Some(timing) = &mut self.timing {
-            timing.sync(synced.elapsed());
+            timing.sync(synced);
         }
-        if before_layout != general {
-            vk_.transition(before, colour, general, before_layout);
-        }
-        vk_.transition(dest.this, colour, general, dest.layout);
         submitted.map_err(err("submit"))
     }
 
@@ -2102,7 +2095,7 @@ impl Tracer {
             if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 return Err("the traced image cannot be copied from".into());
             }
-            let ours: Vec<_> = o.images().map(|i| (i.surface.this, i.surface.layout)).collect();
+            let ours: Vec<_> = o.images().map(|i| i.surface.lent()).collect();
             // Only the occlusion binds its images.
             let [traced, last, accumulated] =
                 o.occlusion.as_ref().map_or([vk::ImageView::null(); 3], |(traced, history)| [traced.view, history[parity ^ 1].view, history[parity].view]);
@@ -2600,29 +2593,14 @@ impl Tracer {
         // DXVK submits its pending work (and the images' moves to the layouts
         // used here) first, so ours runs after it on the same queue; its later
         // work, the moves back included, runs after ours.
-        let colour = vk::ImageAspectFlags::COLOR;
-        for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
-            vk_.transition(surface, colour, layout, general);
-        }
-        vk_.transition(dest.this, colour, dest.layout, general);
+        let mut lent = ours;
+        lent.push(dest.lent());
         if let Some((depth, normals)) = &inputs {
-            vk_.transition(depth.this, depth.aspects(), depth.layout, general);
-            vk_.transition(normals.this, colour, normals.layout, general);
+            lent.extend([depth.lent(), normals.lent()]);
         }
-        let synced = Instant::now();
-        vk_.flush();
-        let cmds = [cmd];
-        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence) });
+        let (submitted, synced) = vk_.submit_after_dxvk(&d, cmd, self.fence, &lent);
         if let Some(timing) = &mut self.timing {
-            timing.sync(synced.elapsed());
-        }
-        if let Some((depth, normals)) = &inputs {
-            vk_.transition(depth.this, depth.aspects(), general, depth.layout);
-            vk_.transition(normals.this, colour, general, normals.layout);
-        }
-        vk_.transition(dest.this, colour, general, dest.layout);
-        for &(surface, layout) in ours.iter().filter(|(_, layout)| *layout != general) {
-            vk_.transition(surface, colour, general, layout);
+            timing.sync(synced);
         }
         submitted.map_err(err("submit"))?;
         self.in_flight = true;

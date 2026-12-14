@@ -13,6 +13,7 @@ pub use view::around_hbao;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use ash::vk::{self, Handle};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -72,10 +73,42 @@ impl Interop {
 
     /// Records, in DXVK's D3D11 work, a layout change of the image behind an
     /// `IDXGIVkInteropSurface`.
-    pub fn transition(&self, surface: usize, aspect: vk::ImageAspectFlags, from: vk::ImageLayout, to: vk::ImageLayout) {
+    fn transition(&self, surface: usize, aspect: vk::ImageAspectFlags, from: vk::ImageLayout, to: vk::ImageLayout) {
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
         unsafe { (self.vtbl().transition_surface_layout)(self.this as *mut c_void, surface as *mut c_void, &range, from, to) };
     }
+
+    /// Submits `cmd`, which uses `images` in GENERAL, after DXVK's work so
+    /// far and before its later work: DXVK moves the images to GENERAL and
+    /// submits its pending work, `cmd` follows it on the same queue, and
+    /// DXVK's next work starts by moving the images back, whether or not the
+    /// submit succeeded. Returns the submit's result and the CPU time of the
+    /// flush and the submit.
+    pub fn submit_after_dxvk(&self, d: &ash::Device, cmd: vk::CommandBuffer, fence: vk::Fence, images: &[Lent]) -> (ash::prelude::VkResult<()>, Duration) {
+        let general = vk::ImageLayout::GENERAL;
+        for image in images {
+            self.transition(image.surface, image.aspects, image.layout, general);
+        }
+        let started = Instant::now();
+        self.flush();
+        let cmds = [cmd];
+        let submitted = self.with_queue(|| unsafe { d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) });
+        let took = started.elapsed();
+        for image in images.iter().rev() {
+            self.transition(image.surface, image.aspects, general, image.layout);
+        }
+        (submitted, took)
+    }
+}
+
+/// One of DXVK's images that a pass of ours uses in GENERAL: its
+/// `IDXGIVkInteropSurface`, the aspects its format has, and the layout DXVK
+/// keeps it in.
+#[derive(Clone, Copy)]
+pub struct Lent {
+    pub surface: usize,
+    pub aspects: vk::ImageAspectFlags,
+    pub layout: vk::ImageLayout,
 }
 
 static INTEROP: OnceLock<Interop> = OnceLock::new();

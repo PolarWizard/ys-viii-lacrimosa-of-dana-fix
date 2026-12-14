@@ -825,20 +825,9 @@ impl Masker {
             barrier(compute, all);
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
-        let colour = vk::ImageAspectFlags::COLOR;
-        let ours: Vec<(usize, vk::ImageLayout)> =
-            mask.images().iter().map(|i| (i.surface.this, i.surface.layout)).filter(|&(_, layout)| layout != general).collect();
-        for &(this, layout) in &ours {
-            vk_.transition(this, colour, layout, general);
-        }
-        vk_.transition(shadow.this, shadow.aspects(), shadow.layout, general);
-        vk_.flush();
-        let cmds = [cmd];
-        let submitted = vk_.with_queue(|| unsafe { d.queue_submit(vk_.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) });
-        vk_.transition(shadow.this, shadow.aspects(), general, shadow.layout);
-        for &(this, layout) in &ours {
-            vk_.transition(this, colour, general, layout);
-        }
+        let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
+        lent.push(shadow.lent());
+        let (submitted, _) = vk_.submit_after_dxvk(d, cmd, fence, &lent);
         submitted.map_err(err("shadow submit"))?;
         self.slots[i].in_flight = true;
         Ok(started.elapsed())
