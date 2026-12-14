@@ -27,8 +27,8 @@ use super::capture::{Draw, GROUPS, Instance, MeshKey};
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, reprojection};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
-use super::{HBAO_KEPT, MAP_CHANGED, Pass, THIRD, cutout, fog_in_normals, harness_views, leaves_traced, lock, shadow, skin, water};
-use crate::utils::{log, log_error, log_warn};
+use super::{HBAO_KEPT, MAP_CHANGED, Pass, THIRD, cutout, fog_in_normals, harness_views, leaves_traced, shadow, skin, water};
+use crate::utils::{lock, log, log_error, log_warn};
 
 const VIEW_SHADER: &[u8] = include_bytes!("../shaders/view.spv");
 const AO_SHADER: &[u8] = include_bytes!("../shaders/ao.spv");

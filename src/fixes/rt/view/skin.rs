@@ -102,8 +102,8 @@ use super::super::gpu::{Buffer, Res, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
 use super::tracer::vulkan_buffer;
-use super::{lock, log, tracing};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at};
+use super::tracing;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log};
 
 const SKIN_SHADER: &[u8] = include_bytes!("../shaders/skin.spv");
 

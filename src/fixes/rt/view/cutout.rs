@@ -52,7 +52,7 @@ use windows::core::{GUID, Interface};
 use super::super::gpu::{Buffer, Res, err};
 use super::capture::Draw;
 use super::tracer::Surface;
-use super::{log, log_warn};
+use crate::utils::{log, log_warn};
 
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
 const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");

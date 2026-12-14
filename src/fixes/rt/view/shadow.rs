@@ -32,9 +32,9 @@ use super::super::{INTEROP, Interop};
 use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
 use super::math::{invert, multiply};
 use super::tracer::{Image, Surface};
-use super::{TRACER, lock};
+use super::TRACER;
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, read};
 
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");

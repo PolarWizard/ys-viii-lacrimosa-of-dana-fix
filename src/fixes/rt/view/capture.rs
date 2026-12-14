@@ -19,9 +19,9 @@ use windows::core::Interface;
 
 use super::math::vanishing;
 use super::tracer::MAX_INSTANCES;
-use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, leaves_traced, lock, shadow, skin, tracing, water};
+use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, leaves_traced, shadow, skin, tracing, water};
 use crate::fixes::grass_shadows;
-use crate::utils::{log, read};
+use crate::utils::{lock, log, read};
 
 /// Vertex shader families, the digits that start their file names, whose
 /// vertices only the world matrix moves: no bones, no instance stream.
