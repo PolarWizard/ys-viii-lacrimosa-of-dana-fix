@@ -358,6 +358,7 @@ impl State {
     unsafe fn blend(&mut self, entries: &[Entry], alpha: f32, keep_held: impl FnOnce(&mut Vec<usize>)) {
         self.stats.blended = 0;
         self.stats.looked = 0;
+        self.stats.trails = 0;
         if self.hold > 0 {
             return;
         }
