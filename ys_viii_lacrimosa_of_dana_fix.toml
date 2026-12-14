@@ -37,7 +37,9 @@ enable = false
 # If true each effect below is ray traced.
 # ambient_occlusion - traced ambient occlusion in place of the game's,
 # whatever the in-game Ambient Occlusion option; if false, that option applies
-# sun_shadows - traced sun shadows in place of the game's
+# sun_shadows - traced sun shadows in place of the game's. They need the
+# game's shadow casters on (ShadowCasters above 0 in settings.ini), and the
+# map's terrain and buildings cast them even with UseMapShadow=false there
 # water_reflections - traced reflections of the scene on water
 # Ray tracing needs DXVK (d3d11.dll and dxgi.dll, included) and a GPU whose
 # Vulkan driver offers ray queries. Without them the game draws its own

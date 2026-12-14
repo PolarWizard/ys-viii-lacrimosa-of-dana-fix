@@ -84,6 +84,8 @@ pub(super) static TRACED: AtomicBool = AtomicBool::new(false);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 /// Set once a target too large for the mask has been logged.
 static TOO_LARGE: AtomicBool = AtomicBool::new(false);
+/// Set once the game's shadow casters being off has been logged.
+static CASTERS_OFF: AtomicBool = AtomicBool::new(false);
 /// Set once both draw hooks are in: without them the keys do nothing, as
 /// nothing would clear the constant copies or put back a swap.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -932,6 +934,9 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         // grass shadows set it; below zero the casters are off.
         let filter = f32::from_le_bytes(ps_copy[FILTER_MODE..FILTER_MODE + 4].try_into().unwrap());
         if ![0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter) {
+            if filter == -1.0 && !CASTERS_OFF.swap(true, Relaxed) {
+                log("rt: the game's shadow casters are off, so no sun shadows are traced");
+            }
             return vanilla();
         }
         // Only draws the traced scene holds whole, by mesh and world matrix: no

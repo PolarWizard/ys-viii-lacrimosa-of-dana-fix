@@ -14,7 +14,7 @@
 - Removes the round blob shadow under characters
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Runs the game's SSAO at the render resolution instead of a fixed 1920x1080
-- Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included). This needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`). On any other GPU the game draws its own.
+- Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included). This needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`). On any other GPU the game draws its own. The traced sun shadows need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`).
 - Keeps characters, enemies and party members drawn when the camera comes near them
 - Keeps the game running and audible when its window loses focus
 - Ignores the keyboard, pads and mouse buttons while another window is in front
