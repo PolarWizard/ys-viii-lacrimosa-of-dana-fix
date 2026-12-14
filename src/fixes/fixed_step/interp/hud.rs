@@ -651,15 +651,11 @@ impl Channel for Hud {
 
     fn close(&mut self, cglobal: usize) {
         let mut h = hud();
-        if !(h.open_floats.is_empty() && h.open_popups.is_empty() && h.open_debris.is_empty() && h.open_orbs.is_empty())
-            || h.tweens.as_ref().is_some_and(|t| !t.open.is_empty())
-        {
-            // The lists only for what A wrote: the billboard matrix opens every field frame.
-            let popups = if h.open_popups.is_empty() { Vec::new() } else { popups() };
-            let mut objects = if h.open_debris.is_empty() { Vec::new() } else { models::objects(cglobal) };
-            objects.sort_unstable();
-            unsafe { h.restore(game_main(cglobal), &popups, &objects) };
-        }
+        // The lists only for what A wrote: the billboard matrix opens every field frame.
+        let popups = if h.open_popups.is_empty() { Vec::new() } else { popups() };
+        let mut objects = if h.open_debris.is_empty() { Vec::new() } else { models::objects(cglobal) };
+        objects.sort_unstable();
+        unsafe { h.restore(game_main(cglobal), &popups, &objects) };
     }
 }
 
