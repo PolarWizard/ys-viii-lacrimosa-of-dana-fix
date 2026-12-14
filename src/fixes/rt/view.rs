@@ -137,6 +137,27 @@ pub static LAST_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 pub static LAST_GROUPED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static TEST_NO_GROUPS: AtomicBool = AtomicBool::new(false);
+/// Whether the map changed since the last traced frame, which then empties
+/// the kept instances: set by the hook on the HBAO+ strength check, which
+/// runs once per 3D frame with GameMain in RSI, when the map path at
+/// GameMain+0x22920 is not the frame before's.
+///
+/// # How it was found
+///
+/// `Map_Load` (0x1402f0580, `ys8.exe+0x2f0580`) releases the old map and
+/// then copies the new map's `.arg` path to GameMain+0x22920. Walking from
+/// Nostalgia Cape (`mp1116`) into `mp2106`, a load of 1.8 s that leaves the
+/// camera some 12 m from where it was, cut nothing: three instances whose
+/// buffers outlive the map (24 triangles each, at the world's origin) stayed
+/// in the scene, while the rest left as the game freed their buffers.
+///
+/// # Why it works
+///
+/// The buffers a map shares with the next one are not freed, so their
+/// instances would stay at the old map's poses unless the load is long or
+/// the camera lands far away. The path differs between any two maps, so its
+/// change empties them however short the load.
+static MAP_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the group objects' draws are captured: while the game draws them
 /// into the shadow map, as only then do they cast shadows at all.
@@ -433,6 +454,9 @@ fn fog_into_normals(module: &ModuleInfo) -> bool {
 fn follow_switches_over_ao_option(module: &ModuleInfo) {
     const STRENGTH_CHECK_SIG: &str = "F3 0F 10 BF D0 02 00 00    0F 2F F7    0F 83";
     const CF: u64 = 1;
+    /// GameMain's map path, the `.arg` file `Map_Load` last loaded.
+    const MAP_PATH: usize = 0x22920;
+    static MAP: Mutex<[u8; 32]> = Mutex::new([0; 32]);
     /// Whether the area's occlusion strength, as the hook last read it, is 0
     /// or below.
     static NO_STRENGTH: AtomicBool = AtomicBool::new(false);
@@ -441,6 +465,12 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
     // The JNC, after the MOVSS and the COMISS.
     if let Some(at) = find(module, &SignatureHook { tag, signature: STRENGTH_CHECK_SIG, offset: 11 }) {
         hook_at(module, tag, at, |ctx| {
+            let map = unsafe { read::<[u8; 32]>(ctx.rsi as usize + MAP_PATH) };
+            let mut last = lock(&MAP);
+            if *last != map {
+                *last = map;
+                MAP_CHANGED.store(true, Relaxed);
+            }
             let none = ctx.xmm7.f32()[0] <= 0.0;
             if NO_STRENGTH.swap(none, Relaxed) != none {
                 log(if none {
@@ -1790,9 +1820,9 @@ impl Tracer {
     /// with a part inside the view that the game did not draw, the old poses
     /// of a mesh the game drew this frame close by, those it has not drawn
     /// for [`KEEP_MOVING`] of camera motion, those whose mesh is not cached,
-    /// all of them after a camera cut, and past [`MAX_INSTANCES`] the least
-    /// recently drawn. A group object's draw is dropped unless the frame drew
-    /// it.
+    /// all of them after a camera cut or a map change, and past
+    /// [`MAX_INSTANCES`] the least recently drawn. A group object's draw is
+    /// dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
@@ -1805,6 +1835,8 @@ impl Tracer {
             }
             _ => true,
         };
+        let new_map = MAP_CHANGED.swap(false, Relaxed);
+        let cut = cut || new_map;
         if cut {
             self.kept.clear();
             // A map change frees the group objects' buffers; the game writes
@@ -2530,8 +2562,8 @@ impl Tracer {
 /// last draw, as a still camera sees nothing kept again; when its mesh leaves
 /// the cache, which holds each mesh's buffers, so their addresses stay its
 /// own, and lets the mesh go once the game has released them; and, all of
-/// them, when the camera jumps 50 m or the traced frames pause for two
-/// seconds, as on a map change. Past the top level's 16384 instances the least
+/// them, when the camera jumps 50 m, the traced frames pause for two seconds
+/// or the map changes. Past the top level's 16384 instances the least
 /// recently drawn go first. Skinned meshes, such as characters, join the scene
 /// from their bone palettes (see [`skin`]), never kept past the frame that
 /// drew them; instanced, shadow and 2D shaders are skipped. After HBAO+, a
