@@ -359,8 +359,9 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// z / w by `RECV` for every vertex. A blade is then shadowed only by what
 /// lies 0.0005 + `RECV` nearer the sun in the map, more than `SHARP_PUSH`.
 /// `PcSettings_GetShadowFilterParam`'s last case becomes `MOV EAX,imm32;
-/// MOVD XMM0,EAX; RET`, the immediate a float's bits: 10.0 as before, or
-/// `FILTER` in the sharp mode, rewritten between frames. The 16 taps of
+/// MOVD XMM0,EAX; RET`, the immediate a float's bits: `FILTER` in the sharp
+/// mode, written with the patch, or 10.0 as before in the other modes; a mode
+/// change rewrites it between frames. The 16 taps of
 /// every receiver then cover 0.3 of the game's radius, so a shadow's edge
 /// is about a third as wide; this
 /// holds for every shadow in the map, the trees', rocks' and characters'
@@ -381,7 +382,7 @@ pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     const MASK_SIG: &str = "83 BB 48 DD 01 00 00    B8 00 00 00 40    B9 FF FF FF FF";
     const PUSH_SIG: &str = "F3 0F 11 8D C8 00 00 00    4C 8D 45 F0    41 8B 56 40    49 8B CF    E8";
     const FILTER_SIG: &str = "8B 51 38    85 D2    74 1C    83 EA 01    74 0E    83 FA 01    75 15    F3 0F 10 05 ?? ?? ?? ??    C3";
-    let (Some(skip), Some(mask), Some(push), Some(filter)) = (
+    let (Some(skip), Some(mask), Some(push), Some(last_case)) = (
         find(module, &SignatureHook { tag: "grass shadows (skip)", signature: SKIP_SIG, offset: 7 }),
         find(module, &SignatureHook { tag: "grass shadows (mask)", signature: MASK_SIG, offset: 8 }),
         find(module, &SignatureHook { tag: "grass shadows (push)", signature: PUSH_SIG, offset: 8 }),
@@ -392,9 +393,10 @@ pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     if !find_identity(module) || !hook_at(module, "grass shadows (push)", push, shadow_group_draw) {
         return false;
     }
-    // MOV EAX,10.0f; MOVD XMM0,EAX; RET
-    write_code(filter, &[0xb8, 0x00, 0x00, 0x20, 0x41, 0x66, 0x0f, 0x6e, 0xc0, 0xc3]);
-    FILTER_AT.store(filter + 1, Relaxed);
+    // MOV EAX,filter(); MOVD XMM0,EAX; RET
+    let [a, b, c, d] = filter().to_le_bytes();
+    write_code(last_case, &[0xb8, a, b, c, d, 0x66, 0x0f, 0x6e, 0xc0, 0xc3]);
+    FILTER_AT.store(last_case + 1, Relaxed);
     write_code(mask, &[0xff; 4]);
     SKIP.store(skip, Relaxed);
     write_code(skip, &NOP2);
