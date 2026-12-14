@@ -6,19 +6,24 @@ use windows::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFOR
 
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read};
 
-/// Whether the `size` bytes at `block` are the untouched pages of a fresh
-/// private allocation: committed in one run, inside an allocation that starts
-/// less than 64 KiB before `block` (the heap's random start offset and its
-/// header), with a zero first and last qword.
-fn untouched_allocation(block: usize, size: usize) -> bool {
+/// What `VirtualQuery` says of the pages at `address`; all zero if it fails.
+fn query(address: usize) -> MEMORY_BASIC_INFORMATION {
     let mut info = MEMORY_BASIC_INFORMATION::default();
-    let queried = unsafe {
-        VirtualQuery(Some(block as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
-    };
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    match unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size) } {
+        0 => MEMORY_BASIC_INFORMATION::default(),
+        _ => info,
+    }
+}
+
+/// Whether the `size` bytes at `block`, whose pages `info` describes, are the
+/// untouched pages of a fresh private allocation: committed in one run, inside
+/// an allocation that starts less than 64 KiB before `block` (the heap's
+/// random start offset and its header), with a zero first and last qword.
+fn untouched_allocation(block: usize, size: usize, info: &MEMORY_BASIC_INFORMATION) -> bool {
     let header = block.wrapping_sub(info.AllocationBase as usize);
     let committed_end = info.BaseAddress as usize + info.RegionSize;
-    queried != 0
-        && info.State == MEM_COMMIT
+    info.State == MEM_COMMIT
         && info.Type == MEM_PRIVATE
         && header < 0x10000
         && size >= 8
@@ -75,12 +80,11 @@ pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
     let sig = SignatureHook { tag: "heap (arena fill)", signature: ARENA_FILL_SIG, offset: BEFORE_FILL };
     inject_hook(true, module, &sig, |ctx| {
         let (arena, size) = (ctx.rax as usize, ctx.r8 as usize);
-        if untouched_allocation(arena, size) {
+        let info = query(arena);
+        if untouched_allocation(arena, size, &info) {
             ctx.r8 = 0;
             log(&format!("heap (arena fill) : skipped, {} MB at {arena:#x} are fresh pages", size >> 20));
         } else {
-            let mut info = MEMORY_BASIC_INFORMATION::default();
-            unsafe { VirtualQuery(Some(arena as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
             log(&format!(
                 "heap (arena fill) : kept, {} MB at {arena:#x} are not one fresh allocation (allocation {:#x}, \
                  state {:#x}, type {:#x}, committed to {:#x}, first qword {:#x})",
@@ -106,17 +110,18 @@ mod tests {
         const SIZE: usize = 1 << 20;
         let base = unsafe { VirtualAlloc(None, SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
-        assert!(untouched_allocation(base, SIZE));
-        assert!(untouched_allocation(base + 0x40, SIZE - 0x40));
-        assert!(untouched_allocation(base + 0x4040, SIZE - 0x4040));
-        assert!(!untouched_allocation(base + 0x10000, SIZE - 0x10000));
-        assert!(!untouched_allocation(base, SIZE + 0x1000));
+        let untouched = |block: usize, size: usize| untouched_allocation(block, size, &query(block));
+        assert!(untouched(base, SIZE));
+        assert!(untouched(base + 0x40, SIZE - 0x40));
+        assert!(untouched(base + 0x4040, SIZE - 0x4040));
+        assert!(!untouched(base + 0x10000, SIZE - 0x10000));
+        assert!(!untouched(base, SIZE + 0x1000));
         unsafe { (base as *mut u64).add(SIZE / 8 - 1).write(0xBAAD_F00D) };
-        assert!(!untouched_allocation(base, SIZE));
+        assert!(!untouched(base, SIZE));
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }.unwrap();
 
         let stack = [0u64; 4];
-        assert!(!untouched_allocation(stack.as_ptr() as usize, size_of_val(&stack)));
-        assert!(!untouched_allocation(0x10, 0x100));
+        assert!(!untouched(stack.as_ptr() as usize, size_of_val(&stack)));
+        assert!(!untouched(0x10, 0x100));
     }
 }
