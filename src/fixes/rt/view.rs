@@ -921,13 +921,14 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     }
     let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     // Draws after the last HBAO pass, in the late passes, were recorded with
-    // the camera of the frame before; only the frame's own camera's are kept.
+    // the camera of the frame before. A static one lies where its world
+    // matrix puts it whichever camera recorded it; a skinned one holds the
+    // pose of the frame before and is left out.
     #[cfg(feature = "autotest")]
     let total = draws.len();
-    // The grass shaders' draws stay, placed by their world matrices.
     let view = shared_view(&draws);
     if let Some(view) = view {
-        draws.retain(|d| d.foliage || d.matrices[16..32] == view);
+        draws.retain(|d| d.bones.is_none() || d.matrices[16..32] == view);
     }
     #[cfg(feature = "autotest")]
     LAST_DROPPED.store((total - draws.len()) as u32, Relaxed);
@@ -1118,6 +1119,24 @@ fn volume(m: &[f32]) -> f32 {
 /// The view matrix most of the frame's draws were recorded with, the grass
 /// shaders' aside, many of which the late passes draw, unless there are no
 /// others.
+///
+/// # How it was found
+///
+/// The warp crystal at Nostalgia Cape (two draws, of 504 and 204 indices) and
+/// three leaf draws there are drawn only in the late passes. With every draw
+/// recorded with another view left out, they left the scene on each frame
+/// the camera moved and came back when it stood still, and the crystal's
+/// occlusion on the ground went and came with them: over a few slow pans 86
+/// instances dropped as undrawn were drawn again at the same pose, 79 of
+/// them within 120 frames.
+///
+/// # Why it works
+///
+/// [`around_hbao`] leaves out only the skinned draws recorded with another
+/// view, which hold the pose of the frame before. A static draw lies where
+/// its world matrix puts it whichever camera recorded it, so the late
+/// passes' static draws are in the scene with the camera moving as they are
+/// with it still.
 fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
     let most = |foliage: bool| {
         let mut counts: HashMap<[u32; 16], usize> = HashMap::new();
@@ -2494,10 +2513,12 @@ impl Tracer {
 /// each frame's top level places one instance per draw in view space, by that
 /// draw's own world matrix and the frame's view matrix, so each mesh lies
 /// where it was drawn; draws of the late passes after HBAO+ land in the next
-/// frame's list with the camera of the frame before, so only the draws with
-/// the frame's most common view matrix are traced. The game draws only what
-/// its view frustum holds, so the instances, by mesh and world matrix, are
-/// kept after their last draw and placed by the current view: an occluder
+/// frame's list with the camera of the frame before, so the frame's view is
+/// the most common view matrix of its draws; a static draw recorded with
+/// another lies where its world matrix puts it all the same, and a skinned
+/// one, holding the pose of the frame before, is left out. The game draws only
+/// what its view frustum holds, so the instances, by mesh and world matrix,
+/// are kept after their last draw and placed by the current view: an occluder
 /// just outside the view still darkens the points near it as the camera
 /// turns. The host reads each new mesh's vertex bounds from the build input
 /// once the build is done. A kept instance is dropped when its bounds do not
