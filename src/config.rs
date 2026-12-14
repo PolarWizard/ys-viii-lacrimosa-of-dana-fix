@@ -155,8 +155,12 @@ fn load_inner(this_module: HMODULE) -> Config {
 
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log(&format!("config: {} not found, using defaults", path.display()));
+            return Config::default();
+        }
         Err(e) => {
-            log(&format!("config: {} not found ({e}), using defaults", path.display()));
+            log_warn(&format!("config: could not read {} ({e}), using defaults", path.display()));
             return Config::default();
         }
     };
