@@ -337,7 +337,12 @@ pub fn key_down(key: i32) -> bool {
     KEYS.get(key as usize).is_some_and(|k| k.load(Relaxed))
 }
 
-fn original<T>(i: usize) -> T {
+/// What import slot `i` held before [`install`] hooked it.
+///
+/// # Safety
+///
+/// `T` must be that import's function pointer type.
+unsafe fn original<T>(i: usize) -> T {
     unsafe { std::mem::transmute_copy(&ORIGINALS.get().unwrap()[i]) }
 }
 
@@ -876,12 +881,12 @@ fn warp(args: &[&str]) {
     if let [_, path, place @ ..] = args
         && let [Some(x), Some(y), Some(z)] = [0, 1, 2].map(|i| place.get(i).and_then(|s| s.parse::<f32>().ok()))
     {
-        // The path fills the warp block up to the place at +0x104.
-        if path.len() >= 0x104 {
-            return log_error("autotest: warp: map path too long");
-        }
         row.path = path.to_string();
         row.place = [x, y, z, place.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0)];
+    }
+    // The path and its NUL fill the warp block up to the place at +0x104.
+    if row.path.len() >= 0x104 {
+        return log_error("autotest: warp: map path too long");
     }
     if !touched.contains(&id) {
         return log_error(&format!("autotest: warp {id}: this save has not touched that crystal"));
