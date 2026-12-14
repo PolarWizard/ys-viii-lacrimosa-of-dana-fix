@@ -4,7 +4,7 @@ use std::ffi::c_void;
 
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, read};
+use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log, log_warn, read};
 
 /// What `VirtualQuery` says of the pages at `address`; all zero if it fails.
 fn query(address: usize) -> MEMORY_BASIC_INFORMATION {
@@ -85,7 +85,7 @@ pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
             ctx.r8 = 0;
             log(&format!("heap (arena fill): skipped, {} MB at {arena:#x} are fresh pages", size >> 20));
         } else {
-            log(&format!(
+            log_warn(&format!(
                 "heap (arena fill): kept, {} MB at {arena:#x} are not one fresh allocation (allocation {:#x}, \
                  state {:#x}, type {:#x}, committed to {:#x}, first qword {:#x})",
                 size >> 20,

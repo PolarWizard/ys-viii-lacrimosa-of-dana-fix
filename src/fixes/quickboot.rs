@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use grapnel::Context;
 
 use crate::fixes::commands::CGAME;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, write, write_code};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read, write, write_code};
 
 // CGlobal: the path root object, whose root string is at +0x62e.
 const PATH_ROOT: usize = 0x10 + 0x62e;
@@ -197,7 +197,7 @@ pub fn frame(cglobal: usize) {
             ARMED.store(false, Relaxed);
             let path = autosave_path();
             if let Some(why) = autosave_missing(&path) {
-                log(&format!(
+                log_warn(&format!(
                     "quick start: title menu kept, cannot use {} ({why}); game root {}",
                     path.display(),
                     game_root(cglobal)
