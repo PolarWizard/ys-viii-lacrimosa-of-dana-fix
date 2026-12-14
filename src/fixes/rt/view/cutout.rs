@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D
 use windows::core::{GUID, Interface};
 
 use super::super::gpu::{Buffer, Res, err};
-use super::{Draw, Surface, log};
+use super::{Draw, Surface, log, log_warn};
 
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
 const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");
@@ -125,8 +125,13 @@ pub(super) struct Cutouts {
     queued: Vec<(ID3D11Texture2D, f32)>,
     /// Textures in the frame on the GPU, whose counts are read once it is done.
     measuring: Vec<Measuring>,
-    /// The alpha table, in device memory, and its entries.
-    alphas: Buffer,
+    /// The alpha table, in device memory, made when the first texture takes
+    /// an entry, so a session that traces no leaf never holds its 64 MB; the
+    /// GPU's memory types, to make it with; the frame the GPU last refused
+    /// it, as it is asked once a frame; and the table's entries.
+    alphas: Option<Buffer>,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    refused: u32,
     entries: [Entry; ENTRIES],
     /// The frames classified so far, from 1, so every entry starts unused for two frames.
     frame: u32,
@@ -229,7 +234,6 @@ impl Cutouts {
         };
         let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?];
         let counts = Buffer::new(d, memory, u64::from(MAX_MEASURED) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-        let alphas = Buffer::new(d, memory, ENTRIES as u64 * ENTRY_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
         Ok(Cutouts {
             pipelines,
             layout,
@@ -238,7 +242,9 @@ impl Cutouts {
             counts,
             queued: Vec::new(),
             measuring: Vec::new(),
-            alphas,
+            alphas: None,
+            memory: *memory,
+            refused: 0,
             entries: [Entry::default(); ENTRIES],
             frame: 1,
             copying: Vec::new(),
@@ -330,6 +336,19 @@ impl Cutouts {
         let (entry, generation) = if held {
             (old.entry, old.generation)
         } else {
+            if self.alphas.is_none() && self.refused != self.frame {
+                match Buffer::new(d, &self.memory, ENTRIES as u64 * ENTRY_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, false) {
+                    Ok(alphas) => self.alphas = Some(alphas),
+                    Err(e) => {
+                        self.refused = self.frame;
+                        static LOGGED: AtomicBool = AtomicBool::new(false);
+                        if !LOGGED.swap(true, Relaxed) {
+                            log_warn(&format!("rt: no memory for the alpha table ({e}); cut-out textures' draws are left out until there is"));
+                        }
+                    }
+                }
+            }
+            self.alphas.as_ref()?;
             let free = (0..ENTRIES).filter(|&i| self.entries[i].last_used + 1 < self.frame).min_by_key(|&i| self.entries[i].last_used);
             let Some(free) = free else {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -375,7 +394,7 @@ impl Cutouts {
             return None;
         }
         entry.last_used = self.frame;
-        Some(self.alphas.address + u64::from(leaf.entry) * ENTRY_BYTES)
+        Some(self.alphas.as_ref()?.address + u64::from(leaf.entry) * ENTRY_BYTES)
     }
 
     /// Records into `cmd` a count of each queued texture's see-through
@@ -424,7 +443,8 @@ impl Cutouts {
             unsafe { d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1) };
             self.measuring.push(Measuring { texture, texels: width * height, view });
         }
-        if !self.copying.is_empty() {
+        // An entry is given, and its copy queued, only once the table is made.
+        if let (false, Some(table)) = (self.copying.is_empty(), self.alphas.as_ref().map(|alphas| alphas.address)) {
             // After the passes that trace the last scene, which read the table.
             let after = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
@@ -435,7 +455,7 @@ impl Cutouts {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             }
             for c in std::mem::take(&mut self.copying) {
-                let address = self.alphas.address + u64::from(c.entry) * ENTRY_BYTES;
+                let address = table + u64::from(c.entry) * ENTRY_BYTES;
                 let [width, height] = c.size.map(u32::from);
                 bind(c.view, c.layout, None, &[&address.to_ne_bytes()[..], &width.to_ne_bytes(), &height.to_ne_bytes()].concat())?;
                 unsafe { d.cmd_dispatch(cmd, width.div_ceil(4).div_ceil(8), height.div_ceil(8), 1) };
@@ -461,7 +481,9 @@ impl Cutouts {
         }
         unsafe {
             self.counts.destroy(d);
-            self.alphas.destroy(d);
+            if let Some(alphas) = self.alphas {
+                alphas.destroy(d);
+            }
         }
     }
 
