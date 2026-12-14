@@ -66,12 +66,14 @@ const uint SETS[21] = uint[](
     0x00u, 0x00u, 0x10u, 0x20u, 0x11u, 0x21u, 0x22u, 0x92u, 0x99u, 0x93u, 0x33u,
     0x63u, 0x66u, 0xb6u, 0xbbu, 0xb7u, 0x77u, 0xfbu, 0xf7u, 0xffu, 0xffu);
 
-// The visibility at a point of the target, in its pixels.
+// The visibility at a point of the target, in its pixels. A point in the
+// padding takes the target's edge: the first and last pixel columns each
+// read one column of the padding, a pixel coordinate of -1 and of the
+// width plus 1, as do the first and last pixel rows of a one-row mask
+// whose diagonal taps leave their two rows.
 float visibility(vec2 pixel) {
     vec2 target = vec2(info.yz);
-    if (any(lessThan(pixel, vec2(0.0))) || any(greaterThan(pixel, target))) {
-        return 1.0;
-    }
+    pixel = clamp(pixel, vec2(0.0), target);
     if (info.x == 0u) {
         ivec2 cell = ivec2(floor(pixel / 32.0));
         return float((cell.x + cell.y) & 1);
