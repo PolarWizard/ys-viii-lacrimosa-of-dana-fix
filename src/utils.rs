@@ -92,15 +92,15 @@ pub struct ModuleInfo {
     pub address: HMODULE,
     /// Name of the module.
     pub name: String,
-    /// Path of the filesystem to the exe.
+    /// Full path of the module's file.
     pub path: String,
     /// On-disk file size in bytes.
     pub size: u64,
 }
 
 impl ModuleInfo {
-    /// Builds a `ModuleInfo` from a module handle, resolving its file name,
-    /// size, and modified time for logging.
+    /// Builds a `ModuleInfo` from a module handle, resolving its path, file
+    /// name and on-disk size for logging.
     pub fn new(address: HMODULE) -> Self {
         let mut buf = [0u16; 260];
         let len = unsafe { GetModuleFileNameW(Some(address), &mut buf) } as usize;

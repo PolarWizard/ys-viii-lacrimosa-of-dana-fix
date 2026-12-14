@@ -25,7 +25,7 @@ fn log_open(this_module: HMODULE, module: &ModuleInfo) {
     log(&format!("Module Name: {}", module.name));
     log(&format!("Module Path: {}", module.path));
     log(&format!("Module Addr: {:#x}", module.address.0 as usize));
-    log(&format!("Module Size: {:#x} ({} bytes)", module.size, module.size));
+    log(&format!("File Size: {:#x} ({} bytes)", module.size, module.size));
     log("-------------------------------------");
 }
 
