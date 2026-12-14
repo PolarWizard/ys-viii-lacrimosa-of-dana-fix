@@ -181,7 +181,7 @@ fn at_resize(ctx: &mut Context) {
 /// R+0x1cf0 are:
 ///
 /// - the Present op (0x26 in `FUN_1400180c0`): `GetResource` on that view,
-///   `CopySubresourceRegion` of the game's screen texture R+0x1d10[i] into
+///   `CopySubresourceRegion` of the game's screen texture `R+0x1d10[i]` into
 ///   it, then `Present(VSync != 0, 0)` at 0x140018864, on the main thread and
 ///   on the loading thread;
 /// - `FUN_14002a820`, the resize: `ResizeTarget`, release of the view,

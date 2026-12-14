@@ -384,7 +384,7 @@ fn mencap_fade(ctx: &mut Context, k: f32) {
 ///   the target pickers and the homing effects read the value: the draw rate
 ///   decides when a hidden actor can be targeted.
 /// - `FUN_1402affd0`, the HUD's status draw, moves the ailment timers
-///   +0xa60[i] of a `CSubAtari` part (vftable slot 100 returns 1) to its
+///   `+0xa60[i]` of a `CSubAtari` part (vftable slot 100 returns 1) to its
 ///   parent +0x8b0 and zeroes the part's (0x1402b0600..0x1402b0622). Until it
 ///   moves, the ailment ticks on the part every step. On the way from the
 ///   draw2 slot `FUN_14028d8e0` the draw tests: GM and the leader

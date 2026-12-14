@@ -203,7 +203,7 @@ fn at_wait_loop(ctx: &mut Context) {
 /// After every Present the main thread waits for the GPU to finish the
 /// frame's queries, nearly the whole 3D pass, so the CPU and the GPU take
 /// turns instead of overlapping. The only reader of the results is
-/// `FUN_140022ba0` (slot < 0x200: R+0x658e8[slot]), which `FUN_1402794a0`
+/// `FUN_140022ba0` (slot < 0x200: `R+0x658e8[slot]`), which `FUN_1402794a0`
 /// (from the update `FUN_140288610`) calls for slots 0 and 1: the sun's
 /// visibility is min(r0 / area, 1) * min(r1 / area, 1), eased into
 /// GameMain+0x19a46c. `FUN_14027ce10` reads them the same way and has no
