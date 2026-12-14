@@ -43,6 +43,8 @@ const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limi
 
 /// Steps run per drawn frame at most; the rest of a long frame is dropped.
 const MAX_STEPS: f32 = 4.0;
+/// The lowest frame cap at which `MAX_STEPS` steps a frame keep real time.
+const MIN_CAP: u32 = 15;
 /// A measured frame this close to one 60 FPS frame counts as exactly one.
 const SNAP: f32 = 0.05;
 /// The limiter target with no cap: a frame period of a microsecond, which no
@@ -663,7 +665,8 @@ where
 /// Runs the game's update as a fixed 60 Hz step, 0 to 4 times per drawn
 /// frame (in fast-forward, 0 to 4 batches of the game's 8 or 16 steps),
 /// while frames are drawn at up to `cap` a second, or as fast as they can
-/// be with `cap` 0. On from the first frame if `on`; off, the game's own
+/// be with `cap` 0. A `cap` below 15 is raised to 15: 4 steps a frame at a
+/// lower rate would run the game slower than real time. On from the first frame if `on`; off, the game's own
 /// loop runs as it does without the fix, and the hooks still go in, as the
 /// frame hook also runs quick start. F8 switches it off and on while the game
 /// window is in front. The camera, the models and the actors are drawn
@@ -830,7 +833,10 @@ where
 /// unread.
 pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
     START_ON.store(on, Relaxed);
-    CAP.store(cap, Relaxed);
+    if (1..MIN_CAP).contains(&cap) {
+        log(&format!("fixed step: frame cap {cap} raised to {MIN_CAP}, the lowest that keeps the game at full speed"));
+    }
+    CAP.store(if cap == 0 { 0 } else { cap.max(MIN_CAP) }, Relaxed);
     const LIMITER_SIG: &str = "0F 28 CE    48 8B C8    E8 ?? ?? ?? ??    48 8B CF    E8 ?? ?? ?? ??    85 C0    75 E4";
     const RESET_SIG: &str = "F6 85 68 57 18 00 20    75 25    48 83 BD 10 1E 00 00 00    74 13    8B 85 08 1E 00 00    \
          83 F8 03    74 10    83 C0 F7    83 F8 02    76 08    48 8B CD    E8 ?? ?? ?? ??";
