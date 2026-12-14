@@ -1,5 +1,7 @@
-//! Every correction this project applies for ultrawide play, grouped by the
-//! part of the game each one touches.
+//! Every patch this fix applies, grouped by the part of the game each one
+//! touches: the ultrawide and HUD corrections, fixes for the game's own bugs,
+//! ray-traced effects, and developer and test tools. The renderer background
+//! below is what the ultrawide corrections build on.
 //!
 //! Reference build: Steam `ys8.exe`, linked 2022-11-07, x86-64, image base
 //! `0x140000000`, SHA-256
