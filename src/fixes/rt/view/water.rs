@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
-use super::super::gpu::{Buffer, Res, err, wait};
+use super::super::gpu::{Buffer, Res, bytes_of, err, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::capture::Draw;
@@ -699,6 +699,7 @@ fn screen_rect(bounds: &[f32; 6], to_clip: &[f64; 16], width: u32, height: u32) 
 
 /// The water shader's push constants.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct Params {
     projection: [f32; 16],
     unproject: [f32; 16],
@@ -1187,7 +1188,7 @@ impl Water {
             unused: 0,
             records: [records as u32, (records >> 32) as u32],
         };
-        let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
+        let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
         let mut lent = vec![o.before.surface.lent(), o.colour.surface.lent(), dest.lent(), depth.lent()];
         lent.extend(far_depth.as_ref().map(|(far, _)| far.lent()));

@@ -98,7 +98,7 @@ use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 
-use super::super::gpu::{Buffer, Res, err};
+use super::super::gpu::{Buffer, Res, bytes_of, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
 use super::tracer::vulkan_buffer;
@@ -241,6 +241,7 @@ pub(super) fn hook(module: &ModuleInfo) {
 
 /// The skinning shader's push constants.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Params {
     to_view: [f32; 16],
     rest: vk::DeviceAddress,
@@ -550,7 +551,7 @@ impl Skins {
         barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER | build);
         unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
         for job in &self.jobs {
-            let params = unsafe { std::slice::from_raw_parts((&raw const job.params).cast::<u8>(), size_of::<Params>()) };
+            let params = bytes_of(&job.params);
             unsafe {
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
                 d.cmd_dispatch(cmd, job.params.vertices.div_ceil(64), 1, 1);

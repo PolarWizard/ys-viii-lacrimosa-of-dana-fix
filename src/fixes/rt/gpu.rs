@@ -12,6 +12,16 @@ pub fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e:?}")
 }
 
+/// The bytes of `v`, as a buffer upload or a push-constant block takes them.
+pub fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
+}
+
+/// The bytes of one `v`.
+pub fn bytes_of<T: Copy>(v: &T) -> &[u8] {
+    bytes(std::slice::from_ref(v))
+}
+
 /// Waits for `fence`, however long the GPU takes. A wait that times out says
 /// only that the work is not done yet, so it is logged once and waited for
 /// again: the objects the work uses can be neither reused nor freed before

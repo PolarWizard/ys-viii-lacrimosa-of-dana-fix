@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
-use super::super::gpu::{Buffer, Res, err, wait};
+use super::super::gpu::{Buffer, Res, bytes, bytes_of, err, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent, vulkan};
 use super::capture::{Draw, GROUPS, Instance, MeshKey};
@@ -413,6 +413,7 @@ pub(super) struct Tracer {
 /// The shaders' push constants, `Params` in `common.glsl`; the debug view
 /// reads only the projection's inverse and the leaf records' device address.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Params {
     projection: [f32; 16],
     /// The projection's inverse, worked out in f64.
@@ -1462,9 +1463,8 @@ impl Tracer {
                 unsafe { d.cmd_copy_buffer(cmd, *from, *to, std::slice::from_ref(region)) };
             }
             if rerecord {
-                let bytes = unsafe { std::slice::from_raw_parts(records.as_ptr().cast::<u8>(), size_of_val(&records[..])) };
-                // vkCmdUpdateBuffer takes at most 65536 bytes.
-                for (i, chunk) in bytes.chunks(65536).enumerate() {
+                                // vkCmdUpdateBuffer takes at most 65536 bytes.
+                for (i, chunk) in bytes(&records).chunks(65536).enumerate() {
                     unsafe { d.cmd_update_buffer(cmd, self.records.buffer, i as u64 * 65536, chunk) };
                 }
             }
@@ -1513,7 +1513,7 @@ impl Tracer {
             unused: 0,
             records: [self.records.address as u32, (self.records.address >> 32) as u32],
         };
-        let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
+        let params = bytes_of(&params);
         let dispatch = |pipeline, width: u32, height: u32| unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);

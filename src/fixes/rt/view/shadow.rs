@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, 
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
-use super::super::gpu::{Res, err, wait};
+use super::super::gpu::{Res, bytes_of, err, wait};
 use super::super::{INTEROP, Interop};
 use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
 use super::math::{invert, multiply};
@@ -812,7 +812,7 @@ impl Masker {
             write(4).descriptor_type(T::STORAGE_IMAGE).image_info(&images[2]),
             write(5).descriptor_type(T::STORAGE_IMAGE).image_info(&images[3]),
         ];
-        let params = unsafe { std::slice::from_raw_parts(params as *const Params as *const u8, size_of::<Params>()) };
+        let params = bytes_of(params);
         let barrier = |src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags| unsafe {
             d.cmd_pipeline_barrier(
                 cmd,
@@ -868,7 +868,7 @@ impl Masker {
 
 /// The mask shader's push constants.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Params {
     /// NDC and depth of the drawing camera to the scene's space.
     unproject: [f32; 16],

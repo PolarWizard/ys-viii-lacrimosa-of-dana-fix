@@ -3,7 +3,7 @@
 use ash::vk;
 
 use super::Interop;
-use super::gpu::{Buffer, Res, check_scratch_alignment, err, wait};
+use super::gpu::{Buffer, Res, bytes, check_scratch_alignment, err, wait};
 
 const SHADER: &[u8] = include_bytes!("shaders/selftest.spv");
 
@@ -36,10 +36,6 @@ impl Drop for Gpu {
             unsafe { b.destroy(&self.device) };
         }
     }
-}
-
-fn bytes<T: Copy>(v: &[T]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
 /// Makes an acceleration structure of type `ty` for the one primitive of
