@@ -352,27 +352,27 @@ fn after_flush(ctx: &Context, first: bool) {
 /// # How it was found
 ///
 /// `Game_Draw3DPass` (0x14028e4b0) records the main pass, `Post_HbaoPlus`
-/// (0x14028effe, which queues command 0x14), then the late passes:
-/// `DrawQueue_Flush` (0x14037e720) of layer 1 (call at 0x14028f43f),
-/// `DRAWEFX_ONWATER`, layer 2 (call at 0x14028f4ac), `CRipple_DrawWorld`,
-/// weather and overlays, `DRAWEFX_DELAY1` and layers 3 and 4. A node's layer
-/// is its own data (`Node_QueueForDraw` 0x140372ea0 queues it with
-/// `node+0x154`), so water may be in layer 1 or 2. At both calls `RDI` is the
-/// game and `[RDI+0x28]` the renderer. `R_QueueCommand` (0x140012180) copies a
-/// command's payload into the command list (`CmdCue_Push` 0x140012280), and
-/// `CmdCue_Execute` (0x14001dd70) hands every command of type 0x14 to
-/// `Cmd14_HBAO` (0x1400175e0), which reads its payload through `[entry+8]`;
-/// the payload of the game's own starts with the depth view's pointer.
-/// `Mesh_BuildDrawConstants` (0x1403040b0) binds the refraction copy
-/// (`CGame+0x251aa8`) for materials 0xa5 and 0xa7 and the small refraction
-/// target (`CGame+0x251ab0`) for 0xa6; their vertex shaders are families 155
-/// (`MAP_REFRACT`) and 156 (`MAP_HEAVYSHADER`) of the shader list, 157 being
-/// the skinned `CHARA_REFRACT`. Family 155 places its vertices by world, view
-/// and projection from cb0 with no displacement (RenderDoc captures; ripples
-/// are a distortion map in the pixel shader), so the mesh is the surface's
-/// shape. The refraction pixel shader samples the scene copy through that
-/// distortion, times the vertex colour, with no reflection term, and no pass
-/// draws one.
+/// (0x140282720, call at 0x14028effe), which queues command 0x14, then the
+/// late passes: `DrawQueue_Flush` (0x14037e720) of layer 1 (call at
+/// 0x14028f43f), `DRAWEFX_ONWATER`, layer 2 (call at 0x14028f4ac),
+/// `CRipple_DrawWorld`, weather and overlays, `DRAWEFX_DELAY1` and layers 3
+/// and 4. A node's layer is its own data (`Node_QueueForDraw` 0x140372ea0
+/// queues it with `node+0x154`), so water may be in layer 1 or 2. At both
+/// calls `RDI` is the game and `[RDI+0x28]` the renderer. `R_QueueCommand`
+/// (0x140012180) copies a command's payload into the command list
+/// (`CmdCue_Push` 0x140012280), and `CmdCue_Execute` (0x14001dd70) hands every
+/// command of type 0x14 to `Cmd14_HBAO` (0x1400175e0), which reads its payload
+/// through `[entry+8]`; the payload of the game's own starts with the depth
+/// view's pointer. `Mesh_BuildDrawConstants` (0x1403040b0) binds the
+/// refraction copy (`CGame+0x251aa8`) for materials 0xa5 and 0xa7 and the
+/// small refraction target (`CGame+0x251ab0`) for 0xa6; their vertex shaders
+/// are families 155 (`MAP_REFRACT`) and 156 (`MAP_HEAVYSHADER`) of the shader
+/// list, 157 being the skinned `CHARA_REFRACT`. Family 155 places its vertices
+/// by world, view and projection from cb0 with no displacement (RenderDoc
+/// captures; ripples are a distortion map in the pixel shader), so the mesh is
+/// the surface's shape. The refraction pixel shader samples the scene copy
+/// through that distortion, times the vertex colour, with no reflection term,
+/// and no pass draws one.
 ///
 /// Past the zone's water the sea is the backdrop's. Before the main pass,
 /// `Game_Draw3DPass` calls `Map_DrawModels` (0x140284830) in mode 1 at
@@ -400,85 +400,97 @@ fn after_flush(ctx: &Context, first: bool) {
 /// `BG_sea`, of render type 85 (`UV_MAP_3MAT`), over X 631..1455, with wave
 /// overlays of type 70 (`UV_BASIC`). A census of one frame's draws there,
 /// taken at `Cmd00_DrawIndexed` (0x1400173a0) with the vertex shader's name
-/// read from entry `R+0x1ec8` of the shader table `**(R+0x4098)`, shows them
-/// after the water draws, in the flush of layer 1 (the call at 0x14028f43f),
-/// in pieces up to about 190 m across, with vertex shaders `23ur_vv` and
-/// `04ur_vv`, depth test on, depth writes off and blending on; the letter
-/// "u" after a family's number marks its variants whose texture coordinates
-/// scroll. With only families 155 and 156 mirrored, and the backdrop's sea
-/// past them, these planes show between the two as a dark band with straight
-/// edges. Across the zones' it3 files, the other flat surfaces of those
-/// scrolling render types are lava, a cloud floor, swamps and pools with no
-/// water of families 155 and 156, none of them at the height of such water
-/// where it lies, and fire, bubble and other effect cards, some of which
-/// float on it.
+/// read from the shader table `**(R+0x4098)` at the entry whose index
+/// `R+0x1ec8` holds, the bound vertex shader's, shows them after the water
+/// draws, in the flush of layer 1 (the call at 0x14028f43f), in pieces up to
+/// about 190 m across, with vertex shaders `23ur_vv` and `04ur_vv`, depth test
+/// on, depth writes off and blending on; the letter "u" after a family's
+/// number marks its variants whose texture coordinates scroll. With only
+/// families 155 and 156 mirrored, and the backdrop's sea past them, these
+/// planes show between the two as a dark band with straight edges. Across the
+/// zones' it3 files, the other flat surfaces of those scrolling render types
+/// are lava, a cloud floor, swamps and pools with no water of families 155 and
+/// 156, none of them at the height of such water where it lies, and fire,
+/// bubble and other effect cards, some of which float on it.
 ///
 /// # Why it works
 ///
 /// Water draws, captured like the static models but kept apart, form a scene
 /// of their own, placed in view space by the traced frame's camera, with the
-/// meshes the traced frame builds. In a frame after one that drew water or a
-/// backdrop sea, the map's surfaces drawn with scrolling vertex shaders and
-/// depth writes off are kept as well, and join that scene where they
-/// continue the water. The water they can continue is each water draw and
-/// each backdrop sea draw whose world box is less than [`FLAT`] high. A
-/// surface continues it when its world box overlaps the water's across the
-/// ground and lies between the water's lowest height less [`LEVEL`] and its
-/// highest plus [`LEVEL`]; a surface that does passes those heights on, with
-/// its own extent across the ground, to the surfaces that overlap it, as the
-/// sea comes in pieces. The backdrop's sea counts because a cliff top may
-/// show the map's planes with no refracting water in view. The pass then
-/// mirrors in them as in the water beside them. They join a frame or two
-/// after they first draw: whether to keep them is the frame before's state,
-/// and a mesh's box is read back only once its build is done. An effect
-/// card floating on the water covers pixels the water under it mirrors
-/// anyway, and solid surfaces that scroll, which write depth, stay in the
-/// static scene. After each late-pass flush a hook records
-/// a command of type 0x14 whose payload starts with a non-canonical value; at
-/// replay the HBAO+ detour sees that value and runs the water pass in place of
-/// HBAO+, right after the water draws. The pass reads the scene colour (the
-/// image itself where it can be sampled, else a copy) and casts one ray per
-/// pixel of the rectangle the water meshes' boxes cover on
-/// screen (the whole screen when one reaches behind the eye, or its mesh's
-/// box is not read back yet) from the eye into the water scene, no farther
-/// than the depth buffer's point, so water behind a nearer surface is not
-/// found; a hit on a surface facing up in the world is water. From the hit a mirrored ray goes
-/// into the traced frame's static scene, which holds no water, so water never
-/// mirrors itself. The mirrored colour is the scene colour where the ray's hit
-/// projects on screen, as that is the surface's lit colour, but only where
-/// the screen shows that hit: the depth buffer there lies at the hit's
-/// distance, and the point is clear of the screen's edges. A hit off screen,
-/// behind the eye or behind a nearer surface (foliage, which the traced scene
-/// leaves out, or a trunk before a cliff) has no colour on screen; the edge
-/// pixel or the nearer surface taken for it stretches that colour over the
-/// water in streaks and patches. A hidden hit takes instead the pixels around
-/// its own that show a surface at its distance, the hidden surface seen past
-/// leaves or a trunk; what that leaves unsure takes the blurred screen around
-/// the hit at half weight, as the water's own colour there would outline the
-/// occluder in light streaks. Off screen or behind the eye, the hit takes
-/// what the camera last saw in its direction: each pass first stores, for
-/// every cell of a grid of world directions (azimuth about world up by
-/// elevation) that lies on screen, the scene colour and world position of
-/// the surface shown there, or for a cell that shows sky its colour and the
-/// camera's position, so the cells off screen keep what was seen while they
-/// were on. Looking down at water
-/// puts most of what it mirrors (trees, cliffs, the far shore) above the
-/// screen's top edge; without the grid those reflections vanish as the camera
-/// tilts. The cell's colour counts only where its surface lies at the hit,
-/// within a tolerance wide enough for the few meters the camera moves as it
-/// swings round the party; else, or where the camera never looked, the pixel
-/// keeps the water's own colour. Toward the screen's edges the screen's
-/// colour gives way to the grid's, and the weight fades at the depth
-/// tolerance, so the regions have no hard borders. A camera cut, a map
-/// change being one, empties the grid, as it then holds another place. Water
-/// mirrors about world up, so the slightly tilted triangles of a level
-/// stretch mirror one continuous image, with no seam at each polygon edge.
-/// The water's ripples, read as the slope of its own colour around the pixel,
-/// tilt the mirror by up to about a degree before the ray is cast, so the
+/// meshes the traced frame builds.
+///
+/// In a frame after one that drew water or a backdrop sea, the map's surfaces
+/// drawn with scrolling vertex shaders and depth writes off are kept as well,
+/// and join that scene where they continue the water. The water they can
+/// continue is each water draw and each backdrop sea draw whose world box is
+/// less than [`FLAT`] high. A surface continues it when its world box overlaps
+/// the water's across the ground and lies between the water's lowest height
+/// less [`LEVEL`] and its highest plus [`LEVEL`]; a surface that does passes
+/// those heights on, with its own extent across the ground, to the surfaces
+/// that overlap it, as the sea comes in pieces. The backdrop's sea counts
+/// because a cliff top may show the map's planes with no refracting water in
+/// view. Its box is about 10 km across at the sea's height, so through it any
+/// flat scrolling surface of the map at that height joins, sea or not. A
+/// surface joins only through water or sea of its own batch, the draws since
+/// the last marker. The pass then mirrors in them as in the water beside them.
+/// They join a frame or two after they first draw: whether to keep them is the
+/// frame before's state, and a mesh's box is read back only once its build is
+/// done. An effect card floating on the water covers pixels the water under it
+/// mirrors anyway, and solid surfaces that scroll, which write depth, stay in
+/// the static scene.
+///
+/// After each late-pass flush a hook records a command of type 0x14 whose
+/// payload starts with a non-canonical value; at replay the HBAO+ detour sees
+/// that value and runs the water pass in place of HBAO+, right after the water
+/// draws. The pass reads the scene colour (the image itself where it can be
+/// sampled, else a copy) and casts one ray per pixel of the rectangle the
+/// water meshes' boxes cover on screen (the whole screen when one reaches
+/// behind the eye, or its mesh's box is not read back yet) from the eye into
+/// the water scene, no farther than the depth buffer's point, so water behind
+/// a nearer surface is not found; a hit on a surface facing up in the world is
+/// water.
+///
+/// From the hit a mirrored ray goes into the traced frame's static scene,
+/// which holds no water, so water never mirrors itself. The mirrored colour is
+/// the scene colour where the ray's hit projects on screen, as that is the
+/// surface's lit colour, but only where the screen shows that hit: the depth
+/// buffer there lies at the hit's distance, and the point is clear of the
+/// screen's edges.
+///
+/// A hit off screen, behind the eye or behind a nearer surface (foliage, which
+/// the traced scene leaves out, or a trunk before a cliff) has no colour on
+/// screen; the edge pixel or the nearer surface taken for it stretches that
+/// colour over the water in streaks and patches. A hidden hit takes instead
+/// the pixels around its own that show a surface at its distance, the hidden
+/// surface seen past leaves or a trunk; what that leaves unsure takes the
+/// blurred screen around the hit at half weight, as the water's own colour
+/// there would outline the occluder in light streaks.
+///
+/// Off screen or behind the eye, the hit takes what the camera last saw in its
+/// direction: each pass first stores, for every cell of a grid of world
+/// directions (azimuth about world up by elevation) that lies on screen, the
+/// scene colour and world position of the surface shown there, or for a cell
+/// that shows sky its colour and the camera's position, so the cells off
+/// screen keep what was seen while they were on. Looking down at water puts
+/// most of what it mirrors (trees, cliffs, the far shore) above the screen's
+/// top edge; without the grid those reflections vanish as the camera tilts.
+/// The cell's colour counts only where its surface lies at the hit, within a
+/// tolerance wide enough for the few meters the camera moves as it swings
+/// round the party; else, or where the camera never looked, the pixel keeps
+/// the water's own colour. Toward the screen's edges the screen's colour gives
+/// way to the grid's, and the weight fades at the depth tolerance, so the
+/// regions have no hard borders. A camera cut, a map change being one, empties
+/// the grid, as it then holds another place.
+///
+/// Water mirrors about world up, so the slightly tilted triangles of a level
+/// stretch mirror one continuous image, with no seam at each polygon edge. The
+/// water's ripples, read as the slope of its own colour around the pixel, tilt
+/// the mirror by up to about a degree before the ray is cast, so the
 /// reflection breaks up as on rippled water, across silhouettes too; a flat
 /// mirror copies upright trunks and posts into sharp stripes over the moving
-/// water. A
-/// ray that hits nothing takes the sky where its direction projects on
+/// water.
+///
+/// A ray that hits nothing takes the sky where its direction projects on
 /// screen. The far scenery (the hills, a lone tree out at sea) is not in the
 /// traced scene and the depth buffer holds it as sky, so its reflection is
 /// this lookup, and it lies where the mirrored direction points, above the
@@ -487,16 +499,17 @@ fn after_flush(ctx: &Context, first: bool) {
 /// camera moves 10 to 20 m from where it saw them, as that scenery is not
 /// infinitely far; toward the screen's edges the screen gives way to them.
 /// Where neither holds sky, it takes a running average of the sky pixels in
-/// the top of the frame, which a camera cut empties with the grid. Where
-/// that holds none either, in a cave or a room, the pixel keeps the water's
-/// own colour.
-/// It is mixed into the water's colour by Schlick's Fresnel with water's
-/// reflectance of 0.02 head on, so looking down the water keeps the game's
-/// look and at grazing angles it mirrors, and faded out as the surface turns
-/// steep (rapids, falls), whose white water does not mirror. Only the water
-/// pixels are read and written, into an output holding a copy of the scene
-/// colour's rectangle, which is copied back over the scene colour, so the
-/// effects and post-processing after it draw on top.
+/// the top of the frame, which a camera cut empties with the grid. Where that
+/// holds none either, in a cave or a room, the pixel keeps the water's own
+/// colour.
+///
+/// The mirrored colour is mixed into the water's colour by Schlick's Fresnel
+/// with water's reflectance of 0.02 head on, so looking down the water keeps
+/// the game's look and at grazing angles it mirrors, and faded out as the
+/// surface turns steep (rapids, falls), whose white water does not mirror.
+/// Only the water pixels are read and written, into an output holding a copy
+/// of the scene colour's rectangle, which is copied back over the scene
+/// colour, so the effects and post-processing after it draw on top.
 ///
 /// The backdrop's sea is a second water scene in the same structure, under
 /// its own instance mask. Hooks before and after the backdrop's call record
