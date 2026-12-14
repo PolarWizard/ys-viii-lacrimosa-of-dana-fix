@@ -2444,6 +2444,7 @@ impl Tracer {
         let mut kept = 0u32;
         let wide_view = camera_view.map(|v| v.map(f64::from)).unwrap_or_default();
         let mut records: Vec<LeafRecord> = Vec::new();
+        let leaves = leaves_traced();
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
         for (draw, last, _) in self.kept.values() {
@@ -2458,6 +2459,8 @@ impl Tracer {
             let facing = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE;
             let (index, mask, flags) = match (&draw.leaf, mesh.leaf.clone()) {
                 (None, _) => (mesh.index, skin::STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty()),
+                // A leaf kept from before the last pass that traces leaves went off.
+                (Some(_), _) if !leaves => continue,
                 (Some(leaf), Some((_, _, vertices, indices))) => {
                     // Its alpha entry went to another texture: it waits for its next draw.
                     let Some(alpha) = self.cutouts.alpha(leaf) else { continue };
