@@ -18,32 +18,26 @@ use std::time::{Duration, Instant};
 use ash::vk::{self, Handle};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows::core::{GUID, w};
+use windows::core::{IUnknown, IUnknown_Vtbl, Interface, interface, w};
 
 use crate::utils::{ModuleInfo, log, log_error, log_warn};
 
-/// `IDXGIVkInteropDevice`: DXVK's interface for running Vulkan work on the
-/// device behind a D3D11 device.
-const INTEROP_DEVICE: GUID = GUID::from_u128(0xe2ef5fa5_dc21_4af7_90c4_f67ef6a09323);
-
-/// The methods of `IDXGIVkInteropDevice` after `IUnknown`, in vtable order.
-#[repr(C)]
-struct InteropVtbl {
-    query_interface: usize,
-    add_ref: usize,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    get_vulkan_handles: unsafe extern "system" fn(*mut c_void, *mut vk::Instance, *mut vk::PhysicalDevice, *mut vk::Device),
-    get_submission_queue: unsafe extern "system" fn(*mut c_void, *mut vk::Queue, *mut u32),
-    transition_surface_layout: unsafe extern "system" fn(*mut c_void, *mut c_void, *const vk::ImageSubresourceRange, vk::ImageLayout, vk::ImageLayout),
-    flush_rendering_commands: unsafe extern "system" fn(*mut c_void),
-    lock_submission_queue: unsafe extern "system" fn(*mut c_void),
-    release_submission_queue: unsafe extern "system" fn(*mut c_void),
+/// DXVK's interface for running Vulkan work on the device behind a D3D11
+/// device, with its methods in vtable order.
+#[interface("e2ef5fa5-dc21-4af7-90c4-f67ef6a09323")]
+unsafe trait IDXGIVkInteropDevice: IUnknown {
+    fn get_vulkan_handles(&self, instance: *mut vk::Instance, physical_device: *mut vk::PhysicalDevice, device: *mut vk::Device);
+    fn get_submission_queue(&self, queue: *mut vk::Queue, family: *mut u32);
+    fn transition_surface_layout(&self, surface: *mut c_void, range: *const vk::ImageSubresourceRange, from: vk::ImageLayout, to: vk::ImageLayout);
+    fn flush_rendering_commands(&self);
+    fn lock_submission_queue(&self);
+    fn release_submission_queue(&self);
 }
 
 /// DXVK's device as Vulkan handles, with its interop interface for queue
 /// access.
 pub struct Interop {
-    this: usize,
+    this: IDXGIVkInteropDevice,
     pub instance: vk::Instance,
     pub physical_device: vk::PhysicalDevice,
     pub device: vk::Device,
@@ -51,31 +45,32 @@ pub struct Interop {
     pub queue_family: u32,
 }
 
-impl Interop {
-    fn vtbl(&self) -> &InteropVtbl {
-        unsafe { &**(self.this as *const *const InteropVtbl) }
-    }
+// DXVK counts the interface's references atomically and takes its own locks
+// in the methods; the layout and flush calls come from the thread that
+// renders, as the game's own D3D11 calls do.
+unsafe impl Send for Interop {}
+unsafe impl Sync for Interop {}
 
+impl Interop {
     /// Runs `f` with DXVK's submission queue to itself.
     pub fn with_queue<T>(&self, f: impl FnOnce() -> T) -> T {
-        let this = self.this as *mut c_void;
-        unsafe { (self.vtbl().lock_submission_queue)(this) };
+        unsafe { self.this.lock_submission_queue() };
         let result = f();
-        unsafe { (self.vtbl().release_submission_queue)(this) };
+        unsafe { self.this.release_submission_queue() };
         result
     }
 
     /// Submits DXVK's recorded D3D11 work, so Vulkan work submitted after it
     /// runs after it.
     pub fn flush(&self) {
-        unsafe { (self.vtbl().flush_rendering_commands)(self.this as *mut c_void) };
+        unsafe { self.this.flush_rendering_commands() };
     }
 
     /// Records, in DXVK's D3D11 work, a layout change of the image behind an
     /// `IDXGIVkInteropSurface`.
     fn transition(&self, surface: usize, aspect: vk::ImageAspectFlags, from: vk::ImageLayout, to: vk::ImageLayout) {
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
-        unsafe { (self.vtbl().transition_surface_layout)(self.this as *mut c_void, surface as *mut c_void, &range, from, to) };
+        unsafe { self.this.transition_surface_layout(surface as *mut c_void, &range, from, to) };
     }
 
     /// Submits `cmd`, which uses `images` in GENERAL, after DXVK's work so
@@ -191,16 +186,12 @@ pub fn after_device_creation(device: *mut c_void) {
         }
         return;
     }
-    let mut this: *mut c_void = std::ptr::null_mut();
-    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
-        unsafe { std::mem::transmute(**(device as *const *const usize)) };
-    if unsafe { query(device, &INTEROP_DEVICE, &mut this) } < 0 || this.is_null() {
+    let Some(this) = unsafe { IUnknown::from_raw_borrowed(&device) }.and_then(|device| device.cast::<IDXGIVkInteropDevice>().ok()) else {
         log_error("rt: the D3D11 device has no DXVK interop interface");
         return;
-    }
-    let vtbl = unsafe { &**(this as *const *const InteropVtbl) };
+    };
     let mut interop = Interop {
-        this: this as usize,
+        this,
         instance: vk::Instance::null(),
         physical_device: vk::PhysicalDevice::null(),
         device: vk::Device::null(),
@@ -208,12 +199,11 @@ pub fn after_device_creation(device: *mut c_void) {
         queue_family: 0,
     };
     unsafe {
-        (vtbl.get_vulkan_handles)(this, &mut interop.instance, &mut interop.physical_device, &mut interop.device);
-        (vtbl.get_submission_queue)(this, &mut interop.queue, &mut interop.queue_family);
+        interop.this.get_vulkan_handles(&mut interop.instance, &mut interop.physical_device, &mut interop.device);
+        interop.this.get_submission_queue(&mut interop.queue, &mut interop.queue_family);
     }
     if interop.device.as_raw() != vulkan::ray_tracing_device() {
         log_error("rt: DXVK's device is not the one created with ray tracing");
-        unsafe { (vtbl.release)(this) };
         return;
     }
     log(&format!("rt: DXVK device {:#x}, queue family {}", interop.device.as_raw(), interop.queue_family));

@@ -40,6 +40,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# The paths `windows::core::interface` expands to name this crate.
+windows-core = "0.62"
 
 # The signature scan runs once per signature at startup; an optimized memchr
 # keeps it fast in debug builds too.

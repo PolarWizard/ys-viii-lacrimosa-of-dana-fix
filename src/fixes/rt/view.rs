@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_NUMPAD6, VK_PRIOR};
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
 use super::gpu::{Buffer, Res, err};
 use super::timing::{self, Timing};
@@ -46,10 +46,25 @@ const COMPOSITE_SHADER: &[u8] = include_bytes!("shaders/composite.spv");
 /// per unit): how far an occluder darkens a point.
 const AO_RADIUS: f32 = 2.0;
 
-/// `IDXGIVkInteropBuffer` and `IDXGIVkInteropSurface`: DXVK's Vulkan handles
-/// behind a D3D11 buffer or texture.
-const INTEROP_BUFFER: GUID = GUID::from_u128(0x0493ad63_b9db_40d6_a5fa_33629de9d66b);
-const INTEROP_SURFACE: GUID = GUID::from_u128(0x5546cf8c_77e7_4341_b05d_8d4d5000e77d);
+/// DXVK's Vulkan handles behind a D3D11 buffer and behind a D3D11 texture,
+/// with their methods in vtable order.
+#[interface("0493ad63-b9db-40d6-a5fa-33629de9d66b")]
+unsafe trait IDXGIVkInteropBuffer: IUnknown {
+    fn get_device(&self, device: *mut *mut c_void) -> HRESULT;
+    fn get_vulkan_buffer_info(
+        &self,
+        address: *mut vk::DeviceAddress,
+        buffer: *mut vk::Buffer,
+        offset: *mut vk::DeviceSize,
+        info: *mut vk::BufferCreateInfo<'static>,
+    ) -> HRESULT;
+}
+
+#[interface("5546cf8c-77e7-4341-b05d-8d4d5000e77d")]
+unsafe trait IDXGIVkInteropSurface: IUnknown {
+    fn get_device(&self, device: *mut *mut c_void) -> HRESULT;
+    fn get_vulkan_image_info(&self, image: *mut vk::Image, layout: *mut vk::ImageLayout, info: *mut vk::ImageCreateInfo<'static>) -> HRESULT;
+}
 
 /// The most instances one frame's scene holds, drawn and kept.
 const MAX_INSTANCES: u32 = 16384;
@@ -272,22 +287,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The function at slot `index` of a COM object's vtable.
-unsafe fn method<F: Copy>(this: *mut c_void, index: usize) -> F {
-    unsafe { std::mem::transmute_copy(&*(*(this as *const *const usize)).add(index)) }
-}
-
-unsafe fn release(this: *mut c_void) {
-    unsafe { method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 2)(this) };
-}
-
 /// How many references a COM object has: `Release` returns the count left
 /// after the `AddRef` before it.
 unsafe fn references(object: &ID3D11Buffer) -> u32 {
-    let this = object.as_raw();
+    let (this, unknown) = (object.as_raw(), <&IUnknown>::from(object).vtable());
     unsafe {
-        method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 1)(this);
-        method::<unsafe extern "system" fn(*mut c_void) -> u32>(this, 2)(this)
+        (unknown.AddRef)(this);
+        (unknown.Release)(this)
     }
 }
 
@@ -1054,12 +1060,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 
 /// DXVK's Vulkan buffer and offset behind a D3D11 buffer.
 unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
-    let mut interop = std::ptr::null_mut();
-    unsafe { buffer.query(&INTEROP_BUFFER, &mut interop) }.ok().ok()?;
-    type Info = unsafe extern "system" fn(*mut c_void, *mut vk::DeviceAddress, *mut vk::Buffer, *mut vk::DeviceSize, *mut vk::BufferCreateInfo) -> HRESULT;
+    let interop = buffer.cast::<IDXGIVkInteropBuffer>().ok()?;
     let (mut address, mut handle, mut offset, mut info) = (0, vk::Buffer::null(), 0, vk::BufferCreateInfo::default());
-    let got = unsafe { method::<Info>(interop, 4)(interop, &mut address, &mut handle, &mut offset, &mut info) };
-    unsafe { release(interop) };
+    let got = unsafe { interop.get_vulkan_buffer_info(&mut address, &mut handle, &mut offset, &mut info) };
     got.is_ok().then_some((handle, offset))
 }
 
@@ -1288,7 +1291,7 @@ struct Fresh {
 /// DXVK's Vulkan image behind a D3D11 texture, through its
 /// `IDXGIVkInteropSurface`, released when dropped.
 struct Surface {
-    this: usize,
+    this: IDXGIVkInteropSurface,
     image: vk::Image,
     layout: vk::ImageLayout,
     usage: vk::ImageUsageFlags,
@@ -1297,18 +1300,16 @@ struct Surface {
 
 impl Surface {
     unsafe fn of(texture: &ID3D11Texture2D) -> Res<Self> {
-        let mut this = std::ptr::null_mut();
-        unsafe { texture.query(&INTEROP_SURFACE, &mut this) }.ok().map_err(|e| format!("no DXVK surface: {e}"))?;
-        type Info = unsafe extern "system" fn(*mut c_void, *mut vk::Image, *mut vk::ImageLayout, *mut vk::ImageCreateInfo) -> HRESULT;
+        let this = texture.cast::<IDXGIVkInteropSurface>().map_err(|e| format!("no DXVK surface: {e}"))?;
         let mut surface = Surface {
-            this: this as usize,
+            this,
             image: vk::Image::null(),
             layout: vk::ImageLayout::UNDEFINED,
             usage: vk::ImageUsageFlags::empty(),
             format: vk::Format::UNDEFINED,
         };
         let mut info = vk::ImageCreateInfo::default();
-        unsafe { method::<Info>(this, 4)(this, &mut surface.image, &mut surface.layout, &mut info) }
+        unsafe { surface.this.get_vulkan_image_info(&mut surface.image, &mut surface.layout, &mut info) }
             .ok()
             .map_err(|e| format!("GetVulkanImageInfo: {e}"))?;
         surface.usage = info.usage;
@@ -1318,7 +1319,7 @@ impl Surface {
 
     /// The image as a pass hands it to [`Interop::submit_after_dxvk`].
     fn lent(&self) -> Lent {
-        Lent { surface: self.this, aspects: self.aspects(), layout: self.layout }
+        Lent { surface: self.this.as_raw() as usize, aspects: self.aspects(), layout: self.layout }
     }
 
     /// The image's aspects, for layout changes.
@@ -1329,12 +1330,6 @@ impl Surface {
             F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
             _ => vk::ImageAspectFlags::COLOR,
         }
-    }
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        unsafe { release(self.this as *mut c_void) };
     }
 }
 
