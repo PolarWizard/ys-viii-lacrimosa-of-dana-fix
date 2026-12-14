@@ -339,7 +339,20 @@ impl Registry {
     ///
     /// Every registered root is a live node, and `live` are live actors.
     unsafe fn blend(&mut self, alpha: f32, live: &[usize]) {
-        let Self { roots, scratch, stack, epoch, stats, actors, picked, held, open, open_actors, .. } = self;
+        unsafe {
+            self.pick(live);
+            self.apply(alpha, live);
+        }
+    }
+
+    /// Fills `picked` with the roots to blend and `held` with the roots
+    /// drawn as the step left them past the move and turn limit.
+    ///
+    /// # Safety
+    ///
+    /// As for `blend`.
+    unsafe fn pick(&mut self, live: &[usize]) {
+        let Self { roots, scratch, stack, epoch, stats, actors, picked, held, .. } = self;
         picked.clear();
         held.clear();
         for (&root, r) in roots.iter_mut() {
@@ -392,7 +405,16 @@ impl Registry {
             }
         }
         stats.held += held.len() as u32;
+    }
 
+    /// Writes the blend over every picked root and over the actors that
+    /// own them.
+    ///
+    /// # Safety
+    ///
+    /// As for `blend`.
+    unsafe fn apply(&mut self, alpha: f32, live: &[usize]) {
+        let Self { roots, stats, actors, picked, open, open_actors, .. } = self;
         // Every root is saved before any is written: a matrix that two walks
         // reach is then saved as the step left it both times.
         for root in picked.iter() {
