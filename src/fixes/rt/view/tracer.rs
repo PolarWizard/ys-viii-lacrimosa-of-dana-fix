@@ -768,6 +768,9 @@ impl Tracer {
             unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
             let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
             let surface = unsafe { Surface::of(&texture) }?;
+            if !surface.usage.contains(vk::ImageUsageFlags::STORAGE) {
+                return Err("a traced image cannot be written by a shader".into());
+            }
             let view = unsafe {
                 self.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
