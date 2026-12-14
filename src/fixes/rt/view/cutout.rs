@@ -247,6 +247,7 @@ impl Cutouts {
         self.frame += 1;
         // Cut-out textures not reported yet, with their draws and indices.
         let mut first: Vec<(ID3D11Texture2D, Mark, u32, u32)> = Vec::new();
+        let leaves = super::leaves_traced();
         draws.retain_mut(|draw| {
             let Some((texture, reference)) = &draw.texture else {
                 if draw.foliage {
@@ -269,6 +270,11 @@ impl Cutouts {
                 return !draw.leaf_only;
             }
             if draw.leafy {
+                // No pass that is on traces leaves: it is left out, unreported.
+                if !leaves {
+                    self.left_out += 1;
+                    return false;
+                }
                 draw.leaf = self.leaf(d, texture, mark);
                 if draw.leaf.is_some() {
                     return true;

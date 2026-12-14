@@ -360,6 +360,13 @@ fn tracing() -> bool {
     VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting()
 }
 
+/// Whether a pass whose rays test the leaves is on: the sun's, the water's
+/// reflected ones and the debug view's. The occlusion's rays pass the
+/// leaves, so with it alone no leaf is captured, copied or built.
+fn leaves_traced() -> bool {
+    VIEW.load(Relaxed) || shadow::on() || water::reflecting()
+}
+
 /// Whether the hook that puts the fog into the normals target is in.
 static FOG_HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -839,6 +846,9 @@ unsafe fn capture(r: usize, entry: usize) {
             }
             front_ccw = desc.FrontCounterClockwise.as_bool();
         }
+        if leaf_only && !leaves_traced() {
+            return;
+        }
         if !far && (SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none())) {
             SCENE_VIEW.set(colour.as_raw() as usize);
             let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
@@ -909,7 +919,7 @@ unsafe fn capture(r: usize, entry: usize) {
 unsafe fn record_group(ctx: &Context) {
     let holder = ctx.rdx as usize;
     let (buffer, size) = (unsafe { read::<usize>(holder) }, ctx.r9 as u32 as usize);
-    if buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
+    if !leaves_traced() || buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
         return;
     }
     let records = unsafe { std::slice::from_raw_parts(ctx.r8 as *const u8, size) };
