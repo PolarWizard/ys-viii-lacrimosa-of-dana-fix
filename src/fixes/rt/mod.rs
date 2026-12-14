@@ -290,7 +290,10 @@ static HBAO: OnceLock<Option<Command>> = OnceLock::new();
 unsafe extern "system" fn hbao(renderer: usize, entry: usize, c: usize, d: usize) -> usize {
     // A command replayed while the install still runs waits for it to store the original.
     let original = HBAO.wait().expect("rt: detoured without an original");
-    super::profile::time_hbao(|| view::around_hbao(renderer, entry, || unsafe { original(renderer, entry, c, d) }))
+    let command = || view::around_hbao(renderer, entry, || unsafe { original(renderer, entry, c, d) });
+    #[cfg(feature = "dev-keys")]
+    let command = || super::profile::time_hbao(command);
+    command()
 }
 
 /// Detours the game's HBAO+ command, once, so every replayed command of type

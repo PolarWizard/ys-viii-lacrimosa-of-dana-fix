@@ -146,6 +146,7 @@ fn main(this_module: HMODULE) {
         report("settings (written with the system save)", fixes::settings::save_with_system_save(&module));
         report("settings (beside the exe)", fixes::settings::keep_beside_exe(&module));
         report("heap (arena fill)", fixes::heap::skip_arena_zero_fill(&module));
+        #[cfg(feature = "dev-keys")]
         report("profile", fixes::profile::install(&module));
         report("gpu (shadow depth only, minimap)", fixes::gpu::install(&module));
         report("occlusion (late queries)", fixes::occlusion::read_late(&module));

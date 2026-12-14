@@ -65,6 +65,7 @@ pub mod loading;
 pub mod menus;
 pub mod occlusion;
 pub mod pad;
+#[cfg(feature = "dev-keys")]
 pub mod profile;
 pub mod prompts;
 pub mod quickboot;
