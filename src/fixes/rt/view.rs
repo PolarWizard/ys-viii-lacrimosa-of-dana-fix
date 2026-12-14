@@ -1044,11 +1044,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             AO.store(false, Relaxed);
             shadow::off();
             water::REFLECT.store(false, Relaxed);
-            if let Some(tracer) = slot.as_ref() {
-                let _ = water::settle(&tracer.device);
+            if let (Some(tracer), Some(interop)) = (slot.take(), INTEROP.get()) {
+                tracer.shut(interop);
             }
-            // shortcut: leaks the tracer, Vulkan and D3D11 objects alike, as work it submitted may still use them; a one-off leak after an error.
-            std::mem::forget(slot.take());
         }
     });
     result
@@ -1440,6 +1438,7 @@ struct Tracer {
     /// passes since may still trace it.
     dead_untraced: bool,
     tlas: vk::AccelerationStructureKHR,
+    tlas_storage: Buffer,
     tlas_scratch: Buffer,
     instances: Buffer,
     set: vk::DescriptorSet,
@@ -1645,6 +1644,7 @@ impl Tracer {
             dead: Vec::new(),
             dead_untraced: false,
             tlas,
+            tlas_storage,
             tlas_scratch,
             instances,
             set,
@@ -1664,6 +1664,40 @@ impl Tracer {
             timing,
             skins,
         })
+    }
+
+    /// Ends the tracer after an error. Once DXVK's queue is idle, nothing
+    /// submitted uses its objects or the mask and water passes', which trace
+    /// its scene, so what holds video memory or the game's buffers and
+    /// textures is freed: the blocks, the scene, the alpha table, the traced
+    /// images, and those passes' own.
+    // shortcut: the pipelines, pools, layouts, samplers and fences are not freed, a one-off leak after an error.
+    fn shut(mut self, vk_: &Interop) {
+        let d = self.device.clone();
+        if let Err(e) = vk_.with_queue(|| unsafe { d.queue_wait_idle(vk_.queue) }) {
+            // shortcut: leaks the tracer, Vulkan and D3D11 objects alike, as work it submitted may still use them; a one-off leak after an error.
+            log_error(&format!("rt: the queue did not go idle ({e:?}); the traced scene stays allocated"));
+            std::mem::forget(self);
+            return;
+        }
+        drop(water::to_build());
+        unsafe {
+            water::release(&d, &self.accel);
+            shadow::release();
+            for view in self.views.drain(..).chain(self.output.iter().flat_map(Output::images).map(|image| image.view)) {
+                d.destroy_image_view(view, None);
+            }
+            let structures = self.meshes.values().map(|mesh| mesh.structure).chain(self.dead.iter().map(|dead| dead.0));
+            for structure in structures.chain([self.tlas]) {
+                self.accel.destroy_acceleration_structure(structure, None);
+            }
+            let blocks = self.blocks.drain(..).chain(self.leaf_blocks.drain(..)).map(|block| block.buffer);
+            for buffer in blocks.chain(self.temp.drain(..)).chain([self.records, self.instances, self.tlas_storage, self.tlas_scratch]) {
+                buffer.destroy(&d);
+            }
+            self.cutouts.release(&d);
+            self.skins.destroy(&d, &self.accel);
+        }
     }
 
     /// Waits for the last frame's work, then takes its texture measures and

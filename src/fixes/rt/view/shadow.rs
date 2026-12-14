@@ -177,6 +177,15 @@ pub(super) fn settle_all() -> Res<()> {
     })
 }
 
+/// Frees the mask, after an error of the tracer's; the GPU must be done with
+/// every mask pass.
+pub(super) unsafe fn release() {
+    let masker = MASKER.with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    if let Some(masker) = masker {
+        unsafe { masker.release() };
+    }
+}
+
 /// Settles the mask passes that are done, without waiting for the others, so
 /// the shadow map they hold is let go when no pass follows.
 pub(super) fn settle_done() {
@@ -654,6 +663,17 @@ impl Masker {
         })
     }
 
+    /// Frees the views of the mask and of the slots' shadow maps, and lets
+    /// go of the mask's textures and the constant buffers; the GPU must be
+    /// done with every mask pass.
+    // shortcut: the pipelines, pools, layout, sampler and fences are not freed, a one-off leak after an error.
+    unsafe fn release(mut self) {
+        let views = self.slots.iter_mut().filter_map(|slot| Some(slot.shadow_view.take()?.0)).chain(self.mask.iter().flat_map(Mask::images).map(|image| image.view));
+        for view in views {
+            unsafe { self.device.destroy_image_view(view, None) };
+        }
+    }
+
     /// Waits for slot `i`'s submission, if any, adds up its GPU time, logged
     /// every 5 seconds, and frees its shadow map view.
     fn settle(&mut self, i: usize) -> Res<()> {
@@ -986,8 +1006,13 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             Err(e) => {
                 log_error(&format!("rt: shadows off: {e}"));
                 off();
-                // shortcut: leaks the masker, Vulkan and D3D11 objects alike, as a mask pass may still be writing the mask; a one-off leak after an error.
-                MASKER.with(|m| std::mem::forget(m.borrow_mut().take()));
+                // Its passes in flight write the mask and trace the scene.
+                // While one cannot be waited for the masker stays, so each
+                // free of the tracer's that settles them first fails too.
+                let done = MASKER.with(|m| m.borrow_mut().take_if(|masker| (0..2).all(|i| masker.settle(i).is_ok())));
+                if let Some(done) = done {
+                    done.release();
+                }
                 return Ok(());
             }
         }

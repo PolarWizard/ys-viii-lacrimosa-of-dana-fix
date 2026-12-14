@@ -328,6 +328,15 @@ impl Skins {
         })
     }
 
+    /// Frees the buffers and the bottom level; the GPU must be done with
+    /// them.
+    pub(super) unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+        unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
+        for grown in [self.input, self.palettes, self.positions, self.scratch, self.storage].into_iter().flatten() {
+            unsafe { grown.buffer.destroy(d) };
+        }
+    }
+
     /// Lets go of the last frame's draws, once it is done.
     pub(super) fn release(&mut self) {
         self.held.clear();

@@ -260,6 +260,14 @@ pub(super) fn settle(device: &ash::Device) -> Res<()> {
     WATER.with(|water| water.borrow_mut().as_mut().map_or(Ok(()), |water| water.settle(device)))
 }
 
+/// Frees the water pass's buffers and scene, after an error of the tracer's;
+/// the GPU must be done with every pass.
+pub(super) unsafe fn release(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+    if let Some(water) = WATER.with(|water| water.borrow_mut().take()) {
+        unsafe { water.release(d, accel) };
+    }
+}
+
 /// Settles the water passes that are done, without waiting for the others,
 /// so the game's textures they hold are let go when no pass follows.
 pub(super) fn settle_done(d: &ash::Device, mut timing: Option<&mut Timing>) {
@@ -577,13 +585,12 @@ fn run(last: bool) {
             if let Err(e) = result {
                 log_error(&format!("rt: water reflections off: {e}"));
                 REFLECT.store(false, Relaxed);
-                // Its passes in flight use the traced images, which no
-                // settle could wait for once it is gone.
-                if let Some(water) = water.as_mut() {
-                    let _ = water.settle(&tracer.device);
+                // Its passes in flight use the traced images and the scene.
+                // While one cannot be waited for the pass stays, so each
+                // free of the tracer's that settles it first fails too.
+                if let Some(done) = water.take_if(|water| water.settle(&tracer.device).is_ok()) {
+                    unsafe { done.release(&tracer.device, &tracer.accel) };
                 }
-                // shortcut: drops the water pass without freeing its Vulkan objects, a one-off leak after an error.
-                *water = None;
             }
         });
     });
@@ -753,6 +760,7 @@ struct Water {
     /// The slot the next pass takes.
     next: usize,
     tlas: vk::AccelerationStructureKHR,
+    tlas_storage: Buffer,
     tlas_scratch: Buffer,
     /// The shader's: the running sky average, then the pass's counts. In
     /// device memory, as the shader's atomics on host memory would each cross
@@ -786,12 +794,12 @@ impl Water {
             .geometries(&geometry);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe { t.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[MAX_WATER], &mut sizes) };
-        let storage = Buffer::new(d, &t.memory, sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
+        let tlas_storage = Buffer::new(d, &t.memory, sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?;
         let tlas_scratch = Buffer::new(d, &t.memory, sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
         let tlas = unsafe {
             t.accel.create_acceleration_structure(
                 &vk::AccelerationStructureCreateInfoKHR::default()
-                    .buffer(storage.buffer)
+                    .buffer(tlas_storage.buffer)
                     .size(sizes.acceleration_structure_size)
                     .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
                 None,
@@ -889,7 +897,24 @@ impl Water {
             stamps: stamps[i],
         };
         let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_scratch, stats, sky_cleared: false, recall, recall_cuts: None, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_storage, tlas_scratch, stats, sky_cleared: false, recall, recall_cuts: None, logged: false })
+    }
+
+    /// Frees the buffers, the water scene and the slots' views; the GPU must
+    /// be done with every pass.
+    // shortcut: the pipelines, pools, layouts and fences are not freed, a one-off leak after an error.
+    unsafe fn release(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+        unsafe { accel.destroy_acceleration_structure(self.tlas, None) };
+        let mut buffers = vec![self.tlas_storage, self.tlas_scratch, self.stats, self.recall];
+        for slot in self.slots {
+            for view in slot.views {
+                unsafe { d.destroy_image_view(view, None) };
+            }
+            buffers.extend([slot.instances, slot.counts]);
+        }
+        for buffer in buffers {
+            unsafe { buffer.destroy(d) };
+        }
     }
 
     /// Waits for both slots' passes.

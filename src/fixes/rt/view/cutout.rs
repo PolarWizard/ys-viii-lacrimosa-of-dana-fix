@@ -428,6 +428,19 @@ impl Cutouts {
         Ok(())
     }
 
+    /// Frees the counters, the alpha table and the views of the textures
+    /// being measured and copied; the GPU must be done with them.
+    pub(super) unsafe fn release(self, d: &ash::Device) {
+        let views = self.measuring.iter().map(|m| m.view).chain(self.copying.iter().map(|c| c.view)).chain(self.copied.iter().map(|c| c.1));
+        for view in views {
+            unsafe { d.destroy_image_view(view, None) };
+        }
+        unsafe {
+            self.counts.destroy(d);
+            self.alphas.destroy(d);
+        }
+    }
+
     /// Marks the textures measured in the frame the GPU just finished, and
     /// frees what measuring them and copying its alphas took.
     pub(super) fn read(&mut self, d: &ash::Device) {
