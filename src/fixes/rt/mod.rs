@@ -305,8 +305,8 @@ unsafe extern "system" fn hbao(renderer: usize, entry: usize, c: usize, d: usize
 ///
 /// # How it was found
 ///
-/// `CmdCue_Execute` (0x14001dd70) replays the recorded commands on the
-/// render thread and has the one call of `Cmd14_HBAO` (0x1400175e0,
+/// `CmdCue_Execute` (0x14001dd70) replays the recorded commands on the main
+/// thread and has the one call of `Cmd14_HBAO` (0x1400175e0,
 /// `ys8.exe+0x175e0`), at 0x14001e5cf, for each command of type 0x14, with
 /// the renderer in RCX and the command's entry in RDX. `Cmd14_HBAO` reads
 /// the payload through `[RDX+8]` (0x1400175fa) and takes the payload's first

@@ -581,8 +581,8 @@ struct Slot {
     shadow_view: Option<(vk::ImageView, ID3D11Texture2D)>,
 }
 
-// The swap state belongs to the render thread, which replays the commands.
-// It is never dropped: at exit the D3D11 objects may outlive DXVK's device.
+// The swap state belongs to the main thread, which replays the commands. It
+// is never dropped: at exit the D3D11 objects may outlive DXVK's device.
 thread_local! {
     static WINDOW: RefCell<Window> = RefCell::new(Window::default());
     static PENDING: ManuallyDrop<RefCell<Option<Swapped>>> = const { ManuallyDrop::new(RefCell::new(None)) };

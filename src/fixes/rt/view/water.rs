@@ -127,8 +127,8 @@ struct Backdrop {
     made_for: Option<(u32, u32, DXGI_FORMAT)>,
 }
 
-// The render thread's, as the view's state is; never dropped, as they hold
-// D3D11 objects.
+// The main thread's, which replays the commands, as the view's state is;
+// never dropped, as they hold D3D11 objects.
 thread_local! {
     static BATCH: ManuallyDrop<RefCell<Batch>> = const { ManuallyDrop::new(RefCell::new(Batch::EMPTY)) };
     /// Water draws whose mesh the next traced frame builds.
