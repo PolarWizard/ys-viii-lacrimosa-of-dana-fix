@@ -2521,7 +2521,8 @@ impl Tracer {
             .dst_acceleration_structure(self.tlas)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.tlas_scratch.address.next_multiple_of(256) });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
-        // After the shadow mask's trace of the last top level.
+        // After every trace of the last top level (shadow mask, reflections)
+        // submitted before this build.
         barrier(Stage::ALL_COMMANDS, build);
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&range]) };
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
