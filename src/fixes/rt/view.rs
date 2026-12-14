@@ -2312,8 +2312,7 @@ impl Tracer {
             };
             let buffer = self.blocks[block].buffer.buffer;
             let offset = range.start;
-            (f.block, f.range) = (block, range);
-            f.structure = unsafe {
+            let created = unsafe {
                 accel.create_acceleration_structure(
                     &vk::AccelerationStructureCreateInfoKHR::default()
                         .buffer(buffer)
@@ -2322,8 +2321,17 @@ impl Tracer {
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
                     None,
                 )
-            }
-            .map_err(err("create bottom level"))?;
+            };
+            // The call fails only for want of memory, as a refused block does.
+            f.structure = match created {
+                Ok(structure) => structure,
+                Err(e) => {
+                    self.blocks[block].free.free_range(range);
+                    log_starved(&err("create bottom level")(e));
+                    break;
+                }
+            };
+            (f.block, f.range) = (block, range);
             f.address = unsafe {
                 accel.get_acceleration_structure_device_address(
                     &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(f.structure),
