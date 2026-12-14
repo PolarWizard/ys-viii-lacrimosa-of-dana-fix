@@ -224,8 +224,17 @@ type MeshKey = (usize, usize, u32);
 type Instance = (MeshKey, [u32; 16]);
 
 /// cb0 as recorded for each vertex shader constant binding, by (buffer,
-/// first constant).
+/// first constant), since the last replayed draw: the first record after a
+/// draw empties it. `CmdCue_Close` (0x14002e770, `ys8.exe+0x2e770`) replays
+/// the whole command list it closes and moves the constant ring on to its
+/// next buffer (`Gfx_RotateCB` 0x140027680) before it does, so no draw
+/// replayed later binds a constant recorded before that draw. The ring
+/// hands the same (buffer, first constant) out again every 16 buffers of
+/// 4096 offsets; a copy left under a key would pass for the matrices of a
+/// later draw whose own cb0 was not copied.
 static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
+/// Set by each replayed draw, so the next record starts a new list's copies.
+static REPLAYED: AtomicBool = AtomicBool::new(false);
 
 /// The instance records the game last wrote into each instance stream's
 /// vertex buffer since the last camera cut, by the buffer.
@@ -580,7 +589,11 @@ unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
         let matrices = read_mapped::<Matrices>(base + first as usize * 16);
         #[cfg(feature = "autotest")]
         check_mapped_read(&matrices, base + first as usize * 16);
-        lock(&CONSTANTS).insert((read::<usize>(next), first), matrices);
+        let mut constants = lock(&CONSTANTS);
+        if REPLAYED.swap(false, Relaxed) {
+            constants.clear();
+        }
+        constants.insert((read::<usize>(next), first), matrices);
     }
 }
 
@@ -739,6 +752,7 @@ unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Textur
 
 /// Notes a draw's mesh and matrices if it is a model the view shows.
 unsafe fn capture(r: usize, entry: usize) {
+    REPLAYED.store(true, Relaxed);
     unsafe {
         let p = read::<usize>(entry + 8);
         let [indices, primitive, stride, offset] = read::<[u32; 4]>(p);
