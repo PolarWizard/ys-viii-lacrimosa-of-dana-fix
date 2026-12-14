@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
 
 // The frame's sky colour, for reflections that leave the screen: the average
 // of the sky pixels (depth at either end of its range) on a 16x16 grid over
@@ -18,7 +20,7 @@ void main() {
     ivec2 size = textureSize(before, 0);
     ivec2 at = ivec2((vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0 * vec2(size) * vec2(1.0, 0.6));
     float z = texelFetch(depth, at, 0).r;
-    sums[gl_LocalInvocationIndex] = z <= 0.0 || z >= 1.0 ? vec4(texelFetch(before, at, 0).rgb, 1.0) : vec4(0.0);
+    sums[gl_LocalInvocationIndex] = isSky(z) ? vec4(texelFetch(before, at, 0).rgb, 1.0) : vec4(0.0);
     barrier();
     if (gl_LocalInvocationIndex == 0u) {
         vec4 total = vec4(0.0);

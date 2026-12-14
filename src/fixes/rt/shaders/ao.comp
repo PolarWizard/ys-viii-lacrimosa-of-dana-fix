@@ -2,7 +2,8 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_GOOGLE_include_directive : require
-#include "leaf.glsl"
+#define OCCLUSION
+#include "common.glsl"
 
 // Ambient occlusion by ray tracing, at half the depth buffer's resolution,
 // or a third with the debug switch. Each pixel's point is rebuilt in view
@@ -57,43 +58,15 @@ layout(binding = 6) uniform sampler2D previous;
 // and 1 in alpha where a model wrote it.
 layout(binding = 10) uniform sampler2D normals;
 
-layout(push_constant) uniform Params {
-    // The game's projection, row-vector, which GLSL's column-major mat4
-    // reads as its transpose, so clip = proj * view position here.
-    mat4 proj;
-    mat4 reproject;
-    // How far an occluder counts, in view-space units.
-    float radius;
-    // HBAO+'s occlusion scale.
-    float strength;
-    // 1 if the previous frame's average is of the frame just before.
-    uint history;
-    uint show;
-    // The frame's number, which turns the directions.
-    uint frame;
-    uint hbao;
-    // For the test harness: bit 0 casts all four rays at every point.
-    uint full;
-    // How many of the depth buffer's pixels each of these pixels spans, each
-    // way: 2, or 3 with the debug switch.
-    uint scale;
-};
-
 const uint RAYS = 4u;
 // Frames a point's average must hold before the point casts fewer rays, and
 // the open shares from which it casts one ray and two.
 const float SETTLED_FRAMES = 8.0;
 const float ONE_RAY_OPEN = 0.98;
 const float TWO_RAYS_OPEN = 0.92;
-// The custom index bit of the skinned meshes' instance.
-const uint SKINNED = 0x800000u;
-// The instance mask bit of the static meshes; the skinned instance has 0x02.
-const uint STATIC_INSTANCES = 0x01u;
-
 vec3 at(ivec2 p, ivec2 size, mat4 unproject) {
     p = clamp(p, ivec2(0), size - 1);
-    vec2 ndc = (2.0 * (vec2(p) + 0.5) / vec2(size) - 1.0) * vec2(1.0, -1.0);
-    vec4 v = unproject * vec4(ndc, texelFetch(depth, p, 0).r, 1.0);
+    vec4 v = unproject * vec4(ndcOf(p, size), texelFetch(depth, p, 0).r, 1.0);
     return v.xyz / v.w;
 }
 
@@ -112,7 +85,7 @@ void main() {
     vec3 p = at(dp, dsize, unproject);
     // The sky, at either end of the depth range, is open. Far points are
     // traced too: the traced scene holds every surface drawn, near or far.
-    if (z <= 0.0 || z >= 1.0) {
+    if (isSky(z)) {
         imageStore(occlusion, h, vec4(1.0, 60000.0, 0.0, 0.0));
         return;
     }
@@ -151,7 +124,7 @@ void main() {
     if (dot(n, p) > 0.0) {
         n = -n;
     }
-    bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED) != 0u;
+    bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED_INDEX) != 0u;
     // On a skinned mesh, the drawn normal. The target leaves its z out, so
     // it is one of two. A surface in view faces the eye's ray, not the view
     // axis: off the middle of the view, more so the wider the view is, its
@@ -173,10 +146,8 @@ void main() {
     vec3 b = cross(n, t);
 
     // The point's average in the previous frame, found as the filter pass
-    // finds it: the point moved into that frame's view, and the four pixels
-    // around it there that are at its depth, within the surface's slope over
-    // one of them. Settled if it holds enough
-    // frames and no skinned mesh was near.
+    // finds it, within the surface's slope over one of that frame's pixels.
+    // Settled if it holds enough frames and no skinned mesh was near.
     uint count = RAYS;
     if (history != 0u && !moving && (full & 1u) == 0u) {
         vec3 l = at(dp - ivec2(1, 0), dsize, unproject);
@@ -186,27 +157,8 @@ void main() {
         float sx = dp.x == 0 || (dp.x < dsize.x - 1 && abs(r.z - p.z) < abs(p.z - l.z)) ? r.z - p.z : p.z - l.z;
         float sy = dp.y == 0 || (dp.y < dsize.y - 1 && abs(d.z - p.z) < abs(p.z - u.z)) ? d.z - p.z : p.z - u.z;
         float slope = float(scale) * (abs(sx) + abs(sy));
-        vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
-        vec4 then = reproject * vec4(ndc, z, 1.0);
-        vec2 uv = then.xy / then.w * vec2(0.5, -0.5) + 0.5;
-        vec2 pos = (uv * vec2(dsize) - 0.5) / float(scale);
-        ivec2 base = ivec2(floor(pos));
-        vec2 f = pos - vec2(base);
-        // The open share, the frames and the weight of the pixels kept.
-        vec3 kept = vec3(0.0);
-        float wasMoving = 0.0;
-        for (int k = 0; k < 4; k++) {
-            ivec2 q = base + ivec2(k & 1, k >> 1);
-            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
-                continue;
-            }
-            vec4 old = texelFetch(previous, q, 0);
-            if (then.w > 0.0 && old.b > 0.0 && abs(old.g - then.w * abs(p.z)) < 0.03 * old.g + 0.05 + slope) {
-                float w = ((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y);
-                kept += vec3(old.r, old.b, 1.0) * w;
-                wasMoving = max(wasMoving, old.a);
-            }
-        }
+        float wasMoving;
+        vec3 kept = lastAverage(previous, dp, dsize, z, abs(p.z), slope, wasMoving);
         if (kept.z > 0.01 && wasMoving == 0.0 && kept.y / kept.z >= SETTLED_FRAMES) {
             float wasOpen = kept.x / kept.z;
             count = wasOpen >= ONE_RAY_OPEN ? 1u : wasOpen >= TWO_RAYS_OPEN ? 2u : RAYS;
@@ -242,7 +194,7 @@ void main() {
         while (rayQueryProceedEXT(q)) {}
         bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         open += hit ? rayQueryGetIntersectionTEXT(q, true) / radius : 1.0;
-        moving = moving || (hit && (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED) != 0u);
+        moving = moving || (hit && (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED_INDEX) != 0u);
     }
     imageStore(occlusion, h, vec4(open / float(count), abs(p.z), 1.0, float(moving)));
 }

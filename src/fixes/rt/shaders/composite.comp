@@ -1,4 +1,7 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#define OCCLUSION
+#include "common.glsl"
 
 // Ambient occlusion at full resolution: the accumulated occlusion of the
 // nearest lower-resolution pixels at the pixel's depth darkens the target's
@@ -20,30 +23,6 @@ layout(binding = 9) uniform sampler2D before;
 // fog there, as the toon-shaded characters' do.
 layout(binding = 10) uniform sampler2D normals;
 
-layout(push_constant) uniform Params {
-    mat4 proj;
-    // Current clip position (NDC and depth) to the previous frame's clip position.
-    mat4 reproject;
-    float radius;
-    float strength;
-    // 1 if the previous frame's accumulation is of the frame just before.
-    uint history;
-    // 1 shows the occlusion alone, 2 how many frames it averages, 3 the points
-    // the traced scene holds, 4 HBAO+'s occlusion alone, 5 the normals
-    // target's blue; for the test harness.
-    uint show;
-    uint frame;
-    // 1 if HBAO+ ran on the target, for the points the traced scene does not
-    // hold; 0 if the target is as before it.
-    uint hbao;
-    uint full;
-    // How many of the depth buffer's pixels each occlusion pixel spans, each
-    // way: 2, or 3 with the debug switch.
-    uint scale;
-    // 1 if the normals target's blue holds the fog's share.
-    uint fog;
-};
-
 void main() {
     ivec2 size = imageSize(result);
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -54,11 +33,10 @@ void main() {
     ivec2 dsize = textureSize(depth, 0);
     ivec2 dp = px * dsize / size;
     float z = texelFetch(depth, dp, 0).r;
-    vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
-    vec4 v = inverse(proj) * vec4(ndc, z, 1.0);
+    vec4 v = inverse(proj) * vec4(ndcOf(dp, dsize), z, 1.0);
     float viewZ = abs(v.z / v.w);
     bool alone = show != 0u;
-    if (z <= 0.0 || z >= 1.0) {
+    if (isSky(z)) {
         imageStore(result, px, alone ? vec4(1.0) : c);
         return;
     }

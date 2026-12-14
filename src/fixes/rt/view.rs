@@ -100,8 +100,15 @@ const MAX_GROUPED: usize = 4096;
 /// The vertex these families draw with: the colour's alpha at byte 43 and the
 /// texture coordinates, two floats, at byte 48.
 const LEAFY_STRIDE: u32 = 88;
-/// The instance mask bit of the leaves.
+/// The scene's instance mask bits: the static meshes, the skinned meshes'
+/// instance and the leaves. The occlusion's rays from a point on a skinned
+/// mesh trace only the static bit; a ray that tests leaves adds theirs.
+const STATIC_MASK: u8 = 0x01;
+const SKINNED_MASK: u8 = 0x02;
 const LEAF_MASK: u8 = 0x04;
+/// The custom index bit of the skinned meshes' instance, by which the
+/// occlusion tells its hits; static meshes' indices stay far below it.
+const SKINNED_INDEX: u32 = 0x80_0000;
 /// Vertex shader families whose vertices bones move, by the palette in cb1.
 const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
@@ -1340,7 +1347,7 @@ struct Mesh {
     /// Its static and water instances' custom index, which the debug view
     /// reads as a tint: how many meshes the cache held when this one
     /// entered it, so two meshes can share one once others were evicted.
-    /// Below [`skin::SKINNED_INDEX`], the bit by which the occlusion tells
+    /// Below [`SKINNED_INDEX`], the bit by which the occlusion tells
     /// the skinned instance's hits.
     index: u32,
     structure: vk::AccelerationStructureKHR,
@@ -1375,14 +1382,53 @@ struct LeafRecord {
     one_sided: u32,
 }
 
+/// The number after the first `key` in a shader's source, hexadecimal after
+/// `0x` and else decimal, so a constant both sides hold is compared when
+/// the crate is built.
+pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
+    let (source, key) = (source.as_bytes(), key.as_bytes());
+    let mut at = 0;
+    'find: while at + key.len() <= source.len() {
+        let mut i = 0;
+        while i < key.len() {
+            if source[at + i] != key[i] {
+                at += 1;
+                continue 'find;
+            }
+            i += 1;
+        }
+        at += key.len();
+        let hex = at + 1 < source.len() && source[at] == b'0' && source[at + 1] == b'x';
+        if hex {
+            at += 2;
+        }
+        let mut value = 0;
+        while at < source.len() {
+            let digit = match source[at] {
+                c @ b'0'..=b'9' => c - b'0',
+                c @ b'a'..=b'f' if hex => c - b'a' + 10,
+                _ => break,
+            };
+            value = value * if hex { 16 } else { 10 } + digit as u32;
+            at += 1;
+        }
+        return value;
+    }
+    panic!("the shader's source does not hold the constant");
+}
+
 // The shaders read these by fixed offsets: `leaf.glsl`'s `Leaf`; the push
-// constants, whose `fog` ends the composite's block and whose `records` the
-// debug view reads at `layout(offset = 168)`; and the 64-byte instances the
-// instance buffers are sized by.
+// constants, whose `records` `common.glsl` places by a `layout(offset)`;
+// and the 64-byte instances the instance buffers are sized by. They hold
+// the instance masks and the skinned index bit under their own names.
 const _: () = {
     assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24 && offset_of!(LeafRecord, one_sided) == 28);
-    assert!(offset_of!(Params, fog) == 160 && offset_of!(Params, records) == 168 && size_of::<Params>() == 176);
+    assert!(offset_of!(Params, reproject) == 64 && offset_of!(Params, radius) == 128 && offset_of!(Params, fog) == 160 && size_of::<Params>() == 176);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
+    let common = include_str!("shaders/common.glsl");
+    assert!(glsl_uint(common, "layout(offset = ") as usize == offset_of!(Params, records));
+    assert!(glsl_uint(common, "STATIC_INSTANCES = ") == STATIC_MASK as u32 && glsl_uint(common, "SKINNED_INSTANCES = ") == SKINNED_MASK as u32);
+    assert!(glsl_uint(common, "LEAF_INSTANCES = ") == LEAF_MASK as u32 && glsl_uint(common, "SKINNED_INDEX = ") == SKINNED_INDEX);
 };
 
 /// A mesh seen for the first time this frame, on its way into the cache.
@@ -1592,8 +1638,8 @@ struct Tracer {
     skins: skin::Skins,
 }
 
-/// The shaders' push constants; the debug view's take only the projection
-/// and the leaf records' device address.
+/// The shaders' push constants, `Params` in `common.glsl`; the debug view
+/// reads only the projection and the leaf records' device address.
 #[repr(C)]
 struct Params {
     projection: [f32; 16],
@@ -1607,7 +1653,7 @@ struct Params {
     full: u32,
     scale: u32,
     fog: u32,
-    /// Keeps `records` at a multiple of 8 bytes, as the debug view's `uvec2` is.
+    /// Keeps `records` at a multiple of 8 bytes.
     unused: u32,
     records: [u32; 2],
 }
@@ -2434,7 +2480,7 @@ impl Tracer {
         if let Some(address) = self.skins.prepare(&d, &accel, &self.memory, skinned, &camera_view.unwrap_or_default())? {
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
-                instance_custom_index_and_mask: vk::Packed24_8::new(skin::SKINNED_INDEX, skin::SKINNED_MASK),
+                instance_custom_index_and_mask: vk::Packed24_8::new(SKINNED_INDEX, SKINNED_MASK),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
                     vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
@@ -2462,7 +2508,7 @@ impl Tracer {
             // the texture's alpha; rays that test nothing leave its mask bit out.
             let facing = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE;
             let (index, mask, flags) = match (&draw.leaf, mesh.leaf.clone()) {
-                (None, _) => (mesh.index, skin::STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty()),
+                (None, _) => (mesh.index, STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty()),
                 // A leaf kept from before the last pass that traces leaves went off.
                 (Some(_), _) if !leaves => continue,
                 (Some(leaf), Some((_, _, vertices, indices))) => {

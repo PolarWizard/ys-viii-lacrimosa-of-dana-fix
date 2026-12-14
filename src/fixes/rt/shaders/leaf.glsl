@@ -20,10 +20,6 @@ struct Leaf {
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
 
-// The instance mask bits of the static and skinned instances, whose whole
-// triangles block a ray, and of the leaves.
-const uint SOLID_INSTANCES = 0x03u;
-const uint LEAF_INSTANCES = 0x04u;
 // The alpha from which a leaf blocks a ray: with it a traced leaf's outline
 // lies just inside the one the game draws. At a half it lies one to two
 // texels outside it, which closes the gaps between a canopy's leaves.

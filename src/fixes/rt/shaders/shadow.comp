@@ -2,6 +2,7 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
 #include "leaf.glsl"
 
 // Traces the sun's visibility on a grid over the game's target, at a share
@@ -248,7 +249,5 @@ void main() {
     if (any(greaterThanEqual(px, size))) {
         return;
     }
-    vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    vec2 ndc = (uv * 2.0 - 1.0) * vec2(1.0, -1.0);
-    imageStore(traced, px, trace(ndc, uv * vec2(info.yz)));
+    imageStore(traced, px, trace(ndcOf(px, size), (vec2(px) + 0.5) / vec2(size) * vec2(info.yz)));
 }

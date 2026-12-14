@@ -1,4 +1,7 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#define OCCLUSION
+#include "common.glsl"
 
 // Averages the traced occlusion over each 4x4 block, whose pixels took
 // different directions, among the pixels on the same surface: those whose
@@ -17,23 +20,6 @@ layout(binding = 6) uniform sampler2D previous;
 // The open share, view depth, how many frames the average holds, and 1 if
 // a skinned mesh was on or near the block.
 layout(binding = 7, rgba16f) uniform writeonly image2D accumulated;
-
-layout(push_constant) uniform Params {
-    mat4 proj;
-    // Current clip position (NDC and depth) to the previous frame's clip position.
-    mat4 reproject;
-    float radius;
-    float strength;
-    // 1 if the previous frame's accumulation is of the frame just before.
-    uint history;
-    uint show;
-    uint frame;
-    uint hbao;
-    uint full;
-    // How many of the depth buffer's pixels each of these pixels spans, each
-    // way: 2, or 3 with the debug switch.
-    uint scale;
-};
 
 // Frames past which the average stops weighting the newest less.
 const float FRAMES = 32.0;
@@ -85,33 +71,8 @@ void main() {
     if (history != 0u) {
         ivec2 dsize = textureSize(depth, 0);
         ivec2 dp = min(int(scale) * h, dsize - 1);
-        vec2 ndc = (2.0 * (vec2(dp) + 0.5) / vec2(dsize) - 1.0) * vec2(1.0, -1.0);
-        vec4 then = reproject * vec4(ndc, texelFetch(depth, dp, 0).r, 1.0);
-        vec2 uv = then.xy / then.w * vec2(0.5, -0.5) + 0.5;
-        // The previous frame's pixel q holds the depth buffer's pixel scale * q.
-        vec2 at = (uv * vec2(dsize) - 0.5) / float(scale);
-        ivec2 base = ivec2(floor(at));
-        vec2 f = at - vec2(base);
-        vec3 kept = vec3(0.0);
-        float wasMoving = 0.0;
-        for (int y = 0; y < 2; y++) {
-            for (int x = 0; x < 2; x++) {
-                ivec2 q = base + ivec2(x, y);
-                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
-                    continue;
-                }
-                vec4 old = texelFetch(previous, q, 0);
-                // The point went in at w = 1, so the previous clip w is
-                // its view depth then over its view depth now.
-                // Within a pixel's worth of the surface's slope, as the point
-                // falls between the previous frame's pixels.
-                if (then.w > 0.0 && old.b > 0.0 && abs(old.g - then.w * c.g) < 0.03 * old.g + 0.05 + abs(slope.x) + abs(slope.y)) {
-                    float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
-                    kept += vec3(old.r, old.b, 1.0) * w;
-                    wasMoving = max(wasMoving, old.a);
-                }
-            }
-        }
+        float wasMoving;
+        vec3 kept = lastAverage(previous, dp, dsize, texelFetch(depth, dp, 0).r, c.g, abs(slope.x) + abs(slope.y), wasMoving);
         if (kept.z > 0.01) {
             frames = moving == 0.0 && wasMoving > 0.0 ? 1.0 : min(kept.y / kept.z + 1.0, moving > 0.0 ? MOVING_FRAMES : FRAMES);
             open = mix(clamp(kept.x / kept.z, open - spread, open + spread), open, 1.0 / frames);
