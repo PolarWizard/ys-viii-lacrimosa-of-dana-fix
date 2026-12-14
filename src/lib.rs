@@ -169,7 +169,7 @@ fn main(this_module: HMODULE) {
         if hud_viewport {
             report("hud (fishing speed lines)", fixes::hud::widen_fishing_speed_lines(&module, w, h, region));
         }
-        report("menus (wide world map)", fixes::warp_menu::widen(&module));
+        report("menus (wide world map)", fixes::warp_menu::widen(&module, w, h));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
         report("scene (screen captures)", fixes::scene::capture_full_screen(&module, w, h));

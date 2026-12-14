@@ -5,9 +5,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::fixes::commands;
-use crate::utils::{
-    ModuleInfo, SignatureHook, detour_at, find, hook_at, log_error, pattern_scan_all, read, rip_target, write,
-};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log_error, pattern_scan_all, write};
 
 /// `FUN_140313590(menu)`: the world map's draw.
 type DrawFn = unsafe extern "system" fn(usize);
@@ -17,10 +15,12 @@ type SoftRectFn = unsafe extern "system" fn(usize, u32, f32, f32, f32, f32, f32,
 
 static DRAW: OnceLock<DrawFn> = OnceLock::new();
 static SOFT_RECT: OnceLock<SoftRectFn> = OnceLock::new();
+/// The output's layout, set before any hook goes in.
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
 
 /// Whether every hook is in.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// The menu object while its draw runs with [`wide`] on, else 0.
+/// The menu object while its draw runs, else 0.
 static MENU: AtomicUsize = AtomicUsize::new(0);
 /// The renderer R, noted when the map bodies are about to be drawn.
 static RENDERER: AtomicUsize = AtomicUsize::new(0);
@@ -28,9 +28,6 @@ static RENDERER: AtomicUsize = AtomicUsize::new(0);
 static SCOPE: AtomicBool = AtomicBool::new(false);
 /// R+0x644e8 as the open scope found it.
 static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
-/// The addresses of the output width and height globals.
-static OUTPUT_WIDTH: AtomicUsize = AtomicUsize::new(0);
-static OUTPUT_HEIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// The projections of the world view and of an area page, in the menu object.
 const WORLD_PROJECTION: usize = 0x4a8;
@@ -53,12 +50,6 @@ impl Layout {
         Self { screen: (w, h), region, side, span: 1920.0 + 2.0 * side }
     }
 
-    /// The layout of the game's current output size.
-    fn current() -> Self {
-        let (w, h) = unsafe { (read(OUTPUT_WIDTH.load(Relaxed)), read(OUTPUT_HEIGHT.load(Relaxed))) };
-        Self::of(w, h)
-    }
-
     /// A fit-rect canvas x as the canvas x whose `(x - 960) / 960` is its
     /// NDC in the full-screen view.
     fn pick_x(self, x: f32) -> f32 {
@@ -75,8 +66,7 @@ impl Layout {
 
 /// Opens the full-screen canvas: a full-screen viewport, and R+0x644e8
 /// scaled so that the 2D converters map `span` canvas units onto it.
-fn open() {
-    let layout = Layout::current();
+fn open(layout: Layout) {
     let (w, h) = layout.screen;
     let saved = commands::open_wide_canvas(RENDERER.load(Relaxed), (0, 0, w, h), layout.span);
     SAVED_SCALE.store(saved.to_bits(), Relaxed);
@@ -84,10 +74,10 @@ fn open() {
 }
 
 /// Closes the full-screen canvas, if open: the fit rect and R+0x644e8 come back.
-fn close() {
+fn close(layout: Layout) {
     if SCOPE.swap(false, Relaxed) {
         let saved = f32::from_bits(SAVED_SCALE.load(Relaxed));
-        commands::close_wide_canvas(RENDERER.load(Relaxed), Layout::current().region, saved);
+        commands::close_wide_canvas(RENDERER.load(Relaxed), layout.region, saved);
     }
 }
 
@@ -97,7 +87,7 @@ fn wide() -> bool {
 }
 
 unsafe extern "system" fn draw(menu: usize) {
-    MENU.store(if wide() { menu } else { 0 }, Relaxed);
+    MENU.store(menu, Relaxed);
     unsafe { DRAW.get().unwrap()(menu) };
     MENU.store(0, Relaxed);
 }
@@ -115,13 +105,14 @@ unsafe extern "system" fn soft_rect(
     alpha: f32,
 ) {
     let original = SOFT_RECT.get().unwrap();
-    let band = if MENU.load(Relaxed) != 0 && !SCOPE.load(Relaxed) { Layout::current().band_x(x0, x1) } else { None };
+    let layout = *LAYOUT.get().unwrap();
+    let band = if MENU.load(Relaxed) != 0 && !SCOPE.load(Relaxed) { layout.band_x(x0, x1) } else { None };
     unsafe {
         match band {
             Some((left, right)) => {
-                open();
+                open(layout);
                 original(textures, pattern, left, y0, right, y1, feather_x, feather_y, colour, alpha);
-                close();
+                close(layout);
             }
             None => original(textures, pattern, x0, y0, x1, y1, feather_x, feather_y, colour, alpha),
         }
@@ -248,14 +239,10 @@ unsafe extern "system" fn soft_rect(
 ///
 /// Each close goes in before its open, and the scope opens only once every
 /// hook is in.
-pub fn widen(module: &ModuleInfo) -> bool {
+pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const ASPECT_SIG: &str =
         "66 0F 6E 15 ?? ?? ?? ??    0F 5B D2    66 0F 6E 05 ?? ?? ?? ??    0F 5B C0    F3 0F 5E D0    F3 0F 10 0D";
-    const HEIGHT_LOAD: usize = 11;
     const AFTER_DIVIDE: usize = 26;
-    const PAGE_BODY_SIG: &str = "48 8B C4    55    53    56    57    41 54    41 55    41 56    41 57    \
-         48 8D A8 88 FB FF FF    48 81 EC 48 05 00 00";
-    const PAGE_BODY_SIZE: usize = 0x1700;
     const BODIES_SIG: &str = "41 8B 87 B0 73 2C 00    48 8B CF    89 45 A4    E8 ?? ?? ?? ??    48 8B CF    \
          E8 ?? ?? ?? ??    45 33 C9    C7 44 24 20 00 00 00 00    49 8B CE";
     const BODIES_CLOSE: usize = 29;
@@ -274,6 +261,8 @@ pub fn widen(module: &ModuleInfo) -> bool {
          41 56    41 57    48 8D AC 24 30 FE FF FF    48 81 EC D0 02 00 00    45 33 D2    0F 28 E3    0F 28 EA";
 
     let tag = "warp_menu";
+    let layout = Layout::of(w, h);
+    let _ = LAYOUT.set(layout);
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
     let aspects = pattern_scan_all(module.address, ASPECT_SIG);
     if aspects.len() != 2 {
@@ -289,8 +278,7 @@ pub fn widen(module: &ModuleInfo) -> bool {
     }) {
         return false;
     }
-    let (Some(page_body), Some(bodies), Some(project), Some(reticle), Some(pick), Some(draw_at), Some(soft_rect_at)) = (
-        site(PAGE_BODY_SIG, 0),
+    let (Some(bodies), Some(project), Some(reticle), Some(pick), Some(draw_at), Some(soft_rect_at)) = (
         site(BODIES_SIG, 0),
         site(PROJECT_SIG, PROJECT_HOOK),
         site(RETICLE_SIG, RETICLE_HOOK),
@@ -300,40 +288,32 @@ pub fn widen(module: &ModuleInfo) -> bool {
     ) else {
         return false;
     };
-    // The site inside the page body is the one that loads the output size.
-    let Some(&output) = aspects.iter().find(|&&at| (page_body..page_body + PAGE_BODY_SIZE).contains(&at)) else {
-        log_error(&format!("{tag}: no perspective site in the page body"));
-        return false;
-    };
-    OUTPUT_WIDTH.store(rip_target(output, 4, 8), Relaxed);
-    OUTPUT_HEIGHT.store(rip_target(output + HEIGHT_LOAD, 4, 8), Relaxed);
-
-    let hooks = hook_at(module, tag, project, |ctx| {
+    let Layout { side, span, .. } = layout;
+    let hooks = hook_at(module, tag, project, move |ctx| {
         let menu = MENU.load(Relaxed);
         let projection = ctx.r9 as usize;
         if menu == 0 || (projection != menu + WORLD_PROJECTION && projection != menu + PAGE_PROJECTION) {
             return;
         }
-        let Layout { side, span, .. } = Layout::current();
         let (left, right) = if SCOPE.load(Relaxed) { (0.0, span) } else { (-side, 1920.0 + side) };
         unsafe {
             write(ctx.rsp as usize + RECT_LEFT, left);
             write(ctx.rsp as usize + RECT_RIGHT, right);
         }
-    }) && hook_at(module, tag, reticle, |ctx| {
+    }) && hook_at(module, tag, reticle, move |ctx| {
         if SCOPE.load(Relaxed) {
-            ctx.xmm6.f32()[0] = Layout::current().span;
+            ctx.xmm6.f32()[0] = span;
         }
-    }) && hook_at(module, tag, pick, |ctx| {
+    }) && hook_at(module, tag, pick, move |ctx| {
         if wide() {
             let x = ctx.xmm1.f32()[0];
-            ctx.xmm1.f32()[0] = Layout::current().pick_x(x);
+            ctx.xmm1.f32()[0] = layout.pick_x(x);
         }
-    }) && hook_at(module, tag, bodies + BODIES_CLOSE, |_| close())
-        && hook_at(module, tag, bodies, |ctx| {
+    }) && hook_at(module, tag, bodies + BODIES_CLOSE, move |_| close(layout))
+        && hook_at(module, tag, bodies, move |ctx| {
             if MENU.load(Relaxed) != 0 {
                 RENDERER.store(ctx.r14 as usize, Relaxed);
-                open();
+                open(layout);
             }
         });
     if !hooks {
