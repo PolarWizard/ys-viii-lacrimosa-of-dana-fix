@@ -857,6 +857,15 @@ pub(super) struct Params {
     records: [u32; 2],
 }
 
+// The shaders' block: shadow.comp declares it whole, shadow_encode.comp only
+// `info`, at its offset.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Params, to_shadow) == 64 && offset_of!(Params, light) == 128 && offset_of!(Params, eye) == 144);
+    assert!(offset_of!(Params, info) == 160, "shadow_encode.comp reads `info` at layout(offset = 160)");
+    assert!(offset_of!(Params, records) == 176 && size_of::<Params>() == 184);
+};
+
 /// Writes `bytes` into the dynamic constant buffer `buffer`, then lets
 /// `patch` change the copy.
 unsafe fn upload(context: &ID3D11DeviceContext1, buffer: &ID3D11Buffer, bytes: &[u8], patch: impl FnOnce(&mut [u8])) -> Res<()> {
