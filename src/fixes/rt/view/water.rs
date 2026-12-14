@@ -468,8 +468,8 @@ fn after_flush(ctx: &Context, first: bool) {
 /// swings round the party; else, or where the camera never looked, the pixel
 /// keeps the water's own colour. Toward the screen's edges the screen's
 /// colour gives way to the grid's, and the weight fades at the depth
-/// tolerance, so the regions have no hard borders. A camera cut empties the
-/// grid, as it then holds another place. Water
+/// tolerance, so the regions have no hard borders. A camera cut, a map
+/// change being one, empties the grid, as it then holds another place. Water
 /// mirrors about world up, so the slightly tilted triangles of a level
 /// stretch mirror one continuous image, with no seam at each polygon edge.
 /// The water's ripples, read as the slope of its own colour around the pixel,
@@ -486,7 +486,9 @@ fn after_flush(ctx: &Context, first: bool) {
 /// camera moves 10 to 20 m from where it saw them, as that scenery is not
 /// infinitely far; toward the screen's edges the screen gives way to them.
 /// Where neither holds sky, it takes a running average of the sky pixels in
-/// the top of the frame.
+/// the top of the frame, which a camera cut empties with the grid. Where
+/// that holds none either, in a cave or a room, the pixel keeps the water's
+/// own colour.
 /// It is mixed into the water's colour by Schlick's Fresnel with water's
 /// reflectance of 0.02 head on, so looking down the water keeps the game's
 /// look and at grazing angles it mirrors, and faded out as the surface turns
@@ -769,14 +771,12 @@ struct Water {
     /// device memory, as the shader's atomics on host memory would each cross
     /// the bus, at a cost that grows with the water on screen.
     stats: Buffer,
-    /// Whether a pass has cleared the sky average yet.
-    sky_cleared: bool,
     /// What the camera has seen in each direction, for the reflections of
     /// what is off screen: per cell of [`RECALL`], 16 bytes of colour and
     /// world position, written and read by the GPU only.
     recall: Buffer,
-    /// The tracer's count of camera cuts when the recall was last emptied:
-    /// past a cut it holds another place.
+    /// The tracer's count of camera cuts when the recall and the sky average
+    /// were last emptied: past a cut they hold another place.
     recall_cuts: Option<u32>,
     logged: bool,
 }
@@ -900,7 +900,7 @@ impl Water {
             stamps: stamps[i],
         };
         let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_storage, tlas_scratch, stats, sky_cleared: false, recall, recall_cuts: None, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_storage, tlas_scratch, stats, recall, recall_cuts: None, logged: false })
     }
 
     /// Frees the buffers, the water scene and the slots' views; the GPU must
@@ -1092,9 +1092,11 @@ impl Water {
             write(7, T::COMBINED_IMAGE_SAMPLER).image_info(&far_info),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
-        // The counts start again; the sky average carries over once cleared.
-        let cleared = if std::mem::replace(&mut self.sky_cleared, true) { 16 } else { 0 };
         let forget = self.recall_cuts.replace(tracer.cuts) != Some(tracer.cuts);
+        // The counts start again; the sky average carries over, but not
+        // past a camera cut, as a cave is not under the sky of the map
+        // before it.
+        let cleared = if forget { 0 } else { 16 };
 
         // Record: copy the colour, build the water scene, trace, blit back.
         let cmd = slot.cmd;

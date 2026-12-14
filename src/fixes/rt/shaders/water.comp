@@ -30,9 +30,11 @@
 // borders. A miss takes the sky where its direction lies on screen, with the
 // far scenery the depth buffer holds as sky (the trees and hills past the
 // traced scene); else the sky the camera last saw in that direction, kept in
-// the recall too; else the frame's average sky. Toward the screen's edges
-// one gives way to the next, so the reflection of what the camera tilts off
-// stays. A miss whose start the eye cannot see takes none: at the foot of a
+// the recall too; else the running average of the sky seen since the last
+// camera cut. Toward the screen's edges one gives way to the next, so the
+// reflection of what the camera tilts off stays. Where none of the three
+// holds sky, in a cave or a room, the pixel keeps the water's own colour.
+// A miss whose start the eye cannot see takes none: at the foot of a
 // rock face rising from the water, the start lifted off the water can be
 // inside the rock, and the ray leaves the scene through its back; such a
 // pixel keeps the water's own colour, not a pale line of sky along the
@@ -57,7 +59,8 @@ layout(binding = 1) uniform accelerationStructureEXT water;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 3) uniform sampler2D before;
 layout(binding = 4, rgba8) uniform writeonly image2D target;
-// The running sky average, 0 until the sky is seen, and the counts.
+// The running sky average, 0 until the sky is seen after a camera cut, and
+// the counts.
 layout(binding = 5) buffer Stats {
     vec4 sky;
     uint pixels;
@@ -304,10 +307,9 @@ void main() {
                             rayQueryConfirmIntersectionEXT(s);
                         }
                     }
-                    // A daylight blue until the sky is seen.
-                    vec3 mirrored = sky.a == 0.0 ? vec3(0.55, 0.65, 0.80) : sky.rgb;
+                    vec3 mirrored = vec3(0.0);
                     // How much of the mirrored colour is the reflection's.
-                    float weight = 1.0;
+                    float weight = 0.0;
                     vec2 uv;
                     if (rayQueryGetIntersectionTypeEXT(s, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
                         if (COUNT) atomicAdd(counts[1], 1u);
@@ -346,14 +348,24 @@ void main() {
                         }
                     } else {
                         if (COUNT) atomicAdd(counts[3], 1u);
+                        // The recall's sky over the average, which is the
+                        // sky's only once it was seen (alpha 1, else 0), and
+                        // the screen's sky over both: each counts for what
+                        // the one over it leaves, and what none holds stays
+                        // the water's own colour.
                         vec4 earlier = recallSky(r);
-                        mirrored = mix(mirrored, earlier.rgb, earlier.a);
+                        float average = sky.a * (1.0 - earlier.a);
+                        weight = earlier.a + average;
+                        mirrored = earlier.rgb * earlier.a + sky.rgb * average;
                         if (project(vec4(r, 0.0), uv)) {
                             ivec2 at = ivec2(uv * vec2(size));
                             if (isSky(texelFetch(depth, at, 0).r)) {
-                                mirrored = mix(mirrored, texelFetch(before, at, 0).rgb, inside(uv, size));
+                                float onScreen = inside(uv, size);
+                                mirrored = mix(mirrored, texelFetch(before, at, 0).rgb, onScreen);
+                                weight = mix(weight, 1.0, onScreen);
                             }
                         }
+                        mirrored /= max(weight, 1.0e-4);
                         // The far sea lies where the screen shows nothing nearer.
                         if (!far) {
                             float reach = length(origin);

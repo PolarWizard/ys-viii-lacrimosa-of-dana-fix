@@ -3,8 +3,8 @@
 // The frame's sky colour, for reflections that leave the screen: the average
 // of the sky pixels (depth at either end of its range) on a 16x16 grid over
 // the top 60% of the copied scene colour, blended into the running average.
-// With 16 or fewer sky samples the average stays as it was; before any, it is
-// 0, which the water shader reads as its default.
+// With 16 or fewer sky samples the average stays as it was; until the sky is
+// seen after a camera cut it is 0, which the water shader reads as no sky.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 3) uniform sampler2D before;
