@@ -5,7 +5,7 @@
 //! here in a table the rays read, is solid.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use ash::vk;
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
@@ -79,13 +79,18 @@ pub(super) struct Leaf {
 /// no alpha.
 const SOLID_LEAF: Leaf = Leaf { entry: NO_ENTRY, generation: 0, size: [0; 2] };
 
-/// An alpha table entry: how many textures it has held, and the last frame
-/// a leaf used it.
+/// An alpha table entry: the generation of the texture it holds, 0 for
+/// none yet, and the last frame a leaf used it.
 #[derive(Clone, Copy, Default)]
 struct Entry {
     generation: u32,
     last_used: u32,
 }
+
+/// The generations given so far, by every table this process has made: each
+/// is given once, so a mark a texture carries from an earlier table matches
+/// no entry of a later one.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 /// A texture being measured, with its counter's texel total and the view
 /// the count reads.
@@ -333,7 +338,7 @@ impl Cutouts {
                     return None;
                 }
             };
-            let generation = self.entries[free].generation + 1;
+            let generation = GENERATION.fetch_add(1, Relaxed) + 1;
             self.entries[free].generation = generation;
             let entry = free as u16;
             set_mark(texture, Mark { entry, generation, ..old });
