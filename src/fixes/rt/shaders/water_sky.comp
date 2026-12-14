@@ -3,8 +3,10 @@
 #include "common.glsl"
 
 // The frame's sky colour, for reflections that leave the screen: the average
-// of the sky pixels (depth at either end of its range) on a 16x16 grid over
-// the top 60% of the scene colour, blended into the running average.
+// of the sky pixels (depth at either end of its range, seen above the
+// horizon) on a 16x16 grid over the top 60% of the scene colour, blended
+// into the running average. The backdrop's sea has the sky's depth too, the
+// main pass clearing depth after it, and lies below the horizon.
 // With 16 or fewer sky samples the average stays as it was; until the sky is
 // seen after a camera cut it is 0, which the water shader reads as no sky.
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -14,13 +16,24 @@ layout(binding = 5) buffer Stats {
     vec4 sky;
 };
 
+// The start of the water shader's block.
+layout(push_constant) uniform Params {
+    mat4 proj;
+    mat4 unproject;
+    // The view matrix, row-vector, read as its transpose: view[2].xyz is
+    // world up in view space.
+    mat4 view;
+};
+
 shared vec4 sums[256];
 
 void main() {
     ivec2 size = textureSize(before, 0);
     ivec2 at = ivec2((vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0 * vec2(size) * vec2(1.0, 0.6));
     float z = texelFetch(depth, at, 0).r;
-    sums[gl_LocalInvocationIndex] = isSky(z) ? vec4(texelFetch(before, at, 0).rgb, 1.0) : vec4(0.0);
+    vec4 ahead = unproject * vec4(ndcOf(at, size), 0.5, 1.0);
+    bool above = dot(ahead.xyz / ahead.w, view[2].xyz) > 0.0;
+    sums[gl_LocalInvocationIndex] = isSky(z) && above ? vec4(texelFetch(before, at, 0).rgb, 1.0) : vec4(0.0);
     barrier();
     if (gl_LocalInvocationIndex == 0u) {
         vec4 total = vec4(0.0);
