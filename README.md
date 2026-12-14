@@ -41,9 +41,7 @@
 - Logs the engine's warnings and writes fuller crash dumps
 - Shows Xbox or PlayStation button prompts to match the connected controller
 - Optionally skips the downloadable content check's screen, the logos and the title menu at launch and loads the autosave
-- Fixes the world map being squeezed horizontally
 - Fixes the journal's page turn showing the page squashed and repeated
-- Fixes the crash on opening the full-screen map on screens wider than 16:9
 
 ## Build and Install
 Requires:
