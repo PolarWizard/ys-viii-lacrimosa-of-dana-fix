@@ -1274,7 +1274,7 @@ impl Tracer {
             grouped.truncate(room);
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Relaxed) {
-                log(&format!("rt: the frame's group objects have more than {room} instances; the farthest are left out"));
+                log_warn(&format!("rt: the frame's group objects have more than {room} instances; the farthest are left out"));
             }
         }
         #[cfg(feature = "autotest")]

@@ -21,7 +21,7 @@ use super::math::vanishing;
 use super::tracer::MAX_INSTANCES;
 use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, leaves_traced, shadow, skin, tracing, water};
 use crate::fixes::grass_shadows;
-use crate::utils::{lock, log, read};
+use crate::utils::{lock, log, log_warn, read};
 
 /// Vertex shader families, the digits that start their file names, whose
 /// vertices only the world matrix moves: no bones, no instance stream.
@@ -433,7 +433,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             if stride != skin::STRIDE {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 if !LOGGED.swap(true, Relaxed) {
-                    log(&format!("rt: a skinned draw with a {stride}-byte vertex is skipped"));
+                    log_warn(&format!("rt: a skinned draw with a {stride}-byte vertex is skipped"));
                 }
                 skin::skip();
                 return;

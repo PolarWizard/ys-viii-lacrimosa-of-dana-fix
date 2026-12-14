@@ -33,7 +33,7 @@ use super::math::{invert, multiply};
 use super::tracer::{Image, Surface};
 use super::TRACER;
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, read};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
 
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
@@ -950,7 +950,7 @@ unsafe fn ensure_written(colour: &ID3D11RenderTargetView, m: &[f32; 64], filter:
             }
             if !mask_fits(target.0, target.1) {
                 if !TOO_LARGE.swap(true, Relaxed) {
-                    log(&format!("rt: a {}x{} target needs a shadow mask over D3D11's largest texture; its shadows stay the game's", target.0, target.1));
+                    log_warn(&format!("rt: a {}x{} target needs a shadow mask over D3D11's largest texture; its shadows stay the game's", target.0, target.1));
                 }
                 return Ok(false);
             }

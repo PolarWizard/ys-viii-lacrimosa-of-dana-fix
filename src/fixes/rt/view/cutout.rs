@@ -378,14 +378,14 @@ impl Cutouts {
             let Some(free) = free else {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 if !LOGGED.swap(true, Relaxed) {
-                    log(&format!("rt: the alpha table's {ENTRIES} entries are all in use; further cut-out textures' draws are left out"));
+                    log_warn(&format!("rt: the alpha table's {ENTRIES} entries are all in use; further cut-out textures' draws are left out"));
                 }
                 return None;
             };
             let (view, layout) = match level_view(d, texture, ALPHA_SIZE) {
                 Ok((view, layout, ..)) => (view, layout),
                 Err(e) => {
-                    log(&format!("rt: a cut-out texture's alpha cannot be read, its draws are left out: {e}"));
+                    log_warn(&format!("rt: a cut-out texture's alpha cannot be read, its draws are left out: {e}"));
                     set_mark(texture, Mark { entry: NEVER, ..old });
                     return None;
                 }
@@ -455,7 +455,7 @@ impl Cutouts {
                 Err(e) => {
                     static LOGGED: AtomicBool = AtomicBool::new(false);
                     if !LOGGED.swap(true, Relaxed) {
-                        log(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
+                        log_warn(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
                     }
                     // A grass shader's draw may have given it an entry, or found its alpha unreadable.
                     let old = measured(&texture).unwrap_or(Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
