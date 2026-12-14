@@ -1396,7 +1396,7 @@ impl Surface {
 
 /// A D3D11 texture the compute shaders use through DXVK's Vulkan image.
 struct Image {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     surface: Surface,
     view: vk::ImageView,
 }
@@ -1916,7 +1916,7 @@ impl Tracer {
                 )
             }
             .map_err(err("image view"))?;
-            Ok(Image { _texture: texture, surface, view })
+            Ok(Image { texture, surface, view })
         };
         let (small_width, small_height) = (width.div_ceil(scale), height.div_ceil(scale));
         let small = || image(small_width, small_height, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
@@ -2390,7 +2390,9 @@ impl Tracer {
         let mut records: Vec<LeafRecord> = Vec::new();
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
-        for (draw, _last, _) in self.kept.values() {
+        for (draw, last, _) in self.kept.values() {
+            #[cfg(not(feature = "autotest"))]
+            let _ = last;
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
             if count == MAX_INSTANCES {
                 break;
@@ -2410,7 +2412,7 @@ impl Tracer {
                 (Some(_), None) => continue,
             };
             #[cfg(feature = "autotest")]
-            if *_last != frame {
+            if *last != frame {
                 if TEST_NO_KEPT.load(Relaxed) {
                     continue;
                 }

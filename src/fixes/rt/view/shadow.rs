@@ -517,7 +517,7 @@ fn image(d: &ash::Device, device: &ID3D11Device, width: u32, height: u32, format
         )
     }
     .map_err(err("shadow image view"))?;
-    Ok(Image { _texture: texture, surface, view })
+    Ok(Image { texture, surface, view })
 }
 
 /// What the mask pass and the swaps need, made once.
@@ -726,7 +726,7 @@ impl Masker {
         let (width, height) = mask_size(target.0, target.1);
         let mask = image(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
         let mut srv = None;
-        unsafe { device.CreateShaderResourceView(&mask._texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
+        unsafe { device.CreateShaderResourceView(&mask.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
         let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
         let (tw, th) = trace_size(target.0, target.1);
         let half = || image(d, device, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
