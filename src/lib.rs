@@ -37,13 +37,14 @@ fn log_open(this_module: HMODULE, module: &ModuleInfo) {
     log("-------------------------------------");
 }
 
-/// Logs whether `fix` applied.
-fn report(fix: &str, applied: bool) {
+/// Logs whether `fix` applied, and returns `applied`.
+fn report(fix: &str, applied: bool) -> bool {
     if applied {
         log(&format!("main: {fix} applied"));
     } else {
         log_error(&format!("main: {fix} not applied -- see the lines above"));
     }
+    applied
 }
 
 /// The fit rect `(x, y, w, h)` for an output wider than 16:9, with the same
@@ -146,36 +147,43 @@ fn main(this_module: HMODULE) {
             return;
         }
         let aspect = w as f32 / h as f32;
+        let region = hud_region(w, h);
 
-        report("scene (render size)", fixes::scene::unclamp_render_size(&module));
-        report("scene (camera aspect)", fixes::scene::fix_camera_aspect(&module, aspect));
-        report("hud (map fog)", fixes::hud::fix_map_fog_extent(&module));
         report("menus (journal page turn)", fixes::menus::fix_journal_page_turn(&module, h));
 
+        // The 3D goes wide only once all it relies on is in place, each part
+        // only after the ones before it: the map fog held at 16:9, since a
+        // wide camera overruns the fog's vertex buffer, then the composite
+        // across the whole screen, after the hook that holds the 2D pass in
+        // the fit rect (or, with the HUD stretched, the fit rect spanning the
+        // screen). A miss leaves the vanilla 16:9 image.
+        let fog = report("hud (map fog)", fixes::hud::fix_map_fog_extent(&module));
+        let composite = fog
+            && if config.hud.enable {
+                fixes::commands::init(&module)
+                    && report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region))
+                    && report("scene (viewport)", fixes::scene::fix_scene_viewport(&module, w, h))
+            } else {
+                log("main: hud.enable is false in the config, the HUD is stretched across the screen");
+                report("hud (fit rect)", fixes::hud::fill_fit_rect(&module, h as f32 / w as f32))
+            };
+        if !composite {
+            log_error("main: the 3D stays 16:9, the widescreen fixes are not applied -- see the lines above");
+            return;
+        }
+        report("scene (render size)", fixes::scene::unclamp_render_size(&module));
+        report("scene (camera aspect)", fixes::scene::fix_camera_aspect(&module, aspect));
+
         if !config.hud.enable {
-            log("main: hud.enable is false in the config, the HUD is stretched across the screen");
-            report("hud (fit rect)", fixes::hud::fill_fit_rect(&module, h as f32 / w as f32));
             report("scene (title aspect)", fixes::scene::fix_title_aspect(&module, aspect));
             return;
         }
-        if !fixes::commands::init(&module) {
-            log_error("main: the viewport fixes need the command recorder, mod not fully applied");
-            return;
-        }
-        let region = hud_region(w, h);
-        report("scene (viewport)", fixes::scene::fix_scene_viewport(&module, w, h));
         report("scene (screen copy)", fixes::scene::fix_screen_copy_uv(&module, w, h));
         report("scene (title)", fixes::scene::fix_title_scene(&module, aspect, w, h, region));
-        let hud_viewport = fixes::hud::fix_hud_viewport(&module, region);
-        report("hud (viewport)", hud_viewport);
-        let world_ui = fixes::hud::fix_world_anchored_ui(&module, region);
-        report("hud (world-anchored UI)", world_ui);
-        if hud_viewport && world_ui {
+        if report("hud (world-anchored UI)", fixes::hud::fix_world_anchored_ui(&module, region)) {
             report("hud (side areas)", fixes::hud::show_world_ui_in_side_areas(&module, w, h, region));
         }
-        if hud_viewport {
-            report("hud (fishing speed lines)", fixes::hud::widen_fishing_speed_lines(&module, w, h, region));
-        }
+        report("hud (fishing speed lines)", fixes::hud::widen_fishing_speed_lines(&module, w, h, region));
         report("menus (wide world map)", fixes::warp_menu::widen(&module, w, h));
         report("cutscenes (subtitle band)", fixes::cutscenes::stretch_subtitle_band(&module, w, h, region));
         report("cutscenes (pause tint)", fixes::cutscenes::stretch_pause_tint(&module, w, h, region));
