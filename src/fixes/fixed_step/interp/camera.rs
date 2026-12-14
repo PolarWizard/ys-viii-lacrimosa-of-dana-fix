@@ -446,7 +446,10 @@ impl Channel for Camera {
 ///   CGlobal+0xdc, and B writes cur back. Between two steps without a cut
 ///   the camera turns a few degrees at most, so the component-wise blend of
 ///   the matrices is a view between the two. Shake and sway are in the
-///   matrices and blend with them.
+///   matrices and blend with them. The blend of two rotations an angle
+///   apart is shorter across the turn axis than a rotation, by up to the
+///   cosine of half the angle, so what turns the drawn view back into world
+///   space must invert its 3x3, not transpose it.
 /// - FOV: `Camera_GetFov`'s result is taken through the original at D and
 ///   A, and the blend is returned for this camera from A to B; outside the
 ///   window, and for every other camera, the original runs.

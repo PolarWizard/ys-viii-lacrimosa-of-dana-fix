@@ -81,7 +81,10 @@ layout(push_constant) uniform Params {
     // Its inverse, read the same way.
     mat4 unproject;
     // The view matrix, read the same way: view[i].xyz is world axis i in
-    // view space (view[2] world up) and view[3].xyz the translation.
+    // view space (view[2] world up) and view[3].xyz the translation. Its 3x3
+    // is a blend of two rotations while the camera turns between two game
+    // steps, shorter than a rotation across the turn axis, so world space is
+    // its inverse, not its transpose.
     mat4 view;
     // The pixels traced: origin and size.
     ivec4 rect;
@@ -177,8 +180,8 @@ vec3 blurred(ivec2 at, ivec2 size) {
 // since, by a few meters as it swings round the party, which puts the
 // surface seen in p's direction then beside p by as much.
 vec4 recall(vec3 p, float tol) {
-    mat3 toWorld = transpose(mat3(view));
-    vec3 d = toWorld * normalize(p);
+    mat3 toWorld = inverse(mat3(view));
+    vec3 d = normalize(toWorld * p);
     vec2 angle = vec2(fract(atan(d.y, d.x) / 6.2831853), asin(clamp(d.z, -1.0, 1.0)) / 3.1415927 + 0.5);
     ivec2 grid = ivec2(RECALL_WIDTH, RECALL_HEIGHT);
     ivec2 cell = min(ivec2(angle * vec2(grid)), grid - 1);
@@ -193,8 +196,8 @@ vec4 recall(vec3 p, float tol) {
 // it is not infinitely far, so a cell counts less as the camera moves away
 // from where it saw it: fully within 10 m, not at all past 20.
 vec4 recallSky(vec3 d) {
-    mat3 toWorld = transpose(mat3(view));
-    vec3 w = toWorld * d;
+    mat3 toWorld = inverse(mat3(view));
+    vec3 w = normalize(toWorld * d);
     vec3 eye = toWorld * -view[3].xyz;
     vec2 at = vec2(fract(atan(w.y, w.x) / 6.2831853), asin(clamp(w.z, -1.0, 1.0)) / 3.1415927 + 0.5)
             * vec2(RECALL_WIDTH, RECALL_HEIGHT) - 0.5;
