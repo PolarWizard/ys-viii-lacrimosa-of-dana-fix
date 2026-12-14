@@ -951,7 +951,8 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// command. Those the late passes drew after it carry the view of the frame
 /// before, not the one most of the frame's draws share ([`shared_view`]): of
 /// them the static draws go into the scene and the skinned ones are left
-/// out.
+/// out. In the first traced frame after a map change the static ones are
+/// left out too.
 ///
 /// # How it was found
 ///
@@ -968,7 +969,13 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// A static draw lies where its world matrix puts it whichever camera
 /// recorded it, so the late passes' static draws are in the scene with the
 /// camera moving as they are with it still. A skinned draw recorded with
-/// another view holds the pose of the frame before.
+/// another view holds the pose of the frame before. The recorded draws wait
+/// for the next HBAO command, and a map's load runs none, so the late
+/// passes' draws of a map's last frame are still there in the first frame
+/// of the next map, where they would stand at the old map's poses; while
+/// [`MAP_CHANGED`] is set, which [`Tracer::keep`] clears later in the same
+/// frame, only the draws recorded with the frame's own view are the new
+/// map's.
 pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) -> usize {
     if water::is_marker(entry) {
         water::run_marker(entry);
@@ -1021,8 +1028,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     // Draws after the last HBAO pass, in the late passes, were recorded with
     // the camera of the frame before. A static one lies where its world
-    // matrix puts it whichever camera recorded it; a skinned one holds the
-    // pose of the frame before and is left out.
+    // matrix puts it whichever camera recorded it, unless the map changed
+    // since; a skinned one holds the pose of the frame before and is left
+    // out.
     #[cfg(feature = "autotest")]
     let total = draws.len();
     let view = shared_view(&draws);
@@ -1040,8 +1048,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             }
         }
     }
+    let same_map = !MAP_CHANGED.load(Relaxed);
     if let Some(view) = view {
-        draws.retain(|d| d.bones.is_none() || d.matrices[16..32] == view);
+        draws.retain(|d| (same_map && d.bones.is_none()) || d.matrices[16..32] == view);
     }
     #[cfg(feature = "autotest")]
     LAST_DROPPED.store((total - draws.len()) as u32, Relaxed);
