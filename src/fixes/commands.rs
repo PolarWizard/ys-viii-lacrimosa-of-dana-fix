@@ -40,7 +40,7 @@ use std::sync::OnceLock;
 
 use grapnel::Context;
 
-use crate::utils::{ModuleInfo, hook_at, log, log_error, pattern_scan, read, rip_target, write};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write};
 
 /// R+0x644e8, f32: canvas units per back-buffer pixel, the x divisor of the
 /// 2D converters.
@@ -58,8 +58,7 @@ pub fn init(module: &ModuleInfo) -> bool {
     const RECORDER_CALL_SIG: &str = "BA 0D 00 00 00    89 81 ?? ?? ?? ??    44 8D 42 03    E8 ?? ?? ?? ??";
     const CALL_OFFSET: usize = 15;
 
-    let Some(hit) = pattern_scan(module.address, RECORDER_CALL_SIG) else {
-        log_error("commands: recorder not found");
+    let Some(hit) = find(module, &SignatureHook { tag: "commands", signature: RECORDER_CALL_SIG, offset: 0 }) else {
         return false;
     };
     let recorder = rip_target(hit + CALL_OFFSET, 1, 5);

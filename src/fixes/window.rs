@@ -6,9 +6,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::utils::{
-    ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, log_error, pattern_scan, read, write_code,
-};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, find_import, hook_at, log, read, write_code};
 
 /// Keeps the game running and audible while its window is in the background.
 ///
@@ -41,12 +39,12 @@ use crate::utils::{
 pub fn keep_running_unfocused(module: &ModuleInfo) -> bool {
     const ACTIVATE_STORE_SIG: &str = "44 89 79 10    E8 ?? ?? ?? ??    48 8B D8    80 78 61 00    0F 84";
 
-    let Some(store) = pattern_scan(module.address, ACTIVATE_STORE_SIG) else {
-        log_error("window: WM_ACTIVATEAPP store not found");
+    let tag = "window (background pause)";
+    let Some(store) = find(module, &SignatureHook { tag, signature: ACTIVATE_STORE_SIG, offset: 0 }) else {
         return false;
     };
     write_code(store, &[0x90; 4]);
-    log(&format!("window: background pause removed @ {}+{:x}", module.name, module.rva(store)));
+    log(&format!("{tag}: WM_ACTIVATEAPP store removed @ {}+{:x}", module.name, module.rva(store)));
     true
 }
 

@@ -315,6 +315,7 @@ fn aob_scan_all(data: &[u8], pattern: &[Option<u8>]) -> Vec<usize> {
 /// its only match. `None` if it has none, or, logged, if it has several: the
 /// signature was unique in the reference build, so on another build an extra
 /// match may be other code, and none of them is safe to patch.
+#[allow(dead_code)]
 pub fn pattern_scan(module: HMODULE, signature: &str) -> Option<usize> {
     match pattern_scan_all(module, signature)[..] {
         [hit] => Some(hit),

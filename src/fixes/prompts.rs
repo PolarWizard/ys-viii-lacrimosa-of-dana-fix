@@ -1,6 +1,6 @@
 //! Button prompts.
 
-use crate::utils::{ModuleInfo, SignatureHook, inject_hook, log_error, pattern_scan, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, find, inject_hook, rip_target};
 
 /// GuideType values: the `pspbtn.itp` row blocks for Xbox and PlayStation glyphs.
 static XBOX: u32 = 2;
@@ -51,8 +51,7 @@ pub fn match_controller(module: &ModuleInfo) -> bool {
     const PAD_FLAGS: usize = 0x16b2d1;
     const GUIDE_TYPE: u64 = 0xf8;
 
-    let Some(hit) = pattern_scan(module.address, CGLOBAL_LOAD_SIG) else {
-        log_error("prompts: keyboard/pad switch not found");
+    let Some(hit) = find(module, &SignatureHook { tag: "prompts", signature: CGLOBAL_LOAD_SIG, offset: 0 }) else {
         return false;
     };
     let cglobal_slot = rip_target(hit, 3, 7);

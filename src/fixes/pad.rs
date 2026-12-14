@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixes::window::game_in_front;
 use crate::utils::{
-    ModuleInfo, SignatureHook, find, find_import, hook_at, log, log_error, pattern_scan, pattern_scan_all, read,
-    write_code,
+    ModuleInfo, SignatureHook, find, find_import, hook_at, log, log_error, pattern_scan_all, read, write_code,
 };
 
 /// Gives pad rumble the strength the game asks for, instead of a scrambled
@@ -56,12 +55,12 @@ pub fn fix_rumble_strength(module: &ModuleInfo) -> bool {
     const WIDEN_SIG: &str = "0F B7 15 ?? ?? ?? ??    B9 01 01 00 00    0F B7 C1    0F AF D0";
     const IMM_OFFSET: usize = 8;
 
-    let Some(hit) = pattern_scan(module.address, WIDEN_SIG) else {
-        log_error("pad (rumble strength): 0x101 widening not found");
+    let tag = "pad (rumble strength)";
+    let Some(hit) = find(module, &SignatureHook { tag, signature: WIDEN_SIG, offset: 0 }) else {
         return false;
     };
     write_code(hit + IMM_OFFSET, &1u32.to_le_bytes());
-    log(&format!("pad (rumble strength): widening removed @ {}+{:x}", module.name, module.rva(hit)));
+    log(&format!("{tag}: widening removed @ {}+{:x}", module.name, module.rva(hit)));
     true
 }
 
@@ -104,15 +103,15 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
     const XINPUT_GAMEPAD_TRIGGER_THRESHOLD: u8 = 30;
     const JBE_SHORT: u8 = 0x76;
 
-    let Some(hit) = pattern_scan(module.address, TRIGGER_TEST_SIG) else {
-        log_error("pad (trigger threshold): trigger tests not found");
+    let tag = "pad (trigger threshold)";
+    let Some(hit) = find(module, &SignatureHook { tag, signature: TRIGGER_TEST_SIG, offset: 0 }) else {
         return false;
     };
     for test in [hit, hit + 10] {
         let disp = unsafe { read::<u8>(test + 4) };
         write_code(test, &[0x80, 0x7C, 0x24, disp, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, JBE_SHORT]);
     }
-    log(&format!("pad (trigger threshold): threshold 30 @ {}+{:x}", module.name, module.rva(hit)));
+    log(&format!("{tag}: threshold 30 @ {}+{:x}", module.name, module.rva(hit)));
     true
 }
 

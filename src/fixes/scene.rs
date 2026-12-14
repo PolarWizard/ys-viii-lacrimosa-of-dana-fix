@@ -18,7 +18,7 @@ use grapnel::Context;
 
 use crate::fixes::{commands, full_map};
 use crate::utils::{
-    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, pattern_scan_all, write_code,
+    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan_all, write_code,
 };
 
 /// Whether the full-screen map shows the live scene and its backdrop across
@@ -64,10 +64,7 @@ pub fn unclamp_render_size(module: &ModuleInfo) -> Option<impl FnOnce() + '_> {
     const CLAMP_SIG: &str = "66 0F 2F 0D ?? ?? ?? ??    76 ??    C1 E1 04    B8 39 8E E3 38";
     const JBE_OFFSET: usize = 8;
 
-    let Some(hit) = pattern_scan(module.address, CLAMP_SIG) else {
-        log_error("render_size: clamp not found");
-        return None;
-    };
+    let hit = find(module, &SignatureHook { tag: "render_size", signature: CLAMP_SIG, offset: 0 })?;
     Some(move || {
         write_code(hit + JBE_OFFSET, &[0xEB]);
         log(&format!("render_size: 16:9 clamp disabled @ {}+{:x}", module.name, module.rva(hit + JBE_OFFSET)));

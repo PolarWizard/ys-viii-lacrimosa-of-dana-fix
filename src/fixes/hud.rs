@@ -9,9 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
 
 use crate::fixes::commands::{self, side_canvas};
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{
-    ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, read, rip_target, write,
-};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, read, rip_target, write};
 
 /// The renderer R, noted at every 2D pass entry by [`fix_hud_viewport`].
 static RENDERER: AtomicUsize = AtomicUsize::new(0);
@@ -118,8 +116,8 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     const PROJECT_SIG: &str = "48 8B C4    55    48 8D 68 B9    48 81 EC D0 00 00 00    48 C7 45 0F FE FF FF FF             48 89 58 08    48 89 70 10    48 89 78 18";
     const FIELD_CAMERA: usize = 0x1e18;
 
-    let Some(hit) = pattern_scan(module.address, GAME_MAIN_STORE_SIG) else {
-        log_error("world_anchored_ui: GameMain store not found");
+    let tag = "world_anchored_ui";
+    let Some(hit) = find(module, &SignatureHook { tag, signature: GAME_MAIN_STORE_SIG, offset: 0 }) else {
         return false;
     };
     let game_main = rip_target(hit + GAME_MAIN_STORE, 3, 7);
@@ -130,7 +128,7 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     let screen_rect: &'static [f32; 4] = Box::leak(Box::new([0.0, 0.0, 1920.0 + 2.0 * side, 1080.0]));
     let screen_rect = screen_rect.as_ptr() as u64;
 
-    let sig = SignatureHook { tag: "world_anchored_ui", signature: PROJECT_SIG, offset: 0 };
+    let sig = SignatureHook { tag, signature: PROJECT_SIG, offset: 0 };
     inject_hook(module, &sig, move |ctx| {
         let rect = unsafe { *(ctx.r8 as *const [f32; 4]) };
         // The wrapper builds r/b as size * (1920/size), so allow float rounding.
