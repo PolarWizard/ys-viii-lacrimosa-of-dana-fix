@@ -71,10 +71,19 @@ unsafe fn multi_string<'a>(ptr: *const c_char) -> &'a [u8] {
 }
 
 /// Writes the section unless the same text already went to the same file.
+/// An autotest build writes nothing: the harness sets options in memory
+/// (Shadow Filtering at PC-system +0x110, Ambient Occlusion at +0x124) that
+/// are not the user's, and the save guard sees neither this file nor this
+/// call, which opens it inside kernel32.
 unsafe extern "system" fn write_section(app: *const c_char, text: *const c_char, file: *const c_char) -> i32 {
     let parts = unsafe { [CStr::from_ptr(app).to_bytes(), CStr::from_ptr(file).to_bytes(), multi_string(text)] };
     let mut last = LAST_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     if last.iter().map(Vec::as_slice).eq(parts) {
+        return 1;
+    }
+    if cfg!(feature = "autotest") {
+        log(&format!("autotest: refused WritePrivateProfileSectionA {}", unsafe { CStr::from_ptr(file) }.to_string_lossy()));
+        *last = parts.map(<[u8]>::to_vec);
         return 1;
     }
     let written = unsafe { WRITE_SECTION.get().unwrap()(app, text, file) };
