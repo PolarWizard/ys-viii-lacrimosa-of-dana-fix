@@ -759,7 +759,7 @@ unsafe fn capture(r: usize, entry: usize) {
         let (ib, vb) = (read::<usize>(p + 0x10), read::<usize>(p + 0x18));
         let (stream, instances) = (read::<usize>(r + 0x648f0), read::<i32>(r + 0x648fc));
         let instanced = stream != 0 && read::<u32>(r + 0x648f8) != 0 && instances >= 1;
-        if primitive & 0xff != 0 || offset != 0 || stride < 12 || vb == 0 || ib == 0 {
+        if primitive & 0xff != 0 || offset != 0 || indices < 3 || stride < 12 || vb == 0 || ib == 0 {
             return;
         }
         let kind = shader_kind(r);
@@ -2177,6 +2177,10 @@ impl Tracer {
             let mut buffer_desc = D3D11_BUFFER_DESC::default();
             unsafe { draw.vb.GetDesc(&mut buffer_desc) };
             let vb_size = u64::from(buffer_desc.ByteWidth);
+            // A copy of no bytes is invalid, and so is a build that reads vertex 0 of none.
+            if vb_size < u64::from(draw.stride) {
+                continue;
+            }
             let ib_size = u64::from(draw.indices) * 4;
             let vb_at = input_size;
             let ib_at = (vb_at + vb_size).next_multiple_of(256);
