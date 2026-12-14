@@ -10,7 +10,9 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, read, write};
 static RENDER_SIZE: [AtomicI32; 2] = [AtomicI32::new(1920), AtomicI32::new(1080)];
 
 /// The tallest `_ssao`: a taller render size (a render scale above 100 %)
-/// keeps its aspect at this height.
+/// keeps its aspect at this height. The game creates the three targets
+/// whatever the ambient occlusion setting, and at 15360x4320 they would hold
+/// 99.5 million pixels instead of the 24.9 million they hold at 7680x2160.
 const MAX_HEIGHT: i32 = 2160;
 
 /// The size of `_ssao`, and that of `_ssao2`/`_ssao3`.
@@ -20,8 +22,8 @@ fn buffer_sizes() -> ([i32; 2], [i32; 2]) {
     (full, full.map(|side| side / 2))
 }
 
-/// Runs the game's SSAO at the internal render size instead of a fixed
-/// 1920x1080.
+/// Runs the game's SSAO at the internal render size, up to 2160 high, instead
+/// of a fixed 1920x1080.
 ///
 /// # How it was found
 ///
