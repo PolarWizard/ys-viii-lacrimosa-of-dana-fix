@@ -1,8 +1,9 @@
 //! Sun shadows on the traced scene's surfaces through the game's own pixel
 //! shaders: for each static receiver the game draws, its shadow input is
 //! swapped for a screen-space mask that Vulkan traces, softens by the
-//! blockers' distance and encodes before the draw (Numpad 2). Numpad 3
-//! writes a test checkerboard instead.
+//! blockers' distance and encodes before the draw. On from the config; in
+//! builds with developer keys Numpad 2 switches it, and Numpad 3 writes a
+//! test checkerboard instead.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -80,7 +81,8 @@ const FILTER_MODE: usize = 0x2c;
 const PS_LEAST: usize = 0x60;
 
 /// The checkerboard test, on Numpad 3, and the traced shadows, on from the
-/// config and on Numpad 2; the test wins when both are on.
+/// config and switched with Numpad 2; the keys exist only in builds with
+/// developer keys. The test wins when both are on.
 static CHECKER: AtomicBool = AtomicBool::new(false);
 pub(super) static TRACED: AtomicBool = AtomicBool::new(false);
 static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];

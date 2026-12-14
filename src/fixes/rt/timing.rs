@@ -2,14 +2,14 @@
 //!
 //! The tracer's frame command buffer writes Vulkan timestamps at the start
 //! and after each part: the cut-out texture measure, the bottom-level builds
-//! (with their input copies), the top-level build, the trace (occlusion, or
-//! the debug view), the filter and the composite (with the blit over the
-//! target). The colour copy before HBAO+, when Delete keeps it, has two of
-//! its own. Each timestamp waits for all earlier work on the queue
-//! (`BOTTOM_OF_PIPE`), and the parts are separated by barriers, so the
-//! difference of two neighbours is the part between them. The tracer waits
-//! for its frame's fence before recording the next one, so the results are
-//! read then, without waiting.
+//! (with their input copies), the top-level build, the trace (the occlusion,
+//! or the debug view of builds with developer keys), the filter and the
+//! composite (with the blit over the target). The colour copy before HBAO+,
+//! when the debug switch on Delete keeps HBAO+, has two of its own. Each
+//! timestamp waits for all earlier work on the queue (`BOTTOM_OF_PIPE`), and
+//! the parts are separated by barriers, so the difference of two neighbours
+//! is the part between them. The tracer waits for its frame's fence before
+//! recording the next one, so the results are read then, without waiting.
 //!
 //! Every 5 s the means are logged as one `rt gpu:` line, with the CPU time
 //! `around_hbao` spends on the tracer's build, record and submit. Two shares

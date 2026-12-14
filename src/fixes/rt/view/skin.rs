@@ -117,8 +117,9 @@ const MAX_VERTICES: u32 = 2 << 20;
 /// built anew.
 const REBUILD_FRAMES: u32 = 60;
 
-/// Whether skinned meshes join the traced scene, switched with Numpad 1.
-/// With NumLock off that key is End, the HUD key.
+/// Whether skinned meshes join the traced scene: always, but for a debug
+/// switch on Numpad 1 in builds with developer keys. With NumLock off that
+/// key is End, the HUD key.
 pub static SKINNED: AtomicBool = AtomicBool::new(true);
 
 /// The palettes' largest size: 256 bones, the vertex shaders' `uBone[256]`.

@@ -1,6 +1,6 @@
-//! Ray-traced reflections on water, switched with Numpad 4: the water
-//! surfaces the game draws, found by ray tracing a scene of their own, with
-//! the static scene mirrored in them.
+//! Ray-traced reflections on water, on from the config: the water surfaces
+//! the game draws, found by ray tracing a scene of their own, with the
+//! static scene mirrored in them.
 
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;

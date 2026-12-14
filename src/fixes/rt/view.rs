@@ -1,5 +1,9 @@
-//! Ray traces the triangles the game draws: a debug view of them (Page Up),
-//! and ambient occlusion in place of HBAO+'s (Page Down).
+//! Ray tracing over the triangles the game draws. Each frame's model draws
+//! are captured into a traced scene, which the ambient occlusion traced here
+//! in place of the game's SSAO or HBAO+, the sun shadows ([`shadow`]) and
+//! the water reflections ([`water`]) trace. The `[ray_tracing]` config
+//! switches each of the three; builds with developer keys also have a debug
+//! view of the scene.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -112,15 +116,21 @@ const SKINNED_INDEX: u32 = 0x80_0000;
 /// Vertex shader families whose vertices bones move, by the palette in cb1.
 const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
+/// The debug view ([`Pass::View`]), switched with Page Up; it exists only in
+/// builds with developer keys.
 static VIEW: AtomicBool = AtomicBool::new(false);
-/// Ray-traced ambient occlusion in place of HBAO+: on from the config,
-/// switched with Page Down in builds with developer keys.
+/// Ray-traced ambient occlusion in place of the game's SSAO or HBAO+: on
+/// from the config, switched with Page Down in builds with developer keys.
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
-/// the traced scene does not hold; a debug switch on Delete.
+/// the traced scene does not hold: a debug switch on Delete, only in builds
+/// with developer keys.
 static HBAO_KEPT: AtomicBool = AtomicBool::new(false);
-/// The occlusion traced at a third of the target's resolution instead of
-/// half, softer and cheaper; a debug switch on Numpad 6.
+/// The occlusion traced and averaged at a third of the target's resolution
+/// instead of half, for less than half the rays: creases come out softer and
+/// lighter, as each occlusion pixel and each averaged block then covers one
+/// and a half times as many screen pixels in each direction. A debug switch
+/// on Numpad 6, only in builds with developer keys.
 static THIRD: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -305,9 +315,10 @@ impl Draw {
 /// Per entry of the game's shader table: 0 not seen yet, else its kind.
 static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
 
-// The draws, the scene target and the tracer belong to the render thread,
-// which records and runs the commands. They are never dropped: at exit the
-// D3D11 objects they hold may outlive DXVK's device.
+// The draws, the scene target and the tracer belong to the thread that
+// records the game's commands and replays them, the main thread. They are
+// never dropped: at exit the D3D11 objects they hold may outlive DXVK's
+// device.
 thread_local! {
     /// The model draws since the last HBAO pass.
     static DRAWS: ManuallyDrop<RefCell<Vec<Draw>>> = const { ManuallyDrop::new(RefCell::new(Vec::new())) };
@@ -691,9 +702,9 @@ fn check_mapped_read(streamed: &Matrices, at: usize) {
     }
 }
 
-/// Kinds of vertex shader: a model that only its world matrix places, a
-/// skinned model, one that draws water, the rest, a static model of the
-/// [`LEAFY_FAMILIES`], and the two grass shaders the scene takes: `45_vv`
+/// Kinds of vertex shader: a model that only its world matrix places, one
+/// the scene skips, a skinned model, one that draws water, a static model of
+/// the [`LEAFY_FAMILIES`], and the two grass shaders the scene takes: `45_vv`
 /// and `45r_vv`, which casts no shadow when a group object draws with it.
 const STATIC: u8 = 1;
 const SKIPPED: u8 = 2;
