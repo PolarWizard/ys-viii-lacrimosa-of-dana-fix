@@ -405,7 +405,9 @@ impl Cutouts {
                     if !LOGGED.swap(true, Relaxed) {
                         log(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
                     }
-                    set_mark(&texture, Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
+                    // A grass shader's draw may have given it an entry, or found its alpha unreadable.
+                    let old = measured(&texture).unwrap_or(Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
+                    set_mark(&texture, Mark { state: SOLID, ..old });
                     continue;
                 }
             };
