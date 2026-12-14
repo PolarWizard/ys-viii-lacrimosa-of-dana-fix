@@ -6,18 +6,13 @@ use std::sync::{Mutex, OnceLock};
 
 use grapnel::{Context, InlineHook, MidHook};
 use memchr::memmem;
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::{HMODULE, SYSTEMTIME};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
     VirtualProtect, VirtualQuery,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsWindowVisible,
-};
-use windows::core::BOOL;
 
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
 
@@ -231,41 +226,6 @@ pub fn readable(address: usize, len: usize) -> bool {
 pub fn rip_target(instr: usize, disp_offset: usize, instr_len: usize) -> usize {
     let disp = unsafe { read::<i32>(instr + disp_offset) };
     (instr + instr_len).wrapping_add_signed(disp as isize)
-}
-
-/// The client area, in pixels, of this process's largest visible
-/// `UnrealWindow` -- the game's main window, whose client area the game
-/// viewport fills. `None` before that window exists.
-pub fn game_window_size() -> Option<(u32, u32)> {
-    struct Search {
-        pid: u32,
-        best: Option<(u32, u32)>,
-    }
-
-    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(lparam.0 as *mut Search) };
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != search.pid || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return true.into();
-        }
-        let mut class = [0u16; 16];
-        let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-        let mut rect = RECT::default();
-        if class[..len] == *"UnrealWindow".encode_utf16().collect::<Vec<_>>()
-            && unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
-        {
-            let size = ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32);
-            if search.best.is_none_or(|(w, h)| size.0 * size.1 > w * h) {
-                search.best = Some(size);
-            }
-        }
-        true.into()
-    }
-
-    let mut search = Search { pid: unsafe { GetCurrentProcessId() }, best: None };
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.best
 }
 
 /// Returns the address and size of `module`'s `.text` section, read from its
