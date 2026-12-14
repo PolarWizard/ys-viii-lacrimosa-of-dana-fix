@@ -13,7 +13,9 @@
 //! <z>` (moves Adol within the map), `warp list` (the fast-travel table, each row
 //! marked when this save has touched its crystal), `warp <id>` (fast travel to a
 //! touched crystal, on any map; returns once the party stands there), `map` and `worldmap` (ask the field to open the
-//! area map or the world map; `key 0x1b 50` closes either), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
+//! area map or the world map; `key 0x1b 50` closes either), `fish` (asks the
+//! field to start fishing), `fish rays <alpha per step>` (fades the fishing
+//! speed lines in or out), `pan <degrees per frame>`, `yaw <degrees>`, `state`,
 //! `mem` (GPU heap use and budget, private bytes and working set, the fix's
 //! Vulkan buffers, the bottom-level pool at the last traced frame),
 //! `shadowmap <name> [side]` (the shadow map's 24-bit depth around Adol),
@@ -90,6 +92,9 @@ const LEADER: usize = 0x2e61f8;
 /// the world map.
 const AREA_MAP_REQUEST: usize = 0x181600;
 const WORLD_MAP_REQUEST: usize = 0x181610;
+/// GameMain's fishing request, taken like the fishing key when fishing can
+/// start, and cleared, by the same update.
+const FISHING_REQUEST: usize = 0x181614;
 /// GameMain's fast-travel request (the `"warpinfo"` block) and the path of
 /// the map loaded now.
 const WARP_INFO: usize = 0x19a410;
@@ -97,6 +102,13 @@ const MAP_PATH: usize = 0x22920;
 /// Flag 0x196, SF_ENTRY (`CGame+0x2c6a10 + 4 * 0x196`): 0 in play, 0x65 and
 /// 0x66 during fast travel, 1 to 3 during a door's map change.
 const SF_ENTRY: usize = 0x2c7068;
+/// The fishing manager at CGame+0x2ec588: its state at +0x2958 (0 idle,
+/// 2 aiming, 8 to 0xb waiting for and striking a bite, 0xe to 0x11 the
+/// fight), the code `Fishing_GetStartBlocker` (0x1401542f0) stores at
+/// +0x25bc every frame (0xd: fishing can start), and the speed lines'
+/// vertex count at +0x3268 and their alpha's change per step at +0x3270
+/// (`FishMgr_BuildSpeedLines` 0x1401525e0 adds it to the alpha +0x326c).
+const FISHING: usize = 0x2ec588;
 /// GameMain's current area index (`i32`) and its areas of 0x1ce0 bytes,
 /// each with the ambient occlusion strength at +0x2d0 and the area's own at
 /// +0x2dc, as the map's `[SSAO]` blend sets both (`Arg_RunChunks`
@@ -655,6 +667,14 @@ fn execute(line: &str, shots: &Path) {
                 None => log_error("autotest: not in gameplay"),
             }
         }
+        "fish" => match in_game(CGLOBAL.load(Relaxed)) {
+            Some((cgame, game_main)) => match (args.as_slice(), args.get(1).and_then(|x| x.parse::<f32>().ok())) {
+                ([], _) => unsafe { write(game_main + FISHING_REQUEST, 1i32) },
+                (["rays", _], Some(rate)) => unsafe { write(cgame + FISHING + 0x3270, rate) },
+                _ => log_error("autotest: fish [rays <alpha per step>]"),
+            },
+            None => log_error("autotest: not in gameplay"),
+        },
         "yaw" => {
             if let Some((_, game_main)) = in_game(CGLOBAL.load(Relaxed)) {
                 unsafe { write(game_main + YAW_GOAL, arg(0, 0) as f32) };
@@ -682,6 +702,13 @@ fn execute(line: &str, shots: &Path) {
                     unsafe { read::<i32>(cgame + SF_ENTRY) },
                     unsafe { read::<f32>(game_main + YAW_GOAL) },
                     unsafe { read::<f32>(area(game_main) + AO_STRENGTH) }
+                );
+                let fishing = cgame + FISHING;
+                line += &format!(
+                    ", fishing state {:#x} (start code {:#x}, {} ray vertices)",
+                    unsafe { read::<i32>(fishing + 0x2958) },
+                    unsafe { read::<i32>(fishing + 0x25bc) },
+                    unsafe { read::<i32>(fishing + 0x3268) }
                 );
                 let view = &super::rt::view::LAST_MAX_DEPTH;
                 line += &format!(
