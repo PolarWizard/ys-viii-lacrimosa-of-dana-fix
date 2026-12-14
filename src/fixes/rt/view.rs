@@ -1315,6 +1315,11 @@ fn settle_tracing(d: &ash::Device) -> Res<()> {
 }
 
 struct Mesh {
+    /// Its static and water instances' custom index, which the debug view
+    /// reads as a tint: how many meshes the cache held when this one
+    /// entered it, so two meshes can share one once others were evicted.
+    /// Below [`skin::SKINNED_INDEX`], the bit by which the occlusion tells
+    /// the skinned instance's hits.
     index: u32,
     structure: vk::AccelerationStructureKHR,
     /// The block its bottom level is in, and the bytes of it the bottom
