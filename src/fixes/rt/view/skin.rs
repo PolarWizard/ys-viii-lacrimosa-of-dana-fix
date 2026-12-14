@@ -237,6 +237,8 @@ struct Params {
     stride_words: u32,
     vertices: u32,
     matrices: u32,
+    /// Fills the block to its size, so no byte pushed is padding.
+    unused: u32,
 }
 
 /// One skinned draw of the frame: its shader constants, the address of its
@@ -456,6 +458,7 @@ impl Skins {
                     stride_words: STRIDE / 4,
                     vertices,
                     matrices: (bones.len() / 4) as u32,
+                    unused: 0,
                 },
                 index: input.buffer.address + ib_at,
                 indices: draw.indices,
