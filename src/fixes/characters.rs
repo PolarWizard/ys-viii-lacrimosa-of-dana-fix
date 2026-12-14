@@ -42,7 +42,8 @@ unsafe extern "system" fn forced_fade(actor: usize) -> u64 {
 }
 
 /// Keeps characters drawn when the camera comes near them, instead of fading
-/// them out while it is still clear of their body.
+/// them out while it is still clear of their body, and keeps a party member
+/// drawn when it stands between the camera and the leader.
 ///
 /// # How it was found
 ///
