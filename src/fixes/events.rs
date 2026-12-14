@@ -113,9 +113,9 @@ unsafe extern "system" fn enqueue(game: usize, name: *const c_char, object: usiz
 /// The consumers (`FUN_14027b870` and `FUN_140288610`) pop one entry while
 /// read != write and no main event runs. With 63 entries pending the next
 /// one sets write = read, so the ring reads as empty and all 64 are lost.
-/// Later ones overwrite slots that were never read. Fifty call sites queue
-/// events: interaction (`FUN_14025b290`, which queues a camp bed's rest),
-/// triggers, deaths, doors, chests and script commands.
+/// Later ones overwrite slots that were never read. 51 sites queue events,
+/// 49 calls and two tail jumps: interaction (`FUN_14025b290`, which queues a
+/// camp bed's rest), triggers, deaths, doors, chests and script commands.
 ///
 /// # Why it works
 ///
