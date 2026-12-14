@@ -18,9 +18,17 @@ fn log_open(this_module: HMODULE, module: &ModuleInfo) {
         None => init_log_file(name),
     }
 
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    // The features name a test build left installed, whose keys and save guard are live.
+    let features = [
+        ("dev-keys", cfg!(feature = "dev-keys")),
+        ("autotest", cfg!(feature = "autotest")),
+        ("quickboot", cfg!(feature = "quickboot")),
+    ];
+    let build: Vec<&str> = std::iter::once(if cfg!(debug_assertions) { "debug" } else { "release" })
+        .chain(features.into_iter().filter_map(|(name, on)| on.then_some(name)))
+        .collect();
     log("-------------------------------------");
-    log(&format!("Version: {}-{} ({profile})", env!("CARGO_PKG_VERSION"), env!("GIT_HASH")));
+    log(&format!("Version: {}-{} ({})", env!("CARGO_PKG_VERSION"), env!("GIT_HASH"), build.join(", ")));
     log(&format!("Rustc: {}", env!("RUSTC_VERSION")));
     log(&format!("Module Name: {}", module.name));
     log(&format!("Module Path: {}", module.path));
