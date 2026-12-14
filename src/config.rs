@@ -75,7 +75,8 @@ pub struct DecoupledRenderingConfig {
     /// steps ([`crate::fixes::fixed_step::install`]); off, the game's own
     /// loop runs as it does without the fix.
     pub enable: bool,
-    /// The most frames drawn a second, at least 15; 0 is uncapped.
+    /// The most frames drawn a second; 0 is uncapped, and 1 to 14 count as
+    /// 15, the lowest cap at which the game keeps full speed.
     pub cap: u32,
 }
 
