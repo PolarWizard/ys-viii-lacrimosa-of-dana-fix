@@ -118,11 +118,13 @@ static THIRD: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
-/// frames it averages, 3 the points the traced scene holds, and 4 HBAO+'s
-/// occlusion alone.
+/// frames it averages, 3 the points the traced scene holds, 4 HBAO+'s
+/// occlusion alone, and 5 the normals target's blue.
+#[cfg(feature = "autotest")]
 pub static SHOW_OCCLUSION: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: bit 0 casts all four occlusion rays at every point,
 /// settled or not.
+#[cfg(feature = "autotest")]
 pub static FULL_RAYS: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last HBAO command's raw max view depth (f32
 /// bits) and the last traced frame's instance count.
@@ -200,6 +202,14 @@ static TEST_HIDDEN: LazyLock<Mutex<HashMap<Instance, u32>>> = LazyLock::new(Defa
 /// new path came after `Map_Load` had freed the old map's buffers, as the
 /// counts above show.
 static MAP_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The test harness's `SHOW_OCCLUSION` and `FULL_RAYS`, 0 in other builds.
+fn harness_views() -> (u32, u32) {
+    #[cfg(feature = "autotest")]
+    return (SHOW_OCCLUSION.load(Relaxed), FULL_RAYS.load(Relaxed));
+    #[cfg(not(feature = "autotest"))]
+    (0, 0)
+}
 
 /// Whether the group objects' draws are captured: while the game draws them
 /// into the shadow map, as only then do they cast shadows at all.
@@ -2660,10 +2670,10 @@ impl Tracer {
             radius: AO_RADIUS,
             strength,
             history: u32::from(reproject.is_some()),
-            show: SHOW_OCCLUSION.load(Relaxed),
+            show: harness_views().0,
             frame,
             hbao: u32::from(HBAO_KEPT.load(Relaxed)),
-            full: FULL_RAYS.load(Relaxed),
+            full: harness_views().1,
             scale,
             fog: u32::from(fog_in_normals()),
             unused: 0,

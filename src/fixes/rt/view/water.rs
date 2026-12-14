@@ -715,6 +715,7 @@ struct Slot {
     instances: Buffer,
     /// The pass's counts, copied from the shader's: water pixels, hits, hits
     /// off screen, misses.
+    #[cfg(feature = "autotest")]
     counts: Buffer,
     /// The views of the game's images the pass in flight reads, and those
     /// images' textures, held until it is done: DXVK frees a texture's
@@ -813,6 +814,7 @@ impl Water {
         let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
         let cells = u64::from(RECALL[0]) * u64::from(RECALL[1]);
         let recall = Buffer::new(d, &t.memory, cells * 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        #[cfg(feature = "autotest")]
         let counts = [
             Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
             Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
@@ -887,19 +889,21 @@ impl Water {
             unsafe { d.create_query_pool(&timestamps, None) }.map_err(err("water timestamps"))?,
             unsafe { d.create_query_pool(&timestamps, None) }.map_err(err("water timestamps"))?,
         ];
-        let ([first, second], [first_counts, second_counts]) = (instances, counts);
-        let slot = |i: usize, instances, counts| Slot {
+        let mut instances = instances.into_iter();
+        #[cfg(feature = "autotest")]
+        let mut counts = counts.into_iter();
+        let slots = [0, 1].map(|i| Slot {
             set: sets[i],
             cmd: cmds[i],
             fence: fences[i],
             in_flight: false,
-            instances,
-            counts,
+            instances: instances.next().unwrap(),
+            #[cfg(feature = "autotest")]
+            counts: counts.next().unwrap(),
             views: Vec::new(),
             held: Vec::new(),
             stamps: stamps[i],
-        };
-        let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
+        });
         Ok(Water { layout, pipelines, slots, next: 0, tlas, tlas_storage, tlas_scratch, stats, recall, recall_cuts: None, logged: false })
     }
 
@@ -913,7 +917,9 @@ impl Water {
             for view in slot.views {
                 unsafe { d.destroy_image_view(view, None) };
             }
-            buffers.extend([slot.instances, slot.counts]);
+            buffers.push(slot.instances);
+            #[cfg(feature = "autotest")]
+            buffers.push(slot.counts);
         }
         for buffer in buffers {
             unsafe { buffer.destroy(d) };
@@ -1183,8 +1189,11 @@ impl Water {
             d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);
             barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
             d.cmd_copy_image(cmd, o.colour.surface.image, general, dest.image, general, &[traced]);
-            d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
-            barrier(Stage::TRANSFER, Stage::HOST);
+            #[cfg(feature = "autotest")]
+            {
+                d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
+                barrier(Stage::TRANSFER, Stage::HOST);
+            }
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 1);
             Interop::relayout(d, cmd, &lent, true);
             // Every later submission, the next traced frame's included, waits
