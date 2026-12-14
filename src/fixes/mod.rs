@@ -41,6 +41,7 @@
 //! [`cutscenes`] draws the full-canvas cutscene effects across the whole
 //! screen. [`commands`] records the viewport commands they rely on.
 
+pub mod active_voice;
 pub mod ai;
 #[cfg(feature = "autotest")]
 pub mod autotest;

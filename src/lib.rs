@@ -120,6 +120,7 @@ fn main(this_module: HMODULE) {
         report("events (pending map entry)", fixes::events::reset_entry_on_load(&module));
         report("loading (thread stop)", fixes::loading::wait_for_loading_thread(&module));
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));
+        report("active voice (pause)", fixes::active_voice::resume_after_pause(&module));
         report("diagnostics (engine log)", fixes::diagnostics::log_engine_messages(&module));
         report("diagnostics (crash dumps)", fixes::diagnostics::write_full_crash_dumps(&module));
         report("settings (written with the system save)", fixes::settings::save_with_system_save(&module));

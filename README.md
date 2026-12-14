@@ -36,6 +36,7 @@
 - Falls back to windowed mode instead of crashing, then and at every later start, when a switch to fullscreen or borderless fails
 - Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
 - Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch, an event queue overflow and a crash a few seconds after launch
+- Resumes a voiced party chatter line where it stopped after a menu or a loading screen, instead of showing the rest of it in silence
 - Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison
 - Logs the engine's warnings and writes fuller crash dumps
 - Shows Xbox or PlayStation button prompts to match the connected controller
