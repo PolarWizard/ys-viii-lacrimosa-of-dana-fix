@@ -241,6 +241,15 @@ struct Params {
     unused: u32,
 }
 
+// skin.comp's block: a mat4, three uvec2 addresses, three uints; and no
+// more than the push constants every GPU has.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Params, rest) == 64 && offset_of!(Params, bones) == 72 && offset_of!(Params, positions) == 80);
+    assert!(offset_of!(Params, stride_words) == 88 && offset_of!(Params, vertices) == 92 && offset_of!(Params, matrices) == 96);
+    assert!(size_of::<Params>() == 104 && size_of::<Params>() <= 128);
+};
+
 /// One skinned draw of the frame: its shader constants, the address of its
 /// indices and their count.
 struct Job {
@@ -565,22 +574,5 @@ fn log_usage(desc: &D3D11_BUFFER_DESC) {
     if !seen.contains(&kind) {
         seen.push(kind);
         log(&format!("rt: skinned vertex buffer usage {} CPU access {:#x}", kind.0, kind.1));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Params;
-    use std::mem::offset_of;
-
-    #[test]
-    fn params_match_the_shader_block() {
-        // skin.comp: mat4, three uvec2 addresses, three uints.
-        assert_eq!(offset_of!(Params, rest), 64);
-        assert_eq!(offset_of!(Params, bones), 72);
-        assert_eq!(offset_of!(Params, positions), 80);
-        assert_eq!(offset_of!(Params, stride_words), 88);
-        assert_eq!(offset_of!(Params, matrices), 96);
-        assert!(size_of::<Params>() <= 128, "past the push constants every GPU has");
     }
 }

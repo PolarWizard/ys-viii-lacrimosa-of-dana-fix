@@ -34,6 +34,8 @@ struct Mark {
     entry: u16,
     generation: u32,
 }
+// Stored whole as the texture's private data, so it has no padding.
+const _: () = assert!(size_of::<Mark>() == 8);
 /// A grass shader's texture, given an entry without a measure.
 const UNMEASURED: u16 = 0;
 const SOLID: u16 = 1;
@@ -477,7 +479,7 @@ impl Cutouts {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALPHA_SIZE, MEASURED_SIZE, Mark, fitting_level};
+    use super::{ALPHA_SIZE, MEASURED_SIZE, fitting_level};
 
     #[test]
     fn level_fits_or_is_the_last() {
@@ -489,10 +491,5 @@ mod tests {
         assert_eq!(fitting_level(1024, 1024, 2, MEASURED_SIZE), 1);
         // A count of 0 is read as one level.
         assert_eq!(fitting_level(256, 256, 0, MEASURED_SIZE), 0);
-    }
-
-    #[test]
-    fn mark_has_no_padding() {
-        assert_eq!(size_of::<Mark>(), 8);
     }
 }
