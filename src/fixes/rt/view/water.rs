@@ -38,15 +38,20 @@ const RECALL: [u32; 2] = [2048, 1024];
 pub(super) const FAMILIES: [&[u8]; 2] = [b"155", b"156"];
 
 /// The most water draws one pass places.
-const MAX_WATER: u32 = 256;
+const MAX_WATER: u32 = 512;
 
 /// The water scene's instance masks: the water the main pass draws, and the
 /// backdrop's sea.
 const NEAR_WATER: u8 = 0x01;
 const FAR_SEA: u8 = 0x02;
 
-/// The greatest height span, in meters, of a backdrop surface counted as sea.
+/// The greatest height span, in meters, of a backdrop surface counted as sea,
+/// and of water whose level a map's other surfaces can continue.
 const FLAT: f32 = 1.0;
+
+/// How far below water's lowest height or above its highest, in meters, a
+/// surface that continues it may reach.
+const LEVEL: f64 = 0.1;
 
 /// The first eight bytes of a marker's payload. No pointer, which is what an
 /// HBAO+ command's payload starts with, can be non-canonical like it.
@@ -93,17 +98,23 @@ pub static LAST_WATER_MISSES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 static RUNNING: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
-/// The water draws since the last marker, the backdrop's sea draws, and the
-/// scene colour and depth the water drew into.
+/// The water draws since the last marker, the backdrop's sea draws, the
+/// map's surfaces whose texture coordinates scroll, and the scene colour and
+/// depth the water drew into.
 struct Batch {
     draws: Vec<Draw>,
     far: Vec<Draw>,
+    sea: Vec<Draw>,
     colour: Option<ID3D11Texture2D>,
     depth: Option<ID3D11Texture2D>,
 }
 
 impl Batch {
-    const EMPTY: Batch = Batch { draws: Vec::new(), far: Vec::new(), colour: None, depth: None };
+    const EMPTY: Batch = Batch { draws: Vec::new(), far: Vec::new(), sea: Vec::new(), colour: None, depth: None };
+
+    fn len(&self) -> usize {
+        self.draws.len() + self.far.len() + self.sea.len()
+    }
 }
 
 /// The backdrop's depth: the context and depth texture its sea drew with,
@@ -125,6 +136,10 @@ thread_local! {
     static WATER: ManuallyDrop<RefCell<Option<Water>>> = const { ManuallyDrop::new(RefCell::new(None)) };
     /// Whether the replay is between the backdrop's markers.
     static IN_BACKDROP: Cell<bool> = const { Cell::new(false) };
+    /// Whether a water or backdrop sea draw came this frame so far, and
+    /// whether one came in the frame before.
+    static WATER_DRAWN: Cell<bool> = const { Cell::new(false) };
+    static WANTS_SEA: Cell<bool> = const { Cell::new(false) };
     static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copy: None, made_for: None })) };
 }
 
@@ -141,16 +156,30 @@ unsafe fn targets(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetVie
     (texture(unsafe { colour.GetResource() }.ok()), texture(depth.and_then(|d| unsafe { d.GetResource() }.ok())))
 }
 
-/// Adds a water draw, and the targets it draws into, to what the next marker
-/// reflects.
-pub(super) unsafe fn push(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
+/// Adds a water draw, or with `sea` a map surface whose texture coordinates
+/// scroll and which writes no depth, to what the next marker reflects, a
+/// water draw with the targets it draws into.
+pub(super) unsafe fn push(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView, sea: bool) {
     BATCH.with(|b| {
         let mut b = b.borrow_mut();
-        if b.draws.len() + b.far.len() < MAX_WATER as usize {
+        if b.len() >= MAX_WATER as usize {
+            return;
+        }
+        if !sea {
             (b.colour, b.depth) = unsafe { targets(context, colour) };
             b.draws.push(draw);
+        } else if b.sea.len() < MAX_WATER as usize / 4 {
+            // At most a quarter of the instances for the scrolling surfaces,
+            // most of which are not water.
+            b.sea.push(draw);
         }
     });
+}
+
+/// Whether the map's scrolling surfaces are worth keeping for the water
+/// pass: the last frame drew water or a backdrop sea they could continue.
+pub(super) fn wants_sea() -> bool {
+    WANTS_SEA.get()
 }
 
 /// Whether the replay is drawing the backdrop.
@@ -180,7 +209,7 @@ pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour
     BATCH.with(|b| {
         let mut b = b.borrow_mut();
         // At most half the instances, so the water drawn after it keeps room.
-        if b.far.len() < MAX_WATER as usize / 2 && b.draws.len() + b.far.len() < MAX_WATER as usize {
+        if b.far.len() < MAX_WATER as usize / 2 && b.len() < MAX_WATER as usize {
             b.colour.get_or_insert(scene);
             b.depth.get_or_insert(depth);
             b.far.push(draw);
@@ -343,11 +372,46 @@ fn after_flush(ctx: &Context, first: bool) {
 /// clouds, ground fog and smoke with an alpha-test chunk (`ALTT`) like the
 /// clouds, and sky fog domes.
 ///
+/// A zone's own sea also runs past the stretch that refracts. At the
+/// south-east cape, `map/mp1116/mp1116.it3` holds `HS_dist` (render type 155)
+/// and `hstarget` (156) over X 699..1005 at Z 0, and at the same height
+/// `BG_sea`, of render type 85 (`UV_MAP_3MAT`), over X 631..1455, with wave
+/// overlays of type 70 (`UV_BASIC`). A census of one frame's draws there,
+/// taken at `Cmd00_DrawIndexed` (0x1400173a0) with the vertex shader's name
+/// read from entry `R+0x1ec8` of the shader table `**(R+0x4098)`, shows them
+/// after the water draws, in the flush of layer 1 (the call at 0x14028f43f),
+/// in pieces up to about 190 m across, with vertex shaders `23ur_vv` and
+/// `04ur_vv`, depth test on, depth writes off and blending on; the letter
+/// "u" after a family's number marks its variants whose texture coordinates
+/// scroll. With only families 155 and 156 mirrored, and the backdrop's sea
+/// past them, these planes show between the two as a dark band with straight
+/// edges. Across the zones' it3 files, the other flat surfaces of those
+/// scrolling render types are lava, a cloud floor, swamps and pools with no
+/// water of families 155 and 156, none of them at the height of such water
+/// where it lies, and fire, bubble and other effect cards, some of which
+/// float on it.
+///
 /// # Why it works
 ///
 /// Water draws, captured like the static models but kept apart, form a scene
 /// of their own, placed in view space by the traced frame's camera, with the
-/// meshes the traced frame builds. After each late-pass flush a hook records
+/// meshes the traced frame builds. In a frame after one that drew water or a
+/// backdrop sea, the map's surfaces drawn with scrolling vertex shaders and
+/// depth writes off are kept as well, and join that scene where they
+/// continue the water. The water they can continue is each water draw and
+/// each backdrop sea draw whose world box is less than [`FLAT`] high. A
+/// surface continues it when its world box overlaps the water's across the
+/// ground and lies between the water's lowest height less [`LEVEL`] and its
+/// highest plus [`LEVEL`]; a surface that does passes those heights on, with
+/// its own extent across the ground, to the surfaces that overlap it, as the
+/// sea comes in pieces. The backdrop's sea counts because a cliff top may
+/// show the map's planes with no refracting water in view. The pass then
+/// mirrors in them as in the water beside them. They join a frame or two
+/// after they first draw: whether to keep them is the frame before's state,
+/// and a mesh's box is read back only once its build is done. An effect
+/// card floating on the water covers pixels the water under it mirrors
+/// anyway, and solid surfaces that scroll, which write depth, stay in the
+/// static scene. After each late-pass flush a hook records
 /// a command of type 0x14 whose payload starts with a non-canonical value; at
 /// replay the HBAO+ detour sees that value and runs the water pass in place of
 /// HBAO+, right after the water draws. The pass reads the scene colour (the
@@ -474,9 +538,15 @@ fn run(last: bool) {
     }) else {
         return;
     };
+    if !batch.draws.is_empty() || !batch.far.is_empty() {
+        WATER_DRAWN.set(true);
+    }
+    if last {
+        WANTS_SEA.set(WATER_DRAWN.replace(false));
+    }
     #[cfg(feature = "autotest")]
     {
-        RUNNING[0].fetch_add((batch.draws.len() + batch.far.len()) as u32, Relaxed);
+        RUNNING[0].fetch_add(batch.len() as u32, Relaxed);
         RUNNING[4].fetch_add(1, Relaxed);
     }
     let Some(vk_) = INTEROP.get().filter(|_| !batch.draws.is_empty() || !batch.far.is_empty()) else { return };
@@ -504,6 +574,52 @@ fn run(last: bool) {
             }
         });
     });
+}
+
+/// The world box of a mesh's `bounds`, least and greatest corners in model
+/// space, placed by the row-vector matrix `world`.
+fn world_box(bounds: &[f32; 6], world: &[f64; 16]) -> [f64; 6] {
+    let mut out = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+    for corner in 0..8 {
+        let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
+        for axis in 0..3 {
+            let v = p[0] * world[axis] + p[1] * world[4 + axis] + p[2] * world[8 + axis] + world[12 + axis];
+            out[axis] = out[axis].min(v);
+            out[3 + axis] = out[3 + axis].max(v);
+        }
+    }
+    out
+}
+
+/// Whether a surface's world box continues water's: it overlaps the water's
+/// box across the ground and lies between the water's lowest height less
+/// [`LEVEL`] and its highest plus [`LEVEL`].
+fn continues(water: &[f64; 6], surface: &[f64; 6]) -> bool {
+    (0..2).all(|axis| surface[axis] <= water[3 + axis] && water[axis] <= surface[3 + axis])
+        && surface[2] >= water[2] - LEVEL
+        && surface[5] <= water[5] + LEVEL
+}
+
+/// Which of `surfaces` continue the water in the boxes `water`, directly or
+/// through other surfaces that do: a sea drawn in pieces reaches past the
+/// water it starts at. A surface passes on the heights of the water it
+/// continues, not its own, so a chain does not climb.
+fn continuing(mut water: Vec<[f64; 6]>, surfaces: &[Option<[f64; 6]>]) -> Vec<bool> {
+    let mut found = vec![false; surfaces.len()];
+    loop {
+        let before = water.len();
+        for (found, surface) in found.iter_mut().zip(surfaces) {
+            if let (false, Some(s)) = (*found, surface)
+                && let Some(w) = water.iter().find(|w| continues(w, s))
+            {
+                *found = true;
+                water.push([s[0], s[1], w[2], s[3], s[4], w[5]]);
+            }
+        }
+        if water.len() == before {
+            return found;
+        }
+    }
 }
 
 /// Whether two view matrices are the same camera, but for rounding.
@@ -771,6 +887,7 @@ impl Water {
         slot.settle(&tracer.device, tracer.timing.as_mut())?;
         let tracer = &*tracer;
         let d = &tracer.device;
+        let total = batch.len();
         let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
         let projection = tracer.projection;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -780,12 +897,22 @@ impl Water {
         // One instance per water draw, placed as the traced frame's are.
         let wide_view = view.map(f64::from);
         let out = slot.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
-        let total = batch.draws.len() + batch.far.len();
         let (mut placed, mut stale, mut unbuilt) = (0u32, 0u32, 0u32);
         let mut backdrop = [0.0; 2];
         // The pixels the placed water can cover, least and greatest corners.
         let mut covered: Option<[u32; 4]> = None;
-        for (draw, far) in batch.draws.into_iter().map(|d| (d, false)).chain(batch.far.into_iter().map(|d| (d, true))) {
+        // The map's scrolling surfaces that continue its level water or the
+        // backdrop's sea: the sea's planes past the stretch that refracts.
+        let world_box_of = |draw: &Draw| {
+            let bounds = tracer.meshes.get(&draw.key())?.bounds?;
+            views_close(&draw.matrices[16..32], &view).then(|| world_box(&bounds, &std::array::from_fn(|i| f64::from(draw.matrices[i]))))
+        };
+        let water: Vec<_> = batch.draws.iter().chain(&batch.far).filter_map(world_box_of).filter(|b| b[5] - b[2] < f64::from(FLAT)).collect();
+        let continuing = continuing(water, &batch.sea.iter().map(world_box_of).collect::<Vec<_>>());
+        let draws = batch.draws.into_iter().map(|d| (d, false, true));
+        let far = batch.far.into_iter().map(|d| (d, true, true));
+        let sea = batch.sea.into_iter().zip(continuing).map(|(d, continues)| (d, false, continues));
+        for (draw, far, wanted) in draws.chain(far).chain(sea) {
             if !views_close(&draw.matrices[16..32], &view) {
                 stale += 1;
                 continue;
@@ -795,7 +922,7 @@ impl Water {
                 UNBUILT.with(|u| u.borrow_mut().push(draw));
                 continue;
             };
-            if far && !flat(mesh) {
+            if far && !flat(mesh) || !wanted {
                 continue;
             }
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));

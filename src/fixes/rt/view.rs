@@ -736,10 +736,16 @@ unsafe fn capture(r: usize, entry: usize) {
         if kind != STATIC && kind != LEAFY && !foliage && !skinned && !is_water {
             return;
         }
-        // The backdrop's sea and its other surfaces whose texture
-        // coordinates scroll (family 32's "32u" variants), kept apart from
-        // the scene for the water pass.
-        let far = kind == STATIC && water::in_backdrop() && shader_name(r, read::<i32>(r + 0x1ec8) as usize).starts_with(b"32u");
+        // Static surfaces whose texture coordinates scroll, the "u" variants
+        // of a family: the backdrop's (family 32's) are its sea, kept apart
+        // from the scene for the water pass; the map's that write no depth,
+        // as its sea's planes do, go to the water pass too, which mirrors in
+        // those that continue its water.
+        let name = (kind == STATIC && water::reflecting() && (water::in_backdrop() || water::wants_sea()))
+            .then(|| shader_name(r, read::<i32>(r + 0x1ec8) as usize));
+        let scrolls = name.is_some_and(|n| n.iter().find(|c| !c.is_ascii_digit()) == Some(&b'u'));
+        let far = water::in_backdrop() && name.is_some_and(|n| n.starts_with(b"32u"));
+        let mut sea = false;
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
         let mut views = [None, None];
@@ -758,7 +764,10 @@ unsafe fn capture(r: usize, entry: usize) {
             let mut desc = D3D11_DEPTH_STENCIL_DESC::default();
             state.GetDesc(&mut desc);
             if desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO && !is_water {
-                return;
+                sea = scrolls && !water::in_backdrop();
+                if !sea {
+                    return;
+                }
             }
         }
         // Two-sided draws, such as leaf cards, are cut out by their textures:
@@ -772,7 +781,7 @@ unsafe fn capture(r: usize, entry: usize) {
         if let Ok(raster) = context.RSGetState() {
             let mut desc = D3D11_RASTERIZER_DESC::default();
             raster.GetDesc(&mut desc);
-            if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned {
+            if desc.CullMode == D3D11_CULL_NONE && !is_water && !skinned && !sea {
                 if !leafy {
                     return;
                 }
@@ -824,13 +833,13 @@ unsafe fn capture(r: usize, entry: usize) {
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
-        let texture = if skinned || is_water || far { None } else { colour_texture(context) };
+        let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
         let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, leaf_only, foliage, group, bones, front_ccw };
         if far {
             return water::push_far(draw, context, colour);
         }
-        if is_water {
-            return water::push(draw, context, colour);
+        if is_water || sea {
+            return water::push(draw, context, colour, sea);
         }
         DRAWS.with(|d| {
             let mut draws = d.borrow_mut();
