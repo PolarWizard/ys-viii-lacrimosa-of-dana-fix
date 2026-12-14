@@ -19,9 +19,6 @@ static SCOPE_OPEN: AtomicBool = AtomicBool::new(false);
 /// R+0x644e8 as the open scope found it.
 static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
 
-/// R+0x644e8, f32: canvas units per back-buffer pixel, the x divisor of the
-/// 2D converters.
-const CANVAS_SCALE: usize = 0x644e8;
 /// The most vertices one fog draw may copy: 0xC0000 bytes of 24-byte
 /// vertices, under the 1 MB dynamic vertex buffer.
 const FOG_CHUNK: i32 = 32768;
@@ -343,16 +340,13 @@ fn widen_icons(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)
         return false;
     };
 
-    let (x, y, fit_w, fit_h) = region;
-    let side = x as f32 * 1920.0 / fit_w as f32;
+    let side = commands::side_canvas(region);
     let span = 1920.0 + 2.0 * side;
     let renderer = |cgame: u64| commands::game_renderer(cgame as usize);
 
     hook_at(module, tag, close, move |ctx| {
         if SCOPE_OPEN.swap(false, Relaxed) {
-            let renderer = renderer(ctx.r14);
-            commands::record_viewport(renderer, x, y, fit_w, fit_h);
-            unsafe { write(renderer + CANVAS_SCALE, f32::from_bits(SAVED_SCALE.load(Relaxed))) };
+            commands::close_wide_canvas(renderer(ctx.r14), region, f32::from_bits(SAVED_SCALE.load(Relaxed)));
         }
     }) && hook_at(module, tag, layout, move |ctx| {
         if SCOPE_OPEN.load(Relaxed) {
@@ -371,11 +365,8 @@ fn widen_icons(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)
         }
     }) && hook_at(module, tag, open, move |ctx| {
         if wide() {
-            let renderer = renderer(ctx.r14);
-            commands::record_viewport(renderer, 0, 0, w, h);
-            let scale = unsafe { read::<f32>(renderer + CANVAS_SCALE) };
-            SAVED_SCALE.store(scale.to_bits(), Relaxed);
-            unsafe { write(renderer + CANVAS_SCALE, scale * span / 1920.0) };
+            let saved = commands::open_wide_canvas(renderer(ctx.r14), (0, 0, w, h), span);
+            SAVED_SCALE.store(saved.to_bits(), Relaxed);
             SCOPE_OPEN.store(true, Relaxed);
         }
     })

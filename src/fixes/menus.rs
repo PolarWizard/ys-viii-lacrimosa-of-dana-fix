@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use crate::fixes::commands::CANVAS_SCALE;
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, rip_target};
 
 /// `FUN_1400b9390(menu, layer)`: the journal's page-curl draw.
@@ -71,7 +72,6 @@ pub fn fix_journal_page_turn(module: &ModuleInfo, h: i32) -> bool {
     const AFTER_CREATE_LOADS: usize = 12;
     const BIND_SIG: &str = "8B 05 ?? ?? ?? ??    45 33 C0    44 8B 0D ?? ?? ?? ??    33 D2    48 8B CB    89 44 24 20    E8";
     const AFTER_BIND_LOADS: usize = 16;
-    const CANVAS_SCALE_X: usize = 0x644e8;
     const CURL_SIG: &str =
         "48 8B C4    55    56    57    41 54    41 55    41 56    41 57    48 8D A8 98 FD FF FF    48 81 EC 30 03 00 00";
 
@@ -86,7 +86,7 @@ pub fn fix_journal_page_turn(module: &ModuleInfo, h: i32) -> bool {
     if !(hook_at(module, create.tag, create_at + AFTER_CREATE_LOADS, move |ctx| ctx.rcx = width as u64)
         && hook_at(module, bind.tag, bind_at, move |ctx| {
             ctx.r9 = width as u64;
-            unsafe { *((ctx.rbx as usize + CANVAS_SCALE_X) as *mut f32) = 1920.0 / width as f32 };
+            unsafe { *((ctx.rbx as usize + CANVAS_SCALE) as *mut f32) = 1920.0 / width as f32 };
         }))
     {
         return false;

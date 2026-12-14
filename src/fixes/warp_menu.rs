@@ -32,9 +32,6 @@ static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
 static OUTPUT_WIDTH: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT_HEIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// R+0x644e8, f32: canvas units per back-buffer pixel, the x divisor of the
-/// 2D converters.
-const CANVAS_SCALE: usize = 0x644e8;
 /// The projections of the world view and of an area page, in the menu object.
 const WORLD_PROJECTION: usize = 0x4a8;
 const PAGE_PROJECTION: usize = 0x5e8;
@@ -52,7 +49,7 @@ struct Layout {
 impl Layout {
     fn of(w: i32, h: i32) -> Self {
         let region = crate::hud_region(w, h);
-        let side = region.0 as f32 * 1920.0 / region.2 as f32;
+        let side = commands::side_canvas(region);
         Self { screen: (w, h), region, side, span: 1920.0 + 2.0 * side }
     }
 
@@ -79,25 +76,19 @@ impl Layout {
 /// Opens the full-screen canvas: a full-screen viewport, and R+0x644e8
 /// scaled so that the 2D converters map `span` canvas units onto it.
 fn open() {
-    let renderer = RENDERER.load(Relaxed);
     let layout = Layout::current();
     let (w, h) = layout.screen;
-    commands::record_viewport(renderer, 0, 0, w, h);
-    let scale = unsafe { read::<f32>(renderer + CANVAS_SCALE) };
-    SAVED_SCALE.store(scale.to_bits(), Relaxed);
-    unsafe { write(renderer + CANVAS_SCALE, scale * layout.span / 1920.0) };
+    let saved = commands::open_wide_canvas(RENDERER.load(Relaxed), (0, 0, w, h), layout.span);
+    SAVED_SCALE.store(saved.to_bits(), Relaxed);
     SCOPE.store(true, Relaxed);
 }
 
 /// Closes the full-screen canvas, if open: the fit rect and R+0x644e8 come back.
 fn close() {
-    if !SCOPE.swap(false, Relaxed) {
-        return;
+    if SCOPE.swap(false, Relaxed) {
+        let saved = f32::from_bits(SAVED_SCALE.load(Relaxed));
+        commands::close_wide_canvas(RENDERER.load(Relaxed), Layout::current().region, saved);
     }
-    let renderer = RENDERER.load(Relaxed);
-    let (x, y, w, h) = Layout::current().region;
-    commands::record_viewport(renderer, x, y, w, h);
-    unsafe { write(renderer + CANVAS_SCALE, f32::from_bits(SAVED_SCALE.load(Relaxed))) };
 }
 
 /// Whether the world map spans the screen: every hook is in.

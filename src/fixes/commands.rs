@@ -29,7 +29,11 @@ use std::sync::OnceLock;
 
 use grapnel::Context;
 
-use crate::utils::{ModuleInfo, hook_at, log, log_error, pattern_scan, read, rip_target};
+use crate::utils::{ModuleInfo, hook_at, log, log_error, pattern_scan, read, rip_target, write};
+
+/// R+0x644e8, f32: canvas units per back-buffer pixel, the x divisor of the
+/// 2D converters.
+pub const CANVAS_SCALE: usize = 0x644e8;
 
 /// `FUN_140012180(renderer, type, size, payload)`.
 type RecordCommandFn = unsafe extern "C" fn(renderer: usize, kind: i32, size: u32, payload: *const i32);
@@ -69,6 +73,35 @@ pub fn record_viewport(renderer: usize, x: i32, y: i32, w: i32, h: i32) {
 pub fn record(renderer: usize, kind: i32, payload: &[i32]) {
     let Some(record) = RECORD_COMMAND.get() else { return };
     unsafe { record(renderer, kind, size_of_val(payload) as u32, payload.as_ptr()) };
+}
+
+/// The width `s` of one side area in canvas units: the fit-rect x, scaled
+/// like the fit rect maps the canvas.
+pub fn side_canvas(region: (i32, i32, i32, i32)) -> f32 {
+    let (x, _, fit_w, _) = region;
+    x as f32 * 1920.0 / fit_w as f32
+}
+
+/// Opens a canvas `span` units wide on the viewport `view`: records the
+/// viewport and scales R+0x644e8 by `span / 1920`, so that the textured and
+/// colour converters (`FUN_140019cb0`, `FUN_14001ad60`), which compute
+/// `x * (1 / R[+0x644e8]) / (R[+0x64498] / 2) - 1` at each call, map x to
+/// `2x / span - 1` on it. Returns R+0x644e8 as it was, for
+/// [`close_wide_canvas`].
+pub fn open_wide_canvas(renderer: usize, view: (i32, i32, i32, i32), span: f32) -> f32 {
+    let (x, y, w, h) = view;
+    record_viewport(renderer, x, y, w, h);
+    let scale = unsafe { read::<f32>(renderer + CANVAS_SCALE) };
+    unsafe { write(renderer + CANVAS_SCALE, scale * span / 1920.0) };
+    scale
+}
+
+/// Closes a canvas [`open_wide_canvas`] opened: records the fit rect `region`
+/// and puts R+0x644e8 back to `saved`.
+pub fn close_wide_canvas(renderer: usize, region: (i32, i32, i32, i32), saved: f32) {
+    let (x, y, w, h) = region;
+    record_viewport(renderer, x, y, w, h);
+    unsafe { write(renderer + CANVAS_SCALE, saved) };
 }
 
 /// Draws whatever the game records between `before` and `after` with a

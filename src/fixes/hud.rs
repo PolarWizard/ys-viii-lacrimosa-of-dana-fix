@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
 
-use crate::fixes::commands;
+use crate::fixes::commands::{self, side_canvas};
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{
     ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan, read, rip_target, write,
@@ -28,10 +28,6 @@ const NO_SCOPE: u8 = 0;
 const PROJECTED_INSIDE: u8 = 1;
 /// Projected before the draw, onto the canvas of the fit rect.
 const PROJECTED_BEFORE: u8 = 2;
-
-/// R+0x644e8, f32: canvas units per back-buffer pixel, the x divisor of the
-/// 2D converters.
-const CANVAS_SCALE: usize = 0x644e8;
 
 /// Restores the fit-rect viewport for the in-game 2D pass.
 ///
@@ -146,13 +142,6 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     })
 }
 
-/// The width `s` of one side area in canvas units: the fit-rect x, scaled
-/// like the fit rect maps the canvas.
-fn side_canvas(region: (i32, i32, i32, i32)) -> f32 {
-    let (x, _, fit_w, _) = region;
-    x as f32 * 1920.0 / fit_w as f32
-}
-
 /// Called once per drawn frame from the main loop: End, edge-triggered with
 /// the game window in front, switches [`show_world_ui_in_side_areas`] off and
 /// on.
@@ -181,24 +170,17 @@ impl SideAreas {
         if !SIDE_AREAS.load(Relaxed) {
             return;
         }
-        let renderer = RENDERER.load(Relaxed);
         let (w, h) = self.screen;
-        commands::record_viewport(renderer, 0, 0, w, h);
-        let scale = unsafe { read::<f32>(renderer + CANVAS_SCALE) };
-        SAVED_SCALE.store(scale.to_bits(), Relaxed);
-        unsafe { write(renderer + CANVAS_SCALE, scale * self.span / 1920.0) };
+        let saved = commands::open_wide_canvas(RENDERER.load(Relaxed), (0, 0, w, h), self.span);
+        SAVED_SCALE.store(saved.to_bits(), Relaxed);
         SCOPE.store(scope, Relaxed);
     }
 
     /// Closes the open scope, if any: the fit rect and R+0x644e8 come back.
     fn close(self) {
-        if SCOPE.swap(NO_SCOPE, Relaxed) == NO_SCOPE {
-            return;
+        if SCOPE.swap(NO_SCOPE, Relaxed) != NO_SCOPE {
+            commands::close_wide_canvas(RENDERER.load(Relaxed), self.region, f32::from_bits(SAVED_SCALE.load(Relaxed)));
         }
-        let renderer = RENDERER.load(Relaxed);
-        let (x, y, w, h) = self.region;
-        commands::record_viewport(renderer, x, y, w, h);
-        unsafe { write(renderer + CANVAS_SCALE, f32::from_bits(SAVED_SCALE.load(Relaxed))) };
     }
 }
 
