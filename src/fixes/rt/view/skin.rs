@@ -62,10 +62,10 @@
 //! frame's skinned draws, one geometry each, so a character that moves or
 //! leaves the view is never kept in an old pose, and two characters sharing a
 //! mesh are two geometries. The instance's custom index carries
-//! [`super::SKINNED_INDEX`], so the occlusion knows its hits move, and its
-//! own mask bit, [`super::SKINNED_MASK`], so the occlusion's rays from a
-//! point on a skinned mesh can pass it by. The copies of the game's buffers
-//! are held until the frame that reads them is done.
+//! [`super::tracer::SKINNED_INDEX`], so the occlusion knows its hits move, and
+//! its own mask bit, [`super::tracer::SKINNED_MASK`], so the occlusion's rays
+//! from a point on a skinned mesh can pass it by. The copies of the game's
+//! buffers are held until the frame that reads them is done.
 //!
 //! While a frame lays out the same skinned draws as the last, in the same
 //! order, with the same meshes at the same places in the input buffer, the
@@ -99,7 +99,10 @@ use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 
 use super::super::gpu::{Buffer, Res, err};
-use super::{Draw, MeshKey, lock, log, multiply, tracing, vulkan_buffer};
+use super::capture::{Draw, MeshKey};
+use super::math::multiply;
+use super::tracer::vulkan_buffer;
+use super::{lock, log, tracing};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at};
 
 const SKIN_SHADER: &[u8] = include_bytes!("../shaders/skin.spv");
@@ -499,7 +502,7 @@ impl Skins {
             if self.bottom != vk::AccelerationStructureKHR::null() {
                 // The mask and water passes queued since the last traced
                 // frame may still trace it.
-                super::settle_tracing(d)?;
+                super::tracer::settle_tracing(d)?;
                 unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
                 self.bottom = vk::AccelerationStructureKHR::null();
             }

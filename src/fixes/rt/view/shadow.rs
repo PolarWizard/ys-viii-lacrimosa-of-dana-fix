@@ -29,7 +29,10 @@ use windows::core::Interface;
 
 use super::super::gpu::{Res, err, wait};
 use super::super::{INTEROP, Interop};
-use super::{Image, MeshKey, STATIC_FAMILIES, Surface, TRACER, copy_mapped, invert, lock, multiply};
+use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
+use super::math::{invert, multiply};
+use super::tracer::{Image, Surface};
+use super::{TRACER, lock};
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 

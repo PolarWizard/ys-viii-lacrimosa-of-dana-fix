@@ -6,12 +6,12 @@
 //!
 //! A draw is left out when more than a twentieth of its colour texture's
 //! texels are see-through, below half alpha if the draw blends and below the
-//! alpha-test reference if it does not ([`super::colour_texture`]), and it is
-//! not a leaf: its alpha cuts the quads the scene would hold whole, which
-//! would darken the ground around them. Each such texture is measured once on
-//! the GPU, a count over one of its small mip levels, and carries the result
-//! as D3D11 private data, which dies with it; until then its draws are left
-//! out.
+//! alpha-test reference if it does not
+//! ([`super::capture::colour_texture`]), and it is not a leaf: its alpha cuts
+//! the quads the scene would hold whole, which would darken the ground around
+//! them. Each such texture is measured once on the GPU, a count over one of
+//! its small mip levels, and carries the result as D3D11 private data, which
+//! dies with it; until then its draws are left out.
 //!
 //! A cut-out draw of the `04`, `19` and `23` shaders and their `r` variants
 //! (not their `u` variants, which move the texture coordinates by a constant)
@@ -50,7 +50,9 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D
 use windows::core::{GUID, Interface};
 
 use super::super::gpu::{Buffer, Res, err};
-use super::{Draw, Surface, log, log_warn};
+use super::capture::Draw;
+use super::tracer::Surface;
+use super::{log, log_warn};
 
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
 const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");

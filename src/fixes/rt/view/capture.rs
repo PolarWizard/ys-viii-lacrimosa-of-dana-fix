@@ -1,0 +1,526 @@
+//! Capture of the game's model draws: the vertex constants as the game
+//! records them, the draws as it replays them and the group objects'
+//! instance records, sorted by vertex shader into what the scene holds.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+#[cfg(feature = "autotest")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use grapnel::Context;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BLEND_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, ID3D11Buffer, ID3D11DeviceContext1, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
+use windows::core::Interface;
+
+use super::math::vanishing;
+use super::tracer::MAX_INSTANCES;
+use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, leaves_traced, lock, shadow, skin, tracing, water};
+use crate::fixes::grass_shadows;
+use crate::utils::{log, read};
+
+/// Vertex shader families, the digits that start their file names, whose
+/// vertices only the world matrix moves: no bones, no instance stream.
+pub(super) const STATIC_FAMILIES: [&[u8]; 8] = [b"04", b"19", b"21", b"23", b"32", b"40", b"115", b"170"];
+/// The static families whose cut-out draws are traced as leaves, by the
+/// shaders named with the family's digits alone or with an `r`, which leaves
+/// out the shadow matrix: the `u` variants move the texture coordinates by a
+/// constant the rays do not have.
+const LEAFY_FAMILIES: [&[u8]; 3] = [b"04", b"19", b"23"];
+/// The family of the grass shaders, which place each vertex by an instance
+/// stream and then the world matrix, and are in the scene only as leaves.
+const FOLIAGE_FAMILY: &[u8] = b"45";
+/// An instance stream's record: three float4 columns of a 4x3 placement,
+/// then the instance's alpha.
+const GROUP_RECORD: usize = 0x34;
+/// The vertex these families draw with: the colour's alpha at byte 43 and the
+/// texture coordinates, two floats, at byte 48.
+const LEAFY_STRIDE: u32 = 88;
+/// Vertex shader families whose vertices bones move, by the palette in cb1.
+const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
+
+/// The world, view and projection matrices a model vertex shader's cb0
+/// starts with.
+type Matrices = [f32; 48];
+
+/// A mesh, by its vertex and index buffers and index count.
+pub(super) type MeshKey = (usize, usize, u32);
+
+/// An instance, by its mesh and world matrix: the same mesh placed twice is
+/// two instances, and a mesh that moves is a new one where it moved to.
+pub(super) type Instance = (MeshKey, [u32; 16]);
+
+/// cb0 as recorded for each vertex shader constant binding, by (buffer,
+/// first constant), since the last replayed draw: the first record after a
+/// draw empties it. `CmdCue_Close` (0x14002e770, `ys8.exe+0x2e770`) replays
+/// the whole command list it closes and moves the constant ring on to its
+/// next buffer (`Gfx_RotateCB` 0x140027680) before it does, so no draw
+/// replayed later binds a constant recorded before that draw. The ring
+/// hands the same (buffer, first constant) out again every 16 buffers of
+/// 4096 offsets; a copy left under a key would pass for the matrices of a
+/// later draw whose own cb0 was not copied.
+static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
+/// Set by each replayed draw, so the next record starts a new list's copies.
+static REPLAYED: AtomicBool = AtomicBool::new(false);
+
+/// The instance records the game last wrote into each instance stream's
+/// vertex buffer since the last camera cut, by the buffer.
+pub(super) static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::new(Default::default);
+
+/// A model draw, holding its buffers so the game cannot free them before the
+/// view reads them.
+pub(super) struct Draw {
+    pub(super) vb: ID3D11Buffer,
+    pub(super) ib: ID3D11Buffer,
+    pub(super) indices: u32,
+    pub(super) stride: u32,
+    pub(super) matrices: Matrices,
+    /// The colour texture whose alpha the pixel shader cuts the surface by,
+    /// and the alpha below which its texels count as see-through.
+    pub(super) texture: Option<(ID3D11Texture2D, f32)>,
+    /// Whether the draw may be traced as a leaf if its texture is a cut-out,
+    /// and its texture's alpha once it is.
+    pub(super) leafy: bool,
+    pub(super) leaf: Option<cutout::Leaf>,
+    /// Whether the draw is in the scene only as a leaf: a two-sided one, or
+    /// one of the grass shaders.
+    pub(super) leaf_only: bool,
+    /// Whether the draw is one of the grass shaders: a leaf whatever its
+    /// texture, placed by its world matrix whichever view it was recorded
+    /// with.
+    pub(super) foliage: bool,
+    /// A group object's draw: the world matrix of each of its instances. It
+    /// is in the scene only for the frame that drew it.
+    pub(super) group: Option<Vec<[f32; 16]>>,
+    /// A skinned draw's bone palette.
+    pub(super) bones: Option<Arc<[[f32; 4]]>>,
+    /// Whether the draw's rasterizer state takes counter-clockwise triangles
+    /// as front faces.
+    pub(super) front_ccw: bool,
+    /// Whether the draw's rasterizer state culls no face.
+    pub(super) two_sided: bool,
+}
+
+impl Draw {
+    pub(super) fn key(&self) -> MeshKey {
+        (self.vb.as_raw() as usize, self.ib.as_raw() as usize, self.indices)
+    }
+
+    pub(super) fn instance(&self) -> Instance {
+        let world = self.group.as_ref().map_or(&self.matrices[..16], |group| &group[0][..]);
+        (self.key(), std::array::from_fn(|i| world[i].to_bits()))
+    }
+}
+
+/// Per entry of the game's shader table: 0 not seen yet, else its kind.
+static SHADERS: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
+
+/// Copies the matrices a vertex shader's cb0 starts with while the game
+/// records them: by the time the draw runs, that constant buffer is unmapped.
+pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: usize) {
+    unsafe { shadow::record(ctx, mapped, next) };
+    if !tracing() || ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
+        return;
+    }
+    unsafe {
+        let size = read::<u32>(ctx.rsp as usize + 0x28);
+        if (size as usize) < size_of::<Matrices>() {
+            return;
+        }
+        let base = read::<usize>(mapped);
+        if base == 0 {
+            return;
+        }
+        let first = ctx.r9 as u32;
+        let matrices = read_mapped::<Matrices>(base + first as usize * 16);
+        #[cfg(feature = "autotest")]
+        check_mapped_read(&matrices, base + first as usize * 16);
+        let mut constants = lock(&CONSTANTS);
+        if REPLAYED.swap(false, Relaxed) {
+            constants.clear();
+        }
+        constants.insert((read::<usize>(next), first), matrices);
+    }
+}
+
+/// Reads a `T` from memory DXVK maps for the CPU to write, such as the game's
+/// constant ring, with streaming loads where `at` and `T` allow.
+///
+/// # How it was found
+///
+/// `record_constants` copies 192 bytes of cb0 from the ring `Gfx_AllocCB`
+/// (0x140023140) hands out from `g_CurCBMapped` (0x14069f128), at offsets
+/// rounded to 256 bytes, about 250 times a frame. Timed in the harness, the
+/// plain copy took 3.8 us each, 0.93 ms a frame; with streaming loads, 0.6 us.
+///
+/// # Why it works
+///
+/// DXVK maps a dynamic constant buffer in write-combined memory, which the CPU
+/// does not cache: every ordinary 16-byte load is its own trip to memory.
+/// `MOVNTDQA` fetches the whole 64-byte line once into a streaming buffer and
+/// serves the next loads of it from there; on cached memory it is an ordinary
+/// load. The fence first drains the game's own pending writes and any line a
+/// streaming buffer still holds from an earlier read, so the copy sees what
+/// the game just wrote.
+unsafe fn read_mapped<T: Copy>(at: usize) -> T {
+    if !at.is_multiple_of(16) || !size_of::<T>().is_multiple_of(16) || !std::arch::is_x86_feature_detected!("sse4.1") {
+        return unsafe { read::<T>(at) };
+    }
+    let mut out = std::mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        stream_copy(at as *const u8, out.as_mut_ptr().cast(), size_of::<T>());
+        out.assume_init()
+    }
+}
+
+/// Copies `to.len()` bytes of the game's constant ring at `from` into `to`,
+/// with streaming loads when both are multiples of 16, as [`read_mapped`].
+pub(super) unsafe fn copy_mapped(from: usize, to: &mut [u8]) {
+    if from.is_multiple_of(16) && to.len().is_multiple_of(16) && std::arch::is_x86_feature_detected!("sse4.1") {
+        unsafe { stream_copy(from as *const u8, to.as_mut_ptr(), to.len()) }
+    } else {
+        to.copy_from_slice(unsafe { std::slice::from_raw_parts(from as *const u8, to.len()) });
+    }
+}
+
+/// Copies `size` bytes, a multiple of 16, from 16-aligned `from` with
+/// streaming loads.
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_copy(from: *const u8, to: *mut u8, size: usize) {
+    use std::arch::x86_64::{__m128i, _mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+    _mm_mfence();
+    for i in (0..size).step_by(16) {
+        unsafe { _mm_storeu_si128(to.add(i).cast(), _mm_stream_load_si128(from.add(i).cast::<__m128i>())) };
+    }
+}
+
+/// For the test harness: compares the first 100 000 streaming reads with plain
+/// ones of the same bytes and logs how many differed.
+#[cfg(feature = "autotest")]
+fn check_mapped_read(streamed: &Matrices, at: usize) {
+    static CHECKED: AtomicU32 = AtomicU32::new(0);
+    static DIFFERED: AtomicU32 = AtomicU32::new(0);
+    let checked = CHECKED.fetch_add(1, Relaxed);
+    if checked >= 100_000 {
+        return;
+    }
+    let plain = unsafe { read::<Matrices>(at) };
+    if plain.map(f32::to_bits) != streamed.map(f32::to_bits) {
+        DIFFERED.fetch_add(1, Relaxed);
+    }
+    if checked == 99_999 {
+        log(&format!("rt: streaming constant reads checked: {} of 100000 differed from plain reads", DIFFERED.load(Relaxed)));
+    }
+}
+
+/// Kinds of vertex shader: a model that only its world matrix places, one
+/// the scene skips, a skinned model, one that draws water, a static model of
+/// the [`LEAFY_FAMILIES`], and the two grass shaders the scene takes: `45_vv`
+/// and `45r_vv`, which casts no shadow when a group object draws with it.
+const STATIC: u8 = 1;
+const SKIPPED: u8 = 2;
+const SKINNED: u8 = 3;
+const WATER: u8 = 4;
+const LEAFY: u8 = 5;
+const FOLIAGE: u8 = 6;
+const FOLIAGE_UNLIT: u8 = 7;
+
+/// The kind of the bound vertex shader. Logs each shader the first time it is
+/// seen.
+unsafe fn shader_kind(r: usize) -> u8 {
+    let index = unsafe { read::<i32>(r + 0x1ec8) };
+    let Some(seen) = usize::try_from(index).ok().and_then(|i| SHADERS.get(i)) else { return SKIPPED };
+    let kind = seen.load(Relaxed);
+    if kind != 0 {
+        return kind;
+    }
+    let name = unsafe { shader_name(r, index as usize) };
+    let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
+    let variant = &name[digits.len()..];
+    let kind = if digits == FOLIAGE_FAMILY {
+        if variant.starts_with(b"_") {
+            FOLIAGE
+        } else if variant.starts_with(b"r_") {
+            FOLIAGE_UNLIT
+        } else {
+            SKIPPED
+        }
+    } else if LEAFY_FAMILIES.contains(&digits) && (variant.starts_with(b"_") || variant.starts_with(b"r_")) {
+        LEAFY
+    } else if STATIC_FAMILIES.contains(&digits) {
+        STATIC
+    } else if SKINNED_FAMILIES.contains(&digits) {
+        SKINNED
+    } else if water::FAMILIES.contains(&digits) {
+        WATER
+    } else {
+        SKIPPED
+    };
+    seen.store(kind, Relaxed);
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let label = match kind {
+        STATIC => "traced",
+        SKINNED => "skinned",
+        WATER => "water",
+        LEAFY => "traced, its cut-outs as leaves",
+        FOLIAGE => "traced as leaves, group objects too",
+        FOLIAGE_UNLIT => "traced as leaves",
+        _ => "skipped",
+    };
+    log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
+    kind
+}
+
+/// The file name of the vertex shader at `index` of the game's shader table.
+unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
+    unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index * 0x48) }
+}
+
+/// The texture at pixel shader slot 0, the colour texture whose alpha the
+/// model pixel shaders test and blend by, and the alpha below which its
+/// texels count as see-through: one half for a draw that blends, which
+/// mostly shows what is behind such texels, and the low alpha-test
+/// reference, 15/255, for one that does not, which discards them. None when
+/// the texture's format has no alpha.
+///
+/// # How it was found
+///
+/// Every model pixel shader samples its colour texture at slot 0 and discards
+/// the pixel when that alpha times the vertex alpha is below `altest`, the
+/// first float of its cb0 (DXBC of the `usershd` pixel shaders: `mad` of
+/// `t0.w` and `v.w` minus `cb0[0].x`, `lt`, `discard_nz`). `altest` is never
+/// zero for models: `Mesh_ApplyMaterialRenderState` (0x14002d020) turns the
+/// alpha test on for every material, `Gfx_SetRenderState(R, 2, 1, ref)`, with
+/// a reference of 15 or 240 of 255 (`R+0x644c0` / `R+0x644c4`, set in
+/// `C3DBase_InitDrawThread` 0x140023350) by the material's param 3, and
+/// `Mesh_BuildDrawConstants` (0x1403040b0) writes it as `ref / 255`. So the
+/// shader and its constants cannot tell a cut-out card from a solid wall; only
+/// the texture's alpha can. The same material code picks alpha blending
+/// (`SRC_ALPHA`, `INV_SRC_ALPHA`) unless the material is marked opaque and
+/// none of its textures has alpha (`Mesh_BindMaterialTextures` 0x14002fac0
+/// through `TexMgr_WaitSlotHasAlpha` 0x1403729a0), in which case blending is
+/// off and alpha only tests against the low reference.
+pub(super) unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(ID3D11Texture2D, f32)> {
+    unsafe {
+        let mut blend = None;
+        context.OMGetBlendState(Some(&mut blend), None, None);
+        let blends = blend.is_some_and(|b| {
+            let mut desc = D3D11_BLEND_DESC::default();
+            b.GetDesc(&mut desc);
+            desc.RenderTarget[0].BlendEnable.as_bool()
+        });
+        let reference = if blends { 0.5 } else { 15.0 / 255.0 };
+        let mut views = [None];
+        context.PSGetShaderResources(0, Some(&mut views));
+        let [Some(view)] = views else { return None };
+        let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+        view.GetDesc(&mut desc);
+        if [DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB].contains(&desc.Format) {
+            return None;
+        }
+        Some((view.GetResource().ok()?.cast().ok()?, reference))
+    }
+}
+
+/// Notes a draw's mesh and matrices if it is a model the view shows.
+pub(super) unsafe fn capture(r: usize, entry: usize) {
+    REPLAYED.store(true, Relaxed);
+    unsafe {
+        let p = read::<usize>(entry + 8);
+        let [indices, primitive, stride, offset] = read::<[u32; 4]>(p);
+        let (ib, vb) = (read::<usize>(p + 0x10), read::<usize>(p + 0x18));
+        let (stream, instances) = (read::<usize>(r + 0x648f0), read::<i32>(r + 0x648fc));
+        let instanced = stream != 0 && read::<u32>(r + 0x648f8) != 0 && instances >= 1;
+        if primitive & 0xff != 0 || offset != 0 || indices < 3 || stride < 12 || vb == 0 || ib == 0 {
+            return;
+        }
+        let kind = shader_kind(r);
+        let is_water = kind == WATER && water::reflecting();
+        let skinned = kind == SKINNED;
+        // The grass shaders always draw with a stream: a map node with the
+        // one-instance identity stream, a group object with its own.
+        let foliage = kind == FOLIAGE || kind == FOLIAGE_UNLIT;
+        let identity = grass_shadows::identity_buffer();
+        let grouped = instanced && stream != identity;
+        if instanced != foliage || foliage && (identity == 0 || stride != LEAFY_STRIDE || grouped && (kind != FOLIAGE || !groups_traced())) {
+            return;
+        }
+        let leafy = (kind == LEAFY || foliage) && stride == LEAFY_STRIDE;
+        if kind != STATIC && kind != LEAFY && !foliage && !skinned && !is_water {
+            return;
+        }
+        // Static surfaces whose texture coordinates scroll, the "u" variants
+        // of a family: the backdrop's (family 32's) are its sea, kept apart
+        // from the scene for the water pass; the map's that write no depth,
+        // as its sea's planes do, go to the water pass too, which mirrors in
+        // those that continue its water.
+        let name = (kind == STATIC && water::reflecting() && (water::in_backdrop() || water::wants_sea()))
+            .then(|| shader_name(r, read::<i32>(r + 0x1ec8) as usize));
+        let scrolls = name.is_some_and(|n| n.iter().find(|c| !c.is_ascii_digit()) == Some(&b'u'));
+        let far = water::in_backdrop() && name.is_some_and(|n| n.starts_with(b"32u"));
+        let mut sea = false;
+        let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
+        let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
+        let mut views = [None, None];
+        context.OMGetRenderTargets(Some(&mut views), None);
+        // Only the main pass binds two targets, the scene colour and normals;
+        // the backdrop, drawn before it, binds the colour alone.
+        let [Some(colour), normals] = &views else { return };
+        if normals.is_none() && !far {
+            return;
+        }
+        // See-through surfaces write no depth, and block no light; water
+        // goes to a scene of its own whatever its depth and cull state.
+        let mut state = None;
+        context.OMGetDepthStencilState(Some(&mut state), None);
+        if let Some(state) = state {
+            let mut desc = D3D11_DEPTH_STENCIL_DESC::default();
+            state.GetDesc(&mut desc);
+            if desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO && !is_water {
+                sea = scrolls && !water::in_backdrop();
+                if !sea {
+                    return;
+                }
+            }
+        }
+        // Two-sided draws, such as leaf cards, are cut out by their textures:
+        // those of the leafy shaders are in the scene only as leaves, the rest
+        // not at all. Skinned ones are a character's cloth and some of its
+        // skin (4 of a party of three's 31 draws), solid like the rest of it;
+        // left out, the occlusion would not hold those parts.
+        let (mut front_ccw, mut two_sided) = (false, false);
+        let mut leaf_only = foliage;
+        if let Ok(raster) = context.RSGetState() {
+            let mut desc = D3D11_RASTERIZER_DESC::default();
+            raster.GetDesc(&mut desc);
+            two_sided = desc.CullMode == D3D11_CULL_NONE;
+            if two_sided && !is_water && !skinned && !sea {
+                if !leafy {
+                    return;
+                }
+                leaf_only = true;
+            }
+            front_ccw = desc.FrontCounterClockwise.as_bool();
+        }
+        if leaf_only && !leaves_traced() {
+            return;
+        }
+        if !far && (SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none())) {
+            SCENE_VIEW.set(colour.as_raw() as usize);
+            let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
+            SCENE.with(|s| *s.borrow_mut() = target);
+        }
+        let bones = if skinned {
+            if !skin::on() {
+                return;
+            }
+            if stride != skin::STRIDE {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    log(&format!("rt: a skinned draw with a {stride}-byte vertex is skipped"));
+                }
+                skin::skip();
+                return;
+            }
+            let (mut buffer, mut first) = (None, 0u32);
+            context.VSGetConstantBuffers1(1, 1, Some(&mut buffer), Some(&mut first), None);
+            let Some(bones) = buffer.and_then(|b| skin::palette(b.as_raw() as usize, first)) else {
+                skin::skip();
+                return;
+            };
+            Some(bones)
+        } else {
+            None
+        };
+        let (mut buffer, mut first) = (None, 0u32);
+        context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
+        let Some(buffer) = buffer else { return };
+        let Some(matrices) = lock(&CONSTANTS).get(&(buffer.as_raw() as usize, first)).copied() else { return };
+        if vanishing(&matrices[..16]) {
+            return;
+        }
+        let group = if grouped {
+            let Some(group) = group_worlds(stream, instances as usize, &matrices[..16]) else { return };
+            Some(group)
+        } else {
+            None
+        };
+        let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
+        let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
+        // A skinned draw's texture alpha is not measured: every one blends, and
+        // a share over the whole texture says nothing of the texels it uses.
+        let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
+        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, leaf_only, foliage, group, bones, front_ccw, two_sided };
+        if far {
+            return water::push_far(draw, context, colour);
+        }
+        if is_water || sea {
+            return water::push(draw, context, colour, sea);
+        }
+        DRAWS.with(|d| {
+            let mut draws = d.borrow_mut();
+            // Without HBAO passes (menus) nothing takes the draws.
+            if draws.len() >= MAX_INSTANCES as usize {
+                draws.clear();
+            }
+            draws.push(draw);
+        });
+    }
+}
+
+/// Copies the instance records the game writes into an instance stream's
+/// buffer, `GpuBuffer_UpdateHolder`'s arguments in `ctx`: RDX the holder,
+/// whose first field is the buffer and whose int at +8 must be positive for
+/// the game to write, R8 the records and R9 their size.
+pub(super) unsafe fn record_group(ctx: &Context) {
+    let holder = ctx.rdx as usize;
+    let (buffer, size) = (unsafe { read::<usize>(holder) }, ctx.r9 as u32 as usize);
+    if !leaves_traced() || buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
+        return;
+    }
+    let records = unsafe { std::slice::from_raw_parts(ctx.r8 as *const u8, size) };
+    let mut groups = lock(&GROUPS);
+    let kept = groups.entry(buffer).or_default();
+    kept.clear();
+    kept.extend_from_slice(records);
+}
+
+/// The world matrices of the first `count` instances in the stream buffer
+/// `stream`, each its record's placement times the draw's `world`; without
+/// those whose alpha, which fades an instance out with distance, is under a
+/// half. None if the buffer's records were not seen or none is left.
+fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 16]>> {
+    let groups = lock(&GROUPS);
+    let records = groups.get(&stream)?.get(..count * GROUP_RECORD)?;
+    let worlds: Vec<[f32; 16]> = records
+        .chunks_exact(GROUP_RECORD)
+        .filter_map(|record| {
+            let f: [f32; 13] = std::array::from_fn(|i| f32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap()));
+            // Row i of the placement is component i of the three columns.
+            let placed: [f32; 16] = std::array::from_fn(|i| if i % 4 == 3 { if i == 15 { 1.0 } else { 0.0 } } else { f[i % 4 * 4 + i / 4] });
+            (f[12] >= 0.5).then(|| std::array::from_fn(|i| (0..4).map(|k| placed[i / 4 * 4 + k] * world[k * 4 + i % 4]).sum()))
+        })
+        .collect();
+    (!worlds.is_empty()).then_some(worlds)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn group_instances_are_placed_and_faded() {
+        use super::{GROUP_RECORD, GROUPS, group_worlds, lock};
+        // Columns of a placement that moves by (5, 6, 7), then the fade.
+        let record = |fade: f32| [1., 0., 0., 5., 0., 1., 0., 6., 0., 0., 1., 7., fade].iter().flat_map(|f: &f32| f.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(record(1.0).len(), GROUP_RECORD);
+        lock(&GROUPS).insert(usize::MAX, [record(1.0), record(0.2)].concat());
+        let world = [2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 10., 20., 30., 1.];
+        let worlds = group_worlds(usize::MAX, 2, &world).unwrap();
+        assert_eq!(worlds, vec![[2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 20., 32., 44., 1.]]);
+        assert!(group_worlds(usize::MAX, 3, &world).is_none());
+        assert!(group_worlds(usize::MAX - 1, 1, &world).is_none());
+    }
+}

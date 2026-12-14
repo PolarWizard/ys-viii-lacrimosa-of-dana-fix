@@ -20,7 +20,10 @@ use windows::core::Interface;
 use super::super::gpu::{Buffer, Res, err, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
-use super::{Draw, Mesh, Surface, TRACER, Tracer, VIEW, instances_geometry, invert, multiply};
+use super::capture::Draw;
+use super::math::{invert, multiply};
+use super::tracer::{Mesh, Surface, Tracer, instances_geometry};
+use super::{TRACER, VIEW};
 use crate::fixes::commands;
 use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
@@ -725,7 +728,7 @@ const _: () = {
     assert!(size_of::<Params>() == 232);
     assert!(RECALL[0].is_multiple_of(8) && RECALL[1].is_multiple_of(8));
     let shader = include_str!("../shaders/water.comp");
-    assert!(super::glsl_uint(shader, "NEAR_WATER = ") == NEAR_WATER as u32 && super::glsl_uint(shader, "FAR_SEA = ") == FAR_SEA as u32);
+    assert!(super::tracer::glsl_uint(shader, "NEAR_WATER = ") == NEAR_WATER as u32 && super::tracer::glsl_uint(shader, "FAR_SEA = ") == FAR_SEA as u32);
     assert!(MAGIC >> 47 != 0 && MAGIC >> 47 != 0x1ffff);
 };
 
@@ -1015,7 +1018,7 @@ impl Water {
             covered = Some(covered.map_or(r, |c| [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])]));
             let w = world_view.map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
-                transform: super::instance_transform(&w),
+                transform: super::math::instance_transform(&w),
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, if far { FAR_SEA } else { NEAR_WATER }),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
