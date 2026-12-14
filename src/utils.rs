@@ -351,10 +351,19 @@ fn aob_scan_all(data: &[u8], pattern: &[Option<u8>]) -> Vec<usize> {
     hits
 }
 
-/// Scans `module`'s code for `signature`, returning the absolute address of the
-/// first match, if any.
+/// Scans `module`'s code for `signature`, returning the absolute address of
+/// its only match. `None` if it has none, or, logged, if it has several: the
+/// signature was unique in the reference build, so on another build an extra
+/// match may be other code, and none of them is safe to patch.
 pub fn pattern_scan(module: HMODULE, signature: &str) -> Option<usize> {
-    pattern_scan_all(module, signature).first().copied()
+    match pattern_scan_all(module, signature)[..] {
+        [hit] => Some(hit),
+        [] => None,
+        ref hits => {
+            log_error(&format!("'{signature}' matches {} times, expected 1", hits.len()));
+            None
+        }
+    }
 }
 
 /// Scans `module`'s code for every occurrence of `signature`, returning all
@@ -368,17 +377,22 @@ pub fn pattern_scan_all(module: HMODULE, signature: &str) -> Vec<usize> {
     aob_scan_all(data, &pattern).into_iter().map(|offset| base as usize + offset).collect()
 }
 
-/// Scans `module` for `sh.signature`, returning the match plus `sh.offset`,
-/// or `None`, logged, if there is no match. Lets a fix resolve every site it
-/// needs before it patches any of them.
+/// Scans `module` for `sh.signature`, returning its only match plus
+/// `sh.offset`, or `None`, logged, if it matches nowhere or more than once
+/// (see [`pattern_scan`]). Lets a fix resolve every site it needs before it
+/// patches any of them.
 pub fn find(module: &ModuleInfo, sh: &SignatureHook) -> Option<usize> {
-    match pattern_scan(module.address, sh.signature) {
-        Some(hit) => {
+    match pattern_scan_all(module.address, sh.signature)[..] {
+        [hit] => {
             log(&format!("{} : Found '{}' @ {}+{:x}", sh.tag, sh.signature, module.name, module.rva(hit)));
             Some(hit + sh.offset)
         }
-        None => {
+        [] => {
             log_error(&format!("{} : Did not find '{}'", sh.tag, sh.signature));
+            None
+        }
+        ref hits => {
+            log_error(&format!("{} : '{}' matches {} times, expected 1", sh.tag, sh.signature, hits.len()));
             None
         }
     }
