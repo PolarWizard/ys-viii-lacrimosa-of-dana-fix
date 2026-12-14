@@ -473,7 +473,10 @@ pub fn widen_fishing_speed_lines(module: &ModuleInfo, w: i32, h: i32, region: (i
 ///
 /// With the output's own h/w in XMM2 the fit rect degenerates to the full back
 /// buffer, and every consumer follows: the viewport, the screen captures, and
-/// the mouse rect set at the end of the same function. The value is replaced
+/// the mouse rect set at the end of the same function. The height is
+/// truncated from `w * XMM2`, and the nearest f32 to h/w gives h - 1 at many
+/// sizes (2608x1440, 4400x1440), so XMM2 gets the next f32 up, which gives h
+/// at every size. The value is replaced
 /// in the register, not in `.rdata`: six other functions read that constant,
 /// including the party HUD `FUN_1402abfb0`, where it is an atlas texture
 /// coordinate.
@@ -482,9 +485,10 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
          44 8B 51 2C    44 8B 41 30    F3 0F 10 15 ?? ?? ?? ??";
     const AFTER_LOAD: usize = 35;
 
+    let ratio = f32::from_bits(height_over_width.to_bits() + 1);
     let sig = SignatureHook { tag: "fill_fit_rect", signature: FIT_ASPECT_SIG, offset: AFTER_LOAD };
     inject_hook(true, module, &sig, move |ctx| {
-        ctx.xmm2.f32()[0] = height_over_width;
+        ctx.xmm2.f32()[0] = ratio;
     })
 }
 
