@@ -1363,7 +1363,8 @@ struct Output {
 /// loads then holds only its own bytes, and a map's bottom levels reuse the
 /// ranges of maps unloaded before it. Those of the map it replaces are
 /// destroyed one traced frame after it is built, so at a map change a block
-/// holds both.
+/// holds both. The last blocks are freed once nothing is left in them, so
+/// the blocks a large map needed do not stay for the smaller ones after it.
 struct Block {
     buffer: Buffer,
     free: RangeAllocator<u64>,
@@ -1723,7 +1724,8 @@ impl Tracer {
     }
 
     /// Destroys the bottom levels of the meshes evicted before this frame,
-    /// once nothing may trace them, and frees their ranges.
+    /// once nothing may trace them, and frees their ranges and the last
+    /// blocks they leave empty.
     /// Called after [`Tracer::wait`]: its fence covers all work submitted
     /// before the last traced frame's, so only evictions on untraced frames
     /// need the mask and water passes waited for too.
@@ -1739,6 +1741,14 @@ impl Tracer {
             self.blocks[block].free.free_range(range);
             if let Some((block, range)) = leaf {
                 self.leaf_blocks[block].free.free_range(range);
+            }
+        }
+        // A block left with nothing in it is freed, from the last one down,
+        // as the meshes name their blocks by index. What was in it is what
+        // was just destroyed, or destroyed before.
+        for blocks in [&mut self.blocks, &mut self.leaf_blocks] {
+            while let Some(block) = blocks.pop_if(|block| block.free.is_empty()) {
+                unsafe { block.buffer.destroy(&self.device) };
             }
         }
         Ok(())
