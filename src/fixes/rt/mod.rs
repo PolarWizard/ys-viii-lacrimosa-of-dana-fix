@@ -259,8 +259,10 @@ pub fn after_device_creation(device: *mut c_void) {
     }
     log(&format!("rt: DXVK device {:#x}, queue family {}", interop.device.as_raw(), interop.queue_family));
     let interop = INTEROP.get_or_init(|| interop);
+    // Two hits at distance 1, to within a driver's rounding of the
+    // intersection, and two misses, for which the shader writes -1 itself.
     match selftest::run(vulkan::get_instance_proc_addr(), interop) {
-        Ok(t) if t == [1.0, 1.0, -1.0, -1.0] => log(&format!("rt: self-test passed (hit distances {t:?})")),
+        Ok(t) if t[..2].iter().all(|t| (t - 1.0).abs() < 1e-3) && t[2..] == [-1.0, -1.0] => log(&format!("rt: self-test passed (hit distances {t:?})")),
         Ok(t) => return log_error(&format!("rt: self-test FAILED (hit distances {t:?}, expected [1, 1, -1, -1]), ray tracing off")),
         Err(e) => return log_error(&format!("rt: self-test failed, ray tracing off: {e}")),
     }
