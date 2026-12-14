@@ -4,7 +4,8 @@
 //! at a time; each is logged as `autotest: #n` before and `autotest: #n done`
 //! after. The game never saves: `Game_SaveData` returns at once, and every
 //! write under the save folders is refused; a build that cannot put both in
-//! place ends the process before the game starts.
+//! place, or that the harness did not start, ends the process before the
+//! game starts.
 //!
 //! Commands: `press <buttons> [ms]`, `hold <buttons>`, `stick <lx> <ly> <rx>
 //! <ry>`, `key <vk> [ms]`, `wait <ms>`, `shot <name> [frames] [x y w h]`,
@@ -52,6 +53,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
 use windows::core::{s, w};
 use windows::core::Interface;
 
@@ -446,8 +448,19 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) 
 /// Puts the virtual pad and the save guard in the game's import table, makes
 /// `Game_SaveData` return at once, finds the fast-travel table and starts
 /// reading commands from `%TEMP%\ys8-autotest\autotest.in`, emptied first;
-/// screenshots go beside it. Fails, leaving nothing hooked, unless every
-/// signature and guarded import is found.
+/// screenshots go beside it. Fails, leaving nothing hooked, unless the
+/// harness started the game, every signature and guarded import is found
+/// and the command file could be emptied.
+///
+/// # Harness launches
+///
+/// The harness writes `%TEMP%\ys8-autotest\armed` just before it starts
+/// ys8.exe. A start that finds no such file written in the last 120 s is a
+/// test build left in the game folder: it would play on with no saves and
+/// the first controller replaced by the virtual pad. It says so in a message
+/// box, shown before the game opens its window, and fails, which ends the
+/// process. 120 s also covers the second ys8.exe Steam starts when the exe is
+/// run directly, a few seconds after the first.
 ///
 /// # Saves
 ///
@@ -473,6 +486,20 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, attributes: u32) 
 /// `CMP` of the allocator's lock state.
 pub fn install(module: &ModuleInfo) -> bool {
     let tag = "autotest";
+    let dir = std::env::temp_dir().join("ys8-autotest");
+    let armed = std::fs::metadata(dir.join("armed")).and_then(|m| m.modified());
+    if !armed.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(120))) {
+        log_error("autotest: started outside the harness; this test build never saves, install the release build");
+        unsafe {
+            MessageBoxW(
+                None,
+                w!("This is a test build of the fix, started outside its test harness. It never saves and takes over the first controller, so the game will close.\n\nInstall the release build of the fix before playing."),
+                w!("Ys VIII fix: test build"),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+        return false;
+    }
     const SAVE_SIG: &str = "48 89 5C 24 10 55 57 41 56 48 83 EC 40 41 0F B6 F9 41 8B E8 4C 8B F2";
     const TABLE_SIG: &str = "48 03 D0 89 0D ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 89 15 ?? ?? ?? ??";
     const ALLOC_SIG: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 83 3D ?? ?? ?? ?? 00 49 8B F1";
@@ -508,7 +535,6 @@ pub fn install(module: &ModuleInfo) -> bool {
         rows: rip_target(table + 9, 3, 7),
         pool: rip_target(table + 0x10, 3, 7),
     });
-    let dir = std::env::temp_dir().join("ys8-autotest");
     let _ = std::fs::create_dir_all(&dir);
     let commands = dir.join("autotest.in");
     if let Err(e) = std::fs::write(&commands, "") {
