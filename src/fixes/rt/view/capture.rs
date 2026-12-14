@@ -232,7 +232,7 @@ const FOLIAGE_UNLIT: u8 = 7;
 /// The kind of the bound vertex shader. Logs each shader the first time it is
 /// seen.
 unsafe fn shader_kind(r: usize) -> u8 {
-    let index = unsafe { read::<i32>(r + 0x1ec8) };
+    let index = unsafe { bound_shader(r) };
     let Some(seen) = usize::try_from(index).ok().and_then(|i| SHADERS.get(i)) else { return SKIPPED };
     let kind = seen.load(Relaxed);
     if kind != 0 {
@@ -275,9 +275,21 @@ unsafe fn shader_kind(r: usize) -> u8 {
     kind
 }
 
+/// The bound vertex shader's index in the game's shader table.
+pub(super) unsafe fn bound_shader(r: usize) -> i32 {
+    unsafe { read::<i32>(r + 0x1ec8) }
+}
+
 /// The file name of the vertex shader at `index` of the game's shader table.
-unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
+pub(super) unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
     unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index * 0x48) }
+}
+
+/// The instance stream the replayed draw reads, as its vertex buffer and
+/// instance count; None for a draw without one.
+pub(super) unsafe fn instance_stream(r: usize) -> Option<(usize, usize)> {
+    let (buffer, stride, count) = unsafe { (read::<usize>(r + 0x648f0), read::<u32>(r + 0x648f8), read::<i32>(r + 0x648fc)) };
+    (buffer != 0 && stride != 0 && count >= 1).then_some((buffer, count as usize))
 }
 
 /// The texture at pixel shader slot 0, the colour texture whose alpha the
@@ -333,8 +345,8 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         let p = read::<usize>(entry + 8);
         let [indices, primitive, stride, offset] = read::<[u32; 4]>(p);
         let (ib, vb) = (read::<usize>(p + 0x10), read::<usize>(p + 0x18));
-        let (stream, instances) = (read::<usize>(r + 0x648f0), read::<i32>(r + 0x648fc));
-        let instanced = stream != 0 && read::<u32>(r + 0x648f8) != 0 && instances >= 1;
+        let stream = instance_stream(r);
+        let instanced = stream.is_some();
         if primitive & 0xff != 0 || offset != 0 || indices < 3 || stride < 12 || vb == 0 || ib == 0 {
             return;
         }
@@ -345,7 +357,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         // one-instance identity stream, a group object with its own.
         let foliage = kind == FOLIAGE || kind == FOLIAGE_UNLIT;
         let identity = grass_shadows::identity_buffer();
-        let grouped = instanced && stream != identity;
+        let grouped = stream.is_some_and(|(buffer, _)| buffer != identity);
         if instanced != foliage || foliage && (identity == 0 || stride != LEAFY_STRIDE || grouped && (kind != FOLIAGE || !groups_traced())) {
             return;
         }
@@ -359,7 +371,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         // as its sea's planes do, go to the water pass too, which mirrors in
         // those that continue its water.
         let name = (kind == STATIC && water::reflecting() && (water::in_backdrop() || water::wants_sea()))
-            .then(|| shader_name(r, read::<i32>(r + 0x1ec8) as usize));
+            .then(|| shader_name(r, bound_shader(r) as usize));
         let scrolls = name.is_some_and(|n| n.iter().find(|c| !c.is_ascii_digit()) == Some(&b'u'));
         let far = water::in_backdrop() && name.is_some_and(|n| n.starts_with(b"32u"));
         let mut sea = false;
@@ -443,11 +455,12 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         if vanishing(&matrices[..16]) {
             return;
         }
-        let group = if grouped {
-            let Some(group) = group_worlds(stream, instances as usize, &matrices[..16]) else { return };
-            Some(group)
-        } else {
-            None
+        let group = match stream.filter(|_| grouped) {
+            Some((buffer, count)) => {
+                let Some(group) = group_worlds(buffer, count, &matrices[..16]) else { return };
+                Some(group)
+            }
+            None => None,
         };
         let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };

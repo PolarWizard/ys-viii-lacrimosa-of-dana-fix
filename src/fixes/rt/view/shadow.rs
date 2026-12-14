@@ -28,7 +28,7 @@ use windows::core::Interface;
 
 use super::super::gpu::{self, Res, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::{INTEROP, Interop};
-use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
+use super::capture::{MeshKey, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
 use super::math::{invert, multiply};
 use super::tracer::{Image, Surface};
 use super::TRACER;
@@ -266,7 +266,7 @@ unsafe fn receiver(r: usize, index: i32) -> bool {
         2 => return false,
         _ => {}
     }
-    let name = unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index as usize * 0x48) };
+    let name = unsafe { shader_name(r, index as usize) };
     let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
     let yes = receives(name);
     seen.store(if yes { 1 } else { 2 }, Relaxed);
@@ -848,8 +848,7 @@ unsafe fn upload(context: &ID3D11DeviceContext1, buffer: &ID3D11Buffer, bytes: &
 /// not the one it was written for.
 unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
     unsafe {
-        let instanced = read::<usize>(r + 0x648f0) != 0 && read::<u32>(r + 0x648f8) != 0 && read::<i32>(r + 0x648fc) >= 1;
-        if instanced || !receiver(r, read::<i32>(r + 0x1ec8)) {
+        if instance_stream(r).is_some() || !receiver(r, bound_shader(r)) {
             return Ok(());
         }
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
