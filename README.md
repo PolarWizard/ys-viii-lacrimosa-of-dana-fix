@@ -8,10 +8,10 @@
 - Constrains the HUD, menus and dialogue to a centered 16:9 region
 - Places speech bubbles, damage numbers and enemy gauges over their characters, and shows enemy gauges, damage numbers and lock-on sights over characters in the side areas too
 - Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade and the scene behind the full-screen map across the whole screen
-- Shows the area map and the world map across the whole screen, with their panels and buttons in the 16:9 region
+- Shows the area map across the whole screen and the world map across it up to 4.3:1, with their panels and buttons in the 16:9 region
 - Renders at the resolution set in the config
 - Caps the render size at D3D11's 16384 pixels a side, so a high render scale works on very wide screens
-- Removes the round blob shadow under characters
+- Removes the round blob shadow under characters while the game draws their real shadows (Shadow Casters on)
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Runs the game's SSAO at the render resolution, up to 2160 pixels high, instead of a fixed 1920x1080
 - Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included). This needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`). On any other GPU the game draws its own. The traced sun shadows need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`).
