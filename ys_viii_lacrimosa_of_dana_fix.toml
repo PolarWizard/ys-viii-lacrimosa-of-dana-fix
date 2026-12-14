@@ -22,7 +22,7 @@ enable = true
 # by default: its logic tied to the frame rate, and the frame rate locked to
 # what is happening, 60 in menus and videos, 72 while climbing, up to 200 in
 # gameplay, with bugs above 60.
-# cap - the most frames a second; 0 - uncapped
+# cap - the most frames a second, at least 15; 0 - uncapped
 [decoupled_rendering]
 enable = true
 cap = 0
