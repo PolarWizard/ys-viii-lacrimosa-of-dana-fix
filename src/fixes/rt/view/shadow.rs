@@ -797,6 +797,8 @@ impl Masker {
             )
         };
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
+        let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
+        lent.push(shadow.lent());
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
@@ -806,6 +808,7 @@ impl Masker {
             d.cmd_reset_query_pool(cmd, self.stamps, first, STAMPS);
             // After the draws that read the last mask.
             barrier(all, compute);
+            Interop::relayout(d, cmd, &lent, false);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
@@ -822,11 +825,10 @@ impl Masker {
                 }
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1 + part as u32);
             }
+            Interop::relayout(d, cmd, &lent, true);
             barrier(compute, all);
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
-        let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
-        lent.push(shadow.lent());
         let (submitted, _) = vk_.submit_after_dxvk(d, cmd, fence, &lent);
         submitted.map_err(err("shadow submit"))?;
         self.slots[i].in_flight = true;

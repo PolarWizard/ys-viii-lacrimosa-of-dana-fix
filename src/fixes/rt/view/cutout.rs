@@ -151,7 +151,8 @@ fn mark(texture: &ID3D11Texture2D, mark: Mark) {
 /// that is sampled on it.
 fn level_view(d: &ash::Device, texture: &ID3D11Texture2D, limit: u32) -> Res<(vk::ImageView, vk::ImageLayout, u32, u32)> {
     let surface = unsafe { Surface::of(texture) }?;
-    // DXVK keeps a texture between its commands in this layout.
+    // A texture's default layout, which every image of DXVK's is in when the
+    // frame's commands run: the hand-over has DXVK restore them all.
     if ![vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL].contains(&surface.layout) {
         return Err(format!("image layout {}", surface.layout.as_raw()));
     }

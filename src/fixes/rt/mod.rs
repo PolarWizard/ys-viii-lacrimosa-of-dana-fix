@@ -62,48 +62,100 @@ impl Interop {
 
     /// Submits DXVK's recorded D3D11 work, so Vulkan work submitted after it
     /// runs after it.
-    pub fn flush(&self) {
+    fn flush(&self) {
         unsafe { self.this.flush_rendering_commands() };
     }
 
-    /// Records, in DXVK's D3D11 work, a layout change of the image behind an
-    /// `IDXGIVkInteropSurface`.
-    fn transition(&self, surface: usize, aspect: vk::ImageAspectFlags, from: vk::ImageLayout, to: vk::ImageLayout) {
-        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
-        unsafe { self.this.transition_surface_layout(surface as *mut c_void, &range, from, to) };
+    /// Has DXVK end the pass it is recording and put every image, `image`
+    /// included, in the layout it keeps it in between passes: a layout
+    /// request for `image` that asks for no change.
+    fn settle(&self, image: &Lent) {
+        unsafe { self.this.transition_surface_layout(image.surface as *mut c_void, &image.range(), image.layout, image.layout) };
     }
 
-    /// Submits `cmd`, which uses `images` in GENERAL, after DXVK's work so
-    /// far and before its later work: DXVK moves the images to GENERAL and
-    /// submits its pending work, `cmd` follows it on the same queue, and
-    /// DXVK's next work starts by moving the images back, whether or not the
-    /// submit succeeded. Returns the submit's result and the CPU time of the
-    /// flush and the submit.
-    pub fn submit_after_dxvk(&self, d: &ash::Device, cmd: vk::CommandBuffer, fence: vk::Fence, images: &[Lent]) -> (ash::prelude::VkResult<()>, Duration) {
+    /// Records in `cmd` the move of each of `images`, all different, from
+    /// the layout DXVK keeps it in to GENERAL, after every command before it
+    /// on the queue; with `back`, the move back, after `cmd`'s own commands.
+    /// Nothing is recorded for an image DXVK keeps in GENERAL.
+    pub fn relayout(d: &ash::Device, cmd: vk::CommandBuffer, images: &[Lent], back: bool) {
         let general = vk::ImageLayout::GENERAL;
+        let barriers: Vec<_> = images
+            .iter()
+            .filter(|image| image.layout != general)
+            .map(|image| {
+                let (old, new) = if back { (general, image.layout) } else { (image.layout, general) };
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image.image)
+                    .subresource_range(image.range())
+            })
+            .collect();
+        if !barriers.is_empty() {
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            unsafe { d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &barriers) };
+        }
+    }
+
+    /// Submits `cmd`, which uses `images` in GENERAL between its two
+    /// [`Interop::relayout`]s of them, after DXVK's work so far and before
+    /// its later work. Returns the submit's result and the CPU time of the
+    /// flush and the submit.
+    ///
+    /// # How it was found
+    ///
+    /// DXVK 3.2.1's source. DXVK tracks the layout of every image and lists
+    /// those not in their default one, the layout `GetVulkanImageInfo`
+    /// reports. `TransitionSurfaceLayout` runs `DxvkContext::transformImage`,
+    /// which first ends the current pass with `endCurrentPass(false)`, and
+    /// that puts every listed image back in its default layout
+    /// (`prepareShaderReadableImages`), the image an earlier call moved
+    /// included. So of several images DXVK is asked to move to GENERAL, only
+    /// the last one is there after the flush. The flush alone ends the pass
+    /// as suspended (`endCurrentCommands`) and restores shared images only,
+    /// so a bound render target stays in its attachment layout. With
+    /// VK_KHR_unified_image_layouts every image's default layout is GENERAL
+    /// and DXVK changes none.
+    ///
+    /// # Why it works
+    ///
+    /// One layout request before the flush, even for no change, leaves every
+    /// image in its default layout at the end of DXVK's submission. `cmd`
+    /// runs next on the queue: it moves the images it uses to GENERAL itself
+    /// and back before it ends, so DXVK's next work finds each image in the
+    /// layout DXVK tracks for it, and a failed submit leaves nothing to undo.
+    pub fn submit_after_dxvk(&self, d: &ash::Device, cmd: vk::CommandBuffer, fence: vk::Fence, images: &[Lent]) -> (ash::prelude::VkResult<()>, Duration) {
         for image in images {
-            self.transition(image.surface, image.aspects, image.layout, general);
+            self.settle(image);
         }
         let started = Instant::now();
         self.flush();
         let cmds = [cmd];
         let submitted = self.with_queue(|| unsafe { d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) });
-        let took = started.elapsed();
-        for image in images.iter().rev() {
-            self.transition(image.surface, image.aspects, general, image.layout);
-        }
-        (submitted, took)
+        (submitted, started.elapsed())
     }
 }
 
 /// One of DXVK's images that a pass of ours uses in GENERAL: its
-/// `IDXGIVkInteropSurface`, the aspects its format has, and the layout DXVK
-/// keeps it in.
+/// `IDXGIVkInteropSurface`, its Vulkan image, the aspects its format has, and
+/// its default layout, the one DXVK keeps it in between its passes.
 #[derive(Clone, Copy)]
 pub struct Lent {
     pub surface: usize,
+    pub image: vk::Image,
     pub aspects: vk::ImageAspectFlags,
     pub layout: vk::ImageLayout,
+}
+
+impl Lent {
+    /// The part of the image the passes use: its first level and layer.
+    fn range(&self) -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange::default().aspect_mask(self.aspects).level_count(1).layer_count(1)
+    }
 }
 
 static INTEROP: OnceLock<Interop> = OnceLock::new();

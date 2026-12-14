@@ -1317,9 +1317,9 @@ impl Surface {
         Ok(surface)
     }
 
-    /// The image as a pass hands it to [`Interop::submit_after_dxvk`].
+    /// The image as a pass of ours borrows it from DXVK.
     fn lent(&self) -> Lent {
-        Lent { surface: self.this.as_raw() as usize, aspects: self.aspects(), layout: self.layout }
+        Lent { surface: self.this.as_raw() as usize, image: self.image, aspects: self.aspects(), layout: self.layout }
     }
 
     /// The image's aspects, for layout changes.
@@ -1888,6 +1888,7 @@ impl Tracer {
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        let lent = [dest.lent(), before];
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
@@ -1896,14 +1897,16 @@ impl Tracer {
                 timing.begin_save(d, cmd);
             }
             d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+            Interop::relayout(d, cmd, &lent, false);
             d.cmd_copy_image(cmd, dest.image, general, image, general, &[region]);
+            Interop::relayout(d, cmd, &lent, true);
             d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &barrier, &[], &[]);
             if let Some(timing) = &self.timing {
                 timing.stamp(d, cmd, timing::SAVE_END);
             }
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
-        let (submitted, synced) = vk_.submit_after_dxvk(d, cmd, vk::Fence::null(), &[dest.lent(), before]);
+        let (submitted, synced) = vk_.submit_after_dxvk(d, cmd, vk::Fence::null(), &lent);
         if let Some(timing) = &mut self.timing {
             timing.sync(synced);
         }
@@ -2466,6 +2469,15 @@ impl Tracer {
         if let Some(timing) = &self.timing {
             timing.begin_frame(&d, cmd);
         }
+        // The images of DXVK's that the passes below use, the target also
+        // when no pass writes it, are in GENERAL from here to the frame's
+        // last barrier.
+        let mut lent = ours;
+        lent.push(dest.lent());
+        if let Some((depth, normals)) = &inputs {
+            lent.extend([depth.lent(), normals.lent()]);
+        }
+        Interop::relayout(&d, cmd, &lent, false);
         self.cutouts.record(&d, cmd, self.sampler)?;
         stamp(timing::MEASURE);
         if let Some(input) = &input {
@@ -2581,18 +2593,14 @@ impl Tracer {
             let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
             unsafe { d.cmd_blit_image(cmd, out_image, general, dest.image, general, &[blit], vk::Filter::NEAREST) };
         }
+        Interop::relayout(&d, cmd, &lent, true);
         barrier(Stage::TRANSFER, Stage::ALL_COMMANDS);
         stamp(timing::COMPOSITE);
         unsafe { d.end_command_buffer(cmd) }.map_err(err("end"))?;
 
-        // DXVK submits its pending work (and the images' moves to the layouts
-        // used here) first, so ours runs after it on the same queue; its later
-        // work, the moves back included, runs after ours.
-        let mut lent = ours;
-        lent.push(dest.lent());
-        if let Some((depth, normals)) = &inputs {
-            lent.extend([depth.lent(), normals.lent()]);
-        }
+        // DXVK submits its pending work first, with every image in its
+        // default layout, so ours runs after it on the same queue; its later
+        // work runs after ours.
         let (submitted, synced) = vk_.submit_after_dxvk(&d, cmd, self.fence, &lent);
         if let Some(timing) = &mut self.timing {
             timing.sync(synced);

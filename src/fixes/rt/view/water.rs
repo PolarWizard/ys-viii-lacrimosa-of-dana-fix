@@ -1145,11 +1145,14 @@ impl Water {
         };
         let params = unsafe { std::slice::from_raw_parts(&params as *const Params as *const u8, size_of::<Params>()) };
         let all = Stage::ALL_COMMANDS;
+        let mut lent = vec![o.before.surface.lent(), o.colour.surface.lent(), dest.lent(), depth.lent()];
+        lent.extend(far_depth.as_ref().map(|(far, _)| far.lent()));
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(err("begin"))?;
             barrier(all, all);
+            Interop::relayout(d, cmd, &lent, false);
             // From once the work before it on the queue is done.
             d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
@@ -1178,6 +1181,7 @@ impl Water {
             d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
             barrier(Stage::TRANSFER, Stage::HOST);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 1);
+            Interop::relayout(d, cmd, &lent, true);
             // Every later submission, the next traced frame's included, waits
             // for this one's reads and writes.
             barrier(all, all);
@@ -1185,8 +1189,6 @@ impl Water {
         }
 
         // As the traced frame does: DXVK's pending work first, ours after it.
-        let mut lent = vec![o.before.surface.lent(), o.colour.surface.lent(), dest.lent(), depth.lent()];
-        lent.extend(far_depth.as_ref().map(|(far, _)| far.lent()));
         let (submitted, _) = vk_.submit_after_dxvk(d, cmd, slot.fence, &lent);
         submitted.map_err(err("water submit"))?;
         slot.in_flight = true;
