@@ -172,9 +172,7 @@ pub fn log_engine_messages(module: &ModuleInfo) -> bool {
     let Some(entry) = find(module, &SignatureHook { tag, signature: LOG_PRINT_SIG, offset: 0 }) else {
         return false;
     };
-    let base = module.address.0 as usize;
-    // SizeOfImage, at +0x50 in the PE32+ optional header.
-    let image = base..base + unsafe { read::<u32>(base + read::<u32>(base + 0x3c) as usize + 0x50) } as usize;
+    let image = module.image();
     hook_at(module, tag, entry, move |ctx| {
         // A format built at run time has no fixed address: its call site stands in for it.
         let key = if image.contains(&(ctx.rcx as usize)) { ctx.rcx } else { unsafe { read::<u64>(ctx.rsp as usize) } };

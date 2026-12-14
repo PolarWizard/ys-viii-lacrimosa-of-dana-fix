@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::core::PCWSTR;
 
-use crate::utils::{log, log_error, log_warn};
+use crate::utils::{log, log_error, log_warn, module_path};
 
 const FILE_NAME: &str = "ys_viii_lacrimosa_of_dana_fix.toml";
 
@@ -182,14 +181,7 @@ fn load_inner(this_module: HMODULE) -> Config {
 
 /// The directory holding `module`'s file.
 pub fn module_dir(module: HMODULE) -> Option<PathBuf> {
-    let mut buf = [0u16; 260];
-    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-    if len == 0 {
-        return None;
-    }
-    PathBuf::from(String::from_utf16_lossy(&buf[..len]))
-        .parent()
-        .map(|p| p.to_path_buf())
+    PathBuf::from(module_path(module)?).parent().map(|p| p.to_path_buf())
 }
 
 /// The output resolution: the configured one, or the primary display's

@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -102,9 +103,7 @@ impl ModuleInfo {
     /// Builds a `ModuleInfo` from a module handle, resolving its path, file
     /// name and on-disk size for logging.
     pub fn new(address: HMODULE) -> Self {
-        let mut buf = [0u16; 260];
-        let len = unsafe { GetModuleFileNameW(Some(address), &mut buf) } as usize;
-        let path = String::from_utf16_lossy(&buf[..len]);
+        let path = module_path(address).unwrap_or_default();
         let name = Path::new(&path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -117,6 +116,27 @@ impl ModuleInfo {
     pub fn rva(&self, addr: usize) -> usize {
         addr.wrapping_sub(self.address.0 as usize)
     }
+
+    /// The addresses the module's mapped image spans: from its base,
+    /// `SizeOfImage` bytes, read at +0x50 in its PE32+ NT headers.
+    pub fn image(&self) -> Range<usize> {
+        let base = self.address.0 as usize;
+        base..base + unsafe { read::<u32>(nt_headers(self.address) + 0x50) } as usize
+    }
+}
+
+/// The full path of `module`'s file, or `None` if Windows cannot give it.
+pub fn module_path(module: HMODULE) -> Option<String> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+    (len != 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// The address of the PE NT headers of `module`'s mapped image, from the
+/// DOS header's `e_lfanew` at +0x3c.
+fn nt_headers(module: HMODULE) -> usize {
+    let base = module.0 as usize;
+    base + unsafe { read::<u32>(base + 0x3c) } as usize
 }
 
 /// A hook site keyed off a pattern scan.
@@ -233,7 +253,6 @@ pub fn rip_target(instr: usize, disp_offset: usize, instr_len: usize) -> usize {
 /// the code section keeps scans fast and away from pages a protector may
 /// leave unreadable.
 fn code_section(module: HMODULE) -> Option<(*const u8, usize)> {
-    const E_LFANEW: usize = 0x3c;
     const PE_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
     const NUMBER_OF_SECTIONS: usize = 4 + 2;
     const SIZE_OF_OPTIONAL_HEADER: usize = 4 + 16;
@@ -247,7 +266,7 @@ fn code_section(module: HMODULE) -> Option<(*const u8, usize)> {
         return None;
     }
     unsafe {
-        let nt = base + read::<u32>(base + E_LFANEW) as usize;
+        let nt = nt_headers(module);
         if read::<u32>(nt) != PE_SIGNATURE {
             return None;
         }
@@ -423,10 +442,9 @@ where
 pub fn find_import(module: &ModuleInfo, tag: &str, dll: &str, name: &str) -> Option<usize> {
     let base = module.address.0 as usize;
     let c_str = |at: usize| unsafe { std::ffi::CStr::from_ptr(at as *const std::ffi::c_char) }.to_bytes();
-    // PE32+: e_lfanew at 0x3c; the import directory is data directory 1 of
-    // the optional header, at 0x90 from the NT headers.
-    let nt_headers = base + unsafe { read::<u32>(base + 0x3c) } as usize;
-    let mut descriptor = base + unsafe { read::<u32>(nt_headers + 0x90) } as usize;
+    // PE32+: the import directory is data directory 1 of the optional
+    // header, at 0x90 from the NT headers.
+    let mut descriptor = base + unsafe { read::<u32>(nt_headers(module.address) + 0x90) } as usize;
     loop {
         let [names, _, _, dll_name, slots] = unsafe { read::<[u32; 5]>(descriptor) }.map(|v| v as usize);
         if slots == 0 {

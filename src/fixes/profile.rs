@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice1, IDXGISwapChain};
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::ProcessStatus::K32EnumProcessModules;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -20,7 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
 use windows::core::Interface;
 
 use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, read, readable, write_code};
+use crate::utils::{
+    ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, module_path, read, readable, write_code,
+};
 
 // The renderer R, CGlobal+0x10, and its fields.
 const RENDERER: usize = 0x10;
@@ -787,9 +788,7 @@ fn log_modules() {
     let names: Vec<String> = modules[..count]
         .iter()
         .map(|&module| {
-            let mut buf = [0u16; 260];
-            let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-            let path = String::from_utf16_lossy(&buf[..len]);
+            let path = module_path(module).unwrap_or_default();
             match path.rsplit_once('\\') {
                 Some((dir, name)) if !windows_dir.is_empty() && dir.to_lowercase().starts_with(&windows_dir) => {
                     name.to_owned()
