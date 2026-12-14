@@ -1035,14 +1035,47 @@ fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
 }
 
 /// Whether a box, its least and greatest corners in model space, lies wholly
-/// inside the view frustum of `to_clip`, the row-vector matrix from model
-/// space to D3D clip space.
-fn inside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
-    (0..8).all(|corner| {
+/// outside the view frustum of `to_clip`, the row-vector matrix from model
+/// space to D3D clip space: all its corners beyond one of the six planes.
+///
+/// # How it was found
+///
+/// In the Castaway Village rest cave the rock round the exit arch carried
+/// black straight-edged wedges that the debug key for the occlusion removed
+/// and the harness's switch that leaves the undrawn instances out removed
+/// too (237 of 1169 instances there). The cave is a node group of the
+/// village's own map: the entry script hides the outdoor group and shows the
+/// cave's, with no map change and no camera jump, so the outdoor terrain
+/// stayed in the scene, crossing the cave's walls. Those pieces are large and
+/// lay across the view's edge, never wholly inside it.
+///
+/// # Why it works
+///
+/// The game's frustum test is the looser one, so a mesh it culls for the
+/// view is always outside here and stays. `Node_CullCallback` (0x1401c1100,
+/// `ys8.exe+0x1c1100`) rejects a node whose bounding sphere lies wholly
+/// beyond one of six planes: the near plane at half the camera's near
+/// distance, the far plane at 1.1 times its far distance, and the four side
+/// planes (`Camera_SelectActive` 0x140208e20 sets them). The sphere is
+/// centred on the box of the node's vertices with half the box's diagonal as
+/// its radius (`Node_ComputeBoundsFromPacks` 0x140391e80), times the node
+/// matrix's largest scale (`Node_Draw` 0x14037d060), so it holds the box of
+/// each of the node's meshes. The test has no term for distance or level of
+/// detail. A mesh whose box is not wholly outside and that the frame did not
+/// draw is therefore one the game hides or has freed: by a script's node
+/// group, by the callback's own cover clipping (`Map_IsMeshBGClipped`
+/// 0x1402a3bb0) and visibility boxes, or by `Node_Draw`'s group fade (the
+/// node's +0x10e at 0). A box outside the frustum past a corner, beyond no
+/// single plane, reads as in view and is dropped until the game draws it
+/// again.
+fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
+    let corners: [[f64; 4]; 8] = std::array::from_fn(|corner| {
         let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
-        let [x, y, z, w]: [f64; 4] = std::array::from_fn(|j| p[0] * to_clip[j] + p[1] * to_clip[4 + j] + p[2] * to_clip[8 + j] + to_clip[12 + j]);
-        w > 0.0 && x.abs() <= w && y.abs() <= w && (0.0..=w).contains(&z)
-    })
+        std::array::from_fn(|j| p[0] * to_clip[j] + p[1] * to_clip[4 + j] + p[2] * to_clip[8 + j] + to_clip[12 + j])
+    });
+    let planes: [fn(&[f64; 4]) -> bool; 6] =
+        [|c| c[0] < -c[3], |c| c[0] > c[3], |c| c[1] < -c[3], |c| c[1] > c[3], |c| c[2] < 0.0, |c| c[2] > c[3]];
+    planes.iter().any(|beyond| corners.iter().all(beyond))
 }
 
 /// Whether a mesh placed by `world`, with model-space `bounds`, has its origin
@@ -1735,11 +1768,12 @@ impl Tracer {
 
     /// Merges the frame's `draws`, seen with `view` and `projection`, into the
     /// kept instances, and drops the kept ones the frame shows are gone: those
-    /// wholly inside the view that the game did not draw, the old poses of a
-    /// mesh the game drew this frame close by, those it has not drawn for
-    /// [`KEEP_MOVING`] of camera motion, those whose mesh is not cached, all of
-    /// them after a camera cut, and past [`MAX_INSTANCES`] the least recently
-    /// drawn. A group object's draw is dropped unless the frame drew it.
+    /// with a part inside the view that the game did not draw, the old poses
+    /// of a mesh the game drew this frame close by, those it has not drawn
+    /// for [`KEEP_MOVING`] of camera motion, those whose mesh is not cached,
+    /// all of them after a camera cut, and past [`MAX_INSTANCES`] the least
+    /// recently drawn. A group object's draw is dropped unless the frame drew
+    /// it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
@@ -1786,7 +1820,7 @@ impl Tracer {
                 Some(Mesh { bounds: Some(bounds), .. }) => {
                     let world = wide(&draw.matrices[..16]);
                     let moved = drawn.get(&draw.key()).is_some_and(|poses| poses.iter().any(|at| near(bounds, &world, at)));
-                    !moved && !inside(bounds, &multiply(&world, &to_clip))
+                    !moved && outside(bounds, &multiply(&world, &to_clip))
                 }
                 Some(_) => true,
                 None => false,
@@ -2466,26 +2500,26 @@ impl Tracer {
 /// kept after their last draw and placed by the current view: an occluder
 /// just outside the view still darkens the points near it as the camera
 /// turns. The host reads each new mesh's vertex bounds from the build input
-/// once the build is done. A kept instance is dropped when its bounds lie
-/// wholly inside the frustum and the game did not draw it, as the game draws
-/// every mesh with a part in view, so it is gone or moved; when the game drew
-/// its mesh this frame within half the mesh's diagonal of it, as the same
-/// object moved, so a door or lift leaves no trail of poses; when the camera
-/// has moved for a minute in all since its last draw, as a still camera sees
-/// nothing kept again; when its mesh leaves the cache, which holds each
-/// mesh's buffers, so their addresses stay its own, and lets the mesh go once
-/// the game has released them; and, all of them, when the camera jumps 50 m
-/// or the traced frames pause for two seconds, as on a map change. Past the
-/// top level's 16384 instances the least recently drawn go first. Skinned
-/// meshes, such as characters, join the scene from their bone palettes (see
-/// [`skin`]), never kept past the frame that drew them; instanced, shadow
-/// and 2D shaders are skipped. After HBAO+, a compute shader traces
-/// one ray per pixel from the eye with HBAO+'s projection into a texture of the scene
-/// colour's size, which a Vulkan blit then writes over the scene colour,
-/// converting it to the scene's format, so the late effects,
-/// post-processing and HUD still draw on top. With only a shadow mode on, the
-/// scene is built and nothing traced at the HBAO+ command, which runs as the
-/// game runs it. With the occlusion on, HBAO+
+/// once the build is done. A kept instance is dropped when its bounds do not
+/// lie wholly outside the frustum and the game did not draw it, as the game's
+/// frustum test passes every mesh with a part in view, so it is hidden, gone
+/// or moved; when the game drew its mesh this frame within half the mesh's
+/// diagonal of it, as the same object moved, so a door or lift leaves no
+/// trail of poses; when the camera has moved for a minute in all since its
+/// last draw, as a still camera sees nothing kept again; when its mesh leaves
+/// the cache, which holds each mesh's buffers, so their addresses stay its
+/// own, and lets the mesh go once the game has released them; and, all of
+/// them, when the camera jumps 50 m or the traced frames pause for two
+/// seconds, as on a map change. Past the top level's 16384 instances the least
+/// recently drawn go first. Skinned meshes, such as characters, join the scene
+/// from their bone palettes (see [`skin`]), never kept past the frame that
+/// drew them; instanced, shadow and 2D shaders are skipped. After HBAO+, a
+/// compute shader traces one ray per pixel from the eye with HBAO+'s
+/// projection into a texture of the scene colour's size, which a Vulkan blit
+/// then writes over the scene colour, converting it to the scene's format, so
+/// the late effects, post-processing and HUD still draw on top. With only a
+/// shadow mode on, the scene is built and nothing traced at the HBAO+ command,
+/// which runs as the game runs it. With the occlusion on, HBAO+
 /// does not run, unless Delete keeps it for the points the traced scene does
 /// not hold: then a Vulkan submission of its own first copies the target's
 /// colour, and HBAO+ darkens the target as usual. At half resolution the occlusion rebuilds
@@ -2649,7 +2683,7 @@ pub fn capture_scene(module: &ModuleInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{inside, invert, multiply, near, vanishing};
+    use super::{invert, multiply, near, outside, vanishing};
 
     #[test]
     fn ao_stand_ins_hold_their_option() {
@@ -2679,16 +2713,19 @@ mod tests {
     }
 
     #[test]
-    fn box_inside_frustum() {
+    fn box_outside_frustum() {
         // Row-vector projection: x and y over z, D3D depth from near 1 to far 100.
         let (near, far) = (1.0, 100.0);
         let q = far / (far - near);
         let projection = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., q, 1., 0., 0., -q * near, 0.];
-        assert!(inside(&[-1., -1., 5., 1., 1., 6.], &projection));
-        // Straddling the right edge, behind the eye, past the far plane.
-        assert!(!inside(&[4., -1., 5., 6., 1., 6.], &projection));
-        assert!(!inside(&[-1., -1., -6., 1., 1., -5.], &projection));
-        assert!(!inside(&[-1., -1., 50., 1., 1., 150.], &projection));
+        // In view, straddling the right edge, straddling the far plane.
+        assert!(!outside(&[-1., -1., 5., 1., 1., 6.], &projection));
+        assert!(!outside(&[4., -1., 5., 6., 1., 6.], &projection));
+        assert!(!outside(&[-1., -1., 50., 1., 1., 150.], &projection));
+        // Behind the eye, right of the view, past the far plane.
+        assert!(outside(&[-1., -1., -6., 1., 1., -5.], &projection));
+        assert!(outside(&[7., -1., 5., 9., 1., 6.], &projection));
+        assert!(outside(&[-1., -1., 120., 1., 1., 150.], &projection));
     }
 
     #[test]
