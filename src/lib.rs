@@ -214,7 +214,8 @@ fn main(this_module: HMODULE) {
         log_error("main: panicked -- see the panic line above in this log for details");
     }
 
-    // From here a panic comes from a hook, which ends the process: keep a dump of it as well.
+    // From here a panic comes from a hook, which ends the process, or in an autotest build from the
+    // harness's command thread: keep a dump of it as well.
     let dump = beside_dll(this_module, "ys_viii_lacrimosa_of_dana_fix.dmp");
     std::panic::set_hook(Box::new(move |info| {
         log_error(&format!("panic: {info}"));
