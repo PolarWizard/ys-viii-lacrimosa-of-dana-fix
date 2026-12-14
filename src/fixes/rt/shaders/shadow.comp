@@ -8,8 +8,9 @@
 // Traces the sun's visibility on a grid over the game's target, at a share
 // of its pixels, for the blur and the encode passes that turn it into the
 // shadow mask. Per sample: a ray from the eye through it finds the scene's
-// surface there, past the back faces the game culls, and a ray from that
-// point toward the sun whether the scene shadows it and, if so, how far
+// static surface there, past the back faces the game culls and past the
+// characters, and a ray from that point toward the sun finds whether the
+// scene, characters included, shadows it and, if so, how far
 // away the blocker is, which sets how wide its penumbra spreads. The
 // game's shadow map is filtered at the point, narrower than the receivers'
 // shaders filter it, and counts only where its caster is one the scene does
@@ -125,7 +126,10 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     // faces, as the game's rasterizer culls them: where the camera is behind
     // a mesh's shell, such as a cliff's around it, the game shows what lies
     // beyond, and the ray would stop on the shell's inside and take its
-    // shadow.
+    // shadow. Past the skinned meshes too: only static receivers read the
+    // mask, and the scene holds the characters where the last frame posed
+    // them, so a sample taken on one would give the ground it has just left,
+    // and the ground at its outline, the character's own shadow.
     float near = 1.0e30;
     for (int i = 0; i < 2; i++) {
         vec4 p = unproject * vec4(ndc, float(i), 1.0);
@@ -134,7 +138,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
         }
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, SOLID_INSTANCES, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near < 1.0e29 ? near : 0.0, dir, 1.0e7);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return vec4(1.0, LEAST_WIDTH, 0.0, 1.0);

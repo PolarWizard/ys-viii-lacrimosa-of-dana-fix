@@ -591,7 +591,7 @@ impl Skins {
 
 /// The skinned bottom level's build: built anew, fast to trace, its hit
 /// triangles' positions readable by the rays that hit it (the occlusion's
-/// and the shadows' eye rays take the hit triangle's normal from them),
+/// eye ray takes the hit triangle's normal from them),
 /// updatable in place.
 fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     type F = vk::BuildAccelerationStructureFlagsKHR;
