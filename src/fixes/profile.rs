@@ -93,7 +93,8 @@ const DETOURS: usize = 8;
 
 static ORIGINALS: [OnceLock<Fn4>; DETOURS] = [const { OnceLock::new() }; DETOURS];
 static LIMITER: OnceLock<LimiterFn> = OnceLock::new();
-/// `FUN_1400274a0(R)` and `FUN_14002f700(R)`: enter and leave the context lock R+0x1e98.
+/// `FUN_1400274a0(R)` and `FUN_14002f700(R)`: enter and leave the context lock
+/// R+0x1e98.
 static CONTEXT_LOCK: OnceLock<(LockFn, LockFn)> = OnceLock::new();
 static TICKS_PER_MS: OnceLock<f64> = OnceLock::new();
 

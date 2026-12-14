@@ -22,7 +22,8 @@ static SCOPE: AtomicU8 = AtomicU8::new(NO_SCOPE);
 static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
 
 const NO_SCOPE: u8 = 0;
-/// Projected inside the scope, onto a canvas that starts at the screen's left edge.
+/// Projected inside the scope, onto a canvas that starts at the screen's left
+/// edge.
 const PROJECTED_INSIDE: u8 = 1;
 /// Projected before the draw, onto the canvas of the fit rect.
 const PROJECTED_BEFORE: u8 = 2;
@@ -100,16 +101,17 @@ pub fn fix_hud_viewport(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bo
 /// # Why it works
 ///
 /// With [`crate::fixes::scene::fix_camera_aspect`] the camera spans the whole
-/// screen, but the canvas is drawn into the fit rect, so a projected x lands
-/// at `o + x * fit_w / 1920` instead of its true screen position (`o` = fit-rect
+/// screen, but the canvas is drawn into the fit rect, so a projected x lands at
+/// `o + x * fit_w / 1920` instead of its true screen position (`o` = fit-rect
 /// x). Projecting onto `{-s, 0, 1920 + s, 1080}` with `s = o * 1920 / fit_w`
-/// cancels that: `o + (-s + (n + 1) / 2 * (1920 + 2s)) * fit_w / 1920 =
-/// (n + 1) / 2 * W`. Sizes built around the anchor stay in canvas units. The
-/// rect pointer in R8 is swapped for one owned here, so callers' rects (some
-/// constants) are never written. Anchors outside the fit rect are clamped to
-/// it (message-window bubbles) or clipped by its viewport, except in the draws
-/// that [`show_world_ui_in_side_areas`] opens to the whole screen: there the
-/// rect is `{0, 0, 1920 + 2s, 1080}`, the canvas of that full-screen viewport.
+/// cancels that:
+/// `o + (-s + (n + 1) / 2 * (1920 + 2s)) * fit_w / 1920 = (n + 1) / 2 * W`.
+/// Sizes built around the anchor stay in canvas units. The rect pointer in R8
+/// is swapped for one owned here, so callers' rects (some constants) are never
+/// written. Anchors outside the fit rect are clamped to it (message-window
+/// bubbles) or clipped by its viewport, except in the draws that
+/// [`show_world_ui_in_side_areas`] opens to the whole screen: there the rect is
+/// `{0, 0, 1920 + 2s, 1080}`, the canvas of that full-screen viewport.
 pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) -> bool {
     const GAME_MAIN_STORE_SIG: &str = "48 89 05 ?? ?? ?? ??    0F 57 C9    48 8B 80 F8 1B 25 00    48 89 05 ?? ?? ?? ??";
     const GAME_MAIN_STORE: usize = 17;
@@ -453,13 +455,12 @@ pub fn widen_fishing_speed_lines(module: &ModuleInfo, w: i32, h: i32, region: (i
 ///
 /// With the output's own h/w in XMM2 the fit rect degenerates to the full back
 /// buffer, and every consumer follows: the viewport, the screen captures, and
-/// the mouse rect set at the end of the same function. The height is
-/// truncated from `w * XMM2`, and the nearest f32 to h/w gives h - 1 at many
-/// sizes (2608x1440, 4400x1440), so XMM2 gets the next f32 up, which gives h
-/// at every size. The value is replaced
-/// in the register, not in `.rdata`: it has six other reads, in four
-/// functions, including the party HUD `FUN_1402abfb0`, where it is an atlas
-/// texture coordinate.
+/// the mouse rect set at the end of the same function. The height is truncated
+/// from `w * XMM2`, and the nearest f32 to h/w gives h - 1 at many sizes
+/// (2608x1440, 4400x1440), so XMM2 gets the next f32 up, which gives h at every
+/// size. The value is replaced in the register, not in `.rdata`: it has six
+/// other reads, in four functions, including the party HUD `FUN_1402abfb0`,
+/// where it is an atlas texture coordinate.
 pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
     const FIT_ASPECT_SIG: &str = "83 79 44 02    44 8B 51 14    44 8B 41 18    0F 29 74 24 30    75 08    \
          44 8B 51 2C    44 8B 41 30    F3 0F 10 15 ?? ?? ?? ??";
@@ -481,9 +482,8 @@ pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
 /// minidump in `%TEMP%\Ys8\`: a write AV just past the end of the 1 MB dynamic
 /// vertex buffer, in the vertex builder `FUN_14001b9c0`, reached through
 /// TexMgr_Draw3DPrims (`FUN_1400066b0`) from the fog-of-war draw in the map HUD
-/// function `FUN_1402b2a60`.
-/// That function sizes the fog's world rect from GameMain+0x2648, on both
-/// axes:
+/// function `FUN_1402b2a60`. That function sizes the fog's world rect from
+/// GameMain+0x2648, on both axes:
 ///
 /// ```text
 /// MOVSS XMM6,[RAX+0x2648]   ; RAX = GameMain

@@ -39,9 +39,8 @@
 //! and [`hud`] restores the fit-rect viewport for the 2D pass, opening it to
 //! the whole screen only around the world-anchored gauges, damage numbers and
 //! sights (or, with `[hud] enable = false`, makes the fit rect span the whole
-//! screen).
-//! [`cutscenes`] draws the full-canvas cutscene effects across the whole
-//! screen. [`commands`] records the viewport commands they rely on.
+//! screen). [`cutscenes`] draws the full-canvas cutscene effects across the
+//! whole screen. [`commands`] records the viewport commands they rely on.
 
 pub mod active_voice;
 pub mod ai;

@@ -299,24 +299,23 @@ fn widen_fog(module: &ModuleInfo, aspect: f32) -> bool {
 ///
 /// # Why it works
 ///
-/// Between the open and the close the viewport is the whole screen. Its
-/// canvas is `span = 1920 + 2s` units wide (`s` = the fit-rect x in canvas
-/// units) and starts at the screen's left edge, so a canvas unit keeps its
-/// size in pixels and nothing is stretched. Scaling R+0x644e8 by `span /
-/// 1920` makes the converters map x to `2x / span - 1`. An icon's x is the
-/// origin plus 540 plus its offset from the view's centre at 1080 units per
-/// view height, the scale [`widen_terrain`] projects the terrain at around
-/// the screen's centre, `960 + s`. So the origin becomes `420 + s`, which
-/// centres the 1080 unit icon square on the screen like the terrain, and
-/// the width `span`: icons sit on their terrain points and are culled and
-/// edge-clamped against the screen instead of the fit rect. The origin is
-/// replaced after the cull's left edge is derived from it, so that edge
-/// stays 0, the canvas's left.
-/// The popups' rect takes `span` as its width, which puts them on their
-/// terrain points. The bands run from 0 to `span`. The close records the fit
-/// rect again and restores R+0x644e8, so the furniture that follows is laid
-/// out as in vanilla, under the mouse rects that test it. The close goes in
-/// before the open, and the other hooks act only while the scope is open.
+/// Between the open and the close the viewport is the whole screen. Its canvas
+/// is `span = 1920 + 2s` units wide (`s` = the fit-rect x in canvas units) and
+/// starts at the screen's left edge, so a canvas unit keeps its size in pixels
+/// and nothing is stretched. Scaling R+0x644e8 by `span / 1920` makes the
+/// converters map x to `2x / span - 1`. An icon's x is the origin plus 540 plus
+/// its offset from the view's centre at 1080 units per view height, the scale
+/// [`widen_terrain`] projects the terrain at around the screen's centre,
+/// `960 + s`. So the origin becomes `420 + s`, which centres the 1080 unit icon
+/// square on the screen like the terrain, and the width `span`: icons sit on
+/// their terrain points and are culled and edge-clamped against the screen
+/// instead of the fit rect. The origin is replaced after the cull's left edge
+/// is derived from it, so that edge stays 0, the canvas's left. The popups'
+/// rect takes `span` as its width, which puts them on their terrain points. The
+/// bands run from 0 to `span`. The close records the fit rect again and
+/// restores R+0x644e8, so the furniture that follows is laid out as in vanilla,
+/// under the mouse rects that test it. The close goes in before the open, and
+/// the other hooks act only while the scope is open.
 fn widen_icons(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
     const OPEN_SIG: &str = "45 39 A6 84 72 2C 00    0F 85 ?? ?? ?? ??    48 8D 4D 88";
     const LAYOUT_SIG: &str = "F3 44 0F 58 35 ?? ?? ?? ??    F3 44 0F 5E C8    E9";

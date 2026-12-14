@@ -559,11 +559,11 @@ impl Channel for Effects {
 /// window: the translation and the rotation of its final matrix, its position,
 /// its keyed size, and its keyed look: sprite spin, colour multiplier and add,
 /// UV scroll and rectangle, and glow. Sprites, meshes, projectiles and hit
-/// sparks then move, spin, fade and scroll at the display rate. In builds
-/// with developer keys, F4 switches it off and on while interpolation runs,
-/// and every F8 switch-on turns it on.
-/// The newest segment of a trail ribbon follows the blended place; the older
-/// ones stay as sampled. Gravity drop keeps the last step's values.
+/// sparks then move, spin, fade and scroll at the display rate. In builds with
+/// developer keys, F4 switches it off and on while interpolation runs, and
+/// every F8 switch-on turns it on. The newest segment of a trail ribbon follows
+/// the blended place; the older ones stay as sampled. Gravity drop keeps the
+/// last step's values.
 ///
 /// # How it was found
 ///

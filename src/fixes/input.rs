@@ -164,13 +164,13 @@ fn kept_buttons(previous: u32, last: u32, kept: u32, mask: u32) -> u32 {
 /// CALL FUN_1401d6d60            ; 0x1401c671f: presses, levels, sticks, timers
 /// ```
 ///
-/// The first call zeroes the previous mask at +0 with everything else, so
-/// on the next input update every button that is down counts as newly
-/// pressed, and when the lock ends that press reaches the game. The second
-/// call, `FUN_1401d6d60`, is the reset the game uses on its own in 12 other
-/// places: it clears the same presses and levels but leaves +0, so after it
-/// a held button needs a new press. The PC save dialog `FUN_14040ac30` keeps its own state
-/// (`DAT_140707660`) from its own pad read and takes nothing from these
+/// The first call zeroes the previous mask at +0 with everything else, so on
+/// the next input update every button that is down counts as newly pressed, and
+/// when the lock ends that press reaches the game. The second call,
+/// `FUN_1401d6d60`, is the reset the game uses on its own in 12 other places:
+/// it clears the same presses and levels but leaves +0, so after it a held
+/// button needs a new press. The PC save dialog `FUN_14040ac30` keeps its own
+/// state (`DAT_140707660`) from its own pad read and takes nothing from these
 /// presses.
 ///
 /// # Why it works
@@ -179,14 +179,14 @@ fn kept_buttons(previous: u32, last: u32, kept: u32, mask: u32) -> u32 {
 /// whichever caller runs the update. A previous mask of zero after an update
 /// that stored a non-zero one means the state was wiped in between. Then the
 /// hook writes back the buttons that were down before the wipe and have been
-/// down on every update since, so they get no press; in the other case it
-/// only notes which of the previous mask's buttons are still down. A button
-/// first read down during the lock, or on the one update before a wipe, is
-/// not in that set, because no step has seen its press: it counts as pressed
-/// on every update until the lock ends, as before, so a press made just
-/// before the end still arrives. The levels the hold actions and the cursor repeat read
-/// come from the new mask and are unchanged. Nothing here depends on the
-/// aspect ratio.
+/// down on every update since, so they get no press; in the other case it only
+/// notes which of the previous mask's buttons are still down. A button first
+/// read down during the lock, or on the one update before a wipe, is not in
+/// that set, because no step has seen its press: it counts as pressed on every
+/// update until the lock ends, as before, so a press made just before the end
+/// still arrives. The levels the hold actions and the cursor repeat read come
+/// from the new mask and are unchanged. Nothing here depends on the aspect
+/// ratio.
 pub fn keep_held_buttons_held(module: &ModuleInfo) -> bool {
     const BEFORE_PRESSES_SIG: &str = "48 8B CB    41 89 06    E8 ?? ?? ?? ??    F3 0F 10 BC 24 B0 00 00 00    48 8B CF    41 8B 16    0F 28 D7    44 8B 3F    E8";
     const BEFORE_PRESSES: usize = 11;

@@ -47,10 +47,10 @@ use crate::utils::{
 ///
 /// With the immediate 1, both multiplies keep their value, so the motors get
 /// `strength * 65535`, the 0..65535 range `XINPUT_VIBRATION` takes, and the
-/// re-sent words match. The stop path (the separate `XInputSetState` with
-/// zero speeds at 0x14040a047) and the DirectInput
-/// force-feedback effect, which `FUN_140030130` sets from the clamped
-/// floats, are unchanged. Nothing here depends on the aspect ratio.
+/// re-sent words match. The stop path (the separate `XInputSetState` with zero
+/// speeds at 0x14040a047) and the DirectInput force-feedback effect, which
+/// `FUN_140030130` sets from the clamped floats, are unchanged. Nothing here
+/// depends on the aspect ratio.
 pub fn fix_rumble_strength(module: &ModuleInfo) -> bool {
     const WIDEN_SIG: &str = "0F B7 15 ?? ?? ?? ??    B9 01 01 00 00    0F B7 C1    0F AF D0";
     const IMM_OFFSET: usize = 8;
@@ -142,10 +142,9 @@ pub fn apply_trigger_threshold(module: &ModuleInfo) -> bool {
 ///
 /// The dead zone immediate becomes -7849, so a deflection past 24% moves the
 /// partner, and a full deflection reaches 120; the divisor stays. The right
-/// stick's two getters get the same value, a little under XInput's
-/// right-stick default of 8689.
-/// Only the 32-bit immediate changes, so every instruction keeps its length.
-/// Nothing here depends on the aspect ratio.
+/// stick's two getters get the same value, a little under XInput's right-stick
+/// default of 8689. Only the 32-bit immediate changes, so every instruction
+/// keeps its length. Nothing here depends on the aspect ratio.
 pub fn match_partner_dead_zone(module: &ModuleInfo) -> bool {
     const DEAD_ZONE_SIG: &str = "8D 88 00 CE FF FF";
     const XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE: i32 = 7849;

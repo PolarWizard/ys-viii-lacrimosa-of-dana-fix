@@ -70,20 +70,20 @@ fn buffer_sizes() -> ([i32; 2], [i32; 2]) {
 /// # Why it works
 ///
 /// One hook after the last immediate is stored overwrites the three
-/// descriptions with the render size (at most 2160 high) and half of it,
-/// before the creation loop reads them. Four hooks give the passes the same numbers: the
-/// viewport arguments (R9D and the stack slot at RSP+0x20) and the quad
-/// floats of the first two passes, the blur's source areas, and the
-/// composite's texture coordinates. Viewport, quad and target then agree
-/// again, `uvminmax` is the whole source texture as before, and the
-/// composite samples all of `_ssao3`. At 1920x1080 every value equals the
-/// literal it replaces. The buffers get the scene's aspect, so a texel
-/// covers the same share of the screen in both directions at every aspect
-/// ratio, and the blur's two-texel offsets shrink with the texel. The game
-/// creates the three targets whatever the ambient occlusion setting, so they
-/// hold 1.5 times the pixels of the render size, or of its aspect at 2160
-/// high, instead of 3.1 million. The composite stretches `_ssao3` over the
-/// render size whatever its size, as it stretched 960x540 before.
+/// descriptions with the render size (at most 2160 high) and half of it, before
+/// the creation loop reads them. Four hooks give the passes the same numbers:
+/// the viewport arguments (R9D and the stack slot at RSP+0x20) and the quad
+/// floats of the first two passes, the blur's source areas, and the composite's
+/// texture coordinates. Viewport, quad and target then agree again, `uvminmax`
+/// is the whole source texture as before, and the composite samples all of
+/// `_ssao3`. At 1920x1080 every value equals the literal it replaces. The
+/// buffers get the scene's aspect, so a texel covers the same share of the
+/// screen in both directions at every aspect ratio, and the blur's two-texel
+/// offsets shrink with the texel. The game creates the three targets whatever
+/// the ambient occlusion setting, so they hold 1.5 times the pixels of the
+/// render size, or of its aspect at 2160 high, instead of 3.1 million. The
+/// composite stretches `_ssao3` over the render size whatever its size, as it
+/// stretched 960x540 before.
 ///
 /// Nothing is hooked unless all five sites are found. The pass hooks are
 /// installed first and write the game's own numbers until the targets hook,

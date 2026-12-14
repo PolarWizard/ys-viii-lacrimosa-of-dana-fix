@@ -4,13 +4,13 @@
 //! 2. [`fix_camera_aspect`]: the field camera's aspect.
 //! 3. [`fix_scene_viewport`]: the viewport the composite resolves to.
 //!
-//! [`fix_screen_copy_uv`] and [`fix_title_scene`] extend 3 to the blur/heat-haze
-//! copy and the title backdrop. With `[hud] enable = false`,
+//! [`fix_screen_copy_uv`] and [`fix_title_scene`] extend 3 to the
+//! blur/heat-haze copy and the title backdrop. With `[hud] enable = false`,
 //! [`crate::fixes::hud::fill_fit_rect`] replaces 3, and [`fix_title_aspect`]
-//! covers the title camera.
-//! [`capture_full_screen`] widens the crossfade, loading-screen and full-screen
-//! map captures, and [`fix_full_map`] draws the map's backdrop across the
-//! screen, with [`crate::fixes::full_map`] widening the map itself.
+//! covers the title camera. [`capture_full_screen`] widens the crossfade,
+//! loading-screen and full-screen map captures, and [`fix_full_map`] draws the
+//! map's backdrop across the screen, with [`crate::fixes::full_map`] widening
+//! the map itself.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -244,9 +244,8 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 /// backdrop is the texture "mencap", read back from the menu capture buffer at
 /// R+0x172180 (`FUN_140279c40`, when the map opens; the renderer R is
 /// CGlobal+0x10). `FUN_140016d00` replays the readback: it copies the screen
-/// texture to a staging texture and
-/// point-samples the fit rect into the destination's width x height (request
-/// +0x10/+0x14):
+/// texture to a staging texture and point-samples the fit rect into the
+/// destination's width x height (request +0x10/+0x14):
 ///
 /// ```text
 /// CALL <PC-system getter>
@@ -383,11 +382,11 @@ pub fn fix_title_scene(module: &ModuleInfo, aspect: f32, w: i32, h: i32, region:
 /// the hook span the screen, and [`capture_full_screen`] makes the capture a
 /// whole-screen image that maps back 1:1. While the map is not wide
 /// ([`full_map::wide`]), the viewport recorded after the backdrop puts the
-/// terrain back in the fit rect it is then projected for; a wide map's
-/// terrain keeps the whole-screen viewport. The following 2D pass sets the
-/// fit rect itself. The fog shader computes its
-/// texture coordinate as `(pixel - origin) / size`; with the whole screen as
-/// origin and size it reads the capture at the pixel's own position.
+/// terrain back in the fit rect it is then projected for; a wide map's terrain
+/// keeps the whole-screen viewport. The following 2D pass sets the fit rect
+/// itself. The fog shader computes its texture coordinate as
+/// `(pixel - origin) / size`; with the whole screen as origin and size it reads
+/// the capture at the pixel's own position.
 pub fn fix_full_map(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
     const BACKDROP_SIG: &str =
         "41 8B D4    48 8B 8D 00 03 00 00    E8 ?? ?? ?? ??    89 7C 24 20    45 33 C9    41 8D 51 07    45 8D 41 01";

@@ -39,7 +39,8 @@ trait Channel: Send {
 }
 
 struct Window {
-    /// The fixed step and its interpolation both on; the limiter hook sets it before each frame.
+    /// The fixed step and its interpolation both on; the limiter hook sets it
+    /// before each frame.
     active: bool,
     /// The last step's weight in the next draw, set with `active`.
     alpha: f32,

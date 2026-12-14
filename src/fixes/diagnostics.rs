@@ -142,29 +142,27 @@ fn printable(bytes: &[u8]) -> String {
 ///
 /// The spills mark a variadic printf-style function: the format in RCX, the
 /// arguments in RDX, R8, R9, then on the stack. The literal formats use only
-/// `%d` and `%s`, at most three per message. 112 call sites pass a string
-/// the caller built on its own stack, and two in the model loaders
-/// (0x14038badc, 0x14038f70a) pass a node or motion name right after "node
-/// over". The allocator `FUN_1403c9110`
-/// passes "mem tarine" when its 3000 MB arena has no free block of the size
-/// asked for, and RDX still holds that size at the call (`MOV RDX,RDI` for
-/// the empty `FUN_1403c9500` just before it).
+/// `%d` and `%s`, at most three per message. 112 call sites pass a string the
+/// caller built on its own stack, and two in the model loaders (0x14038badc,
+/// 0x14038f70a) pass a node or motion name right after "node over". The
+/// allocator `FUN_1403c9110` passes "mem tarine" when its 3000 MB arena has no
+/// free block of the size asked for, and RDX still holds that size at the call
+/// (`MOV RDX,RDI` for the empty `FUN_1403c9500` just before it).
 ///
 /// # Why it works
 ///
 /// A hook on the entry sees the caller's registers: the format in RCX and
 /// arguments 1-3 in RDX, R8 and R9, all that a message passes. The formatter
-/// fills `%d` and `%s` from them in order and copies any other `%` as it is.
-/// It checks each page of the format and of a `%s` string with
-/// `VirtualQuery` before reading it, and stops at 512 bytes, so a stray `%`
-/// in a built string prints garbage instead of crashing. The body stays
-/// empty, so the game runs as before.
-/// Messages are counted by format address, so a message fired every frame
-/// costs one line per 5 seconds. A format outside the exe image (built on
-/// the stack, or a name passed as the format after "node over") is
-/// counted by the return address at `[RSP]` instead, so the count stays
-/// bounded by the call sites. It applies at every aspect ratio: the
-/// messages have nothing to do with the output size.
+/// fills `%d` and `%s` from them in order and copies any other `%` as it is. It
+/// checks each page of the format and of a `%s` string with `VirtualQuery`
+/// before reading it, and stops at 512 bytes, so a stray `%` in a built string
+/// prints garbage instead of crashing. The body stays empty, so the game runs
+/// as before. Messages are counted by format address, so a message fired every
+/// frame costs one line per 5 seconds. A format outside the exe image (built on
+/// the stack, or a name passed as the format after "node over") is counted by
+/// the return address at `[RSP]` instead, so the count stays bounded by the
+/// call sites. It applies at every aspect ratio: the messages have nothing to
+/// do with the output size.
 pub fn log_engine_messages(module: &ModuleInfo) -> bool {
     const LOG_PRINT_SIG: &str = "48 89 54 24 10    4C 89 44 24 18    4C 89 4C 24 20    48 83 EC 18    48 83 C4 18    C3";
 

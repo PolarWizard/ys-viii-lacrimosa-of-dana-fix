@@ -64,14 +64,15 @@ fn untouched_allocation(block: usize, size: usize, info: &MEMORY_BASIC_INFORMATI
 /// # Why it works
 ///
 /// At the hook RAX is the arena and R8 the fill size. `VirtualQuery` must show
-/// the arena committed and private, in an allocation that starts less than
-/// 64 KiB before it. The heap gives a block this large its own `VirtualAlloc`
+/// the arena committed and private, in an allocation that starts less than 64
+/// KiB before it. The heap gives a block this large its own `VirtualAlloc`
 /// region and starts it at a random page offset inside the first 64 KiB, after
 /// a 0x40-byte header: the game's arena starts 0x4040 bytes in. Nothing else
 /// fits in that space. A debug heap fills new blocks with a pattern, so a zero
 /// first and last qword is required too. Then R8 is set to 0 and the `memset`
-/// writes nothing; the arena reads as zero either way. Otherwise the fill runs as before. The
-/// hook fires once, before the title screen. It applies at every aspect ratio.
+/// writes nothing; the arena reads as zero either way. Otherwise the fill runs
+/// as before. The hook fires once, before the title screen. It applies at every
+/// aspect ratio.
 pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
     const ARENA_FILL_SIG: &str = "8B CB    E8 ?? ?? ?? ??    48 89 05 ?? ?? ?? ??    48 85 C0    74 ??    44 8B C3    \
          33 D2    48 8B C8    E8";

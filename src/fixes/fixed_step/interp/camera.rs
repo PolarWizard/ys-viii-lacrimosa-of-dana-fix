@@ -442,15 +442,15 @@ impl Channel for Camera {
 ///   copies it into the constant buffers as the draw records a mesh.
 /// - `Field_UpdateLightDirection` 0x14027be00, the only writer of
 ///   GameMain+0x1dbb4, runs in the step while GameMain+0x185768 is 0
-///   (`Field_UpdateEnvironment` tests it at 0x14027969e). It copies the light direction into +0x1dba4
-///   (0x14027c19c), transforms it by the 3x3 part of the view +0x1e98
-///   (`Vec3_TransformNormal` at 0x14027c19f, w = 1) and stores it times -1
-///   at +0x1dbb4 (0x14027c1cd..0x14027c1de). `SceneConstants_Copy`
-///   0x14030ab30 and `SceneConstants_SetShadowFlag` 0x14030b070 copy
-///   +0x1dbb4 into the scene constants at 0x1406cb670. The draw calls them
+///   (`Field_UpdateEnvironment` tests it at 0x14027969e). It copies the light
+///   direction into +0x1dba4 (0x14027c19c), transforms it by the 3x3 part of
+///   the view +0x1e98 (`Vec3_TransformNormal` at 0x14027c19f, w = 1) and stores
+///   it times -1 at +0x1dbb4 (0x14027c1cd..0x14027c1de). `SceneConstants_Copy`
+///   0x14030ab30 and `SceneConstants_SetShadowFlag` 0x14030b070 copy +0x1dbb4
+///   into the scene constants at 0x1406cb670. The draw calls them
 ///   (`Game_Draw3DPass` 0x14028e7d5, 0x14028e7e1, `Camera_SelectActive`
-///   0x140209419), and `Mesh_BuildDrawConstants` (0x1403040d3) reads the
-///   block as it records.
+///   0x140209419), and `Mesh_BuildDrawConstants` (0x1403040d3) reads the block
+///   as it records.
 /// - `ProjectToRect` 0x1401cfed0 with its last argument 1 reuses the matrix
 ///   at CGlobal+0x16bb38 while CGlobal+0x172110 equals R+0x644fc, which
 ///   each Present adds 1 to (0x14002f2f1). Otherwise it builds the matrix
@@ -510,20 +510,19 @@ impl Channel for Camera {
 ///   so the draw's first cached projection builds from the blended camera.
 ///   B puts the key and the matrix back, so the steps and the code after B
 ///   read the cache as they would without the window.
-/// - Cuts: a cut is an eye or target move above half the eye-to-look
-///   distance (at least 1 unit; 3.5 at the default follow distance of 7) and
-///   above twice that point's move over the step before, an FOV ratio above
-///   1.5, a PreSCam release, or a PreSCam start whose ease has no updates
-///   left. A close camera sweeping fast moves about as far every step, so
-///   only a jump stands out from the step before; the motion is measured
-///   between the Ds, so a cut's own snap never hides it. Eye and target are
-///   each compared on their own, so
-///   a cut that keeps one of them is still seen, and the FOV on its own
-///   catches the talk-zoom snap. A step's walking, turning and shake move the
-///   camera far less; the follow resume would pass the eye limit only from
-///   more than 10 units away, and +0x840 easing up from 0.4 changes the FOV
-///   by x1.375. A cut sets prev = cur, so the draw shows the last step until
-///   the next step blends from there, and logs the values that crossed.
+/// - Cuts: a cut is an eye or target move above half the eye-to-look distance
+///   (at least 1 unit; 3.5 at the default follow distance of 7) and above twice
+///   that point's move over the step before, an FOV ratio above 1.5, a PreSCam
+///   release, or a PreSCam start whose ease has no updates left. A close camera
+///   sweeping fast moves about as far every step, so only a jump stands out
+///   from the step before; the motion is measured between the Ds, so a cut's
+///   own snap never hides it. Eye and target are each compared on their own, so
+///   a cut that keeps one of them is still seen, and the FOV on its own catches
+///   the talk-zoom snap. A step's walking, turning and shake move the camera
+///   far less; the follow resume would pass the eye limit only from more than
+///   10 units away, and +0x840 easing up from 0.4 changes the FOV by x1.375. A
+///   cut sets prev = cur, so the draw shows the last step until the next step
+///   blends from there, and logs the values that crossed.
 /// - A GameMain different from prev's, or no prev since interpolation
 ///   switched on, shows cur, and the lights move only with a view E kept for
 ///   this GameMain.

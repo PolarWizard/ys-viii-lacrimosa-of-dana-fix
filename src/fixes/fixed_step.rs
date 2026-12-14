@@ -1,5 +1,5 @@
-//! A fixed 60 Hz simulation step under a free draw rate, on unless the
-//! config's `[decoupled_rendering]` is off, with development keys to switch it and its
+//! A fixed 60 Hz simulation step under a free draw rate, on unless the config's
+//! `[decoupled_rendering]` is off, with development keys to switch it and its
 //! parts.
 
 mod draw_side;
@@ -92,7 +92,8 @@ struct State {
     /// The effects' share of the interpolation; on whenever F8 turns `on` on.
     effects: bool,
     effects_key_down: bool,
-    /// The HUD channel's share of the interpolation; on whenever F8 turns `on` on.
+    /// The HUD channel's share of the interpolation; on whenever F8 turns `on`
+    /// on.
     hud: bool,
     hud_key_down: bool,
     /// F6's frame cap, applied with the fixed step on or off.
@@ -769,19 +770,19 @@ where
 ///   step sets them again, so a second draw without a step shows no
 ///   characters. The call is skipped in the inactive pause and the overlay
 ///   menus (0x14028f96f..0x14028f993).
-/// - `FUN_1401b6920` adds GameMain+0x185740 to the play time, the leader's
-///   time and a countdown once per call, whatever the step count, and runs
-///   the PC save dialog (`FUN_14040ac30`), which reads the input edges per
-///   Present. Its iteration count is twice its second argument, the count
-///   byte CGlobal+0x1723fc (`LEA ECX,[RDX+RDX]` 0x1401b6a8e, passed on
-///   through `FUN_140037760` and `FUN_14040fa00`), and the frame sets that
-///   byte (0x1401c601a, 1 outside fast-forward) before P. Each iteration
-///   counts a held direction's repeat (`DAT_1407057c4` for one: +1 at
-///   0x14040b000, a move on 1 and on every fifth count above 0x30 at
-///   0x14040b006) and an input lockout down (`DAT_140707254`). While the
-///   dialog works (`DAT_1406a1410 != 0` and
-///   CGame+0x2c71c4 == 0, CGame = `[CGlobal+0x172178]`) the loop clears the
-///   pad state before each step (0x1401c66ec..0x1401c671f).
+/// - `FUN_1401b6920` adds GameMain+0x185740 to the play time, the leader's time
+///   and a countdown once per call, whatever the step count, and runs the PC
+///   save dialog (`FUN_14040ac30`), which reads the input edges per Present.
+///   Its iteration count is twice its second argument, the count byte
+///   CGlobal+0x1723fc (`LEA ECX,[RDX+RDX]` 0x1401b6a8e, passed on through
+///   `FUN_140037760` and `FUN_14040fa00`), and the frame sets that byte
+///   (0x1401c601a, 1 outside fast-forward) before P. Each iteration counts a
+///   held direction's repeat (`DAT_1407057c4` for one: +1 at 0x14040b000, a
+///   move on 1 and on every fifth count above 0x30 at 0x14040b006) and an input
+///   lockout down (`DAT_140707254`). While the dialog works
+///   (`DAT_1406a1410 != 0` and CGame+0x2c71c4 == 0, CGame =
+///   `[CGlobal+0x172178]`) the loop clears the pad state before each step
+///   (0x1401c66ec..0x1401c671f).
 /// - The loop passes the update slot i == 0 as its third argument
 ///   (0x1401c66b2), and on that step `FUN_140288610` skips the event queue
 ///   `FUN_14027b870` (0x140288773). The post slot runs the queue once more
@@ -822,33 +823,31 @@ where
 /// # Why it works
 ///
 /// - Limiter: the target is the config's cap, or with none a rate no frame
-///   reaches, and the one-shot override is cleared. While a movie plays the target
-///   stays 60: the movie branch runs no step and counts Presents. F6's cap
-///   lowers the target, and with the step off the override too, so the
-///   limiter waits for the cap. While the loading thread runs, a cap below
-///   60 gives way to 60, the game's own target, which the main loop's wait
-///   reaches 16.7 ms after the thread's mark.
-/// - C: an accumulator in 60 FPS frames takes the wall time since the last
-///   C, read from the performance counter as the game reads it, so the
-///   frame times add up to the time played. R+0x64510 read once per frame
-///   does not: on the title and in menus at 240 FPS it adds up to about 6%
-///   more (308 to 321 per 5 s, against 300 in the field and from the wall
-///   clock). A gap longer than 4 steps (a yes/no box's frames, a load, a
-///   movie, a hitch) takes R+0x64510 instead, the time since the last
-///   Present clamped to 100 ms, as the game's update does, so the time a
-///   box's own frames ran is not owed again. A value
-///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0
-///   waits until it adds up to a whole step, so a 60 Hz display runs one step
-///   per frame and a steady rate near 60 still keeps real time. Whole frames
-///   become the count, at most 4: the rest is dropped, and past 66.7 ms the
-///   game slows down as vanilla does, whose step takes at most 4 frames
-///   (`MAX_STEPS`). A game count above 1 is fast-forward: each
-///   owed step becomes a batch of that count, as each vanilla frame at 60 FPS
-///   is, and is paid, so fast-forward, the play time, the pad poll and the
-///   draw side keep their speed below 60 FPS. A map load empties the
-///   accumulator.
-/// - E, between two batches: the loop reads the count again on every pass,
-///   so the count set to the steps run ends it. That happens when the frame
+///   reaches, and the one-shot override is cleared. While a movie plays the
+///   target stays 60: the movie branch runs no step and counts Presents. F6's
+///   cap lowers the target, and with the step off the override too, so the
+///   limiter waits for the cap. While the loading thread runs, a cap below 60
+///   gives way to 60, the game's own target, which the main loop's wait reaches
+///   16.7 ms after the thread's mark.
+/// - C: an accumulator in 60 FPS frames takes the wall time since the last C,
+///   read from the performance counter as the game reads it, so the frame times
+///   add up to the time played. R+0x64510 read once per frame does not: on the
+///   title and in menus at 240 FPS it adds up to about 6% more (308 to 321 per
+///   5 s, against 300 in the field and from the wall clock). A gap longer than
+///   4 steps (a yes/no box's frames, a load, a movie, a hitch) takes R+0x64510
+///   instead, the time since the last Present clamped to 100 ms, as the game's
+///   update does, so the time a box's own frames ran is not owed again. A value
+///   within 5% of 1.0 counts as exactly 1.0, and its difference from 1.0 waits
+///   until it adds up to a whole step, so a 60 Hz display runs one step per
+///   frame and a steady rate near 60 still keeps real time. Whole frames become
+///   the count, at most 4: the rest is dropped, and past 66.7 ms the game slows
+///   down as vanilla does, whose step takes at most 4 frames (`MAX_STEPS`). A
+///   game count above 1 is fast-forward: each owed step becomes a batch of that
+///   count, as each vanilla frame at 60 FPS is, and is paid, so fast-forward,
+///   the play time, the pad poll and the draw side keep their speed below 60
+///   FPS. A map load empties the accumulator.
+/// - E, between two batches: the loop reads the count again on every pass, so
+///   the count set to the steps run ends it. That happens when the frame
 ///   arena's free bytes are less than twice what the batches so far took on
 ///   average, counting all the arena holds as theirs: the next batch then
 ///   leaves at least one batch's worth for the post slot. The first batch

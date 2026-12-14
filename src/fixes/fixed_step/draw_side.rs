@@ -143,10 +143,9 @@ fn at_ramp(ctx: &mut Context) {
     ctx.xmm6.f32()[0] = unsafe { read::<f32>(actor + TARGET_ALPHA) };
 }
 
-/// D, on a step the accumulator paid for while the draw side runs: the
-/// sights' clear on the first step after a draw, one ramp step for each
-/// recorded actor still in the object list, and on a catch-up step the HUD's
-/// ailment hand-off.
+/// D, on a step the accumulator paid for while the draw side runs: the sights'
+/// clear on the first step after a draw, one ramp step for each recorded actor
+/// still in the object list, and on a catch-up step the HUD's ailment hand-off.
 /// Returns the ramp steps run.
 pub(super) fn at_step(cglobal: usize, catch_up: bool) -> u32 {
     if !catch_up {
@@ -443,16 +442,15 @@ fn mencap_fade(ctx: &mut Context, k: f32) {
 /// - K: before each frame draws, the limiter hook publishes the steps the
 ///   accumulator paid for in the last batch: the vanilla draws that batch
 ///   stands for. At 60 FPS vanilla draws once per paid step, so a clock that
-///   gains K draw advances per draw gains one per paid step. A frame without
-///   a step advances nothing, and a catch-up frame advances 2 to 4. A
+///   gains K draw advances per draw gains one per paid step. A frame without a
+///   step advances nothing, and a catch-up frame advances 2 to 4. A
 ///   fast-forward frame pays for one step per batch of the game's count it
 ///   runs, and the extra step that closing a menu requests (0x1400e6a31,
-///   0x1402892f1) pays for none: vanilla at 60 FPS draws once for each of
-///   those batches. K = 1, or a smooth K of
-///   exactly 1, leaves the draw's own code alone. Off the main thread (the
-///   loading screen draws from its own) and inside a yes/no box's frames
-///   (bit 0x200 of CGame+0x2ebbb0), which run their own steps at 60, every
-///   site keeps vanilla behaviour.
+///   0x1402892f1) pays for none: vanilla at 60 FPS draws once for each of those
+///   batches. K = 1, or a smooth K of exactly 1, leaves the draw's own code
+///   alone. Off the main thread (the loading screen draws from its own) and
+///   inside a yes/no box's frames (bit 0x200 of CGame+0x2ebbb0), which run
+///   their own steps at 60, every site keeps vanilla behaviour.
 /// - Smooth K: while the blend runs, the picture a frame draws sits between
 ///   the last two steps by the blend weight, so it moves by K plus the
 ///   change in that weight since the frame before: a quarter of a step per

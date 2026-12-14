@@ -296,14 +296,13 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// 14030942b  CALL Gfx_SetInstanceStream
 /// ```
 ///
-/// `GroupObj_DrawMap` binds each batch's instance stream and draws it with
-/// the identity world matrix, each instance's placement in the stream; it is
-/// the only caller of `Gfx_SetInstanceStream` with a stream of its own, the
-/// others being `DrawQueue_Flush`, which replays a queued node's, and the
-/// two identity fallbacks above. The
-/// light's projection is a scaled orthographic one, [1, 0, 0, 0, 0, 1, 0, 0,
-/// 0, 0, 1.0345, 0, 0, 0, -10.345, 300], so the depth is (1.0345 z - 10.345)
-/// / 300.
+/// `GroupObj_DrawMap` binds each batch's instance stream and draws it with the
+/// identity world matrix, each instance's placement in the stream; it is the
+/// only caller of `Gfx_SetInstanceStream` with a stream of its own, the others
+/// being `DrawQueue_Flush`, which replays a queued node's, and the two identity
+/// fallbacks above. The light's projection is a scaled orthographic one, [1, 0,
+/// 0, 0, 0, 1, 0, 0, 0, 0, 1.0345, 0, 0, 0, -10.345, 300], so the depth is
+/// (1.0345 z - 10.345) / 300.
 ///
 /// In the main pass the same function copies the shadow texture matrix,
 /// `GameMain+0x24b8`, to RBP+0xd0 for every slot that receives shadows,
@@ -342,45 +341,42 @@ fn shadow_group_draw(ctx: &mut Context) {
 ///
 /// # Why it works
 ///
-/// The `JNZ` becomes a two-byte NOP and the shadow-pass mask every node, so
-/// the shadow pass queues the group objects as the main pass draws them, and
-/// the flush draws them from the sun. A shadow-slot draw with its own
-/// instance stream bound, neither none nor the identity one, is therefore a
-/// group object. For such a draw with
-/// `shdg_vv` the hook lowers element 14 by the push times element 15, the w
-/// every vertex gets, so its depth in the map drops by the push: measured in
-/// the map, the grass texels' lead over the ground grows by that amount.
-/// Ground just behind a clump then passes the receivers' test and darkens;
-/// terrain, rocks, characters, trees and grass-shader map nodes keep their
-/// depths. `SOFT_PUSH` stays below the 0.0005 the receivers subtract, so a
-/// blade is not shadowed by its own texel, only by blades nearer the sun,
-/// and the ground within that margin of a blade stays lit. `SHARP_PUSH` is
-/// above it, so the ground under a blade's texel is shadowed up to the
-/// root; the blades would then shadow themselves, so the hook also lowers
-/// the depth their own lookup uses by `RECV`: for a main-pass draw with
-/// slot 0x37 and its own instance stream it subtracts `RECV` times column 3
-/// (w) of the shadow texture matrix copy from column 2 (z), which lowers
-/// z / w by `RECV` for every vertex. A blade is then shadowed only by what
-/// lies 0.0005 + `RECV` nearer the sun in the map, more than `SHARP_PUSH`.
-/// `PcSettings_GetShadowFilterParam`'s last case becomes `MOV EAX,imm32;
-/// MOVD XMM0,EAX; RET`, the immediate a float's bits: `FILTER` in the sharp
-/// mode, written with the patch, or 10.0 as before in the other modes; a mode
-/// change rewrites it between frames. The 16 taps of
-/// every receiver then cover 0.3 of the game's radius, so a shadow's edge
-/// is about a third as wide; this
-/// holds for every shadow in the map, the trees', rocks' and characters'
-/// too, as the ground under grass shares its shaders with the rest of the
-/// terrain. The spiral and its per-pixel rotation stay, which the 4x4
-/// alpha dither of the cut-out grass in the map needs. Any other group
-/// object would draw every instance stacked at its mesh's own origin, as
-/// its shader ignores the stream, so the hook zeroes its projection but w
-/// and the draw covers no pixel. Only group objects the camera sees cast:
-/// `GroupObj_DrawMap` culls them with the camera's matrices in both passes,
-/// so grass just off screen casts no shadow and its shadow can appear at
-/// the screen's edges as the camera turns. Numpad 5 goes from this to the
-/// soft mode (`SOFT_PUSH`, the game's filter, no receiver offset), then to
-/// the game's picture, where the `JNZ` is restored and the hook does
-/// nothing.
+/// The `JNZ` becomes a two-byte NOP and the shadow-pass mask every node, so the
+/// shadow pass queues the group objects as the main pass draws them, and the
+/// flush draws them from the sun. A shadow-slot draw with its own instance
+/// stream bound, neither none nor the identity one, is therefore a group
+/// object. For such a draw with `shdg_vv` the hook lowers element 14 by the
+/// push times element 15, the w every vertex gets, so its depth in the map
+/// drops by the push: measured in the map, the grass texels' lead over the
+/// ground grows by that amount. Ground just behind a clump then passes the
+/// receivers' test and darkens; terrain, rocks, characters, trees and
+/// grass-shader map nodes keep their depths. `SOFT_PUSH` stays below the 0.0005
+/// the receivers subtract, so a blade is not shadowed by its own texel, only by
+/// blades nearer the sun, and the ground within that margin of a blade stays
+/// lit. `SHARP_PUSH` is above it, so the ground under a blade's texel is
+/// shadowed up to the root; the blades would then shadow themselves, so the
+/// hook also lowers the depth their own lookup uses by `RECV`: for a main-pass
+/// draw with slot 0x37 and its own instance stream it subtracts `RECV` times
+/// column 3 (w) of the shadow texture matrix copy from column 2 (z), which
+/// lowers z / w by `RECV` for every vertex. A blade is then shadowed only by
+/// what lies 0.0005 + `RECV` nearer the sun in the map, more than `SHARP_PUSH`.
+/// `PcSettings_GetShadowFilterParam`'s last case becomes
+/// `MOV EAX,imm32; MOVD XMM0,EAX; RET`, the immediate a float's bits: `FILTER`
+/// in the sharp mode, written with the patch, or 10.0 as before in the other
+/// modes; a mode change rewrites it between frames. The 16 taps of every
+/// receiver then cover 0.3 of the game's radius, so a shadow's edge is about a
+/// third as wide; this holds for every shadow in the map, the trees', rocks'
+/// and characters' too, as the ground under grass shares its shaders with the
+/// rest of the terrain. The spiral and its per-pixel rotation stay, which the
+/// 4x4 alpha dither of the cut-out grass in the map needs. Any other group
+/// object would draw every instance stacked at its mesh's own origin, as its
+/// shader ignores the stream, so the hook zeroes its projection but w and the
+/// draw covers no pixel. Only group objects the camera sees cast:
+/// `GroupObj_DrawMap` culls them with the camera's matrices in both passes, so
+/// grass just off screen casts no shadow and its shadow can appear at the
+/// screen's edges as the camera turns. Numpad 5 goes from this to the soft mode
+/// (`SOFT_PUSH`, the game's filter, no receiver offset), then to the game's
+/// picture, where the `JNZ` is restored and the hook does nothing.
 pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     const SKIP_SIG: &str = "83 BF 48 DD 01 00 00    75 32    48 8B 8F 00 1E 00 00";
     const MASK_SIG: &str = "83 BB 48 DD 01 00 00    B8 00 00 00 40    B9 FF FF FF FF";
