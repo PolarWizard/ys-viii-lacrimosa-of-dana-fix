@@ -192,10 +192,16 @@ impl State {
             // The frame before ran the game's own steps: one draw's worth for K.
             self.paid = 1;
             self.stats = Stats::new(Some(Instant::now()));
+            // Only builds with developer keys have the keys to name.
+            let key = |key: &str| if cfg!(feature = "dev-keys") { format!(" ({key})") } else { String::new() };
             log(&format!(
-                "fixed step: on (F8), 60 Hz steps, frames {}, \
-                 interpolation on (F5), models on (F9), effects on (F4), hud on (F3)",
-                self.limit_text()
+                "fixed step: on{}, 60 Hz steps, frames {}, interpolation on{}, models on{}, effects on{}, hud on{}",
+                key("F8"),
+                self.limit_text(),
+                key("F5"),
+                key("F9"),
+                key("F4"),
+                key("F3"),
             ));
         } else {
             log("fixed step: off (F8)");
