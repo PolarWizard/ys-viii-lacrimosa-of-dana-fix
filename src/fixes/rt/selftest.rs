@@ -36,6 +36,40 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
+/// Makes an acceleration structure of type `ty` for the one primitive of
+/// `geometry`, with its backing and scratch buffers, and adds it to
+/// `structures`. Returns it with the build that fills it.
+fn build<'a>(
+    accel: &ash::khr::acceleration_structure::Device,
+    gpu: &mut Gpu,
+    structures: &mut Vec<vk::AccelerationStructureKHR>,
+    ty: vk::AccelerationStructureTypeKHR,
+    geometry: &'a [vk::AccelerationStructureGeometryKHR<'a>],
+) -> Res<(vk::AccelerationStructureKHR, vk::AccelerationStructureBuildGeometryInfoKHR<'a>)> {
+    let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(ty)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .geometries(geometry);
+    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[1], &mut sizes) };
+    let backing = gpu.buffer(sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, &[])?;
+    let scratch = gpu.buffer(sizes.build_scratch_size + 256, vk::BufferUsageFlags::STORAGE_BUFFER, &[])?;
+    let structure = unsafe {
+        accel.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(gpu.buffers[backing].buffer)
+                .size(sizes.acceleration_structure_size)
+                .ty(ty),
+            None,
+        )
+    }
+    .map_err(err("create acceleration structure"))?;
+    structures.push(structure);
+    let scratch_address = (gpu.buffers[scratch].address + 255) & !255;
+    Ok((structure, info.dst_acceleration_structure(structure).scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_address })))
+}
+
 /// Builds an acceleration structure for one triangle, traces four rays at it
 /// from a compute shader and returns their hit distances (-1 for a miss).
 pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> {
@@ -48,8 +82,6 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
     let d = &device;
 
     let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-    let storage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
-    let scratch_usage = vk::BufferUsageFlags::STORAGE_BUFFER;
     let vertices = gpu.buffer(36, input, bytes(&[0f32, 0., 0., 1., 0., 0., 0., 1., 0.]))?;
     let indices = gpu.buffer(12, input, bytes(&[0u32, 1, 2]))?;
     let results = gpu.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER, &[])?;
@@ -67,33 +99,7 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
         .flags(vk::GeometryFlagsKHR::OPAQUE)];
     let mut structures = Vec::new();
-    let mut build = |gpu: &mut Gpu, ty, geometry: &[vk::AccelerationStructureGeometryKHR]| -> Res<(vk::AccelerationStructureKHR, usize, vk::AccelerationStructureBuildGeometryInfoKHR<'static>)> {
-        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(ty)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(geometry);
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[1], &mut sizes) };
-        let backing = gpu.buffer(sizes.acceleration_structure_size, storage, &[])?;
-        let scratch = gpu.buffer(sizes.build_scratch_size + 256, scratch_usage, &[])?;
-        let structure = unsafe {
-            accel.create_acceleration_structure(
-                &vk::AccelerationStructureCreateInfoKHR::default()
-                    .buffer(gpu.buffers[backing].buffer)
-                    .size(sizes.acceleration_structure_size)
-                    .ty(ty),
-                None,
-            )
-        }
-        .map_err(err("create acceleration structure"))?;
-        structures.push(structure);
-        let scratch_address = (gpu.buffers[scratch].address + 255) & !255;
-        let mut info = info.dst_acceleration_structure(structure).scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_address });
-        info.p_geometries = geometry.as_ptr();
-        Ok((structure, backing, unsafe { std::mem::transmute::<vk::AccelerationStructureBuildGeometryInfoKHR<'_>, vk::AccelerationStructureBuildGeometryInfoKHR<'static>>(info) }))
-    };
-    let (blas, _, blas_build) = build(&mut gpu, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, &blas_geometry)?;
+    let (blas, blas_build) = build(&accel, &mut gpu, &mut structures, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, &blas_geometry)?;
     let blas_address = unsafe {
         accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(blas))
     };
@@ -115,7 +121,7 @@ pub fn run(gipa: vk::PFN_vkGetInstanceProcAddr, vk_: &Interop) -> Res<[f32; 4]> 
             instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
                 .data(vk::DeviceOrHostAddressConstKHR { device_address: gpu.buffers[instances].address }),
         })];
-    let (tlas, _, tlas_build) = build(&mut gpu, vk::AccelerationStructureTypeKHR::TOP_LEVEL, &tlas_geometry)?;
+    let (tlas, tlas_build) = build(&accel, &mut gpu, &mut structures, vk::AccelerationStructureTypeKHR::TOP_LEVEL, &tlas_geometry)?;
 
     // The compute pipeline: binding 0 the scene, binding 1 the results.
     let bindings = [
