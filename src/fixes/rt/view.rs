@@ -1073,16 +1073,6 @@ unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer, u64)> {
     got.is_ok().then_some((handle, offset))
 }
 
-/// Logs once how many draws were projected with `projection`.
-fn log_projection_match(draws: &[Draw], projection: &[f32; 16]) {
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if draws.is_empty() || LOGGED.swap(true, Relaxed) {
-        return;
-    }
-    let same = draws.iter().filter(|d| d.matrices[32..] == projection[..]).count();
-    log(&format!("rt: {same} of {} draws have the HBAO pass's projection", draws.len()));
-}
-
 /// `a * b` for 4x4 row-major matrices.
 fn multiply(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     std::array::from_fn(|i| (0..4).map(|k| a[i / 4 * 4 + k] * b[k * 4 + i % 4]).sum())
@@ -2052,7 +2042,6 @@ impl Tracer {
         self.bury()?;
         // After the wait: the last frame's build copies read the buffers.
         self.evict_freed();
-        log_projection_match(&draws, projection);
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
