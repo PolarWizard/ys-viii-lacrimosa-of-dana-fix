@@ -40,6 +40,11 @@ const SOURCE_VOICES: usize = 0x156e8;
 const SET_VOLUME: usize = 0x60;
 const START: usize = 0x98;
 const STOP: usize = 0xa0;
+/// The journal voice list's event bit in the Rsf manager's flags, and the BGM
+/// level its stop restores, in the manager's work block (-1: none).
+const RSF_FLAGS: usize = 0x14;
+const VOICE_EVENT: u32 = 0x100_0000;
+const SAVED_BGM: usize = 0x386ac;
 
 /// On the game thread, before the popup's hold tick.
 unsafe fn tick_hold(popup: usize) {
@@ -66,6 +71,18 @@ unsafe fn pause_if_shown(popup: usize) {
     if (0..SLOTS).any(|i| unsafe { read::<usize>(popup + i * SLOT_SIZE) } != 0) {
         unsafe { write(popup + HOLD, 0i32) };
         PAUSE.store(true, Relaxed);
+    }
+}
+
+/// On the game thread, where the journal's voice list tests its event bit: a
+/// play (mode 1) that finds no event of its own while a chatter line is
+/// paused sets the bit, with no BGM level to restore, so the game stops
+/// 0x20000000 first as it does for a play during an event.
+unsafe fn voice_list_plays(mode: i32, rsf: usize, work: usize) {
+    let flags = unsafe { read::<u32>(rsf + RSF_FLAGS) };
+    if mode == 1 && flags & VOICE_EVENT == 0 && PAUSE.load(Relaxed) {
+        unsafe { write(work + SAVED_BGM, -1i32) };
+        unsafe { write(rsf + RSF_FLAGS, flags | VOICE_EVENT) };
     }
 }
 
@@ -167,6 +184,26 @@ unsafe fn call<T>(voice: usize, offset: usize, value: T) {
 /// 24-bit PCM that peaks at 0.4 to 0.7 of full scale within a word, so a bare
 /// `Stop` or `Start` mid-word steps by that much and clicks.
 ///
+/// The journal's voice list, `RsfNative_148_VoiceListPlay` (0x1400e2e50;
+/// mode 1 plays the selected entry, 0 polls, -1 stops), plays its entries
+/// through `Sound_PlaySe` with the same id 0x20000000, then lowers the BGM 3
+/// levels, saves the old level at +0x386ac of the Rsf manager's work block
+/// (`[CRsfMgr+0xbb0]`, zeroed by `CRsfMgr_Open` 0x1400c31c0) and sets bit
+/// 0x1000000 of the manager's flags +0x14. Only with that bit set does it
+/// look at the sound:
+/// a poll returns the entry as still playing while `SoundEfx_IsIdPlaying`
+/// (0x140353c70) finds 0x20000000 on a channel whose voice still has a
+/// buffer queued, and otherwise, as does a play or a stop, it calls
+/// `RsfVoiceEvent_Stop` (0x1400c6670), which clears the bit, calls
+/// `Sound_StopById(0x20000000, 150)` and restores the saved BGM level unless
+/// it is -1. At that test of the bit (0x1400e2ed8) EBX holds the mode, R8
+/// the manager and R9 the work block. The first play, with the bit clear,
+/// stops nothing, and the list item (`item_dtt.rsb`) marks the entry while
+/// the polls return it. A stopped voice keeps its buffer, so a paused chatter
+/// voice left beside that play keeps the entry marked and the BGM lowered
+/// after the entry's voice has ended, until another entry plays or the list
+/// closes.
+///
 /// # Why it works
 ///
 /// A hook on the tick's first instruction lets the hold run out without the
@@ -183,8 +220,16 @@ unsafe fn call<T>(voice: usize, offset: usize, value: T) {
 /// line from where it was stopped, in step with its frozen timer. A popup
 /// that ran out (no slot with text) still stops its voices through the game's
 /// own call, and whatever stops 0x20000000 voices (a script's
-/// `ActiveVoiceStop`, loading a save, returning to the title) fades and
-/// destroys a paused one as it does a playing one.
+/// `ActiveVoiceStop`, loading a save, returning to the title, the voice
+/// list's stop) fades and destroys a paused one as it does a playing one.
+///
+/// A hook on the voice list's test of its bit, after the list's own checks
+/// passed, sets the bit and -1 as the saved level when a play finds the bit
+/// clear while a chatter line is paused. The game then takes its own path for
+/// a play during an event: `RsfVoiceEvent_Stop` destroys the paused voice,
+/// as the hold's stop would have when the menu opened, and leaves the BGM
+/// level alone (the work block's 0 would otherwise be restored as a level),
+/// the entry plays and sets the bit again, and its polls see only its voice.
 pub fn resume_after_pause(module: &ModuleInfo) -> bool {
     const HOLD_SIG: &str = "8B 81 D8 01 00 00    85 C0    7E 29    83 E8 01    89 81 D8 01 00 00    75 1E    \
          48 8B 89 C0 01 00 00    BA 00 00 00 20";
@@ -193,15 +238,20 @@ pub fn resume_after_pause(module: &ModuleInfo) -> bool {
          48 C7 40 B8 FE FF FF FF";
     const REAP_SIG: &str = "48 89 5C 24 08    48 89 6C 24 10    48 89 74 24 18    57    41 56    41 57    48 83 EC 40    \
          4C 8B F9    48 8D B1 31 AC 02 00    48 8D B9 E8 56 01 00";
+    const VOICE_LIST_SIG: &str = "41 F7 40 14 00 00 00 01    74 ??    85 DB    75 ??    48 8D 88 88 89 27 00    BA 00 00 00 20";
 
     let tag = "active voice (pause)";
     let site = |signature| find(module, &SignatureHook { tag, signature, offset: 0 });
-    let (Some(reap), Some(hold), Some(load), Some(yes_no)) = (site(REAP_SIG), site(HOLD_SIG), site(LOAD_SIG), site(YES_NO_SIG))
+    let (Some(reap), Some(voice_list), Some(hold), Some(load), Some(yes_no)) =
+        (site(REAP_SIG), site(VOICE_LIST_SIG), site(HOLD_SIG), site(LOAD_SIG), site(YES_NO_SIG))
     else {
         return false;
     };
-    // The reap goes first: the others take the game's stop away and rely on it to pause.
+    // The reap and the voice list go first: the others take the game's stop away and rely on them.
     hook_at(module, tag, reap, |ctx| unsafe { apply(ctx.rcx as usize) })
+        && hook_at(module, tag, voice_list, |ctx| unsafe {
+            voice_list_plays(ctx.rbx as i32, ctx.r8 as usize, ctx.r9 as usize)
+        })
         && hook_at(module, tag, hold, |ctx| unsafe { tick_hold(ctx.rcx as usize) })
         && hook_at(module, tag, load, |ctx| unsafe { loading_starts(ctx.rcx as usize) })
         && hook_at(module, tag, yes_no, |ctx| unsafe { pause_if_shown(ctx.rcx as usize + POPUP) })
