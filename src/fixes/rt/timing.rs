@@ -206,14 +206,16 @@ impl Timing {
         if now - self.since < SUMMARY || self.frames == 0 {
             return;
         }
-        let mut parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
-        if self.water_passes > 0 {
-            parts.push(format!("water {:.3} ({} passes)", self.water_ms / f64::from(self.water_passes), self.water_passes));
-        }
+        let parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
         let sum: f64 = (0..PARTS.len()).map(mean).sum();
         let save = if self.saves == 0 { String::new() } else { format!(", HBAO+ colour save {:.3} ms ({} frames)", mean(PARTS.len()), self.saves) };
+        let water = if self.water_passes == 0 {
+            String::new()
+        } else {
+            format!("; water {:.3} ms per pass ({} passes)", self.water_ms / f64::from(self.water_passes), self.water_passes)
+        };
         log(&format!(
-            "rt gpu: {} ms ({} frames), sum {sum:.3} ms{save}; cpu {:.3} ms per frame, of which GPU wait {:.3}, DXVK sync {:.3} ms ({} frames)",
+            "rt gpu: {} ms ({} frames), frame sum {sum:.3} ms{save}{water}; cpu {:.3} ms per frame, of which GPU wait {:.3}, DXVK sync {:.3} ms ({} frames)",
             parts.join(", "),
             self.frames,
             mean(PARTS.len() + 1),
