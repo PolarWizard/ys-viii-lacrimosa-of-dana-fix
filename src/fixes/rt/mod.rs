@@ -23,11 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use ash::vk::{self, Handle};
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, interface, w};
 
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, log_error, log_warn};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, log_error, log_warn, module_path};
 
 /// DXVK's interface for running Vulkan work on the device behind a D3D11
 /// device, with its methods in vtable order.
@@ -193,11 +193,9 @@ pub fn vram() -> Option<(u64, u64)> {
 /// DXVK is in place.
 fn d3d11_is_wrapped() -> bool {
     let Ok(d3d11) = (unsafe { GetModuleHandleW(w!("d3d11.dll")) }) else { return false };
-    let mut path = [0u16; 520];
-    let len = unsafe { GetModuleFileNameW(Some(d3d11), &mut path) } as usize;
     let mut system = [0u16; 260];
     let system_len = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
-    let path = String::from_utf16_lossy(&path[..len]).to_lowercase();
+    let path = module_path(d3d11).unwrap_or_default().to_lowercase();
     let system = String::from_utf16_lossy(&system[..system_len]).to_lowercase();
     !path.starts_with(&system)
 }
