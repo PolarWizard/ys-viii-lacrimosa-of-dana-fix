@@ -509,7 +509,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
         });
     }
     let sites = [
-        ("rt (HBAO+ option check)", "83 78 4C 02    0F 85"),
+        ("rt (HBAO+ option check)", "83 78 4C 02    0F 85 ?? ?? ?? ??    F3 44 0F 10 05"),
         ("rt (SSAO generate option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    49 63 87 F4 1D 00 00"),
         ("rt (SSAO filter option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    48 63 83 F4 1D 00 00"),
         ("rt (SSAO composite option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    E8"),
