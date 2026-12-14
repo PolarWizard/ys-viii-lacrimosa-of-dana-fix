@@ -18,16 +18,15 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
-    D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView,
-    ID3D11Texture2D,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
-use super::super::gpu::{Res, bytes_of, compute_pipeline, err, wait};
+use super::super::gpu::{Res, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::{INTEROP, Interop};
 use super::capture::{MeshKey, STATIC_FAMILIES, copy_mapped};
 use super::math::{invert, multiply};
@@ -510,41 +509,6 @@ impl Mask {
     }
 }
 
-/// A D3D11 texture of `width` x `height` the passes write through its Vulkan
-/// image as `vk_format`.
-fn image(d: &ash::Device, device: &ID3D11Device, width: u32, height: u32, format: DXGI_FORMAT, vk_format: vk::Format) -> Res<Image> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        ..Default::default()
-    };
-    let mut texture = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
-    let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
-    let surface = unsafe { Surface::of(&texture) }?;
-    if !surface.usage.contains(vk::ImageUsageFlags::STORAGE) {
-        return Err("a shadow image cannot be written by a shader".into());
-    }
-    let view = unsafe {
-        d.create_image_view(
-            &vk::ImageViewCreateInfo::default()
-                .image(surface.image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk_format)
-                .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
-            None,
-        )
-    }
-    .map_err(err("shadow image view"))?;
-    Ok(Image { texture, surface, view })
-}
-
 /// What the mask pass and the swaps need, made once.
 struct Masker {
     device: ash::Device,
@@ -746,12 +710,12 @@ impl Masker {
         }
         let d = &self.device;
         let (width, height) = mask_size(target.0, target.1);
-        let mask = image(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
+        let mask = Image::new(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
         let mut srv = None;
         unsafe { device.CreateShaderResourceView(&mask.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
         let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
         let (tw, th) = trace_size(target.0, target.1);
-        let half = || image(d, device, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
+        let half = || Image::new(d, device, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
         let (traced, across, down) = (half()?, half()?, half()?);
         log(&format!("rt: shadow mask {width}x{height}, traced at {tw}x{th}, for a {}x{} target", target.0, target.1));
         Ok(self.mask.insert(Mask { mask, srv, traced, across, down, width, height, target, trace: (tw, th) }))
@@ -775,17 +739,7 @@ impl Masker {
         }
         // The depth aspect alone, as the game's shaders read it.
         let aspect = shadow.aspects() & !vk::ImageAspectFlags::STENCIL;
-        let shadow_view = unsafe {
-            d.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(shadow.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(shadow.format)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)),
-                None,
-            )
-        }
-        .map_err(err("shadow map view"))?;
+        let shadow_view = image_view(d, shadow.image, shadow.format, aspect, 0, "shadow map view")?;
         self.slots[i].shadow_view = Some((shadow_view, shadow_map.clone()));
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
         let general = vk::ImageLayout::GENERAL;

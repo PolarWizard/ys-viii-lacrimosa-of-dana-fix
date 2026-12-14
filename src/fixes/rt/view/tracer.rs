@@ -15,12 +15,12 @@ use ash::vk;
 use range_alloc::RangeAllocator;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Buffer,
-    ID3D11Texture2D,
+    ID3D11Device, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
-use super::super::gpu::{Buffer, Res, bytes, bytes_of, compute_pipeline, err, wait};
+use super::super::gpu::{Buffer, Res, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent, vulkan};
 use super::capture::{Draw, GROUPS, Instance, MeshKey};
@@ -267,6 +267,33 @@ pub(super) struct Image {
     pub(super) texture: ID3D11Texture2D,
     pub(super) surface: Surface,
     pub(super) view: vk::ImageView,
+}
+
+impl Image {
+    /// A new texture of `width` x `height` that shaders write through its
+    /// Vulkan image, viewed as `vk_format`.
+    pub(super) fn new(d: &ash::Device, device: &ID3D11Device, width: u32, height: u32, format: DXGI_FORMAT, vk_format: vk::Format) -> Res<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
+        let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
+        let surface = unsafe { Surface::of(&texture) }?;
+        if !surface.usage.contains(vk::ImageUsageFlags::STORAGE) {
+            return Err(format!("the {width}x{height} image made for the shaders cannot be written by one"));
+        }
+        let view = image_view(d, surface.image, vk_format, vk::ImageAspectFlags::COLOR, 0, "image view")?;
+        Ok(Image { texture, surface, view })
+    }
 }
 
 /// The traced images: the colour written over the target, the target's
@@ -687,17 +714,7 @@ impl Tracer {
 
     /// A view of one aspect of `surface`'s image for this frame.
     fn view_of(&mut self, surface: &Surface, aspect: vk::ImageAspectFlags) -> Res<vk::ImageView> {
-        let view = unsafe {
-            self.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(surface.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(surface.format)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)),
-                None,
-            )
-        }
-        .map_err(err("image view"))?;
+        let view = image_view(&self.device, surface.image, surface.format, aspect, 0, "image view")?;
         self.views.push(view);
         Ok(view)
     }
@@ -752,38 +769,7 @@ impl Tracer {
             }
         }
         let device = unsafe { target.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
-        let image = |width: u32, height: u32, format: DXGI_FORMAT, vk_format: vk::Format| -> Res<Image> {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                ..Default::default()
-            };
-            let mut texture = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
-            let texture = texture.ok_or_else(|| "CreateTexture2D gave no texture".to_string())?;
-            let surface = unsafe { Surface::of(&texture) }?;
-            if !surface.usage.contains(vk::ImageUsageFlags::STORAGE) {
-                return Err("a traced image cannot be written by a shader".into());
-            }
-            let view = unsafe {
-                self.device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(surface.image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk_format)
-                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
-                    None,
-                )
-            }
-            .map_err(err("image view"))?;
-            Ok(Image { texture, surface, view })
-        };
+        let image = |width, height, format, vk_format| Image::new(&self.device, &device, width, height, format, vk_format);
         let (small_width, small_height) = (width.div_ceil(scale), height.div_ceil(scale));
         let small = || image(small_width, small_height, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
         let occlusion = if occluded { Some((small()?, [small()?, small()?])) } else { None };

@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
-use super::super::gpu::{Buffer, Res, bytes_of, compute_pipeline, err, wait};
+use super::super::gpu::{Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::capture::Draw;
@@ -1049,20 +1049,7 @@ impl Water {
             log(&format!("rt: water pass: {total} draws, {placed} placed ({stale} with another camera, {unbuilt} not built), target {width}x{height}"));
         }
         let general = vk::ImageLayout::GENERAL;
-        let depth_view_of = |surface: &Surface| -> Res<vk::ImageView> {
-            let view = unsafe {
-                d.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(surface.image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(surface.format)
-                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1)),
-                    None,
-                )
-            }
-            .map_err(err("water depth view"))?;
-            Ok(view)
-        };
+        let depth_view_of = |surface: &Surface| image_view(d, surface.image, surface.format, vk::ImageAspectFlags::DEPTH, 0, "water depth view");
         let depth_view = depth_view_of(&depth)?;
         slot.views.push(depth_view);
         // The backdrop's depth, copied at its end; while no backdrop sea is
@@ -1085,17 +1072,7 @@ impl Water {
         // the copy's format, else a copy of it.
         let sampled = dest.usage.contains(vk::ImageUsageFlags::SAMPLED) && dest.format == vk::Format::R8G8B8A8_UNORM;
         let source = if sampled {
-            let view = unsafe {
-                d.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(dest.image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(dest.format)
-                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
-                    None,
-                )
-            }
-            .map_err(err("water colour view"))?;
+            let view = image_view(d, dest.image, dest.format, vk::ImageAspectFlags::COLOR, 0, "water colour view")?;
             slot.views.push(view);
             view
         } else {

@@ -39,6 +39,14 @@ pub fn compute_pipeline(d: &ash::Device, layout: vk::PipelineLayout, spv: &[u8],
     Ok(pipeline.map_err(|(_, e)| format!("{what}: {e:?}"))?[0])
 }
 
+/// A 2D view of mip level `level` of `image`'s first layer, as `format`
+/// and of `aspect`. An error starts with `what`.
+pub fn image_view(d: &ash::Device, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, level: u32, what: &'static str) -> Res<vk::ImageView> {
+    let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(level).level_count(1).layer_count(1);
+    let info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range);
+    unsafe { d.create_image_view(&info, None) }.map_err(err(what))
+}
+
 /// Waits for `fence`, however long the GPU takes. A wait that times out says
 /// only that the work is not done yet, so it is logged once and waited for
 /// again: the objects the work uses can be neither reused nor freed before

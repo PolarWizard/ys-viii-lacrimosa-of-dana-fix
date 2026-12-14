@@ -49,7 +49,7 @@ use ash::vk;
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 use windows::core::{GUID, Interface};
 
-use super::super::gpu::{Buffer, Res, compute_pipeline, err};
+use super::super::gpu::{Buffer, Res, compute_pipeline, err, image_view};
 use super::capture::Draw;
 use super::tracer::Surface;
 use crate::utils::{log, log_warn};
@@ -221,14 +221,7 @@ fn level_view(d: &ash::Device, texture: &ID3D11Texture2D, limit: u32) -> Res<(vk
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     let level = fitting_level(desc.Width, desc.Height, desc.MipLevels, limit);
-    let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(level).level_count(1).layer_count(1);
-    let view = unsafe {
-        d.create_image_view(
-            &vk::ImageViewCreateInfo::default().image(surface.image).view_type(vk::ImageViewType::TYPE_2D).format(surface.format).subresource_range(range),
-            None,
-        )
-    }
-    .map_err(err("image view"))?;
+    let view = image_view(d, surface.image, surface.format, vk::ImageAspectFlags::COLOR, level, "image view")?;
     Ok((view, surface.layout, grid(desc.Width, level, limit), grid(desc.Height, level, limit)))
 }
 
