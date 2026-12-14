@@ -486,8 +486,8 @@ pub fn find_import(module: &ModuleInfo, tag: &str, dll: &str, name: &str) -> Opt
             log_error(&format!("{tag} : {} does not import {dll}!{name}", module.name));
             return None;
         }
-        if c_str(base + dll_name).eq_ignore_ascii_case(dll.as_bytes()) {
-            let names = if names == 0 { slots } else { names };
+        // Without a name table the names are gone: the loader has overwritten the IAT with addresses.
+        if names != 0 && c_str(base + dll_name).eq_ignore_ascii_case(dll.as_bytes()) {
             for i in 0.. {
                 let thunk = unsafe { read::<u64>(base + names + i * 8) };
                 if thunk == 0 {
