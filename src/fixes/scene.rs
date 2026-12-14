@@ -168,10 +168,11 @@ pub fn fix_title_aspect(module: &ModuleInfo, aspect: f32) -> bool {
 /// pass.
 ///
 /// While the full-screen map is open (game object +0x2c7100 == 1) the
-/// composite is still full-width, so the live scene shows at the sides; the
-/// map's terrain, drawn right after with the composite's viewport, is put back
-/// in the fit rect by [`fix_full_map`] unless the map itself is wide
-/// ([`full_map::wide`]).
+/// composite is full-width only once [`fix_full_map`] is in, so the live
+/// scene shows at the sides; the map's terrain, drawn right after with the
+/// composite's viewport, is put back in the fit rect by [`fix_full_map`]
+/// unless the map itself is wide ([`full_map::wide`]). Without
+/// [`fix_full_map`] the composite keeps the fit rect while the map is open.
 pub fn fix_scene_viewport(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const SCENE_BIND_SIG: &str =
         "44 88 6C 24 20    48 8B CF    E8 ?? ?? ?? ??    45 33 C9    44 89 6C 24 20    41 8D 55 07";
@@ -230,7 +231,7 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 ///
 /// # How it was found
 ///
-/// Both capture the last frame with a screen readback (cmd 8) into a buffer of
+/// Each captures the last frame with a screen readback (cmd 8) into a buffer of
 /// the internal render size and upload it as a texture: the crossfade into
 /// `capbuf` at R+0x64950 (`FUN_1400168c0`, recorded in `FUN_14002f060`), the
 /// loading screen into its own buffer at R+0x648e0 (`FUN_140026b50`, freed and

@@ -64,8 +64,9 @@ unsafe extern "system" fn page_curl(menu: u64, layer: u64) {
 /// The bind (`FUN_140013d70` through `FUN_1401c22f0`) sets the converters'
 /// divisor (R+0x64498) to the target's width but the canvas scale R+0x644e8 to
 /// 1920 / screen width, so the hook also sets that scale to 1920 / the 16:9
-/// width; the next screen bind recomputes it. The curl is drawn in the fit
-/// rect, which has that size.
+/// width; the next screen bind recomputes it. With the centred HUD the curl
+/// is drawn in the fit rect, which has that size; with `[hud] enable = false`
+/// it stretches with the rest of the 2D.
 pub fn fix_journal_page_turn(module: &ModuleInfo, h: i32) -> bool {
     const CREATE_SIG: &str = "8B 05 ?? ?? ?? ??    8B 0D ?? ?? ?? ??    89 45 20    89 45 50    48 8D 05";
     const CREATE_WIDTH_LOAD: usize = 6;

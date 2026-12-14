@@ -459,9 +459,9 @@ pub fn widen_fishing_speed_lines(module: &ModuleInfo, w: i32, h: i32, region: (i
 /// truncated from `w * XMM2`, and the nearest f32 to h/w gives h - 1 at many
 /// sizes (2608x1440, 4400x1440), so XMM2 gets the next f32 up, which gives h
 /// at every size. The value is replaced
-/// in the register, not in `.rdata`: six other functions read that constant,
-/// including the party HUD `FUN_1402abfb0`, where it is an atlas texture
-/// coordinate.
+/// in the register, not in `.rdata`: it has six other reads, in four
+/// functions, including the party HUD `FUN_1402abfb0`, where it is an atlas
+/// texture coordinate.
 pub fn fill_fit_rect(module: &ModuleInfo, height_over_width: f32) -> bool {
     const FIT_ASPECT_SIG: &str = "83 79 44 02    44 8B 51 14    44 8B 41 18    0F 29 74 24 30    75 08    \
          44 8B 51 2C    44 8B 41 30    F3 0F 10 15 ?? ?? ?? ??";

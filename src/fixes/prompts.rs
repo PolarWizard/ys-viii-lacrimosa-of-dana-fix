@@ -14,9 +14,10 @@ static PLAYSTATION: u32 = 1;
 /// PlayStation, 4-7 Xbox, 8-11 numbered buttons. The block is the PC setting
 /// GuideType (1, 2, 0; settings.ini, default 1), read only through
 /// `FUN_1401af8a0`, `MOV EAX,[RCX+0xf8]; RET`, with RCX = the PC settings
-/// object. Its 13 call sites are the pad glyph drawer `FUN_1402de0a0`, inline
-/// text icons (`FUN_1401de750`, `FUN_1401e4650`), help pictures (`FUN_1400d2c20`,
-/// `FUN_140450bd0`), the button remap `FUN_1400e8110` and the Settings page.
+/// object. Its 20 call sites, in 10 functions, include the pad glyph drawer
+/// `FUN_1402de0a0`, inline text icons (`FUN_1401de750`, `FUN_1401e4650`), help
+/// pictures (`FUN_1400d2c20`, `FUN_140450bd0`), the button remap
+/// `FUN_1400e8110` and the Settings page.
 ///
 /// DirectInput opens the first game controller (`FUN_140028010`, reconnect
 /// `FUN_140019800`) and classifies it by product name in the input manager at
