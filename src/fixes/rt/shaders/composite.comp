@@ -71,7 +71,7 @@ void main() {
     // The colour is the lit surface's times the fog's share plus the fog's
     // own: the occlusion is scaled by that share, as the game's SSAO scales
     // its own, so fog keeps its colour in front of a crease.
-    float clear = texelFetch(normals, px, 0).b;
+    float clear = texelFetch(normals, px * textureSize(normals, 0) / size, 0).b;
     // shortcut: a shader that writes no fog reads as unfogged, and so does a surface the fog hides wholly; tell the two apart if creases show through the densest fog.
     if (fog != 0u && clear > 0.0) {
         traced = 1.0 - clear * (1.0 - traced);
