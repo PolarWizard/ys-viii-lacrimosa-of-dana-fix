@@ -559,7 +559,7 @@ pub(super) fn install(module: &ModuleInfo) {
         }
         return;
     }
-    log("rt: water reflections ready (Numpad 4)");
+    log("rt: water reflections ready");
     let Some(backdrop) = find(module, &SignatureHook { tag: "rt (water, backdrop)", signature: BACKDROP_SIG, offset: 0 }) else { return };
     // The end goes in first, so a start is never recorded without it.
     if hook_at(module, "rt (water, backdrop end)", backdrop + AFTER_BACKDROP, |ctx| {
