@@ -260,6 +260,19 @@ pub(super) fn settle(device: &ash::Device) -> Res<()> {
     WATER.with(|water| water.borrow_mut().as_mut().map_or(Ok(()), |water| water.settle(device)))
 }
 
+/// Settles the water passes that are done, without waiting for the others,
+/// so the game's textures they hold are let go when no pass follows.
+pub(super) fn settle_done(d: &ash::Device, mut timing: Option<&mut Timing>) {
+    WATER.with(|water| {
+        let Ok(mut water) = water.try_borrow_mut() else { return };
+        for slot in water.iter_mut().flat_map(|water| &mut water.slots) {
+            if unsafe { d.get_fence_status(slot.fence) } == Ok(true) {
+                let _ = slot.settle(d, timing.as_deref_mut());
+            }
+        }
+    });
+}
+
 /// Whether command `entry`, of the HBAO+ type, is a marker.
 pub(super) fn is_marker(entry: usize) -> bool {
     unsafe { read::<u64>(read::<usize>(entry + 8)) == MAGIC }
@@ -691,8 +704,12 @@ struct Slot {
     /// The pass's counts, copied from the shader's: water pixels, hits, hits
     /// off screen, misses.
     counts: Buffer,
-    /// The views of the game's images the pass in flight reads.
+    /// The views of the game's images the pass in flight reads, and those
+    /// images' textures, held until it is done: DXVK frees a texture's
+    /// image once the game has released it and DXVK's own work with it is
+    /// done, and does not see the pass.
     views: Vec<vk::ImageView>,
+    held: Vec<ID3D11Texture2D>,
     /// The pass's start and end timestamps.
     stamps: vk::QueryPool,
 }
@@ -719,6 +736,7 @@ impl Slot {
         for view in self.views.drain(..) {
             unsafe { d.destroy_image_view(view, None) };
         }
+        self.held.clear();
         Ok(())
     }
 }
@@ -867,6 +885,7 @@ impl Water {
             instances,
             counts,
             views: Vec::new(),
+            held: Vec::new(),
             stamps: stamps[i],
         };
         let slots = [slot(0, first, first_counts), slot(1, second, second_counts)];
@@ -957,6 +976,7 @@ impl Water {
         if left >= right || top >= bottom {
             return Ok(());
         }
+        slot.held.extend([colour.clone(), depth.clone()]);
         let dest = unsafe { Surface::of(&colour) }?;
         let depth = unsafe { Surface::of(&depth) }?;
         if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST) || !depth.usage.contains(vk::ImageUsageFlags::SAMPLED) {
@@ -990,6 +1010,7 @@ impl Water {
         // placed, or the copy cannot be read, the shader reads none, the
         // binding takes the depth, and the near water reflects alone.
         let copied = BACKDROP.with(|b| b.borrow().copy.clone()).filter(|_| backdrop[0] != 0.0);
+        slot.held.extend(copied.clone());
         let far_depth = match copied.and_then(|copy| unsafe { Surface::of(&copy) }.ok()).filter(|s| s.usage.contains(vk::ImageUsageFlags::SAMPLED)) {
             Some(surface) => {
                 let view = depth_view_of(&surface)?;

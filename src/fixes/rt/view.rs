@@ -1449,6 +1449,11 @@ struct Tracer {
     temp: Vec<Buffer>,
     /// The frame's views of D3D11 images, which can be freed after it.
     views: Vec<vk::ImageView>,
+    /// The game's textures the frame in flight reads and writes, let go
+    /// once it is done. DXVK frees a texture's image once the game has
+    /// released it and DXVK's own work with it is done, and does not see
+    /// this work.
+    held: Vec<ID3D11Texture2D>,
     output: Option<Output>,
     /// The last occlusion frame's number, view and projection.
     previous: Option<(u32, [f32; 16], [f32; 16])>,
@@ -1645,6 +1650,7 @@ impl Tracer {
             in_flight: false,
             temp: Vec::new(),
             views: Vec::new(),
+            held: Vec::new(),
             output: None,
             previous: None,
             cutouts,
@@ -1691,6 +1697,11 @@ impl Tracer {
         for v in self.views.drain(..) {
             unsafe { self.device.destroy_image_view(v, None) };
         }
+        self.held.clear();
+        // The mask and water passes that are done let go of theirs too, as
+        // a slot is otherwise settled only by its next pass.
+        water::settle_done(&self.device, self.timing.as_mut());
+        shadow::settle_done();
         Ok(())
     }
 
@@ -2010,6 +2021,10 @@ impl Tracer {
                 Some((depth, normals))
             }
         };
+        self.held.push(target.clone());
+        if let Pass::Occlusion { depth, normals, .. } = work {
+            self.held.extend([depth.clone(), normals.clone()]);
+        }
         let (width, height) = (desc.Width, desc.Height);
         let parity = (frame & 1) as usize;
         let (view, out_image, before, traced, last, accumulated, ours, scale) = {

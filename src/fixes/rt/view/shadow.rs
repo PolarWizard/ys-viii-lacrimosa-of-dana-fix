@@ -177,6 +177,20 @@ pub(super) fn settle_all() -> Res<()> {
     })
 }
 
+/// Settles the mask passes that are done, without waiting for the others, so
+/// the shadow map they hold is let go when no pass follows.
+pub(super) fn settle_done() {
+    MASKER.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else { return };
+        let Some(masker) = slot.as_mut() else { return };
+        for i in 0..masker.slots.len() {
+            if unsafe { masker.device.get_fence_status(masker.slots[i].fence) } == Ok(true) {
+                let _ = masker.settle(i);
+            }
+        }
+    });
+}
+
 /// Whether a shadow mode is on and its hooks are in, so the draws are
 /// captured and the constants copied.
 pub fn on() -> bool {
@@ -528,8 +542,11 @@ struct Slot {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
-    /// The shadow map's view for the pass in flight, freed once it is done.
-    shadow_view: Option<vk::ImageView>,
+    /// The shadow map's view for the pass in flight, freed once it is done,
+    /// and the shadow map, held until then: DXVK frees its image once the
+    /// game has released it and DXVK's own work with it is done, and does
+    /// not see the pass.
+    shadow_view: Option<(vk::ImageView, ID3D11Texture2D)>,
 }
 
 // The swap state belongs to the render thread, which replays the commands.
@@ -664,7 +681,7 @@ impl Masker {
                 (self.gpu_ms, self.timed, self.since) = ([0.0; 3], 0, Instant::now());
             }
         }
-        if let Some(view) = slot.shadow_view.take() {
+        if let Some((view, _shadow_map)) = slot.shadow_view.take() {
             unsafe { d.destroy_image_view(view, None) };
         }
         Ok(())
@@ -727,7 +744,7 @@ impl Masker {
             )
         }
         .map_err(err("shadow map view"))?;
-        self.slots[i].shadow_view = Some(shadow_view);
+        self.slots[i].shadow_view = Some((shadow_view, shadow_map.clone()));
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
         let general = vk::ImageLayout::GENERAL;
         let tlases = [scene];
