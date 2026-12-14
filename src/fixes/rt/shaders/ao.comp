@@ -152,13 +152,20 @@ void main() {
         n = -n;
     }
     bool moving = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(eye, true)) & SKINNED) != 0u;
-    // On a skinned mesh, the drawn normal; its z, which the target leaves
-    // out, points along the view axis toward the eye.
+    // On a skinned mesh, the drawn normal. The target leaves its z out, so
+    // it is one of two. A surface in view faces the eye's ray, not the view
+    // axis: off the middle of the view, more so the wider the view is, its
+    // normal can point away from the eye along the axis, as on a flank
+    // turned toward the middle. That one is taken where it faces the eye's
+    // ray and the hit triangle's normal, which faces the ray already, points
+    // away along the axis too; else the one toward the eye.
     if (moving) {
         vec4 drawn = texelFetch(normals, dp * textureSize(normals, 0) / dsize, 0);
         if (drawn.a > 0.5) {
             vec2 xy = drawn.xy * 2.0 - 1.0;
-            n = normalize(vec3(xy, -sign(p.z) * sqrt(max(1.0 - dot(xy, xy), 0.0))));
+            float away = sign(p.z) * sqrt(max(1.0 - dot(xy, xy), 0.0));
+            bool turned = dot(vec3(xy, away), p) < 0.0 && n.z * p.z > 0.0;
+            n = normalize(vec3(xy, turned ? away : -away));
         }
     }
     uint cull = moving ? STATIC_INSTANCES : SOLID_INSTANCES;
