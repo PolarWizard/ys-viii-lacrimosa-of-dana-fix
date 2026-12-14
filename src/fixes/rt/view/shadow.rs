@@ -1163,27 +1163,26 @@ pub fn after_main_pass(renderer: usize) {
 /// test at 0x140017511 before and join at 0x1400175b4 after. The commands are
 /// recorded on the main thread and replayed on it by `CmdCue_Execute`
 /// (0x14001dd70) before the next frame is recorded, so the constant copies
-/// taken at record time are still the frame's at replay. The Present
-/// function (0x14002f060) records the Present command, type 0x26, whose
-/// recording closes the command list and replays the rest of the frame
-/// (`CmdCue_Close` 0x14002e770, from `Gfx_SetRenderState` 0x14002d430). Only
-/// then does it add 1 to the renderer's Present count `R+0x644fc`
-/// (0x14002f2f1), so every command of a frame, replayed then or earlier in
-/// the frame, sees one count, and the next frame's one more. At record time the
-/// bound vertex program slot is `R+0x1ee8` (`Mesh_RecordDraw` sets it at
-/// 0x14001cf3a, before it uploads the vertex constants), whose shader index is
-/// `*(R+0x1f58 + slot*0x20)`; at replay the bound vertex shader is `R+0x1ec8`
-/// (`Cmd05_BindShaderStage` 0x140017ea0). `Gfx_RecordSetCB` records stage 5
-/// for the vertex and 6 for the pixel shader (`CmdCue_Execute` case 4:
-/// `VSSetConstantBuffers1`, `PSSetConstantBuffers1`). `Mesh_BuildDrawConstants`
-/// (0x1403040b0) writes the pixel shader cb0: the shadow colour at +0x20 and
-/// at +0x2c the shadow filter mode, `PcSettings_GetShadowFilterParam`
-/// (0, 1.0 or 10.0) or -1.0 with the casters off, in a buffer of 6 to 10
-/// registers plus two per light (0x14030511e); the 0x20- and 0x50-byte
-/// buffers of a few materials (0x1403042e7, 0x1403057e6) hold material
-/// constants there instead. It binds the shadow map,
-/// the shadow pass's square depth texture, as the pixel shader texture after
-/// the material's: t1, or t2 for materials with a second texture
+/// taken at record time are still the frame's at replay. The Present function
+/// (0x14002f060) records the Present command, type 0x26, whose recording
+/// closes the command list and replays the rest of the frame (`CmdCue_Close`
+/// 0x14002e770, from `Gfx_SetRenderState` 0x14002d430). Only then does it add
+/// 1 to the renderer's Present count `R+0x644fc` (0x14002f2f1), so every
+/// command of a frame, replayed then or earlier in the frame, sees one count,
+/// and the next frame's one more. At record time the bound vertex program slot
+/// is `R+0x1ee8` (`Mesh_RecordDraw` sets it at 0x14001cf3a, before it uploads
+/// the vertex constants), whose shader index is `*(R+0x1f58 + slot*0x20)`; at
+/// replay the bound vertex shader is `R+0x1ec8` (`Cmd05_BindShaderStage`
+/// 0x140017ea0). `Gfx_RecordSetCB` records stage 5 for the vertex and 6 for
+/// the pixel shader (`CmdCue_Execute` case 4: `VSSetConstantBuffers1`,
+/// `PSSetConstantBuffers1`). `Mesh_BuildDrawConstants` (0x1403040b0) writes
+/// the pixel shader cb0: the shadow colour at +0x20 and at +0x2c the shadow
+/// filter mode, `PcSettings_GetShadowFilterParam` (0, 1.0 or 10.0) or -1.0
+/// with the casters off, in a buffer of 6 to 10 registers plus two per light
+/// (0x14030511e); the 0x20- and 0x50-byte buffers of a few materials
+/// (0x1403042e7, 0x1403057e6) hold material constants there instead. It binds
+/// the shadow map, the shadow pass's square depth texture, as the pixel shader
+/// texture after the material's: t1, or t2 for materials with a second texture
 /// (0x140305396, through the record-side bind cache, so one binding serves
 /// consecutive receivers). The static families' vertex shaders (`04`, `19`,
 /// `21`, `23`, `32`, `115`, `170`, plain or `u`) hold four matrices in cb0,
@@ -1192,23 +1191,22 @@ pub fn after_main_pass(renderer: usize) {
 /// `Camera_FitShadowCamera` (0x1401ffaa0) builds that matrix, one for the
 /// whole scene (its only call, at 0x14027c1e5, asks for one, `EBP` 1 from
 /// 0x14027bfe0): the light's view (`Mtx44_LookAt`), a turn about the light's
-/// axis, a warp, a projection and the UV's scale and offset. The warp's
-/// column for w holds 0.05 over the camera's field of view in units of 25
-/// degrees, at least 1 (0x1401ffaa0's `0.05 / max(fov / 0.43633, 1)`), on
-/// the axis across the light's view, and the projection's holds the far
-/// distance of the shadow range in place of 1, so the matrix is projective:
-/// w is that distance, about 300 on a field map, scaled along that axis.
-/// Every model pixel shader divides that coordinate by its w, fades it out
-/// within 0.05 of the UV edges, and counts a gathered texel as occluding when
-/// `z - 0.0005 >= texel`; in mode 1 it gathers five times, at the centre
-/// and at the four diagonal offsets of one over the texture's width on both
-/// axes (the shader DXBC: `ge`, `gather4`, `resinfo` of the width `.x`, then
-/// `div` and `mov r.xz, -r.yyyy`, in all 15 that read the map);
-/// with any other value v it gathers 16 times on a golden-angle spiral of
-/// radius 0.000033 v sqrt(i + 0.5) 0.75, turned by 2 pi times the
-/// interleaved gradient noise of the pixel position, and averages; the
-/// faded share counts toward the shadow (the same DXBC: a 16-step `loop`
-/// of `sincos` and `gather4`, the noise by `frc`).
+/// axis, a warp, a projection and the UV's scale and offset. The warp's column
+/// for w holds 0.05 over the camera's field of view in units of 25 degrees, at
+/// least 1 (0x1401ffaa0's `0.05 / max(fov / 0.43633, 1)`), on the axis across
+/// the light's view, and the projection's holds the far distance of the shadow
+/// range in place of 1, so the matrix is projective: w is that distance, about
+/// 300 on a field map, scaled along that axis. Every model pixel shader
+/// divides that coordinate by its w, fades it out within 0.05 of the UV edges,
+/// and counts a gathered texel as occluding when `z - 0.0005 >= texel`; in
+/// mode 1 it gathers five times, at the centre and at the four diagonal
+/// offsets of one over the texture's width on both axes (the shader DXBC:
+/// `ge`, `gather4`, `resinfo` of the width `.x`, then `div` and
+/// `mov r.xz, -r.yyyy`, in all 15 that read the map); with any other value v
+/// it gathers 16 times on a golden-angle spiral of radius 0.000033 v sqrt(i +
+/// 0.5) 0.75, turned by 2 pi times the interleaved gradient noise of the pixel
+/// position, and averages; the faded share counts toward the shadow (the same
+/// DXBC: a 16-step `loop` of `sincos` and `gather4`, the noise by `frc`).
 ///
 /// # Why it works
 ///
@@ -1290,6 +1288,7 @@ pub fn after_main_pass(renderer: usize) {
 /// one, the map's share stays. A leaf's own surface keeps the game's shadow
 /// map: the eye's ray passes it, so the mask at its pixels is of the
 /// surface behind.
+///
 /// A leaf the game draws with its back faces culled blocks the sun ray only
 /// where the ray meets its back, the face turned from the sun being its
 /// front then. The shadow pass draws the map's nodes with each material's
@@ -1357,6 +1356,7 @@ pub fn after_main_pass(renderer: usize) {
 /// visibility's half-way line, and the four columns a pixel reads smooth the
 /// edge across. Screen-locked and without history, the mask neither trails
 /// nor crawls.
+///
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
 /// turned against the one its depth grows along, as the shaders count a point

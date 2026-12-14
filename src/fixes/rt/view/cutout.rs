@@ -171,7 +171,8 @@ pub(super) struct Cutouts {
     memory: vk::PhysicalDeviceMemoryProperties,
     refused: u32,
     entries: [Entry; ENTRIES],
-    /// The frames classified so far, from 1, so every entry starts unused for two frames.
+    /// The frames classified so far, from 1, so every entry starts unused for
+    /// two frames.
     frame: u32,
     /// Textures given an entry this frame, whose alpha its command buffer
     /// copies, and those of the frame on the GPU, held until it is done.

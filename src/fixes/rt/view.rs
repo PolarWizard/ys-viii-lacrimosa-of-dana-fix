@@ -410,25 +410,25 @@ fn fog_in_normals() -> bool {
 ///
 /// # How it was found
 ///
-/// The model pixel shaders (`pcshader/usershd/*_p.shd`, DXBC) end their
-/// colour with the fog: `colour * f + fogColour * (1 - f)`, where `f`, the
-/// share of the lit colour the fog leaves, is the vertex shader's
-/// `TEXCOORD8.w`, with the distance fog, the height fog and the fog volumes
-/// in it (04_vv: `o5.w = 1 - fog`). So the colour HBAO+ and the traced
-/// occlusion darken is already fogged. Their second target, the normals,
-/// takes `(N.xy * 0.5 + 0.5, f, 1)` where `zwrite` (pixel cb0 +0x18) is
-/// above 0 and `(N * 0.5 + 0.5, 1)` where it is 8; with 0 they write zero,
-/// which the target's blend by its own alpha keeps out of its colour.
-/// `zwrite` has no other use but a test against 0 for the near fade. The
-/// toon shaders (15_p, 17_p, 166_p), 40_p and 155_p write 0 in place of `f`.
-/// `Mesh_BuildDrawConstants` (0x1403040b0) sets `zwrite` to 1 when the draw tests and writes depth, and
-/// to 8 when the PC settings' ambient occlusion (+0x4c) is 2, HBAO+:
-/// `CMP dword [RAX+0x4c],2` at 0x1403042a4 (`ys8.exe+0x3042a4`, RAX the
-/// settings from `PcSystem_GetSettings`), then `JNZ` past
-/// `MOV dword [R14+0x18],8.0`. The game's own SSAO (setting 1) reads that
-/// blue as `f` (custom/ssao_p: no occlusion where it is 0, the darkening
-/// scaled by it), and HBAO+ (`Post_HbaoPlus` 0x140282720, payload +8) is the
-/// target's only reader at setting 2.
+/// The model pixel shaders (`pcshader/usershd/*_p.shd`, DXBC) end their colour
+/// with the fog: `colour * f + fogColour * (1 - f)`, where `f`, the share of
+/// the lit colour the fog leaves, is the vertex shader's `TEXCOORD8.w`, with
+/// the distance fog, the height fog and the fog volumes in it (04_vv:
+/// `o5.w = 1 - fog`). So the colour HBAO+ and the traced occlusion darken is
+/// already fogged. Their second target, the normals, takes
+/// `(N.xy * 0.5 + 0.5, f, 1)` where `zwrite` (pixel cb0 +0x18) is above 0 and
+/// `(N * 0.5 + 0.5, 1)` where it is 8; with 0 they write zero, which the
+/// target's blend by its own alpha keeps out of its colour. `zwrite` has no
+/// other use but a test against 0 for the near fade. The toon shaders (15_p,
+/// 17_p, 166_p), 40_p and 155_p write 0 in place of `f`.
+/// `Mesh_BuildDrawConstants` (0x1403040b0) sets `zwrite` to 1 when the draw
+/// tests and writes depth, and to 8 when the PC settings' ambient occlusion
+/// (+0x4c) is 2, HBAO+: `CMP dword [RAX+0x4c],2` at 0x1403042a4
+/// (`ys8.exe+0x3042a4`, RAX the settings from `PcSystem_GetSettings`), then
+/// `JNZ` past `MOV dword [R14+0x18],8.0`. The game's own SSAO (setting 1)
+/// reads that blue as `f` (custom/ssao_p: no occlusion where it is 0, the
+/// darkening scaled by it), and HBAO+ (`Post_HbaoPlus` 0x140282720, payload
+/// +8) is the target's only reader at setting 2.
 ///
 /// # Why it works
 ///
@@ -873,11 +873,10 @@ unsafe fn capture(r: usize, entry: usize) {
             }
         }
         // Two-sided draws, such as leaf cards, are cut out by their textures:
-        // those of the leafy shaders are in the scene only as leaves, the
-        // rest not at all. Skinned ones are a
-        // character's cloth and some of its skin (4 of a party of three's 31
-        // draws), solid like the rest of it; left out, the occlusion would
-        // not hold those parts.
+        // those of the leafy shaders are in the scene only as leaves, the rest
+        // not at all. Skinned ones are a character's cloth and some of its
+        // skin (4 of a party of three's 31 draws), solid like the rest of it;
+        // left out, the occlusion would not hold those parts.
         let (mut front_ccw, mut two_sided) = (false, false);
         let mut leaf_only = foliage;
         if let Ok(raster) = context.RSGetState() {
@@ -1154,15 +1153,14 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// with the debug view on, the frame's model draws are traced over the scene
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
 /// With only the sun shadows or the water reflections on, the scene is built
-/// for them and `pass` runs as the game runs it. A command 0x14 that is one
-/// of the water pass's markers runs that pass instead.
-/// Ray tracing's detour of `Cmd14_HBAO` ([`super::detour_hbao`]) calls this
-/// around the original.
-/// While anything traces, the command is recorded whatever the game's
-/// Ambient Occlusion option and the area's occlusion strength
-/// ([`follow_switches_over_ao_option`]), so `pass` runs only while that
-/// option is HBAO+ and the strength is above 0, and the occlusion is traced
-/// only while the strength is above 0.
+/// for them and `pass` runs as the game runs it. A command 0x14 that is one of
+/// the water pass's markers runs that pass instead. Ray tracing's detour of
+/// `Cmd14_HBAO` ([`super::detour_hbao`]) calls this around the original. While
+/// anything traces, the command is recorded whatever the game's Ambient
+/// Occlusion option and the area's occlusion strength
+/// ([`follow_switches_over_ao_option`]), so `pass` runs only while that option
+/// is HBAO+ and the strength is above 0, and the occlusion is traced only
+/// while the strength is above 0.
 ///
 /// The scene is built from the model draws recorded since the last HBAO
 /// command. Those the late passes drew after it carry the view of the frame
@@ -2094,11 +2092,10 @@ impl Tracer {
     }
 
     /// Destroys the bottom levels of the meshes evicted before this frame,
-    /// once nothing may trace them, and frees their ranges and the last
-    /// blocks they leave empty.
-    /// Called after [`Tracer::wait`]: its fence covers all work submitted
-    /// before the last traced frame's, so only evictions on untraced frames
-    /// need the mask and water passes waited for too.
+    /// once nothing may trace them, and frees their ranges and the last blocks
+    /// they leave empty. Called after [`Tracer::wait`]: its fence covers all
+    /// work submitted before the last traced frame's, so only evictions on
+    /// untraced frames need the mask and water passes waited for too.
     fn bury(&mut self) -> Res<()> {
         if self.dead.is_empty() {
             return Ok(());
@@ -2253,11 +2250,10 @@ impl Tracer {
     /// kept instances, and drops the kept ones the frame shows are gone: those
     /// with a part inside the view that the game did not draw, the old poses
     /// of a mesh the game drew close by this frame and not the one before,
-    /// those it has not drawn
-    /// for [`KEEP_MOVING`] of camera motion, those whose mesh is not cached,
-    /// all of them after a camera cut or a map change, and past
-    /// [`MAX_INSTANCES`] the least recently drawn. A group object's draw is
-    /// dropped unless the frame drew it.
+    /// those it has not drawn for [`KEEP_MOVING`] of camera motion, those
+    /// whose mesh is not cached, all of them after a camera cut or a map
+    /// change, and past [`MAX_INSTANCES`] the least recently drawn. A group
+    /// object's draw is dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);

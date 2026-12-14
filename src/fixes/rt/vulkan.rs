@@ -147,8 +147,9 @@ fn export<T>(module: windows::Win32::Foundation::HMODULE, name: &CStr) -> Option
 /// `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and
 /// `VK_KHR_ray_tracing_position_fetch` (a hit's triangle read back from the
 /// acceleration structure) added and their features chained in front of
-/// DXVK's, which DXVK does not use and so never notices. DXVK's own buffers are left as they are. If the GPU lacks an
-/// extension, or the device fails with them, it is created as DXVK asked.
+/// DXVK's, which DXVK does not use and so never notices. DXVK's own buffers
+/// are left as they are. If the GPU lacks an extension, or the device fails
+/// with them, it is created as DXVK asked.
 pub fn install() {
     let Ok(vulkan) = (unsafe { LoadLibraryW(w!("vulkan-1.dll")) }) else {
         log_warn("rt: no vulkan-1.dll, ray tracing off");
