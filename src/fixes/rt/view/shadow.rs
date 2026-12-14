@@ -536,9 +536,10 @@ struct Masker {
     slots: [Slot; 2],
     next: usize,
     /// Each slot's timestamps (start, after the trace, the blurs and the
-    /// encode), the milliseconds per tick, and the GPU time of each part
-    /// and count of the passes since the last log line.
+    /// encode), their valid bits, the milliseconds per tick, and the GPU
+    /// time of each part and count of the passes since the last log line.
     stamps: vk::QueryPool,
+    stamp_mask: u64,
     tick_ms: f64,
     gpu_ms: [f64; 3],
     timed: u32,
@@ -645,6 +646,8 @@ impl Masker {
         let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * STAMPS), None) }
             .map_err(err("shadow timestamps"))?;
         let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
+        let families = unsafe { instance.get_physical_device_queue_family_properties(vk_.physical_device) };
+        let stamp_bits = families.get(vk_.queue_family as usize).map_or(0, |f| f.timestamp_valid_bits);
         Ok(Masker {
             device: d.clone(),
             vs,
@@ -656,6 +659,7 @@ impl Masker {
             slots,
             next: 0,
             stamps,
+            stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(stamp_bits)).unwrap_or(0),
             tick_ms,
             gpu_ms: [0.0; 3],
             timed: 0,
@@ -685,7 +689,8 @@ impl Masker {
             let mut ticks = [0u64; STAMPS as usize];
             if unsafe { d.get_query_pool_results(self.stamps, STAMPS * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
                 for (part, ms) in self.gpu_ms.iter_mut().enumerate() {
-                    *ms += ticks[part + 1].wrapping_sub(ticks[part]) as f64 * self.tick_ms;
+                    // Only the valid bits count, so a wrap of the counter between two stamps does not show.
+                    *ms += (ticks[part + 1].wrapping_sub(ticks[part]) & self.stamp_mask) as f64 * self.tick_ms;
                 }
                 self.timed += 1;
             }
