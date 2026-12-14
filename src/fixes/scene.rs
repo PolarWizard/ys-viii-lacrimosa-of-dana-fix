@@ -33,7 +33,9 @@ const TITLE_ASPECT_SIG: &str =
 /// Just past the aspect load in [`TITLE_ASPECT_SIG`].
 const AFTER_ASPECT_LOAD: usize = 22;
 
-/// Removes the 16:9 clamp on the internal 3D render size.
+/// Removes the 16:9 clamp on the internal 3D render size. Finds the clamp
+/// and returns the patch, for the caller to write once the rest of the 3D's
+/// widening is in; `None`, logged, when the clamp is not found.
 ///
 /// # How it was found
 ///
@@ -58,20 +60,23 @@ const AFTER_ASPECT_LOAD: usize = 22;
 /// and 16:9-or-narrower is unaffected. The render targets then match the
 /// output aspect that [`fix_camera_aspect`] projects for. The function runs
 /// only at startup (callers `FUN_1401c3f60`, `FUN_140023350`).
-pub fn unclamp_render_size(module: &ModuleInfo) -> bool {
+pub fn unclamp_render_size(module: &ModuleInfo) -> Option<impl FnOnce() + '_> {
     const CLAMP_SIG: &str = "66 0F 2F 0D ?? ?? ?? ??    76 ??    C1 E1 04    B8 39 8E E3 38";
     const JBE_OFFSET: usize = 8;
 
     let Some(hit) = pattern_scan(module.address, CLAMP_SIG) else {
         log_error("render_size: clamp not found");
-        return false;
+        return None;
     };
-    write_code(hit + JBE_OFFSET, &[0xEB]);
-    log(&format!("render_size: 16:9 clamp disabled @ {}+{:x}", module.name, module.rva(hit + JBE_OFFSET)));
-    true
+    Some(move || {
+        write_code(hit + JBE_OFFSET, &[0xEB]);
+        log(&format!("render_size: 16:9 clamp disabled @ {}+{:x}", module.name, module.rva(hit + JBE_OFFSET)));
+    })
 }
 
-/// Sets the field camera's aspect to the output aspect.
+/// Sets the field camera's aspect to the output aspect. Finds the stores and
+/// returns the patch, for the caller to write once the rest of the 3D's
+/// widening is in; `None`, logged, when no store is found.
 ///
 /// # How it was found
 ///
@@ -96,19 +101,21 @@ pub fn unclamp_render_size(module: &ModuleInfo) -> bool {
 /// culled, and world-anchored 2D (damage numbers, enemy gauges) is projected
 /// through the same camera matrices. The imm32 at +6 is patched in place; the
 /// ModRM byte is wildcarded since the two sites use different base registers.
-pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> bool {
+pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce() + '_> {
     const ASPECT_STORE_SIG: &str = "C7 ?? 30 08 00 00    39 8E E3 3F";
     const IMM_OFFSET: usize = 6;
 
     let hits = pattern_scan_all(module.address, ASPECT_STORE_SIG);
-    for &hit in &hits {
-        write_code(hit + IMM_OFFSET, &aspect.to_le_bytes());
-        log(&format!("camera_aspect: 16/9 -> {aspect:.4} @ {}+{:x}", module.name, module.rva(hit)));
-    }
     if hits.is_empty() {
         log_error("camera_aspect: 16/9 stores not found");
+        return None;
     }
-    !hits.is_empty()
+    Some(move || {
+        for hit in hits {
+            write_code(hit + IMM_OFFSET, &aspect.to_le_bytes());
+            log(&format!("camera_aspect: 16/9 -> {aspect:.4} @ {}+{:x}", module.name, module.rva(hit)));
+        }
+    })
 }
 
 /// Sets the title backdrop's projection aspect to the output aspect (`[hud]

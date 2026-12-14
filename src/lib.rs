@@ -170,9 +170,15 @@ fn main(this_module: HMODULE) {
         // wide camera overruns the fog's vertex buffer, then the composite
         // across the whole screen, after the hook that holds the 2D pass in
         // the fit rect (or, with the HUD stretched, the fit rect spanning the
-        // screen). A miss leaves the vanilla 16:9 image.
+        // screen), and last the render size and the camera aspect, byte
+        // patches that are found before the composite goes in and written
+        // after it. A miss leaves the vanilla 16:9 image.
         let fog = report("hud (map fog)", fixes::hud::fix_map_fog_extent(&module));
+        let render_size = fixes::scene::unclamp_render_size(&module);
+        let camera_aspect = fixes::scene::fix_camera_aspect(&module, aspect);
         let composite = fog
+            && render_size.is_some()
+            && camera_aspect.is_some()
             && if config.hud.enable {
                 fixes::commands::init(&module)
                     && report("hud (viewport)", fixes::hud::fix_hud_viewport(&module, region))
@@ -181,12 +187,12 @@ fn main(this_module: HMODULE) {
                 log("main: hud.enable is false in the config, the HUD is stretched across the screen");
                 report("hud (fit rect)", fixes::hud::fill_fit_rect(&module, h as f32 / w as f32))
             };
-        if !composite {
+        let (true, Some(unclamp_render_size), Some(fix_camera_aspect)) = (composite, render_size, camera_aspect) else {
             log_error("main: the 3D stays 16:9, the widescreen fixes are not applied -- see the lines above");
             return;
-        }
-        report("scene (render size)", fixes::scene::unclamp_render_size(&module));
-        report("scene (camera aspect)", fixes::scene::fix_camera_aspect(&module, aspect));
+        };
+        unclamp_render_size();
+        fix_camera_aspect();
 
         if !config.hud.enable {
             report("scene (title aspect)", fixes::scene::fix_title_aspect(&module, aspect));
