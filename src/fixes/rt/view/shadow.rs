@@ -507,16 +507,16 @@ struct Tally {
 }
 
 /// The state between two HBAO+ commands: the renderer's Present count at
-/// the last, which opens the window; the view and projection the mask was
-/// last written for, and the receivers' shadow matrix for them, once a swap
-/// has worked it out; the shadow matrix of the draw the mask was written
-/// for, whether the characters' mask was written with it, and the slot of
-/// the pass that wrote it; the main pass's colour target and its size; and
-/// the tallies.
+/// the last, which opens the window; the Present count, view and projection
+/// the mask was last written for, and the receivers' shadow matrix for them,
+/// once a swap has worked it out; the shadow matrix of the draw the mask was
+/// written for, whether the characters' mask was written with it, and the
+/// slot of the pass that wrote it; the main pass's colour target and its
+/// size; and the tallies.
 #[derive(Default)]
 struct Window {
     opened: Option<u32>,
-    camera: Option<[u32; 32]>,
+    camera: Option<(u32, [u32; 32])>,
     matrix: Option<[f32; 16]>,
     shadow: [f32; 16],
     characters: bool,
@@ -1203,11 +1203,13 @@ fn lifted(writer: &[f32], own: &[f32]) -> bool {
 /// Whether a mask holds the shadows for the camera of a receiver's draw to
 /// `colour`, by the draw's vertex cb0 `m`, mesh `key` and shadow `filter`
 /// value at a Present count of `presents`. A static receiver's draw writes
-/// the masks first, reading `shadow_map`, when the camera is not the one
-/// they were written for. A `skinned` one's never does, and the characters'
-/// mask holds its shadows only if it was written, the characters it traced
-/// hold the draw's mesh with its world matrix, and the draw's shadow matrix
-/// is the writer's, lifted as the mask's samples read the map.
+/// the masks first, reading `shadow_map`, when they were not written for its
+/// frame and camera: the late passes of one frame and the main pass of the
+/// next share the camera while it stands still, but not the characters'
+/// poses. A `skinned` one's never does, and the characters' mask holds its
+/// shadows only if it was written, the characters it traced hold the draw's
+/// mesh with its world matrix, and the draw's shadow matrix is the writer's,
+/// lifted as the mask's samples read the map.
 unsafe fn ensure_written(
     colour: &ID3D11RenderTargetView,
     m: &[f32; 64],
@@ -1236,7 +1238,7 @@ unsafe fn ensure_written(
                     w.target.insert((colour.as_raw() as usize, (desc.Width, desc.Height))).1
                 }
             };
-            if w.camera == Some(camera)
+            if w.camera == Some((presents, camera))
                 && let Some(masker) = slot.as_ref()
                 && masker.mask.as_ref().is_some_and(|mask| mask.covers(target))
             {
@@ -1288,7 +1290,7 @@ unsafe fn ensure_written(
             w.characters = characters;
             w.tally.submit += submit;
             w.tally.passes += 1;
-            (w.camera, w.matrix) = (Some(camera), None);
+            (w.camera, w.matrix) = (Some((presents, camera)), None);
             w.shadow.copy_from_slice(&m[48..64]);
             Ok(true)
         })
@@ -1492,9 +1494,9 @@ pub fn after_main_pass(renderer: usize) {
 /// counts as occluding, 1 does not. After the draw the hook binds back what
 /// the game had bound, so its state caches still hold. The mask is written
 /// by a Vulkan submission of its own before the first such draw for each
-/// camera, after DXVK's work up to it, at most twice between two HBAO+
-/// commands, so not while the game draws menus. The swap and the mask pass
-/// run only in the frame of the last HBAO+ command or the frame after, by
+/// frame and camera, after DXVK's work up to it, at most twice between two
+/// HBAO+ commands, so not while the game draws menus. The swap and the mask
+/// pass run only in the frame of the last HBAO+ command or the frame after, by
 /// the Present count it saw: a frame without that command, such as the
 /// first after a menu or a loading screen, would trace a scene of an older
 /// frame or reuse its mask, so its receivers keep the game's shadow map.
@@ -1641,9 +1643,12 @@ pub fn after_main_pass(renderer: usize) {
 /// they saw, are skinned with their palettes into a bottom level of the
 /// mask pass's own, in the scene's view space, and a one-instance top level
 /// holds it; the scene's skinned instance, posed as the last HBAO+ command
-/// saw the characters, a frame before, is left out of every sun ray. Each
-/// of the two pass slots skins into its own levels, rebuilt once its last
-/// pass is done. A draw reads the characters' mask only where those levels
+/// saw the characters, a frame before, is left out of every sun ray. A mask
+/// is read only by draws of the frame it was traced for: while the camera
+/// stands still, the late passes of one frame and the main pass of the next
+/// draw with the same one, and the main pass traces anew rather than read
+/// the late passes' poses. Each of the two pass slots skins into its own
+/// levels, rebuilt once its last pass is done. A draw reads the characters' mask only where those levels
 /// hold its mesh with its world matrix, bit for bit, and keeps the game's
 /// map otherwise. The static receivers' sun rays meet the characters there
 /// too, so their shadows on the ground are of the frame's pose. The trace
