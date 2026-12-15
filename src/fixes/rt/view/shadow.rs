@@ -148,6 +148,21 @@ pub static TEST_NO_LEAVES: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_NO_CHARACTERS: AtomicBool = AtomicBool::new(false);
 
+/// For the test harness, since it was last emptied: the main passes, and
+/// their skinned receiver draws: all, those that read the characters' mask,
+/// those whose mesh the characters traced hold with a world matrix less
+/// than 0.1 from theirs in every element, but not theirs, those whose mesh
+/// they do not hold that near, and those whose mask was not written for the
+/// characters or whose shadow matrix is not the lifted writer's; and the
+/// largest element difference (f32 bits) of the second kind.
+#[cfg(feature = "autotest")]
+pub static TEST_MATCH: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+/// For the test harness: how many more skinned receiver draws that do not
+/// read the characters' mask, but whose mesh was traced nearly where they
+/// are drawn, are logged.
+#[cfg(feature = "autotest")]
+pub static TEST_LOG_MATCH: AtomicU32 = AtomicU32::new(0);
+
 /// For the test harness: switches the traced shadows, as Numpad 2 does;
 /// whether they were on.
 #[cfg(feature = "autotest")]
@@ -1107,7 +1122,12 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         let views = [(1, t1), (2, t2)].map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v)));
         let Some((_, shadow_map)) = views.iter().flatten().next() else { return vanilla() };
 
-        match ensure_written(colour, &m, key, filter, read::<u32>(r + PRESENTS), shadow_map, skinned) {
+        let written = ensure_written(colour, &m, key, filter, read::<u32>(r + PRESENTS), shadow_map, skinned);
+        #[cfg(feature = "autotest")]
+        if skinned && let Ok(read_mask) = written {
+            test_match(key, &m, read_mask);
+        }
+        match written {
             Ok(true) => {}
             Ok(false) => return vanilla(),
             Err(e) => {
@@ -1125,6 +1145,41 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         }
         swap(context, &m, vs_copy, ps_copy, Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views }, skinned)
     }
+}
+
+/// For the test harness: counts a skinned receiver draw of `key` with vertex
+/// cb0 `m` into [`TEST_MATCH`] by whether it reads the characters' mask, and
+/// if not, why; logs one whose mesh was traced with a world matrix less than
+/// 0.1 from its own in every element, while [`TEST_LOG_MATCH`] asks.
+#[cfg(feature = "autotest")]
+fn test_match(key: MeshKey, m: &[f32; 64], read_mask: bool) {
+    let (characters, writer, slot) = WINDOW.with(|w| {
+        let w = w.borrow();
+        (w.characters, w.shadow, w.slot)
+    });
+    let nearest = MASKER.with(|k| k.try_borrow().ok().and_then(|k| k.as_ref().and_then(|k| k.slots[slot].posed.skins.nearest(key, &m[..16]))));
+    let near = nearest.as_ref().filter(|n| n.0 < 0.1);
+    let kind = match (near, read_mask) {
+        (_, true) => 1,
+        _ if !characters || !lifted(&writer, &m[48..64]) => 4,
+        (Some(_), false) => 2,
+        (None, false) => 3,
+    };
+    TEST_MATCH[kind].fetch_add(1, Relaxed);
+    TEST_MATCH[5].fetch_add(1, Relaxed);
+    let Some(near) = near.filter(|_| kind == 2) else { return };
+    TEST_MATCH[6].fetch_max(near.0.to_bits(), Relaxed);
+    if TEST_LOG_MATCH.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+        return;
+    }
+    log(&format!(
+        "autotest: skinned receiver {:x}/{} at {:?} traced with a world matrix {} apart at {:?}",
+        key.0 & 0xffffff,
+        key.2 / 3,
+        &m[12..15],
+        near.0,
+        near.1
+    ));
 }
 
 /// Whether `own` is the shadow matrix `writer` with its depth translation
@@ -1317,6 +1372,7 @@ pub fn after_main_pass(renderer: usize) {
             LAST_SHADOW_SUBMIT_US.store(tally.submit.as_micros() as u32, Relaxed);
             let size = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|m| m.width << 16 | m.height)));
             LAST_SHADOW_MASK.store(size.unwrap_or(0), Relaxed);
+            TEST_MATCH[0].fetch_add(1, Relaxed);
         }
         if switched {
             w.logged = None;

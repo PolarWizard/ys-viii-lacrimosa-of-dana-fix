@@ -820,6 +820,33 @@ fn execute(line: &str, shots: &Path) {
         "shrows" => super::rt::view::shadow::TEST_ONE_ROW.store(arg(0, 4) == 1, Relaxed),
         "shchars" => super::rt::view::shadow::TEST_NO_CHARACTERS.store(arg(0, 1) == 0, Relaxed),
         "skins" => super::rt::view::skin::TEST_LOG_GROUPS.store(2, Relaxed),
+        // Logs, then empties, how the skinned bottom levels were made and
+        // how many skinned receivers read the characters' mask; with a
+        // count, the next that many shadow-pass layout changes and receivers
+        // that miss a mesh traced nearly where they are log their details.
+        "skinstats" => {
+            use super::rt::view::{shadow::TEST_LOG_MATCH, shadow::TEST_MATCH, skin::TEST_BUILDS, skin::TEST_LOG_CHANGES};
+            if let Some(n) = args.first().and_then(|x| x.parse::<u32>().ok()) {
+                TEST_LOG_CHANGES.store(n, Relaxed);
+                TEST_LOG_MATCH.store(n, Relaxed);
+                return;
+            }
+            let builds = TEST_BUILDS.each_ref().map(|b| b.each_ref().map(|n| n.swap(0, Relaxed)));
+            let m = TEST_MATCH.each_ref().map(|n| n.swap(0, Relaxed));
+            let line = |b: [u32; 7]| format!("{} updated, built: {} first, {} order, {} draws, {} periodic, {} grown; {} empty", b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+            log(&format!(
+                "autotest: skin stats: main pass {}; shadow pass {}; over {} main passes {} skinned receivers: {} read the mask, {} mesh traced within 0.1 (largest difference {}), {} mesh not traced that near, {} mask not for them",
+                line(builds[0]),
+                line(builds[1]),
+                m[0],
+                m[5],
+                m[1],
+                m[2],
+                f32::from_bits(m[6]),
+                m[3],
+                m[4]
+            ));
+        }
         "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
         "freeze" => super::fixed_step::FROZEN.store(arg(0, 1) == 1, Relaxed),
         "shleaves" => {

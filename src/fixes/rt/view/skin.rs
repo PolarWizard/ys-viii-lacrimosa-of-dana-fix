@@ -179,6 +179,17 @@ pub static LAST_SKIN_SKIPPED: AtomicU32 = AtomicU32::new(0);
 /// matrix's translation.
 #[cfg(feature = "autotest")]
 pub static TEST_LOG_GROUPS: AtomicU32 = AtomicU32::new(0);
+/// For the test harness, per bottom level (the main pass's, the shadow
+/// pass's): the frames it was updated in place, built anew with no last
+/// layout, with the same draws in another order, with other draws, for the
+/// periodic rebuild, for a grown buffer, and the frames with no skinned draw.
+#[cfg(feature = "autotest")]
+pub static TEST_BUILDS: [[AtomicU32; 7]; 2] = [const { [const { AtomicU32::new(0) }; 7] }; 2];
+/// For the test harness: how many of the next shadow-pass layouts that
+/// differ from their slot's last log both, each draw as mesh, triangles and
+/// world translation.
+#[cfg(feature = "autotest")]
+pub static TEST_LOG_CHANGES: AtomicU32 = AtomicU32::new(0);
 
 /// Counts a skinned draw left out.
 pub(super) fn skip() {
@@ -335,6 +346,10 @@ pub(super) struct Skins {
     /// since it was last built.
     update: bool,
     updates: u32,
+    /// For the test harness: the last layout's draws as mesh, triangles and
+    /// world translation.
+    #[cfg(feature = "autotest")]
+    last_where: Vec<(MeshKey, u32, [f32; 3])>,
 }
 
 impl Skins {
@@ -364,6 +379,8 @@ impl Skins {
             placed: Vec::new(),
             update: false,
             updates: 0,
+            #[cfg(feature = "autotest")]
+            last_where: Vec::new(),
         })
     }
 
@@ -386,6 +403,58 @@ impl Skins {
     #[cfg(feature = "autotest")]
     pub(super) fn laid_out(&self) -> (u32, u32) {
         (self.last.len() as u32, self.last.iter().map(|l| l.3).sum())
+    }
+
+    /// For the test harness: of the laid-out draws of `mesh`, the one whose
+    /// world matrix is nearest `world`: the largest difference of an
+    /// element, and its world translation.
+    #[cfg(feature = "autotest")]
+    pub(super) fn nearest(&self, mesh: MeshKey, world: &[f32]) -> Option<(f32, [f32; 3])> {
+        self.placed
+            .iter()
+            .map(|&at| &self.held[at])
+            .filter(|draw| draw.key() == mesh)
+            .map(|draw| (draw.matrices[..16].iter().zip(world).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max), [draw.matrices[12], draw.matrices[13], draw.matrices[14]]))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// For the test harness: counts this frame's layout, against the last,
+    /// `old`, by why it was or was not updated in place, and logs a
+    /// shadow-pass layout that changed, while asked to.
+    #[cfg(feature = "autotest")]
+    fn tally(&mut self, old: &[(MeshKey, u64, u64, u32)], regrown: bool) {
+        let now: Vec<(MeshKey, u32, [f32; 3])> =
+            self.placed.iter().map(|&at| &self.held[at]).map(|d| (d.key(), d.indices / 3, [d.matrices[12], d.matrices[13], d.matrices[14]])).collect();
+        let sorted = |l: &[(MeshKey, u64, u64, u32)]| {
+            let mut keys: Vec<(MeshKey, u32)> = l.iter().map(|l| (l.0, l.3)).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let changed = old != self.last.as_slice();
+        let cause = if now.is_empty() {
+            6
+        } else if self.update {
+            0
+        } else if old.is_empty() {
+            1
+        } else if changed && sorted(old) == sorted(&self.last) {
+            2
+        } else if changed {
+            3
+        } else if regrown {
+            5
+        } else {
+            4
+        };
+        let pass = usize::from(self.what != "main pass");
+        TEST_BUILDS[pass][cause].fetch_add(1, Relaxed);
+        if pass == 1 && (2..=3).contains(&cause) && TEST_LOG_CHANGES.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+            let list = |l: &[(MeshKey, u32, [f32; 3])]| {
+                l.iter().map(|(k, tris, t)| format!("{:x}/{tris}@{:.2},{:.2},{:.2}", k.0 & 0xffffff, t[0], t[1], t[2])).collect::<Vec<_>>().join(" ")
+            };
+            log(&format!("autotest: shadow pass layout {} -> {} draws ({}): was [{}] now [{}]", old.len(), now.len(), if cause == 2 { "order" } else { "draws" }, list(&self.last_where), list(&now)));
+        }
+        self.last_where = now;
     }
 
     /// The device address of the geometries' groups; 0 while the bottom
@@ -503,9 +572,13 @@ impl Skins {
         }
         let laid_out: Vec<_> = layout.iter().map(|&(at, vb_at, ib_at, vertices, ..)| (self.held[at].key(), vb_at, ib_at, vertices)).collect();
         let same = laid_out == self.last && self.updates < REBUILD_FRAMES;
+        #[cfg(feature = "autotest")]
+        let old = std::mem::take(&mut self.last);
         self.last = laid_out;
         self.placed = layout.iter().map(|&(at, ..)| at).collect();
         if layout.is_empty() {
+            #[cfg(feature = "autotest")]
+            self.tally(&old, false);
             return Ok(None);
         }
         type U = vk::BufferUsageFlags;
@@ -606,6 +679,8 @@ impl Skins {
         if self.update {
             self.copies.clear();
         }
+        #[cfg(feature = "autotest")]
+        self.tally(&old, regrown);
         Ok(Some(self.address))
     }
 
