@@ -62,6 +62,7 @@
 //!   `actors`: lists the character objects; `actors <i> x y z` moves one,
 //!   and with `pin [vx vy]` holds it there every frame, the spot moving at
 //!   that speed, until the next `actors`. `cap <fps>`: the frame cap, 0 none.
+//!   `freeze 0|1`: 1 runs no game step, so every frame draws the same moment.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -732,6 +733,7 @@ fn execute(line: &str, shots: &Path) {
         "shchars" => super::rt::view::shadow::TEST_NO_CHARACTERS.store(arg(0, 1) == 0, Relaxed),
         "skins" => super::rt::view::skin::TEST_LOG_GROUPS.store(true, Relaxed),
         "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
+        "freeze" => super::fixed_step::FROZEN.store(arg(0, 1) == 1, Relaxed),
         "shleaves" => {
             super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
             super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);

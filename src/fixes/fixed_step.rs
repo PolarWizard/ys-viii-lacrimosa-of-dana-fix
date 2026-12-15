@@ -11,6 +11,11 @@ pub fn set_cap(cap: u32) {
     CAP.store(cap, Relaxed);
 }
 
+/// For the test harness: whether no step runs, so every frame draws the
+/// same moment.
+#[cfg(feature = "autotest")]
+pub static FROZEN: AtomicBool = AtomicBool::new(false);
+
 /// For the test harness: every object in the game's list.
 #[cfg(feature = "autotest")]
 pub fn objects(cglobal: usize) -> Vec<usize> {
@@ -537,6 +542,8 @@ fn at_count(ctx: &mut Context) {
         s.stats.prelude += 1;
         interp::jump();
     }
+    #[cfg(feature = "autotest")]
+    let frame = if FROZEN.load(Relaxed) { 0.0 } else { frame };
     let steps = s.plan(frame);
     let vanilla = unsafe { read::<i8>(cglobal + STEP_COUNT) };
     // The game's count is above 1 only in fast-forward (x8 or x16 of 1): each owed step runs a whole batch.
