@@ -689,8 +689,9 @@ fn casters(presents: u32) -> Vec<Draw> {
     })
 }
 
-/// While nothing is traced, lets go of the shadow pass's draws, which hold
-/// the game's buffers, once the mask passes that skin them are done.
+/// While nothing is traced or the traced shadows are off, lets go of the
+/// shadow pass's draws, which hold the game's buffers, once the mask passes
+/// that skin them are done.
 pub(super) fn release_characters() {
     CASTERS.with(|c| c.borrow_mut().1.clear());
     MASKER.with(|slot| {
@@ -827,7 +828,7 @@ impl Masker {
     /// Frees the views of the mask and of the slots' shadow maps and the
     /// slots' characters, and lets go of the mask's textures and the
     /// constant buffers; the GPU must be done with every mask pass.
-    // shortcut: the pipelines, pools, layout, sampler and fences are not freed, a one-off leak after an error.
+    // shortcut: the pipelines (the slots' skinning ones too), pools, layouts, sampler and fences are not freed, a one-off leak after an error.
     unsafe fn release(mut self) {
         let views = self.slots.iter_mut().filter_map(|slot| Some(slot.shadow_view.take()?.0)).chain(self.mask.iter().flat_map(Mask::images).map(|image| image.view));
         for view in views {
@@ -1375,7 +1376,7 @@ fn poll_key() -> bool {
 
 /// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
 /// polls the developer key, publishes the tallies and lets the next frame
-/// write its mask.
+/// write its mask; with the traced shadows off, lets go of the characters.
 pub fn after_main_pass(renderer: usize) {
     #[cfg(feature = "dev-keys")]
     let switched = poll_key();
@@ -1412,6 +1413,9 @@ pub fn after_main_pass(renderer: usize) {
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         (w.camera, w.matrix, w.target) = (None, None, None);
     });
+    if !on() {
+        release_characters();
+    }
 }
 
 /// Hooks the game's draw command around its draw call, where the shadow input
