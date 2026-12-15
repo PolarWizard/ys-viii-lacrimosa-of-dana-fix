@@ -63,10 +63,10 @@ const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");
 const MEASURED: GUID = GUID::from_u128(0x6c1f4e7a_29b3_4d0e_9a51_c8d27f30b6e4);
 
 /// A measured texture's state: [`SOLID`], [`CUT_OUT`], or [`REPORTED`] for a
-/// cut-out texture whose draws left out are logged; and for a cut-out one the
-/// alpha table entry that holds its alpha, with the entry's generation when
-/// it was written. The entry is still the texture's while the generations
-/// match.
+/// cut-out texture whose draws left out were seen once (and logged, in a
+/// build with developer keys); and for a cut-out one the alpha table entry
+/// that holds its alpha, with the entry's generation when it was written.
+/// The entry is still the texture's while the generations match.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Mark {
@@ -336,9 +336,11 @@ impl Cutouts {
             false
         });
         for (texture, old, count, indices) in first {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { texture.GetDesc(&mut desc) };
-            log(&format!("rt: cut-out texture {}x{} (format {}) leaves out {count} draws, {indices} indices", desc.Width, desc.Height, desc.Format.0));
+            if cfg!(feature = "dev-keys") {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                log(&format!("rt: cut-out texture {}x{} (format {}) leaves out {count} draws, {indices} indices", desc.Width, desc.Height, desc.Format.0));
+            }
             // A leaf of the same texture, sorted after its first draw left out, may have given it an entry.
             set_mark(&texture, Mark { state: REPORTED, ..measured(&texture).unwrap_or(old) });
         }
@@ -525,7 +527,7 @@ impl Cutouts {
             // A grass shader's draw may have given it an entry since.
             let old = measured(&m.texture).unwrap_or(Mark { state, entry: NO_ENTRY, generation: 0 });
             set_mark(&m.texture, Mark { state, ..old });
-            if state == CUT_OUT {
+            if cfg!(feature = "dev-keys") && state == CUT_OUT {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { m.texture.GetDesc(&mut desc) };
                 log(&format!("rt: texture {}x{} (format {}) is {:.0}% see-through, a cut-out", desc.Width, desc.Height, desc.Format.0, share * 100.0));

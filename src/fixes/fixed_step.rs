@@ -7,12 +7,12 @@ mod interp;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use grapnel::Context;
 
 use crate::fixes::commands::{CGAME, GAME_MAIN, GM_CGAME};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
+use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
 
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
 const RENDERER: usize = 0x10;
@@ -60,7 +60,6 @@ static FRAME_HOOK: AtomicBool = AtomicBool::new(false);
 /// Set once every hook of the step is in; until then the limiter hook runs
 /// only the other modules' per-frame work.
 static READY: AtomicBool = AtomicBool::new(false);
-const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
 /// A 5-byte NOP over a `CALL rel32`.
 const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
 
@@ -862,8 +861,8 @@ where
 ///   nothing. The stamp R+0x64508, noted at D and compared at E, catches a
 ///   yes/no box or the loading thread presenting inside a step. Each of
 ///   these, and a map load, is a discontinuity for the interpolation. One
-///   log line every 5 s counts the frames, the steps per frame, the movie
-///   frames and each of these events.
+///   log line per summary period counts the frames, the steps per frame,
+///   the movie frames and each of these events.
 ///
 /// The limiter hook is the one place that switches the step, before the
 /// frame, and every site follows that value until the next frame; a switch

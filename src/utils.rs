@@ -4,6 +4,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use grapnel::{Context, InlineHook, MidHook};
 use memchr::memmem;
@@ -16,6 +17,10 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+
+/// The time between two lines of a periodic summary: 5 s in a build with
+/// developer keys, a minute otherwise, so a long session's log stays short.
+pub const SUMMARY_PERIOD: Duration = Duration::from_secs(if cfg!(feature = "dev-keys") { 5 } else { 60 });
 
 /// Opens (truncating) the log file at `path` for [`log`] to write into.
 pub fn init_log_file(path: impl AsRef<Path>) {

@@ -1037,7 +1037,7 @@ impl Tracer {
         }
         submitted.map_err(err("submit"))?;
         self.in_flight = true;
-        if !staged.fresh.is_empty() {
+        if cfg!(feature = "dev-keys") && !staged.fresh.is_empty() {
             log(&format!("rt: built {} meshes ({} in the scene), {} instances", staged.fresh.len(), self.meshes.len(), placed.count));
         }
         self.temp.extend(staged.input);

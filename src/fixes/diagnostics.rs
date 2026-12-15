@@ -9,13 +9,13 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::core::{s, w};
 
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, read, readable, write_code};
+use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, log_error, read, readable, write_code};
 
 /// The longest message written, in bytes, and the longest string read for it.
 const MAX_LINE: usize = 512;
@@ -23,10 +23,9 @@ const MAX_LINE: usize = 512;
 /// | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo`
 /// (see [`write_full_crash_dumps`]).
 const DUMP_TYPE: u32 = 0x1061;
-/// Lines written for one format before the repeat summary takes over.
+/// Lines written for one format before the repeat summary takes over; after
+/// them, one line of a format at most once a summary period.
 const FIRST_LINES: u32 = 5;
-/// After the first lines, the shortest time between two lines of one format.
-const REPEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often one format has been logged.
 struct Repeats {
@@ -44,7 +43,7 @@ impl Repeats {
     /// stands for, or `None` to stay quiet.
     fn admit(&mut self, now: Instant) -> Option<u32> {
         self.calls = self.calls.saturating_add(1);
-        if self.written >= FIRST_LINES && now.duration_since(self.last) < REPEAT_INTERVAL {
+        if self.written >= FIRST_LINES && now.duration_since(self.last) < SUMMARY_PERIOD {
             return None;
         }
         self.written = self.written.saturating_add(1);
@@ -121,8 +120,8 @@ fn printable(bytes: &[u8]) -> String {
 }
 
 /// Writes the engine's own warnings into this fix's log: the first five
-/// lines of each message, then at most one line per message every 5
-/// seconds, with the number of calls it stands for.
+/// lines of each message, then at most one line per message a summary
+/// period, with the number of calls it stands for.
 ///
 /// # How it was found
 ///
@@ -158,11 +157,11 @@ fn printable(bytes: &[u8]) -> String {
 /// before reading it, and stops at 512 bytes, so a stray `%` in a built string
 /// prints garbage instead of crashing. The body stays empty, so the game runs
 /// as before. Messages are counted by format address, so a message fired every
-/// frame costs one line per 5 seconds. A format outside the exe image (built on
-/// the stack, or a name passed as the format after "node over") is counted by
-/// the return address at `[RSP]` instead, so the count stays bounded by the
-/// call sites. It applies at every aspect ratio: the messages have nothing to
-/// do with the output size.
+/// frame costs one line a summary period. A format outside the exe image
+/// (built on the stack, or a name passed as the format after "node over") is
+/// counted by the return address at `[RSP]` instead, so the count stays
+/// bounded by the call sites. It applies at every aspect ratio: the messages
+/// have nothing to do with the output size.
 pub fn log_engine_messages(module: &ModuleInfo) -> bool {
     const LOG_PRINT_SIG: &str = "48 89 54 24 10    4C 89 44 24 18    4C 89 4C 24 20    48 83 EC 18    48 83 C4 18    C3";
 

@@ -215,7 +215,7 @@ pub(super) fn next_frame() {
     let copying = tracing();
     lock(&PALETTES).retain(|_, (made, _)| copying && generation.wrapping_sub(*made) < PALETTE_FRAMES);
     static LOGGED: AtomicBool = AtomicBool::new(false);
-    if count > 0 && (!LOGGED.swap(true, Relaxed) || generation.is_multiple_of(1800)) {
+    if cfg!(feature = "dev-keys") && count > 0 && (!LOGGED.swap(true, Relaxed) || generation.is_multiple_of(1800)) {
         log(&format!("rt: bone palettes {count}/frame, {smallest}..{largest} B, {skipped} skinned draws skipped"));
     }
 }

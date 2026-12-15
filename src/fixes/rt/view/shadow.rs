@@ -30,7 +30,7 @@ use super::capture::{MeshKey, STATIC_FAMILIES, bound_shader, copy_mapped, instan
 use super::math::{invert, multiply};
 use super::tracer::{Image, Surface};
 use super::TRACER;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
+use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
 
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
@@ -444,8 +444,9 @@ struct Window {
     matrix: Option<[f32; 16]>,
     target: Option<(usize, (u32, u32))>,
     tally: Tally,
-    /// Windows since a mode was switched on, for the periodic log line.
-    count: u32,
+    /// When the periodic log line was last written; `None` until the
+    /// first, and again once a mode is switched.
+    logged: Option<Instant>,
 }
 
 /// A draw's shadow input as the game bound it, put back after the draw.
@@ -634,7 +635,7 @@ impl Masker {
     }
 
     /// Waits for slot `i`'s submission, if any, adds up its GPU time, logged
-    /// every 5 seconds, and frees its shadow map view.
+    /// once a summary period, and frees its shadow map view.
     fn settle(&mut self, i: usize) -> Res<()> {
         let (d, slot) = (&self.device, &mut self.slots[i]);
         if slot.in_flight {
@@ -649,7 +650,7 @@ impl Masker {
                 }
                 self.timed += 1;
             }
-            if self.timed > 0 && self.since.elapsed() >= Duration::from_secs(5) {
+            if self.timed > 0 && self.since.elapsed() >= SUMMARY_PERIOD {
                 let [trace, blur, encode] = self.gpu_ms.map(|ms| ms / f64::from(self.timed));
                 let total = trace + blur + encode;
                 log(&format!(
@@ -1050,8 +1051,10 @@ pub fn after_main_pass(renderer: usize) {
             let size = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|m| m.width << 16 | m.height)));
             LAST_SHADOW_MASK.store(size.unwrap_or(0), Relaxed);
         }
-        w.count = if switched { 0 } else { w.count + 1 };
-        if on() && w.count % 600 == 1 {
+        if switched {
+            w.logged = None;
+        } else if on() && w.logged.is_none_or(|t| t.elapsed() >= SUMMARY_PERIOD) {
+            w.logged = Some(Instant::now());
             log(&format!(
                 "rt: shadows: {} draws swapped ({} at t2), {} receivers vanilla, {} mask passes, submit {} us",
                 tally.swapped,

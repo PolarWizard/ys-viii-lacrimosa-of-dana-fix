@@ -11,7 +11,7 @@
 //! is the part between them. The tracer waits for its frame's fence before
 //! recording the next one, so the results are read then, without waiting.
 //!
-//! Every 5 s the means are logged as one `rt gpu:` line, with the CPU time
+//! Every summary period the means go in one `rt gpu:` line, with the CPU time
 //! `around_hbao` spends on the tracer's build, record and submit. Two shares
 //! of that CPU time are waits. The fence wait is the GPU still running the
 //! frame before. The DXVK hand-over is `FlushRenderingCommands` waiting for
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use crate::utils::{log, log_warn};
+use crate::utils::{SUMMARY_PERIOD, log, log_warn};
 
 /// The frame command buffer's timestamps: start, then one after each part.
 const PARTS: [&str; 6] = ["measure", "blas", "tlas", "ao", "filter", "composite"];
@@ -50,7 +50,6 @@ pub const COMPOSITE: u32 = 6;
 #[cfg(feature = "autotest")]
 pub static LAST_WATER_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-const SUMMARY: Duration = Duration::from_secs(5);
 /// A gap between read frames longer than this means the passes were off: what
 /// was summed before it is dropped, so a summary holds only one run.
 const GAP: Duration = Duration::from_secs(1);
@@ -171,7 +170,7 @@ impl Timing {
     }
 
     /// Reads the finished frame's timestamps, once its fence is signalled, and
-    /// logs the summary every 5 s.
+    /// logs the summary once a summary period.
     pub fn read(&mut self, d: &ash::Device) {
         let now = Instant::now();
         if now - self.last > GAP {
@@ -203,7 +202,7 @@ impl Timing {
         for (i, out) in LAST_MS.iter().enumerate() {
             out.store((mean(i) as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
         }
-        if now - self.since < SUMMARY || self.frames == 0 {
+        if now - self.since < SUMMARY_PERIOD || self.frames == 0 {
             return;
         }
         let parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
