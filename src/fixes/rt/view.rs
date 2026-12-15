@@ -798,6 +798,8 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             VIEW.set(false);
             AO.store(false, Relaxed);
             shadow::off();
+            #[cfg(feature = "dev-keys")]
+            point::off();
             water::REFLECT.store(false, Relaxed);
             if let (Some(tracer), Some(interop)) = (slot.take(), INTEROP.get()) {
                 tracer.shut(interop);

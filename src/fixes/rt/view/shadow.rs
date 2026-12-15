@@ -255,6 +255,12 @@ pub fn on() -> bool {
     INSTALLED.load(Relaxed) && TRACED.load(Relaxed)
 }
 
+/// Whether the draw hooks are in.
+#[cfg(feature = "dev-keys")]
+pub(super) fn installed() -> bool {
+    INSTALLED.load(Relaxed)
+}
+
 /// Switches the traced shadows off, after an error.
 pub fn off() {
     TRACED.store(false, Relaxed);

@@ -19,9 +19,9 @@
 //! float at +0x1c, then 32 bytes per light from +0xa0, view position and
 //! radius, colour times intensity and falloff exponent. So bit i of a mask
 //! means light i in every draw of a frame. The three shaders draw 86 to 98
-//! percent of the lit pixels of the Dana-era Sanctuary Crypt rooms (23r_p)
-//! and 65 to 74 percent of Waterfall Grotto's (120r_p and 125r_p), by a
-//! per-draw occlusion-query census; their vertex shader, `23r_vv` or
+//! percent of the main pass's samples in the Dana-era Sanctuary Crypt rooms
+//! (23r_p) and 65 to 74 percent in Waterfall Grotto (120r_p and 125r_p), by
+//! a per-draw occlusion-query census; their vertex shader, `23r_vv` or
 //! `23ur_vv`, holds the world, view and projection matrices at the start of
 //! its cb0. The game has no depth prepass, and the main pass draws before
 //! the HBAO+ command, so the frame's depth is not there to trace from.
@@ -101,13 +101,14 @@ const NAMES: [&str; 5] = ["off", "traced", "traced, fills untraced", "only the l
 pub static MODE: AtomicU8 = AtomicU8::new(OFF);
 
 /// Whether the point lights are traced, so the draws are captured and the
-/// constants copied.
+/// constants copied: never without the draw hooks that put the game's
+/// shader and t8 back.
 pub fn on() -> bool {
-    MODE.load(Relaxed) != OFF
+    MODE.load(Relaxed) != OFF && super::shadow::installed()
 }
 
 /// Switches the mode off, after an error.
-fn off() {
+pub(super) fn off() {
     MODE.store(OFF, Relaxed);
 }
 
@@ -349,6 +350,8 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2 * i as u32 + 1);
             Interop::relayout(d, cmd, &lent, true);
             gpu::barrier(d, cmd, compute, all);
+            // The probe's enclosed bits, which `settle` reads.
+            gpu::barrier(d, cmd, compute, vk::PipelineStageFlags::HOST);
             d.end_command_buffer(cmd).map_err(err("end"))?;
         }
         let (submitted, cpu) = vk_.submit_after_dxvk(d, cmd, self.fences[i], &lent);

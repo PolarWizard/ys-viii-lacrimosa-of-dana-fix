@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 
 [features]
 # Developer A/B hotkeys (F1-F5, F8, F9, F11, Home, End, Page Up, Page Down,
-# Delete, Numpad 2, 4 and 5) and the code only they select; never in a
+# Delete, Numpad 2 to 5) and the code only they select; never in a
 # release.
 dev-keys = []
 # Test-only remote control (src/fixes/autotest.rs); never in a release.

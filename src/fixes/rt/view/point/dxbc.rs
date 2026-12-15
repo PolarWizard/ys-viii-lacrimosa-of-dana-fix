@@ -147,7 +147,7 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let temps = instructions.iter().position(|&(code, ..)| code == DCL_TEMPS)?;
     let (_, temps_tokens) = at_op(temps)?;
     let m = temps_tokens[1];
-    let resources = instructions.iter().rposition(|&(code, ..)| code == DCL_RESOURCE).unwrap_or(temps - 1);
+    let resources = instructions.iter().rposition(|&(code, ..)| code == DCL_RESOURCE).unwrap_or_else(|| temps.saturating_sub(1));
     let position = instructions.iter().find_map(|&(code, start, len)| {
         let t = &tokens[start..start + len];
         (code == DCL_INPUT_PS_SIV && len == 4 && t[3] == POSITION && (t[1] >> 12) & 0xff == 1 && (t[1] >> 4) & 3 == 3).then(|| t[2])
