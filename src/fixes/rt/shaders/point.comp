@@ -1,0 +1,161 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "leaf.glsl"
+
+// The point lights' visibility mask the patched map pixel shaders read: one
+// bit per light of the frame's upload list, per pixel of the game's target,
+// x the lights 0-31 and y 32-63. A ray from the eye through the pixel finds
+// the scene's static surface there, past the back faces the game culls and
+// past the characters; from it, one ray toward each light in range that its
+// facet faces finds whether the static, skinned or leaf meshes block it. A
+// blocked light's bit is cleared; every other bit stays set, so the shader
+// keeps the game's lighting wherever nothing is traced.
+//
+// With PROBE set, one invocation per light casts PROBE_RAYS rays out of it
+// first: a light whose rays meet ENCLOSED back faces or more within
+// PROBE_LENGTH sits inside a mesh, such as a brazier's flame inside its
+// bowl or a fill behind a wall, and is left untraced.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const int PROBE = 0;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 1, rg32ui) uniform writeonly uimage2D mask;
+
+// The lights, in the scene's space: the enclosed ones' bits, which the probe
+// writes (zeroed before), then per light its position and radius, and its
+// colour and falloff exponent.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
+    uvec4 enclosed;
+    vec4 light[128];
+};
+
+// Matrices are the game's row-vector ones, read as their transposes.
+layout(push_constant) uniform Params {
+    // NDC and depth of the camera drawing to the scene's space.
+    mat4 unproject;
+    // The eye in the scene's space; w the radius from which a light counts
+    // as a fill, which mode 2 leaves untraced.
+    vec4 eye;
+    // The target's width and height, the mode (1 traced, 2 fills left
+    // untraced, 3 only the lights a ray finds blocked set, 4 every bit set)
+    // and the lights' count.
+    uvec4 info;
+    // The device addresses of the lights and of the scene's leaf records.
+    uvec2 lights;
+    uvec2 records;
+};
+
+const uint PROBE_RAYS = 64u;
+const float PROBE_LENGTH = 4.0;
+const uint ENCLOSED = 16u;
+
+// Whether the static, skinned or leaf meshes block the ray from `origin`
+// along `dir` before `tMax`, the leaves by their alpha; `back` whether the
+// nearest blocker is met from behind.
+bool blocked(vec3 origin, vec3 dir, float tMax, out bool back) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, SOLID_INSTANCES | LEAF_INSTANCES, origin, 0.0, dir, tMax);
+    while (rayQueryProceedEXT(q)) {
+        float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
+            rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false));
+        if (alpha >= LEAF_SOLID) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    back = hit && !rayQueryGetIntersectionFrontFaceEXT(q, true);
+    return hit;
+}
+
+void probe() {
+    Lights d = Lights(lights);
+    uint i = gl_LocalInvocationIndex;
+    if (i >= info.w) {
+        return;
+    }
+    vec3 centre = d.light[2u * i].xyz;
+    uint backs = 0u;
+    for (uint k = 0u; k < PROBE_RAYS; k++) {
+        float y = 1.0 - (float(k) + 0.5) * 2.0 / float(PROBE_RAYS);
+        float r = sqrt(max(1.0 - y * y, 0.0));
+        float phi = float(k) * 2.3999632;
+        bool back;
+        if (blocked(centre, vec3(r * cos(phi), y, r * sin(phi)), PROBE_LENGTH, back) && back) {
+            backs++;
+        }
+    }
+    if (backs >= ENCLOSED) {
+        atomicOr(d.enclosed[i >> 5u], 1u << (i & 31u));
+    }
+}
+
+void main() {
+    if (PROBE != 0) {
+        probe();
+        return;
+    }
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(info.xy);
+    if (any(greaterThanEqual(px, size))) {
+        return;
+    }
+    uint mode = info.z;
+    uvec2 bits = uvec2(0xffffffffu);
+    uvec2 found = uvec2(0u);
+    if (mode != 4u) {
+        vec2 ndc = ndcOf(px, size);
+        vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
+        vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
+        // From the near plane, at whichever end of the depth range it is.
+        float near = 1.0e30;
+        for (int k = 0; k < 2; k++) {
+            vec4 p = unproject * vec4(ndc, float(k), 1.0);
+            if (abs(p.w) > 1.0e-6) {
+                near = min(near, length(p.xyz / p.w - eye.xyz));
+            }
+        }
+        near = near < 1.0e29 ? near : 0.0;
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near, dir, 1.0e7);
+        while (rayQueryProceedEXT(q)) {}
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            float t = rayQueryGetIntersectionTEXT(q, true);
+            vec3 corner[3];
+            rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, corner);
+            vec3 n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
+            n = dot(n, n) > 0.0 ? normalize(n) : -dir;
+            if (dot(n, dir) > 0.0) {
+                n = -n;
+            }
+            vec3 surface = eye.xyz + dir * t;
+            vec3 origin = surface + n * (0.02 + 0.002 * t);
+            Lights d = Lights(lights);
+            uvec2 enclosed = d.enclosed.xy;
+            for (uint i = 0u; i < min(info.w, 64u); i++) {
+                vec4 l = d.light[2u * i];
+                uint word = i >> 5u;
+                uint bit = 1u << (i & 31u);
+                if ((enclosed[word] & bit) != 0u || (mode == 2u && l.w >= eye.w)) {
+                    continue;
+                }
+                vec3 to = l.xyz - surface;
+                if (!(length(to) < l.w) || dot(n, to) <= 0.0) {
+                    continue;
+                }
+                vec3 ray = l.xyz - origin;
+                float length_ = length(ray);
+                bool back;
+                if (length_ > 0.02 && blocked(origin, ray / length_, length_ - 0.01, back)) {
+                    bits[word] &= ~bit;
+                    found[word] |= bit;
+                }
+            }
+        }
+        if (mode == 3u) {
+            bits = found;
+        }
+    }
+    imageStore(mask, px, uvec4(bits, 0u, 0u));
+}

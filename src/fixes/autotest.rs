@@ -55,6 +55,9 @@
 //!   `pscensus <name>`: the samples each pixel shader draws in the next
 //!   main pass, per draw, into that file.
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
+//!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
+//!   traced with the fills untraced, only the light the trace takes away,
+//!   every bit set (`rt::view::point`).
 //! - `shsoft <degrees>`: the sun's radius for the traced shadows' penumbrae.
 //!   `shscale <scale> <radius>`: their trace scale and sun radius in
 //!   degrees; 0 keeps the built-in ones. `shrows 1|4`: 1 forces one shadow
@@ -908,6 +911,7 @@ fn execute(line: &str, shots: &Path) {
             log_error("autotest: pscensus: no result in 20 s");
         }
         "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
+        "plight" => super::rt::view::point::MODE.store(arg(0, 0).clamp(0, 4) as u8, Relaxed),
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;

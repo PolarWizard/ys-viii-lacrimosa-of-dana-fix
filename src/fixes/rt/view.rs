@@ -31,6 +31,8 @@ mod cutout;
 #[cfg(feature = "autotest")]
 pub mod lights;
 mod math;
+#[cfg(feature = "dev-keys")]
+pub mod point;
 pub mod shadow;
 pub mod skin;
 mod tracer;
@@ -220,14 +222,22 @@ static AO_STAND_INS: [[u32; 20]; 3] = {
 
 /// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    VIEW.on() || AO.load(Relaxed) || shadow::on() || water::reflecting()
+    VIEW.on() || AO.load(Relaxed) || shadow::on() || water::reflecting() || points()
+}
+
+/// Whether the point lights' experiment traces, in builds with developer keys.
+fn points() -> bool {
+    #[cfg(feature = "dev-keys")]
+    return point::on();
+    #[cfg(not(feature = "dev-keys"))]
+    false
 }
 
 /// Whether a pass whose rays test the leaves is on: the sun's, the water's
 /// reflected ones and the debug view's. The occlusion's rays pass the
 /// leaves, so with it alone no leaf is captured, copied or built.
 fn leaves_traced() -> bool {
-    VIEW.on() || shadow::on() || water::reflecting()
+    VIEW.on() || shadow::on() || water::reflecting() || points()
 }
 
 /// Whether the hook that puts the fog into the normals target is in.
@@ -658,12 +668,14 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     #[cfg(feature = "dev-keys")]
     poll_keys();
     shadow::after_main_pass(renderer);
+    #[cfg(feature = "dev-keys")]
+    point::after_main_pass(renderer);
     let scene = SCENE.with(|s| s.borrow_mut().take());
     let work = if VIEW.on() {
         scene.map(|target| (target, Pass::View))
     } else if AO.load(Relaxed) && occluded {
         unsafe { occlusion(payload) }
-    } else if shadow::on() || water::reflecting() {
+    } else if shadow::on() || water::reflecting() || points() {
         scene.map(|target| (target, Pass::Scene))
     } else {
         None

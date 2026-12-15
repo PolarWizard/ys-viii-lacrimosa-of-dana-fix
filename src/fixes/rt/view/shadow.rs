@@ -335,7 +335,7 @@ unsafe fn receiver(r: usize, index: i32) -> Option<bool> {
 /// arguments are in `ctx`.
 pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
-    if !on() || slot != 0 || (stage != VS && stage != PS) {
+    if !(on() || point_on()) || slot != 0 || (stage != VS && stage != PS) {
         return;
     }
     unsafe {
@@ -348,7 +348,7 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
         // then that slot's shader index.
         let r = ctx.rcx as usize;
         let program = read::<i32>(r + 0x1ee8);
-        if stage == VS && (program < 0 || receiver(r, read::<i32>(r + 0x1f58 + program as usize * 0x20)).is_none()) {
+        if stage == VS && (program < 0 || !copies_vertex(r, read::<i32>(r + 0x1f58 + program as usize * 0x20))) {
             return;
         }
         let base = read::<usize>(mapped);
@@ -366,6 +366,36 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
         copy_mapped(base + first as usize * 16, &mut copies.bytes[at..]);
         copies.at.insert((stage, read::<usize>(next), first), (at, size));
     }
+}
+
+/// Whether the point lights' experiment is on, whose draws read the
+/// copies too.
+fn point_on() -> bool {
+    #[cfg(feature = "dev-keys")]
+    return super::point::on();
+    #[cfg(not(feature = "dev-keys"))]
+    false
+}
+
+/// Whether the vertex cb0 of the shader at `index` is copied: a receiver's,
+/// or one the point lights' patched draws are drawn with.
+unsafe fn copies_vertex(r: usize, index: i32) -> bool {
+    #[cfg(feature = "dev-keys")]
+    if super::point::on() && unsafe { super::point::copies_vertex(r, index) } {
+        return true;
+    }
+    unsafe { receiver(r, index) }.is_some()
+}
+
+/// The copies of the vertex and pixel shader cb0s bound on `context`.
+#[cfg(feature = "dev-keys")]
+fn bound_copies(context: &ID3D11DeviceContext1) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (mut vs, mut vs_first, mut vs_num) = (None, 0u32, 0u32);
+    unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut vs), Some(&mut vs_first), Some(&mut vs_num)) };
+    let (mut ps, mut ps_first, mut ps_num) = (None, 0u32, 0u32);
+    unsafe { context.PSGetConstantBuffers1(0, 1, Some(&mut ps), Some(&mut ps_first), Some(&mut ps_num)) };
+    let copies = lock(&COPIES);
+    Some((copies.get(VS, vs.as_ref()?, vs_first)?.to_vec(), copies.get(PS, ps.as_ref()?, ps_first)?.to_vec()))
 }
 
 /// A matrix of the game's, widened.
@@ -1689,14 +1719,24 @@ pub(super) fn install(module: &ModuleInfo) {
         return;
     };
     let swap = hook_at(module, "rt (shadow swap)", before, |ctx| {
-        if on() {
+        if on() || point_on() {
             REPLAYED.store(true, Relaxed);
-            if let Err(e) = unsafe { before_draw(ctx.rbx as usize, ctx.rsi as usize) } {
-                log_error(&format!("rt: shadows off: {e}"));
-                off();
-            }
+        }
+        if on() && let Err(e) = unsafe { before_draw(ctx.rbx as usize, ctx.rsi as usize) } {
+            log_error(&format!("rt: shadows off: {e}"));
+            off();
+        }
+        #[cfg(feature = "dev-keys")]
+        if super::point::on()
+            && let Err(e) = unsafe { super::point::before_draw(ctx.rbx as usize, ctx.rsi as usize, bound_copies) }
+        {
+            super::point::fail(&e);
         }
     });
-    let restore = hook_at(module, "rt (shadow restore)", after, |ctx| unsafe { after_draw(ctx.rbx as usize) });
+    let restore = hook_at(module, "rt (shadow restore)", after, |ctx| unsafe {
+        after_draw(ctx.rbx as usize);
+        #[cfg(feature = "dev-keys")]
+        super::point::after_draw(ctx.rbx as usize);
+    });
     INSTALLED.store(swap && restore, Relaxed);
 }
