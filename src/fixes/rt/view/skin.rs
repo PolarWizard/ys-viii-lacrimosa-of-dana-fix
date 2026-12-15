@@ -126,6 +126,13 @@ const MAX_VERTICES: u32 = 2 << 20;
 /// built anew.
 const REBUILD_FRAMES: u32 = 60;
 
+/// How far, in metres, a character's draw may lie from the place the scene
+/// holds a draw of its mesh at and still read the characters' mask, which
+/// holds that place's samples: three times the 0.3 m a character at 6 m/s
+/// covers in a frame at 20 frames a second. Farther, the held draw is of a
+/// character that warped, or of another sharing the mesh.
+const MOST_MOVED: f32 = 1.0;
+
 /// The palettes' largest size: 256 bones, the vertex shaders' `uBone[256]`.
 const MAX_PALETTE: u32 = 256 * 64;
 
@@ -321,6 +328,8 @@ pub(super) struct Skins {
     /// The last frame's laid-out draws: mesh, rest vertices' and indices'
     /// offsets in `input`, and vertex count.
     last: Vec<(MeshKey, u64, u64, u32)>,
+    /// The laid-out draws' places in `held`.
+    placed: Vec<usize>,
     /// Whether this frame updates the bottom level in place, and the updates
     /// since it was last built.
     update: bool,
@@ -350,6 +359,7 @@ impl Skins {
             jobs: Vec::new(),
             held: Vec::new(),
             last: Vec::new(),
+            placed: Vec::new(),
             update: false,
             updates: 0,
         })
@@ -365,13 +375,12 @@ impl Skins {
     }
 
     /// The world matrix the bottom level holds `mesh` with, if it holds a
-    /// draw of it: of its draws, the one placed nearest `world`, as several
-    /// characters may share a mesh.
+    /// draw of it within `MOST_MOVED` of `world`: of its draws, the one
+    /// placed nearest, as several characters may share a mesh.
     pub(super) fn posed(&self, mesh: MeshKey, world: &[f32]) -> Option<[f32; 16]> {
-        let apart = |draw: &&Draw| (12..15).map(|i| (draw.matrices[i] - world[i]).powi(2)).sum::<f32>();
-        self.last.iter().any(|&(key, ..)| key == mesh).then_some(())?;
-        let draw = self.held.iter().filter(|draw| draw.bones.is_some() && draw.key() == mesh).min_by(|a, b| apart(a).total_cmp(&apart(b)))?;
-        Some(std::array::from_fn(|i| draw.matrices[i]))
+        let apart = |draw: &Draw| (12..15).map(|i| (draw.matrices[i] - world[i]).powi(2)).sum::<f32>();
+        let draw = self.placed.iter().map(|&at| &self.held[at]).filter(|draw| draw.key() == mesh).min_by(|a, b| apart(a).total_cmp(&apart(b)))?;
+        (apart(draw) <= MOST_MOVED * MOST_MOVED).then(|| std::array::from_fn(|i| draw.matrices[i]))
     }
 
     /// For the test harness: whether the bottom level holds no draw of
@@ -391,6 +400,7 @@ impl Skins {
     pub(super) fn release(&mut self) {
         self.held.clear();
         self.last.clear();
+        self.placed.clear();
     }
 
     /// Leaves the skinned meshes out of this frame, the GPU having refused a
@@ -401,6 +411,7 @@ impl Skins {
         self.jobs.clear();
         self.copies.clear();
         self.last.clear();
+        self.placed.clear();
         None
     }
 
@@ -497,6 +508,7 @@ impl Skins {
         let laid_out: Vec<_> = layout.iter().map(|&(at, vb_at, ib_at, vertices, ..)| (self.held[at].key(), vb_at, ib_at, vertices)).collect();
         let same = laid_out == self.last && self.updates < REBUILD_FRAMES;
         self.last = laid_out;
+        self.placed = layout.iter().map(|&(at, ..)| at).collect();
         if layout.is_empty() {
             return Ok(None);
         }

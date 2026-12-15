@@ -1106,7 +1106,9 @@ unsafe fn ensure_written(
 /// as the shadow matrix and `ps_copy` with filter mode 1, and the mask at the
 /// shadow map's slots. A character's draw, one with the world matrix `posed`
 /// the scene holds its mesh at, binds the characters' mask, and its mapping
-/// first takes a point back to where the mesh was then.
+/// first takes a point back to where the mesh was then; if that takes its
+/// place, on the mask by the draw's own matrix, off the mask or behind the
+/// eye, the draw keeps the game's map.
 unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped, posed: Option<[f32; 16]>) -> Res<()> {
     MASKER.with(|slot| unsafe {
         let slot = slot.borrow();
@@ -1115,10 +1117,17 @@ unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps
         // The same for every receiver of the camera the mask was written for.
         let mut s = WINDOW.with(|w| *w.borrow_mut().matrix.get_or_insert_with(|| mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height))));
         let skinned = posed.is_some();
-        if let Some(then) = posed.filter(|then| then[..] != m[..16])
-            && let Some(back) = invert(&wide(&m[..16]))
-        {
-            s = multiply(&multiply(&back, &wide(&then)), &wide(&s)).map(|x| x as f32);
+        if let Some(then) = posed.filter(|then| then[..] != m[..16]) {
+            // Its points would read the padding's copies of the target's
+            // edge, or nothing. A draw already off the mask, such as one in
+            // view with its feet below the screen, keeps the mask.
+            if on_mask(&s, &m[12..16]) && !on_mask(&s, &then[12..16]) {
+                WINDOW.with(|w| w.borrow_mut().tally.vanilla += 1);
+                return Ok(());
+            }
+            if let Some(back) = invert(&wide(&m[..16])) {
+                s = multiply(&multiply(&back, &wide(&then)), &wide(&s)).map(|x| x as f32);
+            }
         }
         upload(context, &masker.vs, vs_copy, |cb| {
             for (i, x) in s.iter().enumerate() {
@@ -1141,6 +1150,13 @@ unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps
         PENDING.with(|p| *p.borrow_mut() = Some(game));
         Ok(())
     })
+}
+
+/// Whether the place `at`, a world matrix's translation row, lies in front of
+/// the eye and within the mask by the mask's mapping `s`.
+fn on_mask(s: &[f32; 16], at: &[f32]) -> bool {
+    let p: [f32; 4] = std::array::from_fn(|c| (0..4).map(|r| at[r] * s[r * 4 + c]).sum());
+    p[3] > 0.0 && (0..2).all(|i| (0.0..=1.0).contains(&(p[i] / p[3])))
 }
 
 /// Puts back what [`before_draw`] swapped.
@@ -1450,27 +1466,32 @@ pub fn after_main_pass(renderer: usize) {
 /// are. Its draw's mapping therefore starts with the inverse of its world
 /// matrix times the one the scene holds its mesh with: each point of the
 /// body reads the mask where that point was on screen in the scene's pose,
-/// its own sample, however far the character or the camera moved. What is
-/// left is what moved on the body, a limb or a weapon in a swing, and what
-/// something hid then. A one-handed club drawn out at a swing's first step
-/// is not in the held pose at all, and reads places up to 90 samples from
-/// the body's (8K target, mp1131 at 109.7, -1349.8, yaw 135): the static
-/// surface's visibility there, the grass shadows on the ground, darkened
-/// it for that frame. So an empty sample takes its nearest character
-/// sample within 128 samples, found across then down. Within 16 it takes
-/// that sample's values, the same part a little off its outline. Farther,
-/// the part reading it may be another, somewhere on the texel's eye ray in
-/// front of the static surface, and it is lit where either of two answers
-/// is: the static surface's visibility with the characters' shadows taken
-/// out of its sun ray, dark under that club where grass shades the ground,
-/// and the shadow map's, read `CHARACTER_LIFT` nearer the sun as the game
-/// reads it for a character, at eight depths within a metre of the
-/// sample's and in front of the static surface, dark where the body's own
-/// shadow fills the air before it with the sun behind (a skill's spinning
-/// club at the same place). Where no character sample lies within 128, the
-/// texel holds the static surface with the characters' shadows taken out.
-/// A sample is of where the body was a frame ago, so a shadow edge it walks
-/// through crosses it one frame late.
+/// its own sample, however the camera moved and the world matrix with it. A
+/// draw keeps the game's map where the nearest held draw of its mesh lies
+/// over a metre away (a warp, or another character sharing the mesh), or
+/// where its place then falls off the mask or behind the eye while its
+/// place now is on it. What is left is what moved on the body by its bones,
+/// a limb or a weapon in a swing, and in a skill the whole body, whose
+/// world matrix stays put, and what something hid then. A one-handed club
+/// drawn out at a swing's first step is not in the held pose at all, and
+/// reads places up to 90 samples from the body's (8K target, mp1131 at
+/// 109.7, -1349.8, yaw 135): the static surface's visibility there, the
+/// grass shadows on the ground, darkened it for that frame. So an empty
+/// sample takes its nearest character sample within 128 samples, found
+/// across then down. Within 16 it takes that sample's values, the same part
+/// a little off its outline. Farther, the part reading it may be another,
+/// somewhere on the texel's eye ray in front of the static surface, and it
+/// is lit where either of two answers is: the static surface's visibility
+/// with the characters' shadows taken out of its sun ray, dark under that
+/// club where grass shades the ground, and the shadow map's, read
+/// `CHARACTER_LIFT` nearer the sun as the game reads it for a character, at
+/// eight depths within a metre of the sample's and in front of the static
+/// surface, dark where the body's own shadow fills the air before it with
+/// the sun behind (a skill's spinning club at the same place). Where no
+/// character sample lies within 128, the texel holds the static surface
+/// with the characters' shadows taken out. A sample is of where the body
+/// was a frame ago, so a shadow edge it walks through crosses it one frame
+/// late.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";
