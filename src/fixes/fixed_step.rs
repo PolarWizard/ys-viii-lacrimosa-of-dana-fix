@@ -5,6 +5,15 @@
 mod draw_side;
 mod interp;
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use grapnel::Context;
+
+use crate::fixes::commands::{CGAME, GAME_MAIN, GM_CGAME};
+use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
+
 /// For the test harness: the frame cap, 0 for none.
 #[cfg(feature = "autotest")]
 pub fn set_cap(cap: u32) {
@@ -26,15 +35,6 @@ pub static TICK: AtomicU32 = AtomicU32::new(0);
 pub fn objects(cglobal: usize) -> Vec<usize> {
     interp::objects(cglobal)
 }
-
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::Mutex;
-use std::time::Instant;
-
-use grapnel::Context;
-
-use crate::fixes::commands::{CGAME, GAME_MAIN, GM_CGAME};
-use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
 
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
 const RENDERER: usize = 0x10;
