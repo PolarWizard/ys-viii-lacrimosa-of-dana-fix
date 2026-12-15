@@ -53,9 +53,9 @@
 //! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
 //!   out of the traced scene. `late`: logs the next frame's static draws
 //!   that only the late passes recorded.
-//! - `grass mode 0|1|2`: the grass shadows' mode (0 the game's picture, 1
-//!   cast with the game's filter, 2 sharp). `grass filter|push|recv
-//!   <value>`: the sharp mode's filter value, push and receiver values.
+//! - `grass mode 0|2`: the grass shadows' mode (0 the game's picture, 2
+//!   cast). `grass filter|push|recv <value>`: the cast shadows' filter
+//!   value, push and receiver values.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;

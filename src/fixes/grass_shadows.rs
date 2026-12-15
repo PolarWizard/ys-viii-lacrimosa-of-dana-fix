@@ -4,25 +4,26 @@
 //! so those shadows have an edge.
 
 #[cfg(feature = "autotest")]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use grapnel::Context;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD5;
+
+use crate::fixes::window::DevSwitch;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
 
 /// The `JNZ` that skips the group objects in the shadow pass, once found.
 static SKIP: AtomicUsize = AtomicUsize::new(0);
 /// The immediate `PcSettings_GetShadowFilterParam` (0x1401b58e0) returns for
 /// the widest Shadow Filtering setting, once patched in.
-static FILTER_AT: AtomicUsize = AtomicUsize::new(0);
-/// What Numpad 5 cycles through: `SHARP`, `SOFT` (group objects cast with
-/// the game's filter), `NONE` (the game's picture).
-static MODE: AtomicU8 = AtomicU8::new(SHARP);
-const NONE: u8 = 0;
 #[cfg(feature = "dev-keys")]
-const SOFT: u8 = 1;
-const SHARP: u8 = 2;
-/// For the test harness: the mode to switch to between frames, if not 0xff.
+static FILTER_AT: AtomicUsize = AtomicUsize::new(0);
+/// Whether the group objects cast, with the narrowed filter. In builds with
+/// developer keys, Numpad 5 switches to the game's picture and back.
+static CAST: DevSwitch<true> = DevSwitch::new(VK_NUMPAD5);
+/// For the test harness: the mode to switch to between frames, 0 the game's
+/// picture or 2 casting, if not 0xff.
 #[cfg(feature = "autotest")]
 pub static TEST_MODE: AtomicU8 = AtomicU8::new(0xff);
 
@@ -67,7 +68,7 @@ pub fn identity_buffer() -> usize {
 
 /// Whether the group objects are drawn into the shadow map.
 pub fn casting() -> bool {
-    SKIP.load(Relaxed) != 0 && MODE.load(Relaxed) != NONE
+    SKIP.load(Relaxed) != 0 && CAST.on()
 }
 
 /// The copy of the draw's projection in `Material_SetShaderConstants`
@@ -79,16 +80,14 @@ const PROJ: usize = 0x90;
 /// depth.
 const SHADOW_MATRIX: usize = 0xd0;
 /// How much nearer the sun grass is drawn into the shadow map, in depth
-/// units. `SOFT_PUSH` is below the 0.0005 its receivers subtract, so a blade
-/// does not shadow itself; `SHARP_PUSH` is above it, so the ground at a
+/// units: above the 0.0005 its receivers subtract, so the ground at a
 /// blade's root is in its shadow.
-const SOFT_PUSH: f32 = 0.0004;
 const SHARP_PUSH: f32 = 0.0006;
 /// How much nearer the sun a group object's grass blade looks itself up in
-/// the shadow map in the sharp mode: with the receivers' 0.0005, more than
-/// `SHARP_PUSH`, so a blade still does not shadow itself.
+/// the shadow map: with the receivers' 0.0005, more than `SHARP_PUSH`, so a
+/// blade does not shadow itself.
 const RECV: f32 = 0.0003;
-/// The sharp mode's shadow filter value in place of the game's 10.0: the
+/// The shadow filter value in place of the game's 10.0: the
 /// receivers' tap radius is 0.0000974 UV (0.8 texel of an 8192 map, 1.6 of a
 /// 16384 one) times this, 2.4 or 4.8 texels at 3.0 against 8 or 16 at 10.0.
 const FILTER: f32 = 3.0;
@@ -110,17 +109,12 @@ fn sharp() -> [f32; 3] {
     [FILTER, SHARP_PUSH, RECV]
 }
 
-/// Whether the sharp mode's values apply.
-fn sharp_now() -> bool {
-    MODE.load(Relaxed) == SHARP
-}
-
-/// The shadow filter value the 10.0 case gives now: the sharp mode's, or the
-/// game's 10.0. The traced sun shadows read it back from the receivers'
+/// The shadow filter value the 10.0 case gives now: `FILTER` while the
+/// group objects cast, or the game's 10.0. The traced sun shadows read it back from the receivers'
 /// constants.
 pub fn filter() -> f32 {
     let [filter, ..] = sharp();
-    if sharp_now() && filter > 0.0 { filter } else { 10.0 }
+    if CAST.on() && filter > 0.0 { filter } else { 10.0 }
 }
 
 /// Lowers by `by` the depth (z / w) the row-vector matrix `m` gives every
@@ -132,34 +126,24 @@ fn lower_depth(m: &mut [f32; 16], by: f32) {
 }
 
 /// Called once per drawn frame from the main loop, in builds with developer
-/// keys: Numpad 5 steps the mode. It runs between frames, so the patched
-/// bytes never change under the draw that runs them.
+/// keys: Numpad 5 switches between casting and the game's picture. It runs
+/// between frames, so the patched bytes never change under the draw that
+/// runs them.
 #[cfg(feature = "dev-keys")]
 pub fn poll_key() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD5;
-
-    use crate::fixes::window::DevKey;
-
-    static KEY: DevKey = DevKey::new(VK_NUMPAD5);
-    let mut mode = None;
-    if KEY.pressed() {
-        mode = Some(match MODE.load(Relaxed) {
-            SHARP => SOFT,
-            SOFT => NONE,
-            _ => SHARP,
-        });
-    }
+    #[cfg_attr(not(feature = "autotest"), expect(unused_mut))]
+    let mut cast = CAST.poll();
     #[cfg(feature = "autotest")]
-    if let wanted @ NONE..=SHARP = TEST_MODE.swap(0xff, Relaxed) {
-        mode = Some(wanted);
+    if let wanted @ (0 | 2) = TEST_MODE.swap(0xff, Relaxed) {
+        CAST.set(wanted == 2);
+        cast = Some(wanted == 2);
     }
-    if let Some(mode) = mode {
-        MODE.store(mode, Relaxed);
+    if let Some(cast) = cast {
         let at = SKIP.load(Relaxed);
         if at != 0 {
-            write_code(at, if mode == NONE { &ORIGINAL } else { &NOP2 });
+            write_code(at, if cast { &NOP2 } else { &ORIGINAL });
         }
-        log(&format!("grass shadows: {} (Numpad 5)", ["the game's (none)", "soft", "sharp"][usize::from(mode)]));
+        log(&format!("grass shadows: {} (Numpad 5)", if cast { "sharp" } else { "the game's (none)" }));
     }
     let at = FILTER_AT.load(Relaxed);
     if at != 0 {
@@ -172,29 +156,27 @@ pub fn poll_key() {
     if COUNTS[3].fetch_add(1, Relaxed) % 600 == 599 {
         let [filter, push, recv] = sharp();
         log(&format!(
-            "grass shadows: {} grass draws pushed, {} other group-object draws dropped (last slot {:#x}), {} blade draws offset in 600 frames; mode {}, sharp filter {filter} push {push} recv {recv}",
+            "grass shadows: {} grass draws pushed, {} other group-object draws dropped (last slot {:#x}), {} blade draws offset in 600 frames; casting {}, sharp filter {filter} push {push} recv {recv}",
             COUNTS[0].swap(0, Relaxed),
             COUNTS[1].swap(0, Relaxed),
             COUNTS[2].load(Relaxed),
             COUNTS[4].swap(0, Relaxed),
-            MODE.load(Relaxed)
+            CAST.on()
         ));
     }
 }
 
 /// Once a draw's matrices are final. In the shadow pass a group object's
 /// grass draw moves nearer the sun and any other group-object draw is
-/// dropped; in the main pass, in the sharp mode, a group object's grass
+/// dropped; in the main pass a group object's grass
 /// blades look themselves up in the shadow map `RECV` nearer the sun.
 fn shadow_group_draw(ctx: &mut Context) {
     unsafe {
         let record = ctx.rsi as usize;
         let slot = read::<i32>(record);
-        let mode = MODE.load(Relaxed);
-        let [_, sharp_push, recv] = sharp();
-        let sharp_mode = sharp_now();
-        let blades = sharp_mode && slot == GRASS_SLOT;
-        if mode == NONE || !(blades || SHADOW_SLOTS.contains(&slot)) {
+        let [_, push, recv] = sharp();
+        let blades = slot == GRASS_SLOT;
+        if !CAST.on() || !(blades || SHADOW_SLOTS.contains(&slot)) {
             return;
         }
         let stream = read::<usize>(read::<usize>(record + CONTEXT) + STREAM);
@@ -212,7 +194,6 @@ fn shadow_group_draw(ctx: &mut Context) {
         }
         let proj = ctx.rbp as usize + PROJ;
         if slot == GRASS_SHADOW_SLOT {
-            let push = if sharp_mode { sharp_push } else { SOFT_PUSH };
             write(proj + 14 * 4, read::<f32>(proj + 14 * 4) - push * read::<f32>(proj + 15 * 4));
         } else {
             // No instanced shader: every vertex lands on one point, so nothing is drawn.
@@ -356,10 +337,8 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// drops by the push: measured in the map, the grass texels' lead over the
 /// ground grows by that amount. Ground just behind a clump then passes the
 /// receivers' test and darkens; terrain, rocks, characters, trees and
-/// grass-shader map nodes keep their depths. `SOFT_PUSH` stays below the 0.0005
-/// the receivers subtract, so a blade is not shadowed by its own texel, only by
-/// blades nearer the sun, and the ground within that margin of a blade stays
-/// lit. `SHARP_PUSH` is above it, so the ground under a blade's texel is
+/// grass-shader map nodes keep their depths. `SHARP_PUSH` is above the 0.0005
+/// the receivers subtract, so the ground under a blade's texel is
 /// shadowed up to the root; the blades would then shadow themselves, so the
 /// hook also lowers the depth their own lookup uses by `RECV`: for a main-pass
 /// draw with slot 0x37 and its own instance stream it subtracts `RECV` times
@@ -367,9 +346,7 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// lowers z / w by `RECV` for every vertex. A blade is then shadowed only by
 /// what lies 0.0005 + `RECV` nearer the sun in the map, more than `SHARP_PUSH`.
 /// `PcSettings_GetShadowFilterParam`'s last case becomes
-/// `MOV EAX,imm32; MOVD XMM0,EAX; RET`, the immediate a float's bits: `FILTER`
-/// in the sharp mode, written with the patch, or 10.0 as before in the other
-/// modes; a mode change rewrites it between frames. The 16 taps of every
+/// `MOV EAX,imm32; MOVD XMM0,EAX; RET`, the immediate `FILTER`'s bits. The 16 taps of every
 /// receiver then cover 0.3 of the game's radius, so a shadow's edge is about a
 /// third as wide; this holds for every shadow in the map, the trees', rocks'
 /// and characters' too, as the ground under grass shares its shaders with the
@@ -380,9 +357,9 @@ fn shadow_group_draw(ctx: &mut Context) {
 /// draw covers no pixel. Only group objects the camera sees cast:
 /// `GroupObj_DrawMap` culls them with the camera's matrices in both passes, so
 /// grass just off screen casts no shadow and its shadow can appear at the
-/// screen's edges as the camera turns. Numpad 5 goes from this to the soft mode
-/// (`SOFT_PUSH`, the game's filter, no receiver offset), then to the game's
-/// picture, where the `JNZ` is restored and the hook does nothing.
+/// screen's edges as the camera turns. In builds with developer keys, Numpad 5
+/// switches to the game's picture, where the `JNZ` and the filter's 10.0 are
+/// restored and the hook does nothing, and back.
 pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     const SKIP_SIG: &str = "83 BF 48 DD 01 00 00    75 32    48 8B 8F 00 1E 00 00";
     const MASK_SIG: &str = "83 BB 48 DD 01 00 00    B8 00 00 00 40    B9 FF FF FF FF";
@@ -402,6 +379,7 @@ pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     // MOV EAX,filter(); MOVD XMM0,EAX; RET
     let [a, b, c, d] = filter().to_le_bytes();
     write_code(last_case, &[0xb8, a, b, c, d, 0x66, 0x0f, 0x6e, 0xc0, 0xc3]);
+    #[cfg(feature = "dev-keys")]
     FILTER_AT.store(last_case + 1, Relaxed);
     write_code(mask, &[0xff; 4]);
     SKIP.store(skip, Relaxed);
