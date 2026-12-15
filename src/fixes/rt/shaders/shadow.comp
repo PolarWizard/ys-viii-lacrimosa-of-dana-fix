@@ -31,7 +31,10 @@
 // its mesh is in: a body's own triangles, its hair cards among them, never
 // shadow it. Its shadow from itself is the map's share, read as deep as
 // the game reads the map for a character. Elsewhere the image holds no
-// sample (depth 0).
+// sample (depth 0), only the visibility of the static surface behind with
+// the characters taken out of its sun ray: what a character's draw reads
+// where it has no sample of its own near, so never its own shadow on the
+// ground behind it.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D shadowMap;
@@ -41,7 +44,8 @@ layout(binding = 2) uniform sampler2D shadowMap;
 // where no surface is hit), and the shadow map's share where its answer
 // stands alone (1 elsewhere, where it is in the visibility instead).
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
-// The same for the characters; all zero where the eye's ray meets none.
+// The same for the characters; where the eye's ray meets none, depth 0 and
+// the static surface's visibility without the characters' shadows.
 layout(binding = 6, rgba16f) uniform writeonly image2D characters;
 // The group of each of the skinned instance's geometries: the character it
 // is part of.
@@ -154,9 +158,12 @@ bool others(vec3 origin, float from, float to, uint own, out float t) {
 
 // The sample for the surface point `hit`, `t` along the eye's ray and
 // `depth` deep in the view, with facet normal `n` turned to face the eye.
-// On a character, `own` is its group; -1 on a static surface.
-vec4 shade(vec3 hit, float t, float depth, vec3 n, int own) {
+// On a character, `own` is its group; -1 on a static surface, and -2 on
+// one for the scene without its characters and the map's share, which holds
+// their shadows. `byCharacter` is whether a skinned mesh is what shadows it.
+vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter) {
     bool character = own >= 0;
+    byCharacter = false;
     vec3 s;
     vec4 held;
     float lit = mapLit(hit, character ? eye.w : 0.0, s, held);
@@ -187,7 +194,7 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own) {
     bool owned = false;
     // The whole triangles that block a ray: for a character's, the static
     // meshes', as `others` finds the skinned ones.
-    uint solid = character ? STATIC_INSTANCES : SOLID_INSTANCES;
+    uint solid = own == -1 ? SOLID_INSTANCES : STATIC_INSTANCES;
     // Off the surface by more than the hit's error at this distance; the
     // nearest blocker, whose distance sets the penumbra's width. A
     // character's facet turned from the sun is left toward the sun instead,
@@ -217,12 +224,13 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own) {
         blocked = others(origin, 0.0, 1.0e4, uint(own), blocker);
     }
     if (blocked) {
+        byCharacter = rayQueryGetIntersectionInstanceCustomIndexEXT(sun, true) == SKINNED_INDEX;
         // The scene's own shadow: the map's edge of the same caster would
         // only widen it.
         float width = clamp(blocker * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
         return vec4(0.0, width, depth, 1.0);
     }
-    if (owned) {
+    if (owned || own == -2) {
         lit = 1.0;
     }
     // Lit by the scene, yet the map's filter finds occluders. Centred on
@@ -297,6 +305,7 @@ vec4 trace(vec2 ndc, out vec4 character) {
     bool surface = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
     float t = surface ? rayQueryGetIntersectionTEXT(q, true) : 1.0e7;
     vec3 p[3];
+    bool byCharacter;
 
     // The character the eye's ray meets before the static surface, through
     // either face, as some of its meshes show both.
@@ -315,10 +324,11 @@ vec4 trace(vec2 ndc, out vec4 character) {
                 n = -n;
             }
             int own = int(Groups(groups).g[rayQueryGetIntersectionGeometryIndexEXT(c, true)]);
-            character = shade(eye.xyz + dir * tc, tc, tc * dot(dir, forward), n, own);
+            character = shade(eye.xyz + dir * tc, tc, tc * dot(dir, forward), n, own, byCharacter);
         }
     }
     if (!surface) {
+        character = character.b > 0.0 ? character : vec4(1.0, 0.0, 0.0, 1.0);
         return vec4(1.0, LEAST_WIDTH, 0.0, 1.0);
     }
     // The surface's facet normal, turned to face the eye.
@@ -327,7 +337,13 @@ vec4 trace(vec2 ndc, out vec4 character) {
     if (dot(n, dir) > 0.0) {
         n = -n;
     }
-    return shade(eye.xyz + dir * t, t, t * dot(dir, forward), n, -1);
+    vec4 seen = shade(eye.xyz + dir * t, t, t * dot(dir, forward), n, -1, byCharacter);
+    if (groups != uvec2(0u) && character.b == 0.0) {
+        bool unused;
+        float bare = byCharacter ? shade(eye.xyz + dir * t, t, t * dot(dir, forward), n, -2, unused).x : min(seen.x, seen.a);
+        character = vec4(bare, 0.0, 0.0, 1.0);
+    }
+    return seen;
 }
 
 void main() {

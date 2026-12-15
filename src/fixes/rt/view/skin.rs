@@ -364,15 +364,20 @@ impl Skins {
         }
     }
 
-    /// Whether the bottom level holds a draw of `mesh`.
-    pub(super) fn holds(&self, mesh: MeshKey) -> bool {
-        self.last.iter().any(|&(key, ..)| key == mesh)
+    /// The world matrix the bottom level holds `mesh` with, if it holds a
+    /// draw of it: of its draws, the one placed nearest `world`, as several
+    /// characters may share a mesh.
+    pub(super) fn posed(&self, mesh: MeshKey, world: &[f32]) -> Option<[f32; 16]> {
+        let apart = |draw: &&Draw| (12..15).map(|i| (draw.matrices[i] - world[i]).powi(2)).sum::<f32>();
+        self.last.iter().any(|&(key, ..)| key == mesh).then_some(())?;
+        let draw = self.held.iter().filter(|draw| draw.bones.is_some() && draw.key() == mesh).min_by(|a, b| apart(a).total_cmp(&apart(b)))?;
+        Some(std::array::from_fn(|i| draw.matrices[i]))
     }
 
-    /// The device address of the geometries' groups; 0 before the first
-    /// skinned frame.
+    /// The device address of the geometries' groups; 0 while the bottom
+    /// level holds no draw.
     pub(super) fn groups(&self) -> vk::DeviceAddress {
-        self.table.as_ref().map_or(0, |table| table.buffer.address)
+        self.table.as_ref().filter(|_| !self.last.is_empty()).map_or(0, |table| table.buffer.address)
     }
 
     /// Lets go of the last frame's draws, once it is done.

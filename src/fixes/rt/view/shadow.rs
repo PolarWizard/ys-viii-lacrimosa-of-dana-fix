@@ -614,8 +614,7 @@ impl Masker {
         let instance = vk_.load_instance();
         let stage = vk::ShaderStageFlags::COMPUTE;
         // Binding 0 the scene, 1 the mask, 2 the shadow map, 3 the trace, 4
-        // and 5 the blurs, 6 the characters' trace, 7 the static surfaces'
-        // blurred samples.
+        // and 5 the blurs, 6 the characters' trace.
         use vk::DescriptorType as T;
         let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
         let bindings = [
@@ -626,11 +625,10 @@ impl Masker {
             binding(4, T::STORAGE_IMAGE),
             binding(5, T::STORAGE_IMAGE),
             binding(6, T::STORAGE_IMAGE),
-            binding(7, T::STORAGE_IMAGE),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
-        let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 24), (T::COMBINED_IMAGE_SAMPLER, 4)]
+        let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 20), (T::COMBINED_IMAGE_SAMPLER, 4)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
@@ -814,17 +812,17 @@ impl Masker {
         let images = mask.images().map(storage);
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: shadow_view, image_layout: general }];
         use vk::DescriptorType as T;
-        // Per set, the image at bindings 1 and 3 to 7, by its place in
+        // Per set, the image at bindings 1 and 3 to 6, by its place in
         // `Mask::images`: the characters' set has their mask, trace and
         // blurred samples where the other has the static surfaces', and the
         // blur across is shared.
         let mut scenes = [scene, scene];
         let mut writes = Vec::new();
-        for ((set, scene), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5, 3], [4, 5, 2, 6, 5, 3]]) {
+        for ((set, scene), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5], [4, 5, 2, 6, 5]]) {
             let write = |binding| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding);
             writes.push(write(0).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(scene));
             writes.push(write(2).descriptor_type(T::COMBINED_IMAGE_SAMPLER).image_info(&sampled));
-            for (binding, image) in [1, 3, 4, 5, 6, 7].into_iter().zip(bound) {
+            for (binding, image) in [1, 3, 4, 5, 6].into_iter().zip(bound) {
                 writes.push(write(binding).descriptor_type(T::STORAGE_IMAGE).image_info(&images[image]));
             }
         }
@@ -963,20 +961,18 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         // world matrix, so no instanced foliage, two-sided, see-through or
         // cut-out draws, the leaves included, whose surface the eye's ray
         // does not find; skinned ones by mesh, as the scene skinned it in the
-        // frame before.
+        // frame before, placed by the world matrix `posed`.
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
         let held = TRACER.with(|t| {
-            t.try_borrow().is_ok_and(|t| {
-                t.as_ref().is_some_and(|t| match skinned {
-                    true => characters() && t.skins.holds(key),
-                    false => t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none()),
-                })
-            })
+            let t = t.try_borrow().ok()?;
+            let t = t.as_ref()?;
+            match skinned {
+                true => characters().then(|| t.skins.posed(key, &m[..16])).flatten().map(Some),
+                false => (t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none())).then_some(None),
+            }
         });
-        if !held {
-            return vanilla();
-        }
+        let Some(posed) = held else { return vanilla() };
         // The shadow map is at t1, or t2 after a material's second texture.
         let mut views = [None, None];
         context.PSGetShaderResources(1, Some(&mut views));
@@ -1000,7 +996,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                 return Ok(());
             }
         }
-        swap(context, &m, vs_copy, ps_copy, Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views }, skinned)
+        swap(context, &m, vs_copy, ps_copy, Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views }, posed)
     }
 }
 
@@ -1101,15 +1097,23 @@ unsafe fn ensure_written(
 
 /// Binds a mask in place of a receiver's shadow input, which is `game`:
 /// copies of its cb0s, `vs_copy` (read as `m`) with the mask's screen mapping
-/// as the shadow matrix and `ps_copy` with filter mode 1, and the mask, the
-/// characters' for a `skinned` receiver, at the shadow map's slots.
-unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped, skinned: bool) -> Res<()> {
+/// as the shadow matrix and `ps_copy` with filter mode 1, and the mask at the
+/// shadow map's slots. A character's draw, one with the world matrix `posed`
+/// the scene holds its mesh at, binds the characters' mask, and its mapping
+/// first takes a point back to where the mesh was then.
+unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped, posed: Option<[f32; 16]>) -> Res<()> {
     MASKER.with(|slot| unsafe {
         let slot = slot.borrow();
         let masker = slot.as_ref().unwrap();
         let mask = masker.mask.as_ref().unwrap();
         // The same for every receiver of the camera the mask was written for.
-        let s = WINDOW.with(|w| *w.borrow_mut().matrix.get_or_insert_with(|| mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height))));
+        let mut s = WINDOW.with(|w| *w.borrow_mut().matrix.get_or_insert_with(|| mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height))));
+        let skinned = posed.is_some();
+        if let Some(then) = posed.filter(|then| then[..] != m[..16])
+            && let Some(back) = invert(&wide(&m[..16]))
+        {
+            s = multiply(&multiply(&back, &wide(&then)), &wide(&s)).map(|x| x as f32);
+        }
         upload(context, &masker.vs, vs_copy, |cb| {
             for (i, x) in s.iter().enumerate() {
                 cb[SHADOW_MATRIX + i * 4..SHADOW_MATRIX + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -1421,7 +1425,8 @@ pub fn after_main_pass(renderer: usize) {
 /// A character's draw, one of a skinned vertex shader whose mesh the scene's
 /// skinned instance holds, reads a second mask the same pass writes, and
 /// never starts the pass itself. The skinned families (`00`, `15`, `17`,
-/// `35`, `110` with `b`) hold the shadow matrix where the static ones do,
+/// `35`, `110` with `b`, `ub` or `v`) hold the shadow matrix where the static
+/// ones do,
 /// with its depth translation lowered by `CHARACTER_LIFT`; a draw whose
 /// matrix is not the pass's lowered by that much, a character an event
 /// lifted by its own offset, keeps the game's map. The trace casts a second
@@ -1434,10 +1439,18 @@ pub fn after_main_pass(renderer: usize) {
 /// or last frame's pose of the same body shadows it; its shadow on itself
 /// is the map's share, read `CHARACTER_LIFT` nearer the sun as the game
 /// reads it. The scene poses the characters as the last HBAO+ command saw
-/// them, a frame before the draw, so a moving character's outline has
-/// pixels the eye's ray missed it at: the blur spreads each character
-/// sample 16 samples outward over the empty ones, and where a texel still
-/// has none the encode writes the static surface's sample behind it.
+/// them, a frame before the draw, and the mask is traced through the draw's
+/// camera, so a character that has moved since is not where its samples
+/// are. Its draw's mapping therefore starts with the inverse of its world
+/// matrix times the one the scene holds its mesh with: each point of the
+/// body reads the mask where that point was on screen in the scene's pose,
+/// its own sample, however far the character or the camera moved. What is
+/// left is what moved on the body, a limb or a weapon in a swing, and what
+/// something hid then: the blur spreads each character sample 16 samples
+/// outward over the empty ones, and where a texel still has none it holds
+/// the static surface behind it with the characters' own shadows taken out
+/// of its sun ray. A sample is of where the body was a frame ago, so a
+/// shadow edge it walks through crosses it one frame late.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";

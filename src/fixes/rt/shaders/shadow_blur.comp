@@ -12,10 +12,11 @@
 // The pass across hands its widths on to the pass down.
 //
 // The characters' samples (SPREAD 1) also spread outward: a place without
-// a sample takes the nearest sample along the axis, within REACH, as it is.
-// The samples are of the pose the scene holds, the frame before's, so a
-// character that has moved since covers places beside its old outline, and
-// reads there what its nearest part had.
+// a sample takes the nearest sample along the axis, within REACH, as it is,
+// and keeps its own values otherwise. The samples are of the pose the scene
+// holds, the frame before's, and a character's draw reads them where its
+// mesh was then, so a limb that has moved on its body since covers places
+// beside its old outline, and reads there what its nearest part had.
 layout(constant_id = 0) const int AXIS = 0;
 layout(constant_id = 1) const int SPREAD = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
