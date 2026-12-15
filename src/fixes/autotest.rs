@@ -148,10 +148,12 @@ const AREA_AO_STRENGTH: usize = 0x2dc;
 /// The strength `aostr` holds every area at, as `f32` bits; NaN holds none.
 static HELD_AO_STRENGTH: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// `Mem_AllocNamed(size, tag, mode, hint, 1, 0)`.
+type AllocNamed = unsafe extern "system" fn(usize, *const u8, i32, usize, i32, usize) -> usize;
+
 /// The game's fast-travel table and allocator, found by [`install`].
 struct Warps {
-    /// `Mem_AllocNamed(size, tag, mode, hint, 1, 0)`.
-    alloc: unsafe extern "system" fn(usize, *const u8, i32, usize, i32, usize) -> usize,
+    alloc: AllocNamed,
     /// The globals holding the row count (`i32`), the rows and the string pool.
     count: usize,
     rows: usize,
@@ -574,7 +576,7 @@ pub fn install(module: &ModuleInfo) -> bool {
     write_code(save, &[0xC3]);
     log(&format!("{tag}: Game_SaveData returns at once @ {}+{:x}", module.name, module.rva(save)));
     let _ = WARPS.set(Warps {
-        alloc: unsafe { std::mem::transmute::<usize, _>(alloc) },
+        alloc: unsafe { std::mem::transmute::<usize, AllocNamed>(alloc) },
         count: rip_target(table + 3, 2, 6),
         rows: rip_target(table + 9, 3, 7),
         pool: rip_target(table + 0x10, 3, 7),

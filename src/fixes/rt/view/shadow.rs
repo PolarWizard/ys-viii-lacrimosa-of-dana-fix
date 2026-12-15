@@ -140,9 +140,8 @@ pub static TEST_NO_LEAVES: AtomicBool = AtomicBool::new(false);
 /// Whether the sun's rays test the leaves.
 fn leaves() -> bool {
     #[cfg(feature = "autotest")]
-    if TEST_NO_LEAVES.load(Relaxed) {
-        return false;
-    }
+    return !TEST_NO_LEAVES.load(Relaxed);
+    #[cfg(not(feature = "autotest"))]
     true
 }
 
