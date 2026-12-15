@@ -35,6 +35,7 @@
 //!   working set, the fix's Vulkan buffers, the bottom-level pool at the
 //!   last traced frame.
 //! - `filter 0|1|2`: Shadow Filtering in memory (PC-system +0x110).
+//!   `casters 0|1|2`: Shadow Casters in memory (PC-system +0x10c; 0 off).
 //!   `aoopt 0|1|2`: the Ambient Occlusion option in memory (PC-system
 //!   +0x124: off, SSAO, HBAO+). `aostr [strength]`: the current area's
 //!   ambient occlusion strength in memory, written again every frame and
@@ -679,8 +680,13 @@ fn execute(line: &str, shots: &Path) {
                 }
             }
         }
-        "filter" | "aoopt" => {
-            let (field, value) = (if command == "filter" { 0x110 } else { 0x124 }, arg(0, 2) as i32);
+        "filter" | "casters" | "aoopt" => {
+            let field = match command {
+                "filter" => 0x110,
+                "casters" => 0x10c,
+                _ => 0x124,
+            };
+            let value = arg(0, 2) as i32;
             on_main(move |_| match super::settings::pc_system() {
                 Some(pc) => unsafe { write(pc + field, value) },
                 None => log_error("autotest: no PC system"),
