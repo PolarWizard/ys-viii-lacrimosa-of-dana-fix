@@ -924,7 +924,10 @@ fn execute(line: &str, shots: &Path) {
                         (None, _) => {
                             let id: String = unsafe { read::<[u8; 0x20]>(object + 0x18) }.iter().take_while(|&&c| c != 0).map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
                             let (shown, at) = unsafe { (read::<u8>(object + 0x19c), read::<[f32; 3]>(object + 0x400)) };
-                            log(&format!("autotest: actor {i} {id} kind {kind:#x} shown {shown} at {at:?}"));
+                            // A party member's or monster's shadow offset, +0x8f8, which
+                            // ArgBase_DrawAllObjects (0x1402745b9) hands the shadow matrix.
+                            let offset = if kind & 0x5 != 0 { format!(", shadow offset {}", unsafe { read::<f32>(object + 0x8f8) }) } else { String::new() };
+                            log(&format!("autotest: actor {i} {id} kind {kind:#x} shown {shown} at {at:?}{offset}"));
                         }
                     }
                 }

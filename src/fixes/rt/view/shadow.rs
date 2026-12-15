@@ -1150,7 +1150,8 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
 /// For the test harness: counts a skinned receiver draw of `key` with vertex
 /// cb0 `m` into [`TEST_MATCH`] by whether it reads the characters' mask, and
 /// if not, why; logs one whose mesh was traced with a world matrix less than
-/// 0.1 from its own in every element, while [`TEST_LOG_MATCH`] asks.
+/// 0.1 from its own in every element, or whose mask was not for it, while
+/// [`TEST_LOG_MATCH`] asks.
 #[cfg(feature = "autotest")]
 fn test_match(key: MeshKey, m: &[f32; 64], read_mask: bool) {
     let (characters, writer, slot) = WINDOW.with(|w| {
@@ -1167,6 +1168,16 @@ fn test_match(key: MeshKey, m: &[f32; 64], read_mask: bool) {
     };
     TEST_MATCH[kind].fetch_add(1, Relaxed);
     TEST_MATCH[5].fetch_add(1, Relaxed);
+    if kind == 4 && TEST_LOG_MATCH.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+        let others = (0..16).filter(|&i| i != 14 && writer[i].to_bits() != m[48 + i].to_bits()).count();
+        log(&format!(
+            "autotest: skinned receiver {:x}/{} at {:?}, mask not for it: characters {characters}, shadow depth translation {} under the writer's, {others} other elements differ",
+            key.0 & 0xffffff,
+            key.2 / 3,
+            &m[12..15],
+            writer[14] - m[62]
+        ));
+    }
     let Some(near) = near.filter(|_| kind == 2) else { return };
     TEST_MATCH[6].fetch_max(near.0.to_bits(), Relaxed);
     if TEST_LOG_MATCH.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
