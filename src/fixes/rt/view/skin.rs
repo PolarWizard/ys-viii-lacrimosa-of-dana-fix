@@ -2,7 +2,9 @@
 //! palettes the game uploads for them are copied as it records them, and
 //! each frame a compute shader skins every captured skinned draw from its
 //! palette into one bottom-level acceleration structure, which is updated in
-//! place while the same meshes are drawn.
+//! place while the same meshes are drawn. The scene skins the main pass's
+//! draws; the sun shadows skin the shadow pass's in each of their two
+//! slots, each with a [`Skins`] of its own.
 //!
 //! # How it was found
 //!
@@ -34,7 +36,10 @@
 //! cb1[i + 3]` over the four bones, which cb0's world and view matrices then
 //! place. Every skinned main-pass draw in RenderDoc captures has an 88-byte
 //! vertex: position (floats) at 0, weights (four unorm bytes) at 80 and bone
-//! indices (four bytes) at 84, in a 32-bit triangle list.
+//! indices (four bytes) at 84, in a 32-bit triangle list. The shadow pass
+//! draws the same meshes with `shdb_vv` or `shdbu_vv`, which
+//! `Shader_SelectSlotVariant` (0x1401c08d0) puts in their program slot, from
+//! the same buffers, world matrix and palette.
 //!
 //! # Why it works
 //!
@@ -73,7 +78,7 @@
 //! bit, are one group. The frame's own commands write the table, after the
 //! passes that trace the last bottom level and before the build.
 //!
-//! While a frame lays out the same skinned draws as the last, in the same
+//! While a layout holds the same skinned draws as the last, in the same
 //! order, with the same meshes at the same places in the input buffer, the
 //! bottom level is updated in place from the new positions instead of built
 //! anew, and the rest meshes are not copied again. In the harness a fresh
@@ -107,7 +112,7 @@ use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 use super::super::gpu::{Buffer, Plain, Res, bytes, bytes_of, compute_pipeline, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
-use super::tracer::vulkan_buffer;
+use super::tracer::{SKINNED_INDEX, SKINNED_MASK, vulkan_buffer};
 use super::tracing;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log};
 
@@ -125,13 +130,6 @@ const MAX_VERTICES: u32 = 2 << 20;
 /// The most frames the skinned bottom level is updated in place before it is
 /// built anew.
 const REBUILD_FRAMES: u32 = 60;
-
-/// How far, in metres, a character's draw may lie from the place the scene
-/// holds a draw of its mesh at and still read the characters' mask, which
-/// holds that place's samples: three times the 0.3 m a character at 6 m/s
-/// covers in a frame at 20 frames a second. Farther, the held draw is of a
-/// character that warped, or of another sharing the mesh.
-const MOST_MOVED: f32 = 1.0;
 
 /// The palettes' largest size: 256 bones, the vertex shaders' `uBone[256]`.
 const MAX_PALETTE: u32 = 256 * 64;
@@ -176,10 +174,11 @@ pub static LAST_SKINNED: AtomicU32 = AtomicU32::new(0);
 pub static LAST_SKIN_VERTICES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_SKIN_SKIPPED: AtomicU32 = AtomicU32::new(0);
-/// For the test harness: logs the next frame's skinned draws, each with its
-/// group, triangle count and world matrix's translation.
+/// For the test harness: how many of the next bottom levels laid out log
+/// their skinned draws, each with its group, triangle count and world
+/// matrix's translation.
 #[cfg(feature = "autotest")]
-pub static TEST_LOG_GROUPS: AtomicBool = AtomicBool::new(false);
+pub static TEST_LOG_GROUPS: AtomicU32 = AtomicU32::new(0);
 
 /// Counts a skinned draw left out.
 pub(super) fn skip() {
@@ -304,6 +303,8 @@ fn grow(d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, slot: &mut
 
 /// The skinned meshes' pipeline, buffers and bottom level, reused each frame.
 pub(super) struct Skins {
+    /// Which pass's draws it skins, for the log.
+    what: &'static str,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     /// The rest vertices and indices, copied from DXVK's buffers.
@@ -337,13 +338,14 @@ pub(super) struct Skins {
 }
 
 impl Skins {
-    pub(super) fn new(d: &ash::Device) -> Res<Self> {
+    pub(super) fn new(d: &ash::Device, what: &'static str) -> Res<Self> {
         let stage = vk::ShaderStageFlags::COMPUTE;
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None) }
             .map_err(err("skin pipeline layout"))?;
         let pipeline = compute_pipeline(d, layout, SKIN_SHADER, None, "skin pipeline")?;
         Ok(Skins {
+            what,
             pipeline,
             layout,
             input: None,
@@ -374,20 +376,16 @@ impl Skins {
         }
     }
 
-    /// The world matrix the bottom level holds `mesh` with, if it holds a
-    /// draw of it within `MOST_MOVED` of `world`: of its draws, the one
-    /// placed nearest, as several characters may share a mesh.
-    pub(super) fn posed(&self, mesh: MeshKey, world: &[f32]) -> Option<[f32; 16]> {
-        let apart = |draw: &Draw| (12..15).map(|i| (draw.matrices[i] - world[i]).powi(2)).sum::<f32>();
-        let draw = self.placed.iter().map(|&at| &self.held[at]).filter(|draw| draw.key() == mesh).min_by(|a, b| apart(a).total_cmp(&apart(b)))?;
-        (apart(draw) <= MOST_MOVED * MOST_MOVED).then(|| std::array::from_fn(|i| draw.matrices[i]))
+    /// Whether the bottom level holds a draw of `mesh` with the world matrix
+    /// `world`, bit for bit.
+    pub(super) fn holds(&self, mesh: MeshKey, world: &[f32]) -> bool {
+        self.placed.iter().map(|&at| &self.held[at]).any(|draw| draw.key() == mesh && draw.matrices[..16].iter().zip(world).all(|(a, b)| a.to_bits() == b.to_bits()))
     }
 
-    /// For the test harness: whether the bottom level holds no draw of
-    /// `draw`'s mesh with its world matrix and bone palette.
+    /// For the test harness: the draws and vertices the last frame laid out.
     #[cfg(feature = "autotest")]
-    pub(super) fn posed_otherwise(&self, draw: &Draw) -> bool {
-        !self.held.iter().any(|held| held.key() == draw.key() && held.matrices[..16] == draw.matrices[..16] && held.bones == draw.bones)
+    pub(super) fn laid_out(&self) -> (u32, u32) {
+        (self.last.len() as u32, self.last.iter().map(|l| l.3).sum())
     }
 
     /// The device address of the geometries' groups; 0 while the bottom
@@ -438,7 +436,9 @@ impl Skins {
     /// Lays out the frame's skinned `draws`, seen with `view`, in the
     /// buffers, writes their palettes, and makes room for their bottom
     /// level: its address, or None without skinned draws or without the
-    /// memory for them. The GPU must be done with the last frame.
+    /// memory for them. The GPU must be done with the last frame; `settle`
+    /// waits for the other work that traces the bottom level, before it is
+    /// made anew.
     pub(super) fn prepare(
         &mut self,
         d: &ash::Device,
@@ -446,6 +446,7 @@ impl Skins {
         memory: &vk::PhysicalDeviceMemoryProperties,
         draws: Vec<Draw>,
         view: &[f32; 16],
+        settle: &dyn Fn() -> Res<()>,
     ) -> Res<Option<vk::DeviceAddress>> {
         self.copies.clear();
         self.jobs.clear();
@@ -500,11 +501,6 @@ impl Skins {
             position_size = (position_size + u64::from(vertices) * 12).next_multiple_of(16);
             vertex_total += vertices;
         }
-        #[cfg(feature = "autotest")]
-        {
-            LAST_SKINNED.store(layout.len() as u32, Relaxed);
-            LAST_SKIN_VERTICES.store(vertex_total, Relaxed);
-        }
         let laid_out: Vec<_> = layout.iter().map(|&(at, vb_at, ib_at, vertices, ..)| (self.held[at].key(), vb_at, ib_at, vertices)).collect();
         let same = laid_out == self.last && self.updates < REBUILD_FRAMES;
         self.last = laid_out;
@@ -533,14 +529,17 @@ impl Skins {
         };
         let wide_view = view.map(f64::from);
         let mut worlds: HashMap<[u32; 16], u32> = HashMap::new();
+        #[cfg(feature = "autotest")]
+        let logged = TEST_LOG_GROUPS.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
         for (at, vb_at, ib_at, vertices, palette_at, positions_at) in layout {
             let draw = &self.held[at];
             let next = worlds.len() as u32;
             self.groups.push(*worlds.entry(std::array::from_fn(|i| draw.matrices[i].to_bits())).or_insert(next));
             #[cfg(feature = "autotest")]
-            if TEST_LOG_GROUPS.load(Relaxed) {
+            if logged {
                 log(&format!(
-                    "rt: skinned draw {}: group {}, {} triangles, {} bones, world at {:?}, x axis {:?}",
+                    "rt: {} skinned draw {}: group {}, {} triangles, {} bones, world at {:?}, x axis {:?}",
+                    self.what,
                     self.groups.len() - 1,
                     self.groups[self.groups.len() - 1],
                     draw.indices / 3,
@@ -568,8 +567,6 @@ impl Skins {
             });
         }
 
-        #[cfg(feature = "autotest")]
-        TEST_LOG_GROUPS.store(false, Relaxed);
         let geometries = self.geometries();
         let info = build_info(&geometries);
         let counts: Vec<u32> = self.jobs.iter().map(|job| job.indices / 3).collect();
@@ -581,9 +578,7 @@ impl Skins {
         if self.storage.as_ref().is_none_or(|g| g.size < sizes.acceleration_structure_size) {
             regrown = true;
             if self.bottom != vk::AccelerationStructureKHR::null() {
-                // The mask and water passes queued since the last traced
-                // frame may still trace it.
-                super::tracer::settle_tracing(d)?;
+                settle()?;
                 unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
                 self.bottom = vk::AccelerationStructureKHR::null();
             }
@@ -604,7 +599,7 @@ impl Skins {
             self.address = unsafe {
                 accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(self.bottom))
             };
-            log(&format!("rt: skinned bottom level of {} KB for {} draws, {vertex_total} vertices", storage.size >> 10, self.jobs.len()));
+            log(&format!("rt: {} skinned bottom level of {} KB for {} draws, {vertex_total} vertices", self.what, storage.size >> 10, self.jobs.len()));
         }
         self.update = same && !regrown;
         self.updates = if self.update { self.updates + 1 } else { 0 };
@@ -653,6 +648,19 @@ impl Skins {
         let ranges: Vec<_> = self.jobs.iter().map(|job| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(job.indices / 3)).collect();
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[info], &[&ranges]) };
         barrier(build, build);
+    }
+}
+
+/// The top-level instance of a skinned bottom level at `address`: already
+/// in view space, so placed as it is, with the skinned instances' custom
+/// index and mask bit; two-sided, as some skinned meshes, such as cloth,
+/// show both faces.
+pub(super) fn instance(address: vk::DeviceAddress) -> vk::AccelerationStructureInstanceKHR {
+    vk::AccelerationStructureInstanceKHR {
+        transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
+        instance_custom_index_and_mask: vk::Packed24_8::new(SKINNED_INDEX, SKINNED_MASK),
+        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8),
+        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: address },
     }
 }
 

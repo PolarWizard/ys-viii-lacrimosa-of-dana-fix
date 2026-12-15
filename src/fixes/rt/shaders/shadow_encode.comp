@@ -45,7 +45,7 @@ layout(binding = 1, r8) uniform writeonly image2D mask;
 layout(binding = 5, rgba16f) uniform readonly image2D down;
 
 layout(push_constant) uniform Params {
-    // Unused, and the width and height of the game's target in pixels.
+    // Unused here, and the width and height of the game's target in pixels.
     layout(offset = 160) uvec4 info;
 };
 

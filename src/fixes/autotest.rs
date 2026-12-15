@@ -73,7 +73,9 @@
 //!   of the frame before, three times over with that scene held: as the
 //!   build draws it (`_a`), with `shchars 0` (`_b`) and with the traced
 //!   shadows off (`_c`); then the same moment once the scene has caught up
-//!   (`_d`). Each `_a` logs how many of its draws the scene held elsewhere.
+//!   (`_d`). Each `_a` logs how many of its skinned draws the characters'
+//!   trace does not hold, and how many static draws the scene holds
+//!   elsewhere.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -799,7 +801,7 @@ fn execute(line: &str, shots: &Path) {
         },
         "shrows" => super::rt::view::shadow::TEST_ONE_ROW.store(arg(0, 4) == 1, Relaxed),
         "shchars" => super::rt::view::shadow::TEST_NO_CHARACTERS.store(arg(0, 1) == 0, Relaxed),
-        "skins" => super::rt::view::skin::TEST_LOG_GROUPS.store(true, Relaxed),
+        "skins" => super::rt::view::skin::TEST_LOG_GROUPS.store(2, Relaxed),
         "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
         "freeze" => super::fixed_step::FROZEN.store(arg(0, 1) == 1, Relaxed),
         "shleaves" => {
@@ -1228,7 +1230,7 @@ fn swing(chain: &IDXGISwapChain) {
             shoot(s, "a");
             let [skinned, posed, moved] = LAST_LAG.each_ref().map(|n| n.load(Relaxed));
             log(&format!(
-                "autotest: swing {} tick {}: {posed} of {skinned} skinned draws posed otherwise than the traced scene holds them, {moved} static draws moved",
+                "autotest: swing {} tick {}: {posed} of {skinned} skinned draws not among the characters traced, {moved} static draws moved",
                 s.prefix.file_name().unwrap_or_default().to_string_lossy(),
                 s.done
             ));

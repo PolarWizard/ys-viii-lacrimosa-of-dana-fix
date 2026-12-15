@@ -1,7 +1,4 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#include "common.glsl"
-#include "mask.glsl"
 
 // Spreads the traced sun visibility into penumbrae along one axis, across
 // (AXIS 0, from the trace) then down (AXIS 1, from the pass across). Each
@@ -14,54 +11,28 @@
 // (width 0) are left out. The shadow map's share rides along untouched.
 // The pass across hands its widths on to the pass down.
 //
-// The characters' samples (SPREAD 1) also fill the places without one
-// near them. The samples are of the pose the scene holds, the frame
-// before's, and a character's draw reads them where its mesh was then, so
-// a limb or a weapon that has moved on its body since reads places off its
-// old outline: at 60 frames a second a swung weapon crosses a few hundred
-// pixels of an 8K target between two frames, and one the swing draws out
-// is not in the old pose at all. A place takes the nearest sample within
-// REACH, by both distances: the pass across leaves the nearest of each row
-// with its distance, in place of the width, under a negative depth; the
-// pass down takes, of those in its column, the one nearest. Within NEAR it
-// takes that sample's values as they are, the same part of the body a
-// little off its outline. Farther, the sample may be of another part, and
-// the part that reads the place lies somewhere on the place's eye ray, in
-// front of the static surface. Two answers bound it, and each errs one way:
-// the static surface's visibility with the characters' shadows taken out
-// (the map's answer, with them, on a facet at a grazing angle to the sun)
-// is dark where grass or a branch shades the ground under a part held up
-// in the sun; the shadow map's, read as the game reads it for a character
-// at STEPS depths within SPAN of the sample's and in front of the static
-// surface, is dark where the body's own shadow fills the air before it
-// with the sun behind. So the place is lit where either is. With no sample
-// within REACH, a place keeps the static surface's values.
+// The characters' samples (SPREAD 1) also spread outward: a place without
+// a sample takes the nearest sample along the axis, within REACH, as it is,
+// and keeps its own values otherwise. The samples lie on a grid coarser
+// than the target's pixels, so a character's draw covers pixels at its
+// outline whose texels hold none; spread, they read its own body's.
 layout(constant_id = 0) const int AXIS = 0;
 layout(constant_id = 1) const int SPREAD = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
 // Visibility, width (0 where the map's answer stands alone), view depth (0
 // where no surface), the shadow map's share; after the pass across the
-// width is the one chosen, and after the pass down it is unused.
+// width is the one chosen, and after the pass down it is unused. In the
+// characters' set a place with no character has depth 0, and its
+// visibility is the static surface's behind.
 layout(binding = 3, rgba16f) uniform readonly image2D traced;
 layout(binding = 4, rgba16f) uniform image2D across;
 layout(binding = 5, rgba16f) uniform writeonly image2D down;
 
 // Taps each way, every sample: two of the widest gaussian width.
 const int TAPS = 6;
-// How near, in samples, a character's sample is taken as it is, and how
-// far one is looked for. Past the first four places every other one is
-// looked at, and past NEAR every NEAR-th, as a body is wider than that at
-// 8K within 20 metres and the looking costs the most where none is near.
-const int NEAR = 16;
-const int REACH = 128;
-// How many depths the shadow map is read at farther than NEAR, and how far
-// before and behind the sample's they reach, in metres.
-const int STEPS = 8;
-const float SPAN = 1.0;
-
-int stride(int j) {
-    return j < 4 ? 1 : j < NEAR ? 2 : NEAR;
-}
+// How far a character's samples spread, in samples: past the first four,
+// every other place is looked at.
+const int REACH = 16;
 
 vec4 source(ivec2 p) {
     return AXIS == 0 ? imageLoad(traced, p) : imageLoad(across, p);
@@ -114,48 +85,20 @@ void main() {
             }
         }
         open = sum / weight;
-    } else if (SPREAD != 0 && z <= 0.0) {
-        // The nearest sample so far and its distance, squared: across,
-        // none; down, the one its row left here.
-        vec4 nearest = self;
-        float best = z < 0.0 ? width * width : 1.0e9;
-        for (int j = 1; j <= REACH && float(j * j) < best; j += stride(j)) {
-            for (int side = -1; side <= 1; side += 2) {
+    } else if (SPREAD != 0 && z == 0.0) {
+        for (int j = 1; j <= REACH && self.b == 0.0; j += j < 4 ? 1 : 2) {
+            for (int side = -1; side <= 1 && self.b == 0.0; side += 2) {
                 ivec2 p = h + side * j * step;
                 if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size))) {
                     vec4 o = source(p);
-                    float far = float(j * j) + (o.b < 0.0 ? o.y * o.y : 0.0);
-                    if (o.b != 0.0 && far < best) {
-                        best = far;
-                        nearest = o;
+                    if (o.b > 0.0) {
+                        self = o;
                     }
                 }
             }
         }
-        float depth = abs(nearest.b);
-        if (AXIS == 0) {
-            self = best < 1.0e9 ? vec4(nearest.x, sqrt(best), -depth, nearest.a) : self;
-            width = self.y;
-        } else if (best <= float(NEAR * NEAR)) {
-            self = vec4(nearest.x, 0.0, depth, nearest.a);
-        } else if (best < 1.0e9) {
-            // The trace leaves the static surface's visibility in an empty
-            // sample and its depth in place of the width.
-            vec4 bare = imageLoad(traced, h);
-            float hi = bare.y > 0.0 ? min(depth + SPAN, bare.y - 0.05) : depth + SPAN;
-            float lo = max(min(depth - SPAN, hi), 0.0);
-            vec3 dir = rayDir(ndcOf(h, size));
-            float along = 1.0 / dot(dir, rayDir(vec2(0.0)));
-            float lit = bare.x;
-            for (int k = 0; k < STEPS; k++) {
-                vec3 s;
-                vec4 held;
-                float at = mix(lo, hi, (float(k) + 0.5) / float(STEPS));
-                lit = max(lit, mapLit(eye.xyz + dir * at * along, eye.w, s, held));
-            }
-            self = vec4(lit, 0.0, depth, 1.0);
-        }
         open = self.x;
+        width = self.y;
     }
     if (AXIS == 0) {
         imageStore(across, h, vec4(open, width, self.ba));

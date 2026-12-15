@@ -78,6 +78,7 @@ pub(super) static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::n
 
 /// A model draw, holding its buffers so the game cannot free them before the
 /// view reads them.
+#[derive(Clone)]
 pub(super) struct Draw {
     pub(super) vb: ID3D11Buffer,
     pub(super) ib: ID3D11Buffer,
@@ -231,8 +232,9 @@ fn check_mapped_read(streamed: &Matrices, at: usize) {
 
 /// Kinds of vertex shader: a model that only its world matrix places, one
 /// the scene skips, a skinned model, one that draws water, a static model of
-/// the [`LEAFY_FAMILIES`], and the two grass shaders the scene takes: `45_vv`
-/// and `45r_vv`, which casts no shadow when a group object draws with it.
+/// the [`LEAFY_FAMILIES`], the two grass shaders the scene takes: `45_vv`
+/// and `45r_vv`, which casts no shadow when a group object draws with it,
+/// and the shadow pass's skinned ones, `shdb_vv` and `shdbu_vv`.
 const STATIC: u8 = 1;
 const SKIPPED: u8 = 2;
 const SKINNED: u8 = 3;
@@ -240,6 +242,7 @@ const WATER: u8 = 4;
 const LEAFY: u8 = 5;
 const FOLIAGE: u8 = 6;
 const FOLIAGE_UNLIT: u8 = 7;
+const CASTER: u8 = 8;
 
 /// The kind of the bound vertex shader. Logs each shader the first time it is
 /// seen.
@@ -253,7 +256,9 @@ unsafe fn shader_kind(r: usize) -> u8 {
     let name = unsafe { shader_name(r, index as usize) };
     let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
     let variant = &name[digits.len()..];
-    let kind = if digits == FOLIAGE_FAMILY {
+    let kind = if name.starts_with(b"shdb") {
+        CASTER
+    } else if digits == FOLIAGE_FAMILY {
         if variant.starts_with(b"_") {
             FOLIAGE
         } else if variant.starts_with(b"r_") {
@@ -281,6 +286,7 @@ unsafe fn shader_kind(r: usize) -> u8 {
         LEAFY => "traced, its cut-outs as leaves",
         FOLIAGE => "traced as leaves, group objects too",
         FOLIAGE_UNLIT => "traced as leaves",
+        CASTER => "skinned, as the shadow pass draws it",
         _ => "skipped",
     };
     log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
@@ -363,6 +369,12 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             return;
         }
         let kind = shader_kind(r);
+        if kind == CASTER {
+            if shadow::on() {
+                caster(r, vb, ib, indices, stride);
+            }
+            return;
+        }
         let is_water = kind == WATER && water::reflecting();
         let skinned = kind == SKINNED;
         // The grass shaders always draw with a stream: a map node with the
@@ -439,17 +451,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             SCENE.with(|s| *s.borrow_mut() = target);
         }
         let bones = if skinned {
-            if stride != skin::STRIDE {
-                static LOGGED: AtomicBool = AtomicBool::new(false);
-                if !LOGGED.swap(true, Relaxed) {
-                    log_warn(&format!("rt: a skinned draw with a {stride}-byte vertex is skipped"));
-                }
-                skin::skip();
-                return;
-            }
-            let (mut buffer, mut first) = (None, 0u32);
-            context.VSGetConstantBuffers1(1, 1, Some(&mut buffer), Some(&mut first), None);
-            let Some(bones) = buffer.and_then(|b| skin::palette(b.as_raw() as usize, first)) else {
+            let Some(bones) = bones(context, stride) else {
                 skin::skip();
                 return;
             };
@@ -457,13 +459,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         } else {
             None
         };
-        let (mut buffer, mut first) = (None, 0u32);
-        context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
-        let Some(buffer) = buffer else { return };
-        let Some(matrices) = lock(&CONSTANTS).get(&(buffer.as_raw() as usize, first)).copied() else { return };
-        if vanishing(&matrices[..16]) {
-            return;
-        }
+        let Some(matrices) = matrices(context) else { return };
         let group = match stream.filter(|_| grouped) {
             Some((buffer, count)) => {
                 let Some(group) = group_worlds(buffer, count, &matrices[..16]) else { return };
@@ -491,6 +487,61 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             }
             draws.push(draw);
         });
+    }
+}
+
+/// The bone palette bound as cb1 of a skinned draw of `stride`-byte
+/// vertices; None when the vertex is not the one skinning reads, or the
+/// palette was not copied.
+unsafe fn bones(context: &ID3D11DeviceContext1, stride: u32) -> Option<Arc<[[f32; 4]]>> {
+    if stride != skin::STRIDE {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            log_warn(&format!("rt: a skinned draw with a {stride}-byte vertex is skipped"));
+        }
+        return None;
+    }
+    let (mut buffer, mut first) = (None, 0u32);
+    unsafe { context.VSGetConstantBuffers1(1, 1, Some(&mut buffer), Some(&mut first), None) };
+    buffer.and_then(|b| skin::palette(b.as_raw() as usize, first))
+}
+
+/// The matrices the bound cb0 starts with, as recorded; None when they were
+/// not copied or the world matrix flattens the mesh.
+unsafe fn matrices(context: &ID3D11DeviceContext1) -> Option<Matrices> {
+    let (mut buffer, mut first) = (None, 0u32);
+    unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None) };
+    let matrices = lock(&CONSTANTS).get(&(buffer?.as_raw() as usize, first)).copied()?;
+    (!vanishing(&matrices[..16])).then_some(matrices)
+}
+
+/// Hands a skinned draw of the shadow pass to the sun shadows, which trace
+/// the characters at the pose the frame draws them in from these draws. The
+/// pass binds no colour target, so [`capture`] would drop it.
+unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
+    unsafe {
+        let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
+        let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
+        let (Some(bones), Some(matrices)) = (bones(context, stride), matrices(context)) else { return };
+        let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
+        let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
+        let draw = Draw {
+            vb: vb.clone(),
+            ib: ib.clone(),
+            indices,
+            stride,
+            matrices,
+            texture: None,
+            leafy: false,
+            leaf: None,
+            leaf_only: false,
+            foliage: false,
+            group: None,
+            bones: Some(bones),
+            front_ccw: false,
+            two_sided: true,
+        };
+        shadow::cast(r, draw);
     }
 }
 

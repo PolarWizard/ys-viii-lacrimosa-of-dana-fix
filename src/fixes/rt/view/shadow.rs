@@ -1,9 +1,9 @@
 //! Sun shadows on the traced scene's surfaces through the game's own pixel
 //! shaders: for each static receiver the game draws, and each character the
-//! scene holds, its shadow input is swapped for a screen-space mask that
-//! Vulkan traces, softens by the blockers' distance and encodes before the
-//! draw; the characters read a mask of their own. On from the config; in
-//! builds with developer keys Numpad 2 switches it.
+//! shadow pass drew, its shadow input is swapped for a screen-space mask
+//! that Vulkan traces, softens by the blockers' distance and encodes before
+//! the draw; the characters read a mask of their own. On from the config;
+//! in builds with developer keys Numpad 2 switches it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,10 +25,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
-use super::super::gpu::{self, Res, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::{INTEROP, Interop};
-use super::capture::{MeshKey, SKINNED_FAMILIES, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
+use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
 use super::math::{invert, multiply};
+use super::skin::{self, Skins};
 use super::tracer::{Image, Surface};
 use super::TRACER;
 use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
@@ -37,8 +38,8 @@ const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
 const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
 
-/// Timestamps per mask pass: its start and the end of each of its four parts.
-const STAMPS: u32 = 5;
+/// Timestamps per mask pass: its start and the end of each of its five parts.
+const STAMPS: u32 = 6;
 
 /// Trace samples per pixel of the game's target, along each axis: the
 /// blur's least width, a sample, is then 2.2 pixels, well under the game's
@@ -493,8 +494,9 @@ struct Tally {
 /// the last, which opens the window; the view and projection the mask was
 /// last written for, and the receivers' shadow matrix for them, once a swap
 /// has worked it out; the shadow matrix of the draw the mask was written
-/// for, and whether the characters' mask was written with it; the main
-/// pass's colour target and its size; and the tallies.
+/// for, whether the characters' mask was written with it, and the slot of
+/// the pass that wrote it; the main pass's colour target and its size; and
+/// the tallies.
 #[derive(Default)]
 struct Window {
     opened: Option<u32>,
@@ -502,6 +504,7 @@ struct Window {
     matrix: Option<[f32; 16]>,
     shadow: [f32; 16],
     characters: bool,
+    slot: usize,
     target: Option<(usize, (u32, u32))>,
     tally: Tally,
     /// When the periodic log line was last written; `None` until the
@@ -554,6 +557,8 @@ impl Mask {
 /// What the mask pass and the swaps need, made once.
 struct Masker {
     device: ash::Device,
+    accel: ash::khr::acceleration_structure::Device,
+    memory: vk::PhysicalDeviceMemoryProperties,
     /// The dynamic constant buffers bound in place of the game's cb0s.
     vs: ID3D11Buffer,
     ps: ID3D11Buffer,
@@ -567,14 +572,14 @@ struct Masker {
     /// HBAO+ commands does not wait for the first.
     slots: [Slot; 2],
     next: usize,
-    /// Each slot's timestamps (start, after the trace, the blurs, the
-    /// encode and the characters' mask), their valid bits, the milliseconds
-    /// per tick, and the GPU time of each part and count of the passes since
-    /// the last log line.
+    /// Each slot's timestamps (start, after the characters' build, the
+    /// trace, the blurs, the encode and the characters' mask), their valid
+    /// bits, the milliseconds per tick, and the GPU time of each part and
+    /// count of the passes since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
-    gpu_ms: [f64; 4],
+    gpu_ms: [f64; 5],
     timed: u32,
     since: Instant,
 }
@@ -591,6 +596,96 @@ struct Slot {
     /// game has released it and DXVK's own work with it is done, and does
     /// not see the pass.
     shadow_view: Option<(vk::ImageView, ID3D11Texture2D)>,
+    posed: Posed,
+}
+
+/// The characters as a slot's pass traces them: the shadow pass's skinned
+/// draws, skinned into a bottom level of their own, and a top level holding
+/// it, built from the instance in `instance`. Only the slot's own passes
+/// trace them, so they are rebuilt once its last pass is done.
+struct Posed {
+    skins: Skins,
+    tlas: TopLevel,
+    instance: Buffer,
+}
+
+impl Posed {
+    fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties) -> Res<Self> {
+        let skins = Skins::new(d, "shadow pass")?;
+        let tlas = TopLevel::new(d, accel, memory, 1, "create the characters' top level")?;
+        let instance = Buffer::new(d, memory, 64, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        Ok(Posed { skins, tlas, instance })
+    }
+
+    /// Lays out `casters`, seen with `view`, for the slot's next pass: the
+    /// device address of their groups, 0 without any.
+    fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
+        // The slot's last pass, the only other work that traces them, is done.
+        let Some(address) = self.skins.prepare(d, accel, memory, casters, view, &|| Ok(()))? else { return Ok(0) };
+        unsafe { (self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR).write(skin::instance(address)) };
+        Ok(self.skins.groups())
+    }
+
+    /// Frees them; the GPU must be done with them.
+    unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+        unsafe {
+            self.skins.destroy(d, accel);
+            self.tlas.destroy(d, accel);
+            self.instance.destroy(d);
+        }
+    }
+}
+
+thread_local! {
+    /// The shadow pass's skinned draws, for the mask passes of the frame
+    /// whose Present count they hold.
+    static CASTERS: ManuallyDrop<RefCell<(u32, Vec<Draw>)>> = const { ManuallyDrop::new(RefCell::new((0, Vec::new()))) };
+}
+
+/// Keeps `draw`, a skinned draw of renderer `r`'s shadow pass, for the mask
+/// passes of its frame.
+pub(super) fn cast(r: usize, draw: Draw) {
+    let presents = unsafe { read::<u32>(r + PRESENTS) };
+    CASTERS.with(|c| {
+        let (at, draws) = &mut *c.borrow_mut();
+        if *at != presents {
+            draws.clear();
+            *at = presents;
+        }
+        draws.push(draw);
+    });
+}
+
+/// The shadow pass's skinned draws of the frame of Present count
+/// `presents`.
+fn casters(presents: u32) -> Vec<Draw> {
+    CASTERS.with(|c| {
+        let (at, draws) = &*c.borrow();
+        if *at == presents { draws.clone() } else { Vec::new() }
+    })
+}
+
+/// While nothing is traced, lets go of the shadow pass's draws, which hold
+/// the game's buffers, once the mask passes that skin them are done.
+pub(super) fn release_characters() {
+    CASTERS.with(|c| c.borrow_mut().1.clear());
+    MASKER.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else { return };
+        let Some(masker) = slot.as_mut() else { return };
+        for i in 0..masker.slots.len() {
+            if masker.settle(i).is_ok() {
+                masker.slots[i].posed.skins.release();
+            }
+        }
+    });
+}
+
+/// For the test harness: whether the characters the last mask pass traced
+/// hold a draw of `mesh` with the world matrix `world`.
+#[cfg(feature = "autotest")]
+pub(super) fn holds(mesh: MeshKey, world: &[f32]) -> bool {
+    let slot = WINDOW.with(|w| w.borrow().slot);
+    MASKER.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().map(|m| m.slots[slot].posed.skins.holds(mesh, world)))).unwrap_or(false)
 }
 
 // The swap state belongs to the main thread, which replays the commands. It
@@ -603,7 +698,7 @@ thread_local! {
 
 impl Masker {
     // shortcut: objects made before a failing step are not freed, a one-off leak when the shadows cannot start.
-    fn new(d: &ash::Device, vk_: &Interop, device: &ID3D11Device) -> Res<Self> {
+    fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: vk::PhysicalDeviceMemoryProperties, vk_: &Interop, device: &ID3D11Device) -> Res<Self> {
         let cb = || -> Res<ID3D11Buffer> {
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: CB_SIZE as u32,
@@ -620,7 +715,8 @@ impl Masker {
         let instance = vk_.load_instance();
         let stage = vk::ShaderStageFlags::COMPUTE;
         // Binding 0 the scene, 1 the mask, 2 the shadow map, 3 the trace, 4
-        // and 5 the blurs, 6 the characters' trace.
+        // and 5 the blurs, 6 the characters' trace, 7 the characters as the
+        // shadow pass drew them.
         use vk::DescriptorType as T;
         let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
         let bindings = [
@@ -631,10 +727,11 @@ impl Masker {
             binding(4, T::STORAGE_IMAGE),
             binding(5, T::STORAGE_IMAGE),
             binding(6, T::STORAGE_IMAGE),
+            binding(7, T::ACCELERATION_STRUCTURE_KHR),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
-        let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 20), (T::COMBINED_IMAGE_SAMPLER, 4)]
+        let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 8), (T::STORAGE_IMAGE, 20), (T::COMBINED_IMAGE_SAMPLER, 4)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
@@ -671,7 +768,7 @@ impl Masker {
             .map_err(err("shadow command buffer"))?;
         let slot = |i: usize| -> Res<Slot> {
             let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("shadow fence"))?;
-            Ok(Slot { sets: [sets[2 * i], sets[2 * i + 1]], cmd: cmds[i], fence, in_flight: false, shadow_view: None })
+            Ok(Slot { sets: [sets[2 * i], sets[2 * i + 1]], cmd: cmds[i], fence, in_flight: false, shadow_view: None, posed: Posed::new(d, accel, &memory)? })
         };
         let slots = [slot(0)?, slot(1)?];
         let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
@@ -684,6 +781,8 @@ impl Masker {
         let stamp_bits = families.get(vk_.queue_family as usize).map_or(0, |f| f.timestamp_valid_bits);
         Ok(Masker {
             device: d.clone(),
+            accel: accel.clone(),
+            memory,
             vs,
             ps,
             mask: None,
@@ -695,20 +794,23 @@ impl Masker {
             stamps,
             stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(stamp_bits)).unwrap_or(0),
             tick_ms,
-            gpu_ms: [0.0; 4],
+            gpu_ms: [0.0; 5],
             timed: 0,
             since: Instant::now(),
         })
     }
 
-    /// Frees the views of the mask and of the slots' shadow maps, and lets
-    /// go of the mask's textures and the constant buffers; the GPU must be
-    /// done with every mask pass.
+    /// Frees the views of the mask and of the slots' shadow maps and the
+    /// slots' characters, and lets go of the mask's textures and the
+    /// constant buffers; the GPU must be done with every mask pass.
     // shortcut: the pipelines, pools, layout, sampler and fences are not freed, a one-off leak after an error.
     unsafe fn release(mut self) {
         let views = self.slots.iter_mut().filter_map(|slot| Some(slot.shadow_view.take()?.0)).chain(self.mask.iter().flat_map(Mask::images).map(|image| image.view));
         for view in views {
             unsafe { self.device.destroy_image_view(view, None) };
+        }
+        for slot in self.slots {
+            unsafe { slot.posed.destroy(&self.device, &self.accel) };
         }
     }
 
@@ -729,15 +831,15 @@ impl Masker {
                 self.timed += 1;
             }
             if self.timed > 0 && self.since.elapsed() >= SUMMARY_PERIOD {
-                let [trace, blur, encode, characters] = self.gpu_ms.map(|ms| ms / f64::from(self.timed));
-                let total = trace + blur + encode + characters;
+                let [posed, trace, blur, encode, characters] = self.gpu_ms.map(|ms| ms / f64::from(self.timed));
+                let total = posed + trace + blur + encode + characters;
                 log(&format!(
-                    "rt shadow gpu: trace {trace:.3}, blur {blur:.3}, encode {encode:.3}, characters {characters:.3}, total {total:.3} ms per mask pass ({} passes)",
+                    "rt shadow gpu: characters' build {posed:.3}, trace {trace:.3}, blur {blur:.3}, encode {encode:.3}, characters {characters:.3}, total {total:.3} ms per mask pass ({} passes)",
                     self.timed
                 ));
                 #[cfg(feature = "autotest")]
                 LAST_SHADOW_GPU_US.store((total * 1000.0) as u32, Relaxed);
-                (self.gpu_ms, self.timed, self.since) = ([0.0; 4], 0, Instant::now());
+                (self.gpu_ms, self.timed, self.since) = ([0.0; 5], 0, Instant::now());
             }
         }
         if let Some((view, _shadow_map)) = slot.shadow_view.take() {
@@ -792,14 +894,20 @@ impl Masker {
     }
 
     /// Writes the mask by `params` in a submission of its own, after DXVK's
-    /// work so far and before the draws after it, tracing `scene` and reading
-    /// `shadow_map`; with `characters`, their mask too. Returns the CPU time
-    /// of the wait for the slot, the flush and the submit.
-    fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, shadow_map: &ID3D11Texture2D, characters: bool) -> Res<Duration> {
+    /// work so far and before the draws after it, tracing `scene`, which is
+    /// in `view`'s view space, and the shadow pass's skinned draws `casters`
+    /// skinned into that space, and reading `shadow_map`; where `params`
+    /// asks for the characters' samples, their mask too, if there are any.
+    /// Returns the CPU time of the wait for the slot, the flush and the
+    /// submit, and whether it wrote the characters' mask.
+    fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, view: &[f32; 16], shadow_map: &ID3D11Texture2D, casters: Vec<Draw>) -> Res<(Duration, bool)> {
         let started = Instant::now();
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
+        let groups = self.slots[i].posed.prepare(&self.device, &self.accel, &self.memory, casters, view)?;
+        let characters = params.info[0] != 0 && groups != 0;
+        let params = Params { info: [u32::from(characters), params.info[1], params.info[2], params.info[3]], groups: [groups as u32, (groups >> 32) as u32], ..*params };
         let d = &self.device;
         let (sets, cmd, fence) = (self.slots[i].sets, self.slots[i].cmd, self.slots[i].fence);
         let shadow = unsafe { Surface::of(shadow_map) }?;
@@ -812,8 +920,10 @@ impl Masker {
         self.slots[i].shadow_view = Some((shadow_view, shadow_map.clone()));
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
         let general = vk::ImageLayout::GENERAL;
-        let tlases = [scene];
-        let scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
+        let posed = &self.slots[i].posed;
+        // Without characters the scene stands in, as the shader reads none.
+        let tlases = [scene, if groups != 0 { posed.tlas.structure } else { scene }];
+        let (scene, characters_scene) = (&tlases[..1], &tlases[1..]);
         let storage = |image: &Image| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: image.view, image_layout: general }];
         let images = mask.images().map(storage);
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: shadow_view, image_layout: general }];
@@ -822,17 +932,19 @@ impl Masker {
         // `Mask::images`: the characters' set has their mask, trace and
         // blurred samples where the other has the static surfaces', and the
         // blur across is shared.
-        let mut scenes = [scene, scene];
+        let structures = |tlases| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(tlases);
+        let mut scenes = [[structures(scene), structures(characters_scene)], [structures(scene), structures(characters_scene)]];
         let mut writes = Vec::new();
-        for ((set, scene), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5], [4, 5, 2, 6, 5]]) {
+        for ((set, [scene, characters_scene]), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5], [4, 5, 2, 6, 5]]) {
             let write = |binding| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding);
             writes.push(write(0).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(scene));
+            writes.push(write(7).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(characters_scene));
             writes.push(write(2).descriptor_type(T::COMBINED_IMAGE_SAMPLER).image_info(&sampled));
             for (binding, image) in [1, 3, 4, 5, 6].into_iter().zip(bound) {
                 writes.push(write(binding).descriptor_type(T::STORAGE_IMAGE).image_info(&images[image]));
             }
         }
-        let params = bytes_of(params);
+        let params = bytes_of(&params);
         let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
@@ -848,6 +960,13 @@ impl Masker {
             barrier(all, compute);
             Interop::relayout(d, cmd, &lent, false);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
+            // The characters, skinned and built before the trace meets them.
+            if groups != 0 {
+                posed.skins.record(d, &self.accel, cmd, &barrier);
+                posed.tlas.build(&self.accel, cmd, posed.instance.address, 1);
+                barrier(vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, compute);
+            }
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[sets[0]], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             let (tw, th) = mask.trace;
@@ -865,7 +984,7 @@ impl Masker {
                     d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
                     barrier(compute, compute);
                 }
-                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1 + part as u32);
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 2 + part as u32);
             }
             Interop::relayout(d, cmd, &lent, true);
             barrier(compute, all);
@@ -874,7 +993,7 @@ impl Masker {
         let (submitted, _) = vk_.submit_after_dxvk(d, cmd, fence, &lent);
         submitted.map_err(err("shadow submit"))?;
         self.slots[i].in_flight = true;
-        Ok(started.elapsed())
+        Ok((started.elapsed(), characters))
     }
 }
 
@@ -890,14 +1009,15 @@ pub(super) struct Params {
     /// blocker distance at unit view depth, and the eye, in the scene's space.
     light: [f32; 4],
     eye: [f32; 4],
-    /// Unused, the target's width and height in pixels, and the receivers'
-    /// shadow filter value (f32 bits).
+    /// 1 where the characters' samples are traced, else 0; the target's width
+    /// and height in pixels, and the receivers' shadow filter value (f32
+    /// bits).
     info: [u32; 4],
     /// The device address of the scene's leaf records; 0 keeps the leaves
     /// out of the rays.
     records: [u32; 2],
-    /// The device address of the skinned geometries' groups; 0 leaves the
-    /// characters' samples out.
+    /// The device address of the groups of the characters' geometries; 0
+    /// where there are no characters to trace.
     groups: [u32; 2],
 }
 
@@ -966,19 +1086,19 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         // Only draws the traced scene holds whole: static ones by mesh and
         // world matrix, so no instanced foliage, two-sided, see-through or
         // cut-out draws, the leaves included, whose surface the eye's ray
-        // does not find; skinned ones by mesh, as the scene skinned it in the
-        // frame before, placed by the world matrix `posed`.
+        // does not find; skinned ones once the mask pass has traced the
+        // shadow pass's draws ([`ensure_written`]).
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
-        let held = TRACER.with(|t| {
-            let t = t.try_borrow().ok()?;
-            let t = t.as_ref()?;
-            match skinned {
-                true => characters().then(|| t.skins.posed(key, &m[..16])).flatten().map(Some),
-                false => (t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none())).then_some(None),
-            }
-        });
-        let Some(posed) = held else { return vanilla() };
+        let held = skinned && characters()
+            || !skinned
+                && TRACER.with(|t| {
+                    let t = t.try_borrow();
+                    t.ok().and_then(|t| t.as_ref().map(|t| t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none())))
+                }) == Some(true);
+        if !held {
+            return vanilla();
+        }
         // The shadow map is at t1, or t2 after a material's second texture.
         let mut views = [None, None];
         context.PSGetShaderResources(1, Some(&mut views));
@@ -986,7 +1106,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         let views = [(1, t1), (2, t2)].map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v)));
         let Some((_, shadow_map)) = views.iter().flatten().next() else { return vanilla() };
 
-        match ensure_written(colour, &m, filter, read::<u32>(r + PRESENTS), shadow_map, skinned) {
+        match ensure_written(colour, &m, key, filter, read::<u32>(r + PRESENTS), shadow_map, skinned) {
             Ok(true) => {}
             Ok(false) => return vanilla(),
             Err(e) => {
@@ -1002,7 +1122,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
                 return Ok(());
             }
         }
-        swap(context, &m, vs_copy, ps_copy, Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views }, posed)
+        swap(context, &m, vs_copy, ps_copy, Swapped { vs: (vs, vs_first, vs_num), ps: (ps, ps_first, ps_num), views }, skinned)
     }
 }
 
@@ -1014,15 +1134,17 @@ fn lifted(writer: &[f32], own: &[f32]) -> bool {
 }
 
 /// Whether a mask holds the shadows for the camera of a receiver's draw to
-/// `colour`, by the draw's vertex cb0 `m` and shadow `filter` value at a
-/// Present count of `presents`. A static receiver's draw writes the masks
-/// first, reading `shadow_map`, when the camera is not the one they were
-/// written for. A `skinned` one's never does, and the characters' mask holds
-/// its shadows only if it was written and the draw's shadow matrix is the
-/// writer's, lifted as the mask's samples read the map.
+/// `colour`, by the draw's vertex cb0 `m`, mesh `key` and shadow `filter`
+/// value at a Present count of `presents`. A static receiver's draw writes
+/// the masks first, reading `shadow_map`, when the camera is not the one
+/// they were written for. A `skinned` one's never does, and the characters'
+/// mask holds its shadows only if it was written, the characters it traced
+/// hold the draw's mesh with its world matrix, and the draw's shadow matrix
+/// is the writer's, lifted as the mask's samples read the map.
 unsafe fn ensure_written(
     colour: &ID3D11RenderTargetView,
     m: &[f32; 64],
+    key: MeshKey,
     filter: f32,
     presents: u32,
     shadow_map: &ID3D11ShaderResourceView,
@@ -1047,8 +1169,11 @@ unsafe fn ensure_written(
                     w.target.insert((colour.as_raw() as usize, (desc.Width, desc.Height))).1
                 }
             };
-            if w.camera == Some(camera) && slot.as_ref().and_then(|masker| masker.mask.as_ref()).is_some_and(|mask| mask.covers(target)) {
-                return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]));
+            if w.camera == Some(camera)
+                && let Some(masker) = slot.as_ref()
+                && masker.mask.as_ref().is_some_and(|mask| mask.covers(target))
+            {
+                return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && masker.slots[w.slot].posed.skins.holds(key, &m[..16]));
             }
             if skinned {
                 return Ok(false);
@@ -1066,33 +1191,35 @@ unsafe fn ensure_written(
                 return Ok(false);
             }
             // The scene the HBAO+ command built last, and the view space it is in.
-            let Some((d, tlas, scene_view, records, groups)) = TRACER.with(|t| {
+            let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
                 t.try_borrow().ok().and_then(|t| {
-                    t.as_ref().map(|t| (slot.is_none().then(|| t.device.clone()), t.tlas.structure, t.camera.map(|c| c.0), t.records.address, t.skins.groups()))
+                    t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address))
                 })
             }) else {
                 return Ok(false);
             };
+            let Some(scene_view) = scene_view else { return Ok(false) };
             let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
-            if let Some(d) = d {
-                *slot = Some(Masker::new(&d, vk_, &device)?);
+            if let Some((d, accel, memory)) = made {
+                *slot = Some(Masker::new(&d, &accel, memory, vk_, &device)?);
             }
             let masker = slot.as_mut().unwrap();
-            let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &v, target)) else {
+            let Some(params) = trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &scene_view, target) else {
                 return Ok(false);
             };
             let records = if leaves() { records } else { 0 };
-            let groups = if characters() { groups } else { 0 };
-            let params = Params { records: [records as u32, (records >> 32) as u32], groups: [groups as u32, (groups >> 32) as u32], ..params };
+            let params = Params { records: [records as u32, (records >> 32) as u32], info: [u32::from(characters()), params.info[1], params.info[2], params.info[3]], ..params };
             #[cfg(feature = "autotest")]
-            if super::skin::TEST_LOG_GROUPS.load(Relaxed) {
+            if skin::TEST_LOG_GROUPS.load(Relaxed) > 0 {
                 log(&format!("rt: toward the sun {:?}, shadow depth translation {}", sun_direction(&wide(&m[48..64])), m[62]));
             }
             let shadow_map: ID3D11Texture2D = shadow_map.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
             masker.ensure_mask(&device, target)?;
-            w.characters = groups != 0;
-            w.tally.submit += masker.pass(vk_, &params, tlas, &shadow_map, w.characters)?;
+            w.slot = masker.next;
+            let (submit, characters) = masker.pass(vk_, &params, tlas, &scene_view, &shadow_map, casters(presents))?;
+            w.characters = characters;
+            w.tally.submit += submit;
             w.tally.passes += 1;
             (w.camera, w.matrix) = (Some(camera), None);
             w.shadow.copy_from_slice(&m[48..64]);
@@ -1104,31 +1231,15 @@ unsafe fn ensure_written(
 /// Binds a mask in place of a receiver's shadow input, which is `game`:
 /// copies of its cb0s, `vs_copy` (read as `m`) with the mask's screen mapping
 /// as the shadow matrix and `ps_copy` with filter mode 1, and the mask at the
-/// shadow map's slots. A character's draw, one with the world matrix `posed`
-/// the scene holds its mesh at, binds the characters' mask, and its mapping
-/// first takes a point back to where the mesh was then; if that takes its
-/// place, on the mask by the draw's own matrix, off the mask or behind the
-/// eye, the draw keeps the game's map.
-unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped, posed: Option<[f32; 16]>) -> Res<()> {
+/// shadow map's slots; a `skinned` draw, a character's, binds the
+/// characters' mask.
+unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped, skinned: bool) -> Res<()> {
     MASKER.with(|slot| unsafe {
         let slot = slot.borrow();
         let masker = slot.as_ref().unwrap();
         let mask = masker.mask.as_ref().unwrap();
         // The same for every receiver of the camera the mask was written for.
-        let mut s = WINDOW.with(|w| *w.borrow_mut().matrix.get_or_insert_with(|| mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height))));
-        let skinned = posed.is_some();
-        if let Some(then) = posed.filter(|then| then[..] != m[..16]) {
-            // Its points would read the padding's copies of the target's
-            // edge, or nothing. A draw already off the mask, such as one in
-            // view with its feet below the screen, keeps the mask.
-            if on_mask(&s, &m[12..16]) && !on_mask(&s, &then[12..16]) {
-                WINDOW.with(|w| w.borrow_mut().tally.vanilla += 1);
-                return Ok(());
-            }
-            if let Some(back) = invert(&wide(&m[..16])) {
-                s = multiply(&multiply(&back, &wide(&then)), &wide(&s)).map(|x| x as f32);
-            }
-        }
+        let s = WINDOW.with(|w| *w.borrow_mut().matrix.get_or_insert_with(|| mask_matrix(&m[16..32], &m[32..48], mask.target, (mask.width, mask.height))));
         upload(context, &masker.vs, vs_copy, |cb| {
             for (i, x) in s.iter().enumerate() {
                 cb[SHADOW_MATRIX + i * 4..SHADOW_MATRIX + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
@@ -1150,13 +1261,6 @@ unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps
         PENDING.with(|p| *p.borrow_mut() = Some(game));
         Ok(())
     })
-}
-
-/// Whether the place `at`, a world matrix's translation row, lies in front of
-/// the eye and within the mask by the mask's mapping `s`.
-fn on_mask(s: &[f32; 16], at: &[f32]) -> bool {
-    let p: [f32; 4] = std::array::from_fn(|c| (0..4).map(|r| at[r] * s[r * 4 + c]).sum());
-    p[3] > 0.0 && (0..2).all(|i| (0.0..=1.0).contains(&(p[i] / p[3])))
 }
 
 /// Puts back what [`before_draw`] swapped.
@@ -1290,6 +1394,20 @@ pub fn after_main_pass(renderer: usize) {
 /// 0.5) 0.75, turned by 2 pi times the interleaved gradient noise of the pixel
 /// position, and averages; the faded share counts toward the shadow (the same
 /// DXBC: a 16-step `loop` of `sincos` and `gather4`, the noise by `frc`).
+///
+/// The shadow pass records its draws through the same `Mesh_RecordDraw` and
+/// replays them through `Cmd00_DrawIndexed`, earlier in the frame than the
+/// main pass; `Shader_SelectSlotVariant` (0x1401c08d0) swaps each draw's
+/// program slot for a shadow one, a skinned draw's for `shdb_vv` or
+/// `shdbu_vv`. Such a draw binds the main pass's vertex and index buffers,
+/// its 88-byte vertex, the world matrix at the start of cb0 and the bone
+/// palette as cb1. At mp1131 (leader at 108.76, -1350.5), every skinned
+/// draw of the main pass, 65 to 67, had a shadow-pass draw of the same mesh
+/// and world matrix, bit for bit, in each frame of a stepped swing, skill
+/// or crossing (a harness count per frame). At mp1116 (904.12, -1366.69)
+/// 26 of 70 had none: five fishing-spot signs and distant monsters, which
+/// the shadow pass leaves out or draws with a world matrix a few
+/// thousandths of a unit apart.
 ///
 /// # Why it works
 ///
@@ -1444,54 +1562,37 @@ pub fn after_main_pass(renderer: usize) {
 /// of the columns for u and v before the divide is that direction for this
 /// projective matrix as well. Everything else keeps the real shadow map.
 ///
-/// A character's draw, one of a skinned vertex shader whose mesh the scene's
-/// skinned instance holds, reads a second mask the same pass writes, and
-/// never starts the pass itself. The skinned families (`00`, `15`, `17`,
-/// `35`, `110` with `b`, `ub` or `v`) hold the shadow matrix where the static
-/// ones do,
-/// with its depth translation lowered by `CHARACTER_LIFT`; a draw whose
-/// matrix is not the pass's lowered by that much, a character an event
-/// lifted by its own offset, keeps the game's map. The trace casts a second
-/// eye ray at the skinned instance alone, up to the static hit, and from a
-/// character's surface a sun ray that the static meshes and the leaves
-/// block as anywhere else, and the other characters' meshes too: every
-/// skinned draw carries the number of its character, the draws that share
-/// one world matrix (a body, its hair, its weapon), and a ray leaving a
-/// character passes that character's own triangles. So no hair card, limb
-/// or last frame's pose of the same body shadows it; its shadow on itself
-/// is the map's share, read `CHARACTER_LIFT` nearer the sun as the game
-/// reads it. The scene poses the characters as the last HBAO+ command saw
-/// them, a frame before the draw, and the mask is traced through the draw's
-/// camera, so a character that has moved since is not where its samples
-/// are. Its draw's mapping therefore starts with the inverse of its world
-/// matrix times the one the scene holds its mesh with: each point of the
-/// body reads the mask where that point was on screen in the scene's pose,
-/// its own sample, however the camera moved and the world matrix with it. A
-/// draw keeps the game's map where the nearest held draw of its mesh lies
-/// over a metre away (a warp, or another character sharing the mesh), or
-/// where its place then falls off the mask or behind the eye while its
-/// place now is on it. What is left is what moved on the body by its bones,
-/// a limb or a weapon in a swing, and in a skill the whole body, whose
-/// world matrix stays put, and what something hid then. A one-handed club
-/// drawn out at a swing's first step is not in the held pose at all, and
-/// reads places up to 90 samples from the body's (8K target, mp1131 at
-/// 109.7, -1349.8, yaw 135): the static surface's visibility there, the
-/// grass shadows on the ground, darkened it for that frame. So an empty
-/// sample takes its nearest character sample within 128 samples, found
-/// across then down. Within 16 it takes that sample's values, the same part
-/// a little off its outline. Farther, the part reading it may be another,
-/// somewhere on the texel's eye ray in front of the static surface, and it
-/// is lit where either of two answers is: the static surface's visibility
-/// with the characters' shadows taken out of its sun ray (on a facet at a
-/// grazing angle to the sun the map's answer, which holds them), dark under
-/// that club where grass shades the ground, and the shadow map's, read
-/// `CHARACTER_LIFT` nearer the sun as the game reads it for a character, at
-/// eight depths within a metre of the sample's and in front of the static
-/// surface, dark where the body's own shadow fills the air before it with
-/// the sun behind (a skill's spinning club at the same place). Where no
-/// character sample lies within 128, the texel holds that first answer. A
-/// sample is of where the body was a frame ago, so a shadow edge it walks
-/// through crosses it one frame late.
+/// A character's draw, one of a skinned vertex shader, reads a second mask
+/// the same pass writes, and never starts the pass itself. The skinned
+/// families (`00`, `15`, `17`, `35`, `110` with `b`, `ub` or `v`) hold the
+/// shadow matrix where the static ones do, with its depth translation
+/// lowered by `CHARACTER_LIFT`; a draw whose matrix is not the pass's
+/// lowered by that much, a character an event lifted by its own offset,
+/// keeps the game's map. The characters are traced as the frame draws them:
+/// the shadow pass's skinned draws of the frame, kept by the Present count
+/// they saw, are skinned with their palettes into a bottom level of the
+/// mask pass's own, in the scene's view space, and a one-instance top level
+/// holds it; the scene's skinned instance, posed as the last HBAO+ command
+/// saw the characters, a frame before, is left out of every sun ray. Each
+/// of the two pass slots skins into its own levels, rebuilt once its last
+/// pass is done. A draw reads the characters' mask only where those levels
+/// hold its mesh with its world matrix, bit for bit, and keeps the game's
+/// map otherwise. The static receivers' sun rays meet the characters there
+/// too, so their shadows on the ground are of the frame's pose. The trace
+/// casts a second eye ray at the characters alone, up to the static hit,
+/// and from a character's surface a sun ray that the static meshes and the
+/// leaves block as anywhere else, and the other characters' meshes too:
+/// every skinned draw carries the number of its character, the draws that
+/// share one world matrix (a body, its hair, its weapon), and a ray leaving
+/// a character passes that character's own triangles. So no hair card or
+/// limb of the same body shadows it; its shadow on itself is the map's
+/// share, read `CHARACTER_LIFT` nearer the sun as the game reads it. The
+/// samples lie on a grid coarser than the target, so the blur spreads each
+/// character sample up to 16 samples outward over the empty ones, and where
+/// a texel still has none, away from any character, the encode writes the
+/// static surface's visibility behind with the characters taken out of its
+/// sun ray (on a facet at a grazing angle to the sun the map's answer,
+/// which holds them).
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";

@@ -649,7 +649,7 @@ impl Tracer {
         let record_usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
         let records = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * size_of::<LeafRecord>() as u64, record_usage, false)?;
         let timing = Timing::new(&instance, d, vk_.physical_device, vk_.queue_family);
-        let skins = skin::Skins::new(d)?;
+        let skins = skin::Skins::new(d, "main pass")?;
         Ok(Tracer {
             device,
             accel,
@@ -1306,18 +1306,18 @@ impl Tracer {
         let out = self.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
         let mut count = 0u32;
         // The skinned meshes, already in view space; without a view there are no
-        // draws. Two-sided, as some of them, such as cloth, show both faces.
-        if let Some(address) = self.skins.prepare(&d, &accel, &self.memory, skinned, &camera.view.unwrap_or_default())? {
-            let instance = vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
-                instance_custom_index_and_mask: vk::Packed24_8::new(SKINNED_INDEX, SKINNED_MASK),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-                    0,
-                    vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
-                ),
-                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: address },
-            };
-            unsafe { out.write(instance) };
+        // draws.
+        // The mask and water passes queued since the last traced frame may
+        // still trace the bottom level.
+        let prepared = self.skins.prepare(&d, &accel, &self.memory, skinned, &camera.view.unwrap_or_default(), &|| settle_tracing(&d))?;
+        #[cfg(feature = "autotest")]
+        {
+            let (draws, vertices) = self.skins.laid_out();
+            skin::LAST_SKINNED.store(draws, Relaxed);
+            skin::LAST_SKIN_VERTICES.store(vertices, Relaxed);
+        }
+        if let Some(address) = prepared {
+            unsafe { out.write(skin::instance(address)) };
             count = 1;
         }
         #[cfg(feature = "autotest")]

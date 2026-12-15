@@ -99,8 +99,8 @@ pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 #[cfg(feature = "autotest")]
 pub static TEST_HOLD_SCENE: AtomicBool = AtomicBool::new(false);
 /// For the test harness, the last frame's draws with its own view against
-/// the scene its shadow mask traced: the skinned ones, those of them the
-/// scene holds with another world matrix or palette or not at all, and the
+/// the scene its shadow mask traced: the skinned ones, those of them whose
+/// mesh and world matrix the characters it traced do not hold, and the
 /// static ones whose mesh the scene holds only at other places.
 #[cfg(feature = "autotest")]
 pub static LAST_LAG: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
@@ -672,7 +672,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
                 let skinned = own().filter(|draw| draw.bones.is_some());
                 let moved = own().filter(|draw| draw.bones.is_none() && draw.group.is_none() && !draw.foliage);
                 let moved = moved.filter(|draw| !t.kept.contains_key(&draw.instance()) && t.kept.keys().any(|(key, _)| *key == draw.key()));
-                let lag = [skinned.clone().count(), skinned.filter(|draw| t.skins.posed_otherwise(draw)).count(), moved.count()];
+                let lag = [skinned.clone().count(), skinned.filter(|draw| !shadow::holds(draw.key(), &draw.matrices[..16])).count(), moved.count()];
                 for (last, n) in LAST_LAG.iter().zip(lag) {
                     last.store(n as u32, Relaxed);
                 }
@@ -693,6 +693,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             {
                 tracer.kept.clear();
                 tracer.skins.release();
+                shadow::release_characters();
                 let dead = tracer.dead.len();
                 tracer.evict_freed();
                 tracer.dead_untraced |= tracer.dead.len() > dead;

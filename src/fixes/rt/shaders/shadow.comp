@@ -4,7 +4,6 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "leaf.glsl"
-#include "mask.glsl"
 
 // Traces the sun's visibility on a grid over the game's target, at a share
 // of its pixels, for the blur and the encode passes that turn it into the
@@ -24,11 +23,14 @@
 // set by its occluders' distance the same way, so the shadows of the
 // casters only the map holds soften alike.
 //
-// The characters, the scene's skinned meshes, get samples of their own, in
-// a second image, for the mask their draws read: where the eye's ray meets
-// one before the static surface, the sun ray leaves from it. The static
-// meshes and the leaves block that ray as they do any other, and so does
-// every skinned mesh but those of the character itself, told by the group
+// The characters are traced as the frame draws them, from the shadow pass's
+// skinned meshes in a scene of their own; the static scene's skinned
+// instance, of the frame before, is left out of every ray. The static
+// surfaces' sun rays meet the characters there. The characters get samples
+// of their own, in a second image, for the mask their draws read: where
+// the eye's ray meets one before the static surface, the sun ray leaves
+// from it. The static meshes and the leaves block that ray as they do any
+// other, and so does every character but the one itself, told by the group
 // its mesh is in: a body's own triangles, its hair cards among them, never
 // shadow it. Its shadow from itself is the map's share, read as deep as
 // the game reads the map for a character. Elsewhere the image holds no
@@ -39,20 +41,52 @@
 // keeps the map's answer, that shadow included.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 2) uniform sampler2D shadowMap;
+// The characters as the frame draws them: one skinned instance.
+layout(binding = 7) uniform accelerationStructureEXT posed;
 // Visibility of the sun (0 or 1, or the share the shadow map leaves lit by
 // casters the scene does not hold), the penumbra's gaussian width in
 // samples (0 where the shadow map's answer stands alone), the view depth (0
 // where no surface is hit), and the shadow map's share where its answer
 // stands alone (1 elsewhere, where it is in the visibility instead).
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
-// The same for the characters; where the eye's ray meets none, depth 0, the
-// static surface's visibility without the characters' shadows (the map's
-// answer, with them, on a facet at a grazing angle to the sun) and, in place
-// of the width, its view depth (0 where no surface is hit).
+// The same for the characters; where the eye's ray meets none, depth 0 and
+// the static surface's visibility without the characters' shadows (the
+// map's answer, with them, on a facet at a grazing angle to the sun).
 layout(binding = 6, rgba16f) uniform writeonly image2D characters;
-// The group of each of the skinned instance's geometries: the character it
-// is part of.
+// The group of each of the characters' geometries: the character it is
+// part of.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Groups { uint g[]; };
+// The group no character is in.
+const uint NO_GROUP = 0xffffffffu;
+
+// Matrices are the game's row-vector ones, which GLSL's column-major mat4
+// reads as their transposes, so a point p maps as m * p here.
+layout(push_constant) uniform Params {
+    // NDC and depth of the camera drawing to the scene's space, the view
+    // space the scene was built in.
+    mat4 unproject;
+    // The scene's space to the shadow map's UV and depth.
+    mat4 toShadow;
+    // Toward the sun, in the scene's space; w the penumbra's width in
+    // samples per unit of blocker distance at unit view depth.
+    vec4 light;
+    // The eye, in the scene's space; w how much nearer the sun, in the
+    // shadow map's depth before the divide, the game reads the map for a
+    // point on a character.
+    vec4 eye;
+    // 1 where the characters' samples are traced, else 0; the width and
+    // height of the game's target in pixels, and the receivers' shadow
+    // filter value (float bits).
+    uvec4 info;
+    // The device address of the scene's leaf records, one per leaf instance
+    // at its custom index; zero keeps the leaves out of the rays.
+    uvec2 records;
+    // The device address of the groups of the characters' geometries, one
+    // per geometry at its index; zero where there are no characters, whose
+    // scene is then not read.
+    uvec2 groups;
+};
 
 // The least cosine between a facet's normal and the sun for its own ray.
 const float GRAZING = 0.1;
@@ -61,16 +95,83 @@ const float GRAZING = 0.1;
 // own filtering of the shadow map at the game's soft setting.
 const float LEAST_WIDTH = 1.0;
 const float MOST_WIDTH = 3.0;
+// The widest spiral filter value the shadow map is read with, for the
+// casters only it holds: a radius of 3.2 of its texels, against the 8 of
+// the game's widest setting, 10.
+const float FOREIGN = 4.0;
 
-// Whether a skinned mesh of another group than `own` blocks the ray from
+// How many of the four texels around uv occlude depth z; adds to held the
+// tap's offset and their depths, times that count, and the count.
+float occluding(vec2 uv, float z, vec2 offset, inout vec4 held) {
+    vec4 texels = textureGather(shadowMap, uv, 0);
+    vec4 occluders = vec4(greaterThanEqual(vec4(z), texels));
+    float count = dot(occluders, vec4(1.0));
+    held += vec4(offset * count, dot(occluders, texels), count);
+    return count;
+}
+
+// The share of the point the game's shadow map leaves lit, as the
+// receivers' pixel shaders work it out: occluded where z - 0.0005 >= texel,
+// faded out within 0.05 of the map's edges; filter 0 gathers once, 1 five
+// times a texel apart, larger values 16 times on a spiral that widens with
+// the value, capped at FOREIGN, which they turn per pixel by interleaved
+// gradient noise and this does not, so the share is smooth across the
+// screen for the blur. s is the point in the map; held the occluding
+// texels' mean offset from it and mean depth, and their count. The point is
+// tested `lift` nearer the sun in the map's depth before the divide.
+float mapLit(vec3 hit, float lift, out vec3 s, out vec4 held) {
+    vec4 shadow = toShadow * vec4(hit, 1.0);
+    s = shadow.xyz / shadow.w;
+    held = vec4(0.0);
+    vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
+    float z = s.z - 0.0005 - lift / shadow.w;
+    float filterValue = uintBitsToFloat(info.w);
+    float occluded = 0.0;
+    if (filterValue == 0.0) {
+        occluded = occluding(s.xy, z, vec2(0.0), held);
+    } else if (filterValue == 1.0) {
+        float d = 1.0 / float(textureSize(shadowMap, 0).x);
+        occluded = 0.2 * (occluding(s.xy, z, vec2(0.0), held) + occluding(s.xy + vec2(-d, -d), z, vec2(-d, -d), held)
+            + occluding(s.xy + vec2(-d, d), z, vec2(-d, d), held) + occluding(s.xy + vec2(d, -d), z, vec2(d, -d), held)
+            + occluding(s.xy + vec2(d, d), z, vec2(d, d), held));
+    } else {
+        float radius = 0.000033 * min(filterValue, FOREIGN);
+        for (int i = 0; i < 16; i++) {
+            float a = float(i) * 2.4;
+            vec2 offset = radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a));
+            occluded += occluding(s.xy + offset, z, offset, held);
+        }
+        occluded *= 0.0625;
+    }
+    if (held.w > 0.0) {
+        held.xyz /= held.w;
+    }
+    return 1.0 - occluded * fade.x * fade.y;
+}
+
+// Whether a character of another group than `own` blocks the ray from
 // `origin` toward the sun between `from` and `to` along it, and how far
-// along the nearest such one lies. Every skinned triangle the ray crosses
-// is a candidate, and the answer is kept from the candidates themselves.
+// along the nearest such one lies; none where there are no characters.
+// With `own` NO_GROUP every character counts, and the nearest hit is the
+// answer; otherwise every skinned triangle the ray crosses is a candidate,
+// and the answer is kept from the candidates themselves.
 bool others(vec3 origin, float from, float to, uint own, out float t) {
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, SKINNED_INSTANCES, origin, from, light.xyz, to);
-    bool blocked = false;
     t = to;
+    if (groups == uvec2(0u)) {
+        return false;
+    }
+    rayQueryEXT q;
+    if (own == NO_GROUP) {
+        rayQueryInitializeEXT(q, posed, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, origin, from, light.xyz, to);
+        while (rayQueryProceedEXT(q)) {}
+        bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        if (hit) {
+            t = rayQueryGetIntersectionTEXT(q, true);
+        }
+        return hit;
+    }
+    rayQueryInitializeEXT(q, posed, gl_RayFlagsNoOpaqueEXT, SKINNED_INSTANCES, origin, from, light.xyz, to);
+    bool blocked = false;
     while (rayQueryProceedEXT(q)) {
         if (Groups(groups).g[rayQueryGetIntersectionGeometryIndexEXT(q, false)] != own) {
             blocked = true;
@@ -84,7 +185,7 @@ bool others(vec3 origin, float from, float to, uint own, out float t) {
 // `depth` deep in the view, with facet normal `n` turned to face the eye.
 // On a character, `own` is its group; -1 on a static surface, and -2 on
 // one for the scene without its characters and the map's share, which holds
-// their shadows. `byCharacter` is whether a skinned mesh is what shadows it.
+// their shadows. `byCharacter` is whether a character is what shadows it.
 vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter) {
     bool character = own >= 0;
     byCharacter = false;
@@ -116,9 +217,10 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
     // caster: the map's shadow there is the leaf's own, which the scene casts.
     bool leaves = records != uvec2(0u);
     bool owned = false;
-    // The whole triangles that block a ray: for a character's, the static
-    // meshes', as `others` finds the skinned ones.
-    uint solid = own == -1 ? SOLID_INSTANCES : STATIC_INSTANCES;
+    // The static meshes' triangles block a ray whole; `others` finds the
+    // characters, none for the scene without them, and on a character only
+    // those of other groups.
+    uint skip = own >= 0 ? uint(own) : NO_GROUP;
     // Off the surface by more than the hit's error at this distance; the
     // nearest blocker, whose distance sets the penumbra's width. A
     // character's facet turned from the sun is left toward the sun instead,
@@ -126,7 +228,7 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
     // under the ground.
     rayQueryEXT sun;
     vec3 origin = hit + (character && dot(n, light.xyz) <= 0.0 ? light.xyz : n) * (0.02 + 0.002 * t);
-    rayQueryInitializeEXT(sun, scene, gl_RayFlagsNoneEXT, leaves ? solid | LEAF_INSTANCES : solid, origin, 0.0, light.xyz, 1.0e4);
+    rayQueryInitializeEXT(sun, scene, gl_RayFlagsNoneEXT, leaves ? STATIC_INSTANCES | LEAF_INSTANCES : STATIC_INSTANCES, origin, 0.0, light.xyz, 1.0e4);
     while (rayQueryProceedEXT(sun)) {
         // A one-sided leaf whose front the ray meets has its back to the
         // sun: the game's shadow pass culls it, so it casts nothing.
@@ -143,13 +245,11 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
         }
     }
     bool blocked = rayQueryGetIntersectionTypeEXT(sun, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-    float blocker = 0.0;
-    if (blocked) {
-        blocker = rayQueryGetIntersectionTEXT(sun, true);
-        byCharacter = rayQueryGetIntersectionInstanceCustomIndexEXT(sun, true) == SKINNED_INDEX;
-    } else if (character) {
-        blocked = others(origin, 0.0, 1.0e4, uint(own), blocker);
-        byCharacter = blocked;
+    float blocker = blocked ? rayQueryGetIntersectionTEXT(sun, true) : 1.0e4;
+    float closer;
+    if (own != -2 && others(origin, 0.0, blocker, skip, closer)) {
+        blocked = byCharacter = true;
+        blocker = closer;
     }
     if (blocked) {
         // The scene's own shadow: the map's edge of the same caster would
@@ -178,12 +278,12 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
         vec3 from = origin + aside + n * max(-dot(aside, n), 0.0);
         rayQueryEXT beside;
         rayQueryInitializeEXT(beside, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-            leaves ? solid | LEAF_INSTANCES : solid, from, max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
+            leaves ? STATIC_INSTANCES | LEAF_INSTANCES : STATIC_INSTANCES, from, max(tOcc - margin, 0.0), light.xyz, tOcc + margin);
         while (rayQueryProceedEXT(beside)) {}
         bool spilt = rayQueryGetIntersectionTypeEXT(beside, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-        if (!spilt && character) {
+        if (!spilt && own != -2) {
             float unused;
-            spilt = others(from, max(tOcc - margin, 0.0), tOcc + margin, uint(own), unused);
+            spilt = others(from, max(tOcc - margin, 0.0), tOcc + margin, skip, unused);
         }
         if (spilt) {
             lit = 1.0;
@@ -205,17 +305,18 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
 // The static surface's sample at `ndc`, and in `character` the sample of
 // the character in front of it, if any.
 vec4 trace(vec2 ndc, out vec4 character) {
-    vec3 dir = rayDir(ndc);
-    vec3 forward = rayDir(vec2(0.0));
+    vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
+    vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
+    vec4 centre = unproject * vec4(0.0, 0.0, 0.5, 1.0);
+    vec3 forward = normalize(centre.xyz / centre.w - eye.xyz);
     // From the near plane, at whichever end of the depth range it is: nearer,
     // the scene holds what the game's near plane clips away. Past the back
     // faces, as the game's rasterizer culls them: where the camera is behind
     // a mesh's shell, such as a cliff's around it, the game shows what lies
     // beyond, and the ray would stop on the shell's inside and take its
-    // shadow. Past the skinned meshes too: the static receivers read this
-    // sample, and the scene holds the characters where the last frame posed
-    // them, so a sample taken on one would give the ground it has just left,
-    // and the ground at its outline, the character's own shadow.
+    // shadow. Past the characters too: the static receivers read this
+    // sample, so one taken on a character would give the ground at its
+    // outline the character's own visibility.
     float near = 1.0e30;
     for (int i = 0; i < 2; i++) {
         vec4 p = unproject * vec4(ndc, float(i), 1.0);
@@ -235,9 +336,10 @@ vec4 trace(vec2 ndc, out vec4 character) {
     // The character the eye's ray meets before the static surface, through
     // either face, as some of its meshes show both.
     character = vec4(0.0);
-    if (groups != uvec2(0u)) {
+    bool samples = (info.x & 1u) != 0u;
+    if (samples) {
         rayQueryEXT c;
-        rayQueryInitializeEXT(c, scene, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, eye.xyz, near, dir, t);
+        rayQueryInitializeEXT(c, posed, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, eye.xyz, near, dir, t);
         while (rayQueryProceedEXT(c)) {}
         if (rayQueryGetIntersectionTypeEXT(c, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
             float tc = rayQueryGetIntersectionTEXT(c, true);
@@ -263,10 +365,10 @@ vec4 trace(vec2 ndc, out vec4 character) {
         n = -n;
     }
     vec4 seen = shade(eye.xyz + dir * t, t, t * dot(dir, forward), n, -1, byCharacter);
-    if (groups != uvec2(0u) && character.b == 0.0) {
+    if (samples && character.b == 0.0) {
         bool unused;
         float bare = byCharacter ? shade(eye.xyz + dir * t, t, t * dot(dir, forward), n, -2, unused).x : min(seen.x, seen.a);
-        character = vec4(bare, seen.b, 0.0, 1.0);
+        character = vec4(bare, 0.0, 0.0, 1.0);
     }
     return seen;
 }
@@ -279,7 +381,7 @@ void main() {
     }
     vec4 character;
     imageStore(traced, px, trace(ndcOf(px, size), character));
-    if (groups != uvec2(0u)) {
+    if ((info.x & 1u) != 0u) {
         imageStore(characters, px, character);
     }
 }
