@@ -34,6 +34,10 @@ fn mouse_held_bit(code: i32) -> Option<u32> {
 /// `FUN_140012740` with the mouse buttons read as held when the caller
 /// passes held key bytes, and as up while another window is in front.
 unsafe extern "system" fn bound_key_down(input: usize, action: i32, keys: usize) -> i32 {
+    #[cfg(feature = "autotest")]
+    if keys != input + KEY_EDGES && super::autotest::action_down(action) {
+        return 1;
+    }
     let code = unsafe { read::<i32>(input + BINDINGS + action as usize * 4) };
     if let Some(held) = mouse_held_bit(code) {
         if !game_in_front() {

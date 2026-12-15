@@ -95,6 +95,16 @@ pub static TEST_NO_KEPT: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// For the test harness: logs the next frame's late-only static draws.
+/// For the test harness: whether the scene stays the one the last frame
+/// built, with no pass of the tracer's own.
+#[cfg(feature = "autotest")]
+pub static TEST_HOLD_SCENE: AtomicBool = AtomicBool::new(false);
+/// For the test harness, the last frame's draws with its own view against
+/// the scene its shadow mask traced: the skinned ones, those of them the
+/// scene holds with another world matrix or palette or not at all, and the
+/// static ones whose mesh the scene holds only at other places.
+#[cfg(feature = "autotest")]
+pub static LAST_LAG: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 #[cfg(feature = "autotest")]
 pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
 /// Whether the map changed since the last traced frame, which then empties
@@ -651,6 +661,28 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     } else {
         None
     };
+    #[cfg(feature = "autotest")]
+    {
+        DRAWS.with(|d| {
+            TRACER.with(|t| {
+                let (d, t) = (d.borrow(), t.borrow());
+                let Some(t) = t.as_ref() else { return };
+                let view = shared_view(&d);
+                let own = || d.iter().filter(|draw| view.is_none_or(|view| draw.matrices[16..32] == view));
+                let skinned = own().filter(|draw| draw.bones.is_some());
+                let moved = own().filter(|draw| draw.bones.is_none() && draw.group.is_none() && !draw.foliage);
+                let moved = moved.filter(|draw| !t.kept.contains_key(&draw.instance()) && t.kept.keys().any(|(key, _)| *key == draw.key()));
+                let lag = [skinned.clone().count(), skinned.filter(|draw| t.skins.posed_otherwise(draw)).count(), moved.count()];
+                for (last, n) in LAST_LAG.iter().zip(lag) {
+                    last.store(n as u32, Relaxed);
+                }
+            })
+        });
+        if TEST_HOLD_SCENE.load(Relaxed) {
+            DRAWS.with(|d| d.borrow_mut().clear());
+            return pass();
+        }
+    }
     let Some((target, work)) = work else {
         // Untraced, the captured draws, the kept instances and the cached
         // meshes would hold buffers the game frees.

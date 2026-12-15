@@ -139,7 +139,10 @@ unsafe extern "system" fn read_pad(input: usize, n: i32) -> u64 {
     if !game_in_front() {
         return 0;
     }
-    unsafe { READ_PAD.get().unwrap()(input, n) }
+    let read = unsafe { READ_PAD.get().unwrap()(input, n) };
+    #[cfg(feature = "autotest")]
+    let read = if n == 0 { read | u64::from(super::autotest::buttons()) } else { read };
+    read
 }
 
 /// `GetKeyState` and `GetAsyncKeyState`.

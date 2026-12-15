@@ -63,6 +63,17 @@
 //!   and with `pin [vx vy]` holds it there every frame, the spot moving at
 //!   that speed, until the next `actors`. `cap <fps>`: the frame cap, 0 none.
 //!   `freeze 0|1`: 1 runs no game step, so every frame draws the same moment.
+//! - `act <action> 0|1`: holds one of the game's input actions down, as its
+//!   bound key would; `binds` logs the actions' binding codes. `mask <bits>`:
+//!   button bits added to the pad merger's.
+//! - `tick <frames>`: frozen, lets the next frame's plan take that much
+//!   time, in 60 FPS frames, once: 1 runs one step.
+//! - `swing <name> <ticks> <frames> [x y w h]`: frozen, `ticks` times: one
+//!   `tick`, then the frame that draws it, traced as in play from the scene
+//!   of the frame before, three times over with that scene held: as the
+//!   build draws it (`_a`), with `shchars 0` (`_b`) and with the traced
+//!   shadows off (`_c`); then the same moment once the scene has caught up
+//!   (`_d`). Each `_a` logs how many of its draws the scene held elsewhere.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -114,6 +125,13 @@ static ON_MAIN: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 /// it, and how fast that spot moves along x and y, in metres a second,
 /// since when.
 static PINNED: Mutex<Option<Pin>> = Mutex::new(None);
+/// The input actions held down, and the button bits added to the pad
+/// merger's.
+static ACTIONS: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
+static BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// The input object in CGlobal, and its actions' binding codes.
+const INPUT: usize = 0x16b2d0;
+const BINDINGS: usize = 0x114;
 type Pin = (usize, [f32; 3], [f32; 2], std::time::Instant);
 
 /// `[CGlobal+0x172178]` is CGame; its scene state at +0x251bf0 is 0x20 in
@@ -377,6 +395,30 @@ static BURST: Mutex<Option<Burst>> = Mutex::new(None);
 static WRITTEN: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
 /// A pending shadow-map dump: the file and the side of the square around Adol.
 static SHADOW_DUMP: Mutex<Option<(PathBuf, u32)>> = Mutex::new(None);
+
+/// Whether the harness holds the input action `action` down.
+pub fn action_down(action: i32) -> bool {
+    ACTIONS.get(action as usize).is_some_and(|a| a.load(Relaxed))
+}
+
+/// The button bits the harness adds to the pad merger's.
+pub fn buttons() -> u32 {
+    BUTTONS.load(Relaxed)
+}
+
+/// A pending `swing`: the ticks left, each tick's length, and where the
+/// current tick stands: 0 the next Present starts one, 1 to 3 it shoots
+/// `_a`, `_b`, `_c`, 4 the scene catches up, 5 it shoots `_d`.
+struct Swing {
+    prefix: PathBuf,
+    region: Option<[u32; 4]>,
+    ticks: u32,
+    frames: f32,
+    done: u32,
+    phase: u8,
+}
+
+static SWING: Mutex<Option<Swing>> = Mutex::new(None);
 
 /// Whether the virtual keyboard holds `key` down.
 pub fn key_down(key: i32) -> bool {
@@ -686,6 +728,32 @@ fn execute(line: &str, shots: &Path) {
             sleep(120);
         }
         "wait" => sleep(arg(0, 0)),
+        "act" => ACTIONS[(arg(0, 0) as usize).min(63)].store(arg(1, 1) == 1, Relaxed),
+        "mask" => BUTTONS.store(arg(0, 0) as u32, Relaxed),
+        "binds" => {
+            let codes: [i32; 48] = match CGLOBAL.load(Relaxed) {
+                0 => return,
+                cglobal => unsafe { read(cglobal + INPUT + BINDINGS) },
+            };
+            log(&format!("autotest: binding codes by action: {codes:x?}"));
+        }
+        "tick" => {
+            let frames = args.first().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
+            super::fixed_step::TICK.store(frames.to_bits(), Relaxed);
+            sleep(100);
+        }
+        "swing" => {
+            let region = (args.len() >= 7).then(|| [3, 4, 5, 6].map(|i| arg(i, 0) as u32));
+            let frames = args.get(2).and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
+            let Some(prefix) = in_shots(shots, args.first().copied().unwrap_or("swing")) else { return };
+            *SWING.lock().unwrap() = Some(Swing { prefix, region, ticks: arg(1, 1).clamp(1, 64) as u32, frames, done: 0, phase: 0 });
+            for _ in 0..6000 {
+                sleep(20);
+                if SWING.lock().unwrap().is_none() {
+                    break;
+                }
+            }
+        }
         "shadowmap" => {
             let Some(path) = in_shots(shots, args.first().copied().unwrap_or("shadow")) else { return };
             let path = path.with_extension("raw");
@@ -1051,16 +1119,41 @@ pub fn present(chain: *mut c_void) {
             Err(e) => log_error(&format!("autotest: shadow map dump failed: {e}")),
         }
     }
+    let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&chain) }) else { return };
+    swing(chain);
     let mut burst = BURST.lock().unwrap();
     let Some(b) = burst.as_mut() else { return };
-    let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&chain) }) else { return };
-    let result: windows::core::Result<()> = (|| unsafe {
+    let result: windows::core::Result<()> = (|| {
+        b.staged.push(staged(chain, b.region)?);
+        if b.staged.len() < b.frames {
+            return Ok(());
+        }
+        let mut written = WRITTEN.lock().unwrap();
+        for (i, staged) in b.staged.iter().enumerate() {
+            let name = format!("{}_{i:02}.bmp", b.prefix.display());
+            if let Some(bitmap) = bitmap(staged)? {
+                written.push((PathBuf::from(name), bitmap));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log_error(&format!("autotest: screenshot failed: {e}"));
+        *burst = None;
+    } else if burst.as_ref().is_some_and(|b| b.staged.len() >= b.frames) {
+        *burst = None;
+    }
+}
+
+/// A CPU-readable copy of `region` of the back buffer, or of all of it.
+fn staged(chain: &IDXGISwapChain, region: Option<[u32; 4]>) -> windows::core::Result<ID3D11Texture2D> {
+    unsafe {
         let buffer: ID3D11Texture2D = chain.GetBuffer(0)?;
         let device = buffer.GetDevice()?;
         let context = device.GetImmediateContext()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         buffer.GetDesc(&mut desc);
-        let [x, y, w, h] = b.region.unwrap_or([0, 0, desc.Width, desc.Height]);
+        let [x, y, w, h] = region.unwrap_or([0, 0, desc.Width, desc.Height]);
         let (w, h) = (w.min(desc.Width.saturating_sub(x)), h.min(desc.Height.saturating_sub(y)));
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: w,
@@ -1078,31 +1171,90 @@ pub fn present(chain: *mut c_void) {
         let staging = staging.unwrap();
         let region = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
         context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &buffer, 0, Some(&region));
-        b.staged.push(staging);
-        if b.staged.len() < b.frames {
-            return Ok(());
-        }
-        let mut written = WRITTEN.lock().unwrap();
-        for (i, staged) in b.staged.iter().enumerate() {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(staged, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let rows = std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * h) as usize);
-            let bitmap = bmp(rows, mapped.RowPitch as usize, w as usize, h as usize, desc.Format);
-            context.Unmap(staged, 0);
-            let name = format!("{}_{i:02}.bmp", b.prefix.display());
-            match bitmap {
-                Some(bitmap) => written.push((PathBuf::from(name), bitmap)),
-                None => log_error(&format!("autotest: back buffer format {:?} not supported", desc.Format)),
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        log_error(&format!("autotest: screenshot failed: {e}"));
-        *burst = None;
-    } else if burst.as_ref().is_some_and(|b| b.staged.len() >= b.frames) {
-        *burst = None;
+        Ok(staging)
     }
+}
+
+/// The bitmap file of a [`staged`] copy; `None`, logged, for a format
+/// [`bmp`] does not know.
+fn bitmap(staged: &ID3D11Texture2D) -> windows::core::Result<Option<Vec<u8>>> {
+    unsafe {
+        let context = staged.GetDevice()?.GetImmediateContext()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        staged.GetDesc(&mut desc);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(staged, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let rows = std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * desc.Height) as usize);
+        let bitmap = bmp(rows, mapped.RowPitch as usize, desc.Width as usize, desc.Height as usize, desc.Format);
+        context.Unmap(staged, 0);
+        if bitmap.is_none() {
+            log_error(&format!("autotest: back buffer format {:?} not supported", desc.Format));
+        }
+        Ok(bitmap)
+    }
+}
+
+/// One Present of a pending `swing`. The frame just drawn is the one the
+/// last Present's settings asked for: a tick stored here is planned right
+/// after this Present and drawn by the next frame, whose scene build the
+/// hold stored with it skips, so that frame and the two after it trace the
+/// scene of the frame before the tick.
+fn swing(chain: &IDXGISwapChain) {
+    use super::rt::view::{LAST_LAG, TEST_HOLD_SCENE, shadow};
+    let mut pending = SWING.lock().unwrap();
+    let Some(s) = pending.as_mut() else { return };
+    let shoot = |s: &Swing, mode: &str| {
+        let path = PathBuf::from(format!("{}_{:02}_{mode}.bmp", s.prefix.display(), s.done));
+        match staged(chain, s.region).and_then(|copy| bitmap(&copy)) {
+            Ok(Some(bytes)) => {
+                if let Err(e) = std::fs::write(&path, bytes) {
+                    log_error(&format!("autotest: cannot write {}: {e}", path.display()));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log_error(&format!("autotest: screenshot failed: {e}")),
+        }
+    };
+    match s.phase {
+        0 => {
+            if s.done == s.ticks {
+                *pending = None;
+                return;
+            }
+            super::fixed_step::TICK.store(s.frames.to_bits(), Relaxed);
+            TEST_HOLD_SCENE.store(true, Relaxed);
+        }
+        1 => {
+            shoot(s, "a");
+            let [skinned, posed, moved] = LAST_LAG.each_ref().map(|n| n.load(Relaxed));
+            log(&format!(
+                "autotest: swing {} tick {}: {posed} of {skinned} skinned draws posed otherwise than the traced scene holds them, {moved} static draws moved",
+                s.prefix.file_name().unwrap_or_default().to_string_lossy(),
+                s.done
+            ));
+            shadow::TEST_NO_CHARACTERS.store(true, Relaxed);
+        }
+        2 => {
+            shoot(s, "b");
+            shadow::TEST_NO_CHARACTERS.store(false, Relaxed);
+            shadow::test_switch(false);
+        }
+        3 => {
+            shoot(s, "c");
+            shadow::test_switch(true);
+            TEST_HOLD_SCENE.store(false, Relaxed);
+        }
+        4 => {}
+        _ => {
+            shoot(s, "d");
+            let [skinned, posed, moved] = LAST_LAG.each_ref().map(|n| n.load(Relaxed));
+            if posed + moved != 0 {
+                log(&format!("autotest: swing tick {}: the scene has not caught up: {posed} of {skinned} skinned, {moved} static", s.done));
+            }
+            s.done += 1;
+        }
+    }
+    s.phase = (s.phase + 1) % 6;
 }
 
 /// Writes the 24-bit depth of the shadow map, one little-endian `u32` per

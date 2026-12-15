@@ -147,6 +147,12 @@ pub static TEST_NO_LEAVES: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_NO_CHARACTERS: AtomicBool = AtomicBool::new(false);
 
+/// For the test harness: switches the traced shadows, as Numpad 2 does.
+#[cfg(feature = "autotest")]
+pub fn test_switch(on: bool) {
+    TRACED.store(on, Relaxed);
+}
+
 /// Whether the characters read a traced mask.
 fn characters() -> bool {
     #[cfg(feature = "autotest")]

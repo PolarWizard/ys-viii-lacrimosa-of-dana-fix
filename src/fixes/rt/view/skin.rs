@@ -374,6 +374,13 @@ impl Skins {
         Some(std::array::from_fn(|i| draw.matrices[i]))
     }
 
+    /// For the test harness: whether the bottom level holds no draw of
+    /// `draw`'s mesh with its world matrix and bone palette.
+    #[cfg(feature = "autotest")]
+    pub(super) fn posed_otherwise(&self, draw: &Draw) -> bool {
+        !self.held.iter().any(|held| held.key() == draw.key() && held.matrices[..16] == draw.matrices[..16] && held.bones == draw.bones)
+    }
+
     /// The device address of the geometries' groups; 0 while the bottom
     /// level holds no draw.
     pub(super) fn groups(&self) -> vk::DeviceAddress {
