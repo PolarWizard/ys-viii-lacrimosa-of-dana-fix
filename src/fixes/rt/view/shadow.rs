@@ -1,9 +1,10 @@
 //! Sun shadows on the traced scene's surfaces through the game's own pixel
 //! shaders: for each static receiver the game draws, and each character the
-//! shadow pass drew, its shadow input is swapped for a screen-space mask
-//! that Vulkan traces, softens by the blockers' distance and encodes before
-//! the draw; the characters read a mask of their own. On from the config;
-//! in builds with developer keys Numpad 2 switches it.
+//! shadow pass drew that the game draws with its usual lift, its shadow
+//! input is swapped for a screen-space mask that Vulkan traces, softens by
+//! the blockers' distance and encodes before the draw; the characters read a
+//! mask of their own. On from the config; in builds with developer keys
+//! Numpad 2 switches it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -73,16 +74,23 @@ const FILTER_MODE: usize = 0x2c;
 const PS_LEAST: usize = 0x60;
 
 /// How much nearer the sun, in the shadow map's depth before the divide, the
-/// game reads the map for a character than for the other receivers: setting
-/// a draw's vertex constants, `Material_SetShaderConstants` (0x140308e50)
-/// lowers the shadow matrix's depth translation by 2 (offset + 0.22) at
-/// `ys8.exe+0x309170` to `+0x3091a4` while the scene constants (0x1406cb660)
-/// have +0x48 clear and +0x4c set. `ArgBase_DrawAllObjects` (0x1402744f0)
-/// sets +0x4c around the objects' draws and puts each character's own +0x8f8
-/// at +0x50, the offset, before its draw (0x1402745b9). The offset is 0
-/// unless an event script sets it (`SetShadowOffsetChr`), so the lift is
-/// 0.44, about 58 cm along the light on a field map: a body is shadowed by
-/// itself only from farther than that.
+/// game reads the map for a character than for the other receivers, where it
+/// lifts one: setting a draw's vertex constants, `Material_SetShaderConstants`
+/// (0x140308e50) lowers the shadow matrix's depth translation by
+/// 2 (offset + 0.22) at `ys8.exe+0x309170` to `+0x3091a4`. That code is the
+/// default case of its switch on the draw's program slot (0x1403090e5),
+/// and it runs only for a draw whose parameters hold flag 0x8000 at +0x48
+/// (0x140308f49) or whose slot is 0x0a, 0x0e, 0x12 or 0x37 (the bit set
+/// 0x80000000044400, 0x140308f62), and only while the scene constants
+/// (0x1406cb660) have +0x48 clear and +0x4c set; any other draw goes on
+/// unlifted (0x1403090e9). `ArgBase_DrawAllObjects` (0x1402744f0) sets +0x4c
+/// around the objects' draws and puts each character's own +0x8f8 at +0x50,
+/// the offset, before its draw (0x1402745b9). The offset is 0 unless an
+/// event script sets it (`SetShadowOffsetChr`), so the lift is 0.44, about
+/// 58 cm along the light on a field map: a body is shadowed by itself only
+/// from farther than that. At the Baja Tower moat (mp6326) every character
+/// is drawn unlifted, its shadow matrix the static receivers' own and its
+/// offset 0, so one of those conditions fails there.
 const CHARACTER_LIFT: f32 = 0.44;
 
 /// How far apart, in the shadow map's depth before the divide, two depth
@@ -1475,9 +1483,9 @@ pub fn after_main_pass(renderer: usize) {
 /// draw of the main pass, 65 to 67, had a shadow-pass draw of the same mesh
 /// and world matrix, bit for bit, in each frame of a stepped swing, skill
 /// or crossing (a harness count per frame). At mp1116 (904.12, -1366.69)
-/// 26 of 70 had none: five fishing-spot signs and distant monsters, which
-/// the shadow pass leaves out or draws with a world matrix a few
-/// thousandths of a unit apart.
+/// 21 of 65 had none, all of them distant monsters the shadow pass does not
+/// draw, and none had a shadow-pass draw of its mesh within 0.1 of its
+/// world matrix.
 ///
 /// # Why it works
 ///
@@ -1636,19 +1644,21 @@ pub fn after_main_pass(renderer: usize) {
 /// the same pass writes, and never starts the pass itself. The skinned
 /// families (`00`, `15`, `17`, `35`, `110` with `b`, `ub` or `v`) hold the
 /// shadow matrix where the static ones do, with its depth translation
-/// lowered by `CHARACTER_LIFT`; a draw whose matrix is not the pass's
-/// lowered by that much, a character an event lifted by its own offset,
-/// keeps the game's map. The characters are traced as the frame draws them:
-/// the shadow pass's skinned draws of the frame, kept by the Present count
-/// they saw, are skinned with their palettes into a bottom level of the
-/// mask pass's own, in the scene's view space, and a one-instance top level
-/// holds it; the scene's skinned instance, posed as the last HBAO+ command
-/// saw the characters, a frame before, is left out of every sun ray. A mask
-/// is read only by draws of the frame it was traced for: while the camera
-/// stands still, the late passes of one frame and the main pass of the next
-/// draw with the same one, and the main pass traces anew rather than read
-/// the late passes' poses. Each of the two pass slots skins into its own
-/// levels, rebuilt once its last pass is done. A draw reads the characters' mask only where those levels
+/// lowered by `CHARACTER_LIFT` where the game lifts it. A draw whose matrix
+/// is not the pass's lowered by that much keeps the game's map: one whose
+/// character an event gave a shadow offset of its own, or one the game
+/// draws without the lift, as at the Baja Tower moat. The characters are
+/// traced as the frame draws them: the shadow pass's skinned draws of the
+/// frame, kept by the Present count they saw, are skinned with their
+/// palettes into a bottom level of the mask pass's own, in the scene's view
+/// space, and a one-instance top level holds it; the scene's skinned
+/// instance, posed as the last HBAO+ command saw the characters, a frame
+/// before, is left out of every sun ray. A mask is read only by draws of the
+/// frame it was traced for: while the camera stands still, the late passes
+/// of one frame and the main pass of the next draw with the same one, and
+/// the main pass traces anew rather than read the late passes' poses. Each
+/// of the two pass slots skins into its own levels, rebuilt once its last
+/// pass is done. A draw reads the characters' mask only where those levels
 /// hold its mesh with its world matrix, bit for bit, and keeps the game's
 /// map otherwise. The static receivers' sun rays meet the characters there
 /// too, so their shadows on the ground are of the frame's pose. The trace
