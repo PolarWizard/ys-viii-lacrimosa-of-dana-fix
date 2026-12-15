@@ -19,18 +19,17 @@
 // out by their texture's alpha, block the sun ray only where that alpha is
 // solid, and a one-sided leaf only through its back, as the game's shadow
 // pass culls the faces turned from the sun.
-// With soft edges (mode 2) the map's share joins the traced visibility
-// before the blur, with a width set by its occluders' distance the same
-// way, so the shadows of the casters only the map holds soften alike.
+// The map's share joins the traced visibility before the blur, with a width
+// set by its occluders' distance the same way, so the shadows of the
+// casters only the map holds soften alike.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 2) uniform sampler2D shadowMap;
-// Visibility of the sun (0 or 1; with soft edges, also the share the
-// shadow map leaves lit by casters the scene does not hold), the penumbra's
-// gaussian width in samples (0 where the shadow map's answer stands alone),
-// the view depth (0 where no surface is hit), and the share the shadow map
-// leaves lit by casters the scene does not hold (1 with soft edges, where it
-// is in the visibility instead).
+// Visibility of the sun (0 or 1, or the share the shadow map leaves lit by
+// casters the scene does not hold), the penumbra's gaussian width in
+// samples (0 where the shadow map's answer stands alone), the view depth (0
+// where no surface is hit), and the shadow map's share where its answer
+// stands alone (1 elsewhere, where it is in the visibility instead).
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 
 // Matrices are the game's row-vector ones, which GLSL's column-major mat4
@@ -46,9 +45,8 @@ layout(push_constant) uniform Params {
     vec4 light;
     // The eye, in the scene's space.
     vec4 eye;
-    // The mode (0 a checkerboard of 32-pixel squares, 1 traced with hard
-    // edges, 2 with soft), the width and height of the game's target in
-    // pixels, and the receivers' shadow filter value (float bits).
+    // Unused, the width and height of the game's target in pixels, and the
+    // receivers' shadow filter value (float bits).
     uvec4 info;
     // The device address of the scene's leaf records, one per leaf instance
     // at its custom index; zero keeps the leaves out of the rays.
@@ -81,11 +79,11 @@ float occluding(vec2 uv, float z, vec2 offset, inout vec4 held) {
 // receivers' pixel shaders work it out: occluded where z - 0.0005 >= texel,
 // faded out within 0.05 of the map's edges; filter 0 gathers once, 1 five
 // times a texel apart, larger values 16 times on a spiral that widens with
-// the value, capped at FOREIGN, turned per pixel by interleaved gradient
-// noise, or not turned with soft edges, so the share is smooth across the
+// the value, capped at FOREIGN, which they turn per pixel by interleaved
+// gradient noise and this does not, so the share is smooth across the
 // screen for the blur. s is the point in the map; held the occluding
 // texels' mean offset from it and mean depth, and their count.
-float mapLit(vec3 hit, vec2 pixel, out vec3 s, out vec4 held) {
+float mapLit(vec3 hit, out vec3 s, out vec4 held) {
     vec4 shadow = toShadow * vec4(hit, 1.0);
     s = shadow.xyz / shadow.w;
     held = vec4(0.0);
@@ -102,9 +100,8 @@ float mapLit(vec3 hit, vec2 pixel, out vec3 s, out vec4 held) {
             + occluding(s.xy + vec2(d, d), z, vec2(d, d), held));
     } else {
         float radius = 0.000033 * min(filterValue, FOREIGN);
-        float turn = info.x == 2u ? 0.0 : 6.283185 * fract(52.982918 * fract(dot(pixel, vec2(0.067111, 0.005837))));
         for (int i = 0; i < 16; i++) {
-            float a = float(i) * 2.4 + turn;
+            float a = float(i) * 2.4;
             vec2 offset = radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a));
             occluded += occluding(s.xy + offset, z, offset, held);
         }
@@ -116,7 +113,7 @@ float mapLit(vec3 hit, vec2 pixel, out vec3 s, out vec4 held) {
     return 1.0 - occluded * fade.x * fade.y;
 }
 
-vec4 trace(vec2 ndc, vec2 pixel) {
+vec4 trace(vec2 ndc) {
     vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
     vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
     vec4 centre = unproject * vec4(0.0, 0.0, 0.5, 1.0);
@@ -148,7 +145,7 @@ vec4 trace(vec2 ndc, vec2 pixel) {
     float depth = t * dot(dir, forward);
     vec3 s;
     vec4 held;
-    float lit = mapLit(hit, pixel, s, held);
+    float lit = mapLit(hit, s, held);
 
     // The surface's facet normal, turned to face the eye. A facet at a
     // grazing angle to the sun or turned from it keeps the shadow map's
@@ -237,14 +234,9 @@ vec4 trace(vec2 ndc, vec2 pixel) {
             }
         }
     }
-    // Shadowed by the map alone, the sample stays out of the blur, so its
-    // open visibility does not lighten traced shadows around it; with soft
-    // edges its visibility is the map's share, blurred as wide as its
-    // occluders are far.
-    if (info.x == 2u) {
-        return vec4(lit, lit < 1.0 ? clamp(tOcc * light.w / depth, LEAST_WIDTH, MOST_WIDTH) : LEAST_WIDTH, depth, 1.0);
-    }
-    return vec4(1.0, lit < 1.0 ? 0.0 : LEAST_WIDTH, depth, lit);
+    // Shadowed by the map alone, the sample's visibility is the map's
+    // share, blurred as wide as its occluders are far.
+    return vec4(lit, lit < 1.0 ? clamp(tOcc * light.w / depth, LEAST_WIDTH, MOST_WIDTH) : LEAST_WIDTH, depth, 1.0);
 }
 
 void main() {
@@ -253,5 +245,5 @@ void main() {
     if (any(greaterThanEqual(px, size))) {
         return;
     }
-    imageStore(traced, px, trace(ndcOf(px, size), (vec2(px) + 0.5) / vec2(size) * vec2(info.yz)));
+    imageStore(traced, px, trace(ndcOf(px, size)));
 }

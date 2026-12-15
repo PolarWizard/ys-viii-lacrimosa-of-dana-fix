@@ -43,7 +43,7 @@
 //! - `aoshow 0|1|2|3|4|5`: the scene, the occlusion alone, the frames
 //!   averaged, the points held, HBAO+ alone, the normals target's blue.
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
-//! - `shsoft <degrees>`: the traced sun shadows' soft radius, 0 hard-edged.
+//! - `shsoft <degrees>`: the sun's radius for the traced shadows' penumbrae.
 //!   `shscale <scale> <radius>`: their trace scale and sun radius in
 //!   degrees; 0 keeps the built-in ones. `shrows 1|4`: 1 forces one shadow
 //!   mask texel row per pixel row, 4 keeps the default. `shleaves 0|1|2`:
@@ -704,7 +704,7 @@ fn execute(line: &str, shots: &Path) {
         }
         "shsoft" => match args.first().and_then(|x| x.parse::<f32>().ok()) {
             Some(radius) => super::rt::view::shadow::TEST_SOFT.store(radius.to_bits(), Relaxed),
-            None => log_error("autotest: shsoft <sun radius in degrees, 0 hard>"),
+            None => log_error("autotest: shsoft <sun radius in degrees>"),
         },
         "shrows" => super::rt::view::shadow::TEST_ONE_ROW.store(arg(0, 4) == 1, Relaxed),
         "shleaves" => {

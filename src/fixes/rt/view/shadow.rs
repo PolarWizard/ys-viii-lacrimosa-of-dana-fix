@@ -2,8 +2,7 @@
 //! shaders: for each static receiver the game draws, its shadow input is
 //! swapped for a screen-space mask that Vulkan traces, softens by the
 //! blockers' distance and encodes before the draw. On from the config; in
-//! builds with developer keys Numpad 2 switches it, and Numpad 3 writes a
-//! test checkerboard instead.
+//! builds with developer keys Numpad 2 switches it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -45,19 +44,10 @@ const STAMPS: u32 = 4;
 /// own filtered shadow edges.
 const TRACE_SCALE: f64 = 0.45;
 
-/// The sun's angular radius, in degrees, for hard edges, which only the test
-/// harness selects, by a soft radius of 0: it sets how fast the blur widens
-/// with the blocker's distance, and so how much of a far caster's corners
-/// and small features its hard-edged shadow rounds off. Well under the real
-/// sun's 0.27, it keeps the detail of far casters' shadows.
-const SUN_RADIUS: f64 = 0.1;
-
-/// The sun's angular radius, in degrees, for the soft edges of every mask
-/// outside the test harness: penumbrae widen with the blocker's distance,
-/// sharp where a caster meets the ground, and the mask carries them in 19
-/// levels, 0 to 20 twentieths of the light without 1 and 19. A width chosen
-/// by eye, about twice the real sun's 0.27. The harness's 0 gives the hard
-/// edges of `SUN_RADIUS`.
+/// The sun's angular radius, in degrees: penumbrae widen with the blocker's
+/// distance, sharp where a caster meets the ground, and the mask carries
+/// them in 19 levels, 0 to 20 twentieths of the light without 1 and 19. A
+/// width chosen by eye, about twice the real sun's 0.27.
 const SOFT_RADIUS: f64 = 0.5;
 
 /// The renderer's Present count.
@@ -80,16 +70,14 @@ const FILTER_MODE: usize = 0x2c;
 /// hold something else at `FILTER_MODE`.
 const PS_LEAST: usize = 0x60;
 
-/// The checkerboard test, on Numpad 3, and the traced shadows, on from the
-/// config and switched with Numpad 2; the keys exist only in builds with
-/// developer keys. The test wins when both are on.
-static CHECKER: AtomicBool = AtomicBool::new(false);
+/// The traced shadows: on from the config, switched with Numpad 2 in builds
+/// with developer keys.
 pub(super) static TRACED: AtomicBool = AtomicBool::new(false);
 /// Set once a target too large for the mask has been logged.
 static TOO_LARGE: AtomicBool = AtomicBool::new(false);
 /// Set once the game's shadow casters being off has been logged.
 static CASTERS_OFF: AtomicBool = AtomicBool::new(false);
-/// Set once both draw hooks are in: without them the keys do nothing, as
+/// Set once both draw hooks are in: without them the key does nothing, as
 /// nothing would clear the constant copies or put back a swap.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -114,7 +102,7 @@ pub static LAST_SHADOW_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_GPU_US: AtomicU32 = AtomicU32::new(0);
 /// For the test harness, the trace scale and the sun's radius in degrees
-/// (f32 bits) used in place of `TRACE_SCALE` and `SUN_RADIUS`; 0 keeps those.
+/// (f32 bits) used in place of `TRACE_SCALE` and `SOFT_RADIUS`; 0 keeps those.
 #[cfg(feature = "autotest")]
 pub static TEST_SCALE: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -156,20 +144,12 @@ fn trace_scale() -> f64 {
     TRACE_SCALE
 }
 
-fn soft_radius() -> f64 {
-    #[cfg(feature = "autotest")]
-    if let Some(radius) = Some(f32::from_bits(TEST_SOFT.load(Relaxed))).filter(|r| !r.is_nan()) {
-        return f64::from(radius);
-    }
-    SOFT_RADIUS
-}
-
 fn sun_radius() -> f64 {
     #[cfg(feature = "autotest")]
-    if let Some(radius) = tested(&TEST_RADIUS) {
+    if let Some(radius) = tested(&TEST_RADIUS).or(Some(f64::from(f32::from_bits(TEST_SOFT.load(Relaxed)))).filter(|r| !r.is_nan())) {
         return radius;
     }
-    if soft_radius() > 0.0 { soft_radius() } else { SUN_RADIUS }
+    SOFT_RADIUS
 }
 
 /// Waits for every mask pass in flight: they trace the top level the HBAO+
@@ -205,15 +185,14 @@ pub(super) fn settle_done() {
     });
 }
 
-/// Whether a shadow mode is on and its hooks are in, so the draws are
-/// captured and the constants copied.
+/// Whether the traced shadows are on and their hooks are in, so the draws
+/// are captured and the constants copied.
 pub fn on() -> bool {
-    INSTALLED.load(Relaxed) && (CHECKER.load(Relaxed) || TRACED.load(Relaxed))
+    INSTALLED.load(Relaxed) && TRACED.load(Relaxed)
 }
 
-/// Switches both shadow modes off, after an error.
+/// Switches the traced shadows off, after an error.
 pub fn off() {
-    CHECKER.store(false, Relaxed);
     TRACED.store(false, Relaxed);
 }
 
@@ -420,7 +399,7 @@ fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, s
         to_shadow: to_shadow.map(|x| x as f32),
         light: [light[0] / length, light[1] / length, light[2] / length, spread].map(|x| x as f32),
         eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, 1.0],
-        info: [if soft_radius() > 0.0 { 2 } else { 1 }, target.0, target.1, filter.to_bits()],
+        info: [0, target.0, target.1, filter.to_bits()],
         records: [0; 2],
     })
 }
@@ -721,7 +700,6 @@ impl Masker {
     /// `shadow_map`. Returns the CPU time of the wait for the slot, the flush
     /// and the submit.
     fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, shadow_map: &ID3D11Texture2D) -> Res<Duration> {
-        let traced = params.info[0] != 0;
         let started = Instant::now();
         let i = self.next;
         self.next ^= 1;
@@ -773,11 +751,10 @@ impl Masker {
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
             let (tw, th) = mask.trace;
             // The trace, the blurs and the encode, one column of a pixel row's
-            // texel rows per invocation, each part timed; the checkerboard is
-            // encoded alone.
+            // texel rows per invocation, each part timed.
             let parts: [&[(usize, u32, u32)]; 3] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[(3, mask.width, padded(mask.target.1))]];
             for (part, passes) in parts.into_iter().enumerate() {
-                for &(pipeline, width, height) in passes.iter().filter(|p| traced || p.0 == 3) {
+                for &(pipeline, width, height) in passes {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);
                     d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
                     barrier(compute, compute);
@@ -807,9 +784,8 @@ pub(super) struct Params {
     /// blocker distance at unit view depth, and the eye, in the scene's space.
     light: [f32; 4],
     eye: [f32; 4],
-    /// The mode (0 the checkerboard, 1 traced with hard edges, 2 with soft),
-    /// the target's width and height in pixels, and the receivers' shadow
-    /// filter value (f32 bits).
+    /// Unused, the target's width and height in pixels, and the receivers'
+    /// shadow filter value (f32 bits).
     info: [u32; 4],
     /// The device address of the scene's leaf records; 0 keeps the leaves
     /// out of the rays.
@@ -973,15 +949,11 @@ unsafe fn ensure_written(colour: &ID3D11RenderTargetView, m: &[f32; 64], filter:
                 *slot = Some(Masker::new(&d, vk_, &device)?);
             }
             let masker = slot.as_mut().unwrap();
-            let params = if CHECKER.load(Relaxed) {
-                Params { info: [0, target.0, target.1, 0], ..Default::default() }
-            } else {
-                let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &v, target)) else {
-                    return Ok(false);
-                };
-                let records = if leaves() { records } else { 0 };
-                Params { records: [records as u32, (records >> 32) as u32], ..params }
+            let Some(params) = scene_view.and_then(|v| trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &v, target)) else {
+                return Ok(false);
             };
+            let records = if leaves() { records } else { 0 };
+            let params = Params { records: [records as u32, (records >> 32) as u32], ..params };
             let shadow_map: ID3D11Texture2D = shadow_map.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
             masker.ensure_mask(&device, target)?;
             w.tally.submit += masker.pass(vk_, &params, tlas, &shadow_map)?;
@@ -1040,35 +1012,29 @@ unsafe fn after_draw(r: usize) {
     }
 }
 
-/// In builds with developer keys, switches the shadow modes on their keys,
-/// once both draw hooks are in; whether one switched.
+/// In builds with developer keys, Numpad 2 switches the traced shadows, once
+/// both draw hooks are in; whether it did.
 #[cfg(feature = "dev-keys")]
-fn poll_keys() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
+fn poll_key() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD2;
 
     use crate::fixes::window::DevKey;
 
-    static KEYS: [(DevKey, &AtomicBool, &str); 2] = [
-        (DevKey::new(VK_NUMPAD3), &CHECKER, "shadow checkerboard test (Numpad 3)"),
-        (DevKey::new(VK_NUMPAD2), &TRACED, "ray-traced sun shadows (Numpad 2)"),
-    ];
-    let mut switched = false;
-    for (key, state, name) in &KEYS {
-        if key.pressed() && INSTALLED.load(Relaxed) {
-            let on = !state.fetch_xor(true, Relaxed);
-            switched = true;
-            log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
-        }
+    static KEY: DevKey = DevKey::new(VK_NUMPAD2);
+    let switched = KEY.pressed() && INSTALLED.load(Relaxed);
+    if switched {
+        let on = !TRACED.fetch_xor(true, Relaxed);
+        log(&format!("rt: ray-traced sun shadows (Numpad 2) {}", if on { "on" } else { "off" }));
     }
     switched
 }
 
 /// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
-/// polls the developer keys, publishes the tallies and lets the next frame
+/// polls the developer key, publishes the tallies and lets the next frame
 /// write its mask.
 pub fn after_main_pass(renderer: usize) {
     #[cfg(feature = "dev-keys")]
-    let switched = poll_keys();
+    let switched = poll_key();
     #[cfg(not(feature = "dev-keys"))]
     let switched = false;
     WINDOW.with(|w| {
@@ -1300,11 +1266,7 @@ pub fn after_main_pass(renderer: usize) {
 /// averaged over two more pixel rows. The encode writes the soft visibility
 /// there as a 4x2 ordered dither, whose ranks put each pair of consecutive
 /// levels two columns apart, so those weights bring it back within 0.09
-/// where it is even over the texels. With hard edges, which only the test
-/// harness selects (a `SOFT_RADIUS` of 0), a column is lit in all its rows
-/// where the visibility is over a half: shadows come out along the blurred
-/// visibility's half-way line, and the four columns a pixel reads smooth the
-/// edge across. Screen-locked and without history, the mask neither trails
+/// where it is even over the texels. Screen-locked and without history, the mask neither trails
 /// nor crawls.
 ///
 /// The sun's direction comes from the shadow matrix itself, so it matches the

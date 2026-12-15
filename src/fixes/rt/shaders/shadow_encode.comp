@@ -19,18 +19,16 @@
 // pixel reads 4x2 texels, weighted 2 3 3 2 across. On a narrower one they
 // reach the two rows beyond: a pixel reads 4x4 texels over four pixel rows,
 // weighted 1 1 1 1 in the outer two and 1 2 2 1 in the middle two, so the
-// rows of each parity still weigh 2 3 3 2 across together. Hard edges
-// (mode 1) are lit where the visibility is over a half, which those weights
-// smooth over a few pixels. Soft edges (mode 2) are a 4x2 ordered dither,
-// which the weights bring back within 0.09 of the visibility where it is
-// even over the texels.
+// rows of each parity still weigh 2 3 3 2 across together. The visibility
+// is written as a 4x2 ordered dither, which the weights bring back within
+// 0.09 of it where it is even over the texels.
 //
 // With four rows, the mask is about as tall as wide, so the diagonal taps
 // lie a texel row or less above and below the centre: a pixel reads 4x4
 // texels, all in its own four rows, weighted 1 1 1 1 in the first and last
 // row and 1 2 2 1 in the middle two. No other pixel row reads them, so each
 // pixel row's band is written on its own. Across, a pixel reads four
-// columns: an outer and an inner one of each parity. The soft encode turns
+// columns: an outer and an inner one of each parity. The encode turns
 // the visibility into a level, the lit taps out of 20, and writes it as a
 // pair of lit-row sets, one per column parity, whose taps as an outer plus
 // an inner column add up to the level. Where the level is the same across
@@ -38,17 +36,14 @@
 // where it changes, the error alternates from pixel to pixel. No pair adds
 // up to 1 or 19, which go to the level next to them, so the mask carries 19
 // levels: 0 to 20 twentieths without 1 and 19. The parity
-// flips from one pixel row to the next. Hard edges and the checkerboard
-// light all four rows or none.
+// flips from one pixel row to the next.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r8) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
 layout(binding = 5, rgba16f) uniform readonly image2D down;
 
 layout(push_constant) uniform Params {
-    // The mode (0 a checkerboard of 32-pixel squares, 1 traced with hard
-    // edges, 2 with soft), and the width and height of the game's target in
-    // pixels.
+    // Unused, and the width and height of the game's target in pixels.
     layout(offset = 160) uvec4 info;
 };
 
@@ -74,10 +69,6 @@ const uint SETS[21] = uint[](
 float visibility(vec2 pixel) {
     vec2 target = vec2(info.yz);
     pixel = clamp(pixel, vec2(0.0), target);
-    if (info.x == 0u) {
-        ivec2 cell = ivec2(floor(pixel / 32.0));
-        return float((cell.x + cell.y) & 1);
-    }
     ivec2 tsize = imageSize(down);
     vec2 at = pixel / target * vec2(tsize) - 0.5;
     ivec2 base = ivec2(floor(at));
@@ -112,9 +103,7 @@ void main() {
     // one-row texel, or the centre of the pixel row that reads a band.
     float v = visibility(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0));
     uint lit;
-    if (info.x != 2u) {
-        lit = v > 0.5 ? 15u : 0u;
-    } else if (rows == 1) {
+    if (rows == 1) {
         lit = v > (RANKS[(at.y & 1) * 4 + (at.x & 3)] + 0.5) / 8.0 ? 1u : 0u;
     } else {
         float taps = 20.0 * v;
