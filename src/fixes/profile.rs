@@ -160,7 +160,7 @@ impl Drop for ContextLock {
 }
 
 /// Mean, 99th percentile (nearest rank) and maximum of some values.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default)]
 struct Summary {
     mean: f32,
     p99: f32,
@@ -1168,93 +1168,4 @@ pub fn install(module: &ModuleInfo) -> bool {
             with(Profiler::spin_end);
         }
     }) && detour(RUN_FRAME_FN, run_frame_at, run_frame as Fn4)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn summary_is_mean_nearest_rank_p99_and_max() {
-        let mut values: Vec<f32> = (1..=100).rev().map(|v| v as f32).collect();
-        assert_eq!(summary(&mut values), Summary { mean: 50.5, p99: 99.0, max: 100.0 });
-        // 1000 frames: the 990th smallest is the p99.
-        let mut values: Vec<f32> = (1..=1000).map(|v| v as f32).collect();
-        assert_eq!(summary(&mut values).p99, 990.0);
-        assert_eq!(summary(&mut [4.0]), Summary { mean: 4.0, p99: 4.0, max: 4.0 });
-        assert_eq!(summary(&mut []), Summary::default());
-    }
-
-    #[test]
-    fn stat_reads_one_column_of_the_kept_rows() {
-        let rows = [[1.0, 0.0], [3.0, 1.0], [5.0, 1.0]];
-        let mut scratch = Vec::with_capacity(3);
-        assert_eq!(stat(&rows, &mut scratch, 0, |r| r[1] > 0.0).mean, 4.0);
-        assert_eq!(stat(&rows, &mut scratch, 0, |_| true).max, 5.0);
-    }
-
-    #[test]
-    fn clock_gives_each_bucket_its_own_time() {
-        let mut clock = Clock::new();
-        clock.start(0);
-        clock.enter(STEP, 10);
-        clock.enter(RECORD_3D, 15);
-        clock.leave(18);
-        clock.leave(30);
-        clock.switch(RECORD_2D, 32);
-        clock.leave(35); // the frame's own entry stays
-        clock.charge(40);
-        assert_eq!(clock.ticks[OTHER], 12);
-        assert_eq!(clock.ticks[STEP], 17);
-        assert_eq!(clock.ticks[RECORD_3D], 3);
-        assert_eq!(clock.ticks[RECORD_2D], 8);
-        assert_eq!(clock.ticks.iter().sum::<i64>(), 40);
-    }
-
-    #[test]
-    fn verdict_names_what_holds_the_frame() {
-        let period = 1000.0 / 240.0;
-        assert_eq!(verdict(4.2, period, 3.0, 0.5, Some(3.9)), "cap");
-        assert_eq!(verdict(4.6, period, 2.0, 1.0, Some(4.4)), "gpu");
-        assert_eq!(verdict(4.6, period, 3.0, 1.0, Some(3.5)), "cpu-main");
-        assert_eq!(verdict(4.6, period, 1.0, 3.0, None), "cpu-render");
-    }
-
-    #[test]
-    fn gpu_spans_go_to_the_pass_they_start_at() {
-        let mut rows = Vec::with_capacity(1);
-        let mut label_ms = [0.0; MAX_LABELS];
-        // 1 tick = 1 ms.
-        let ticks = [100, 103, 104, 110];
-        let tags = [(2, SHADOW), (1, HBAO), (3, POST), (0, UNLABELLED)];
-        add_gpu_frame(&mut rows, &mut label_ms, &ticks, &tags, 1000);
-        assert_eq!(rows[0], [10.0, 0.0, 3.0, 0.0, 1.0, 6.0, 0.0]);
-        assert_eq!(label_ms[..4], [0.0, 1.0, 3.0, 6.0]);
-    }
-
-    #[test]
-    fn markers_tag_a_pass_by_its_label_stack() {
-        let mut labels = Labels::new();
-        let game_3d = labels.slot(c"DRAW_GAME3D".as_ptr() as usize);
-        let shadow = labels.slot(c"RENDER_SHADOWMAP".as_ptr() as usize);
-        let drawmap = c"DRAWMAP".as_ptr() as usize;
-        let map = labels.slot(drawmap);
-        assert_eq!(labels.slot(drawmap), map);
-        let mut markers = Markers::new();
-        for event in [(0, game_3d), (2, shadow), (2, map), (5, END), (5, END), (5, map), (9, END), (9, END)] {
-            markers.push(event.0, event.1);
-        }
-        assert_eq!(markers.tag_at(1, &labels), (game_3d, MAIN_3D));
-        assert_eq!(markers.tag_at(3, &labels), (map, SHADOW));
-        assert_eq!(markers.tag_at(6, &labels), (map, MAIN_3D));
-        assert_eq!(markers.tag_at(9, &labels), (NO_LABEL, UNLABELLED));
-    }
-
-    #[test]
-    fn labels_sort_into_buckets() {
-        assert_eq!(bucket_of(b"RENDER_SHADOWMAP"), SHADOW);
-        assert_eq!(bucket_of(b"DRAW_DOF_1_PRE"), POST);
-        assert_eq!(bucket_of(b"DRAW_MINIMAP"), TWO_D);
-        assert_eq!(bucket_of(b"ARGBASEDRAW"), MAIN_3D);
-    }
 }

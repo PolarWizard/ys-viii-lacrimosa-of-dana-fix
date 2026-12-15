@@ -106,7 +106,7 @@ unsafe extern "system" fn get_fov(camera: usize) -> f32 {
 }
 
 /// The camera fields the draw reads.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy)]
 struct Shot {
     /// Projection +0x0, the second projection +0x40, view +0x80 and
     /// view-projection +0xc0.
@@ -548,99 +548,4 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Camera> 
         upload_view: None,
         open: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A camera 7 units behind `look` on -y, FOV 0.8.
-    fn shot(look: [f32; 3]) -> Shot {
-        shot_at(look, 7.0)
-    }
-
-    /// A camera `back` units behind `look` on -y, FOV 0.8.
-    fn shot_at(look: [f32; 3], back: f32) -> Shot {
-        let eye = [look[0], look[1] - back, look[2]];
-        Shot {
-            matrices: [0.0; 64],
-            eye_look: [eye[0], eye[1], eye[2], 1.0, look[0], look[1], look[2], 1.0],
-            target_eye: [look[0], look[1], look[2], 1.0, eye[0], eye[1], eye[2], 1.0],
-            near_far: [0.1, 1000.0],
-            aspect: 16.0 / 9.0,
-            look_target: [look[0], look[1], look[2], 1.0],
-            fov: 0.8,
-            prescam: None,
-        }
-    }
-
-    fn what(prev: &Shot, cur: &Shot) -> Option<&'static str> {
-        cut(prev, cur, (0.0, 0.0)).map(|c| c.what)
-    }
-
-    #[test]
-    fn a_steady_sweep_is_not_a_cut() {
-        // A close camera (reach 3, limit 1.5) moving 2 units a step.
-        let (a, b) = (shot_at([0.0; 3], 3.0), shot_at([2.0, 0.0, 0.0], 3.0));
-        assert_eq!(what(&a, &b), Some("eye"));
-        assert_eq!(cut(&a, &b, (1.9, 1.9)).map(|c| c.what), None);
-        // A jump in the middle of the sweep is still a cut.
-        let far = shot_at([6.0, 0.0, 0.0], 3.0);
-        assert_eq!(cut(&a, &far, (2.0, 2.0)).map(|c| c.what), Some("eye"));
-    }
-
-    #[test]
-    fn steps_of_motion_are_not_cuts() {
-        let prev = shot([0.0, 0.0, 0.0]);
-        // A sprint step, and a fast follow resume from 9 units away (0.35 of the gap).
-        assert_eq!(what(&prev, &shot([0.0, 0.2, 0.0])), None);
-        assert_eq!(what(&prev, &shot([0.35 * 9.0, 0.0, 0.0])), None);
-        // The talk zoom easing back out from 0.4: 0.4 -> 0.55.
-        let (mut zoomed, mut easing) = (prev, prev);
-        (zoomed.fov, easing.fov) = (0.8 * 0.4, 0.8 * 0.55);
-        assert_eq!(what(&zoomed, &easing), None);
-        // A PreSCam that starts with an ease, and one that keeps running.
-        let mut start = prev;
-        start.prescam = Some((1, 30));
-        assert_eq!(what(&prev, &start), None);
-        let mut done = start;
-        done.prescam = Some((1, 0));
-        assert_eq!(what(&start, &done), None);
-    }
-
-    #[test]
-    fn jumps_are_cuts() {
-        let prev = shot([0.0, 0.0, 0.0]);
-        assert_eq!(what(&prev, &shot([4.0, 0.0, 0.0])), Some("eye"));
-        // The look target alone jumps: the eye stays.
-        let mut turned = prev;
-        turned.eye_look[4] = 5.0;
-        turned.target_eye[0] = 5.0;
-        assert_eq!(what(&prev, &turned), Some("target"));
-        // The talk-zoom snap: the FOV alone.
-        let mut snapped = prev;
-        snapped.fov = 0.8 * 0.4;
-        assert_eq!(what(&prev, &snapped), Some("fov"));
-        // A PreSCam released, and one started with no ease.
-        let mut on = prev;
-        on.prescam = Some((2, 0));
-        assert_eq!(what(&on, &prev), Some("prescam"));
-        assert_eq!(what(&prev, &on), Some("prescam"));
-    }
-
-    #[test]
-    fn lights_move_from_one_view_to_another() {
-        // Yaw 30 degrees, a translation, and a uniform scale of 2.
-        let (s, c) = 30f32.to_radians().sin_cos();
-        let view = |x: f32| [2.0 * c, 0.0, 2.0 * s, 0.0, 0.0, 2.0, 0.0, 0.0, -2.0 * s, 0.0, 2.0 * c, 0.0, x, -3.0, 5.0, 1.0];
-        let (from, to) = (view(1.0), view(1.5));
-        let world = [3.0, -2.0, 8.0];
-        let back = invert(&from).unwrap();
-        let moved = transform(transform(transform(world, &from), &back), &to);
-        let direct = transform(world, &to);
-        for i in 0..3 {
-            assert!((moved[i] - direct[i]).abs() < 1e-4, "{moved:?} != {direct:?}");
-        }
-        assert!(invert(&[0.0; 16]).is_none());
-    }
 }

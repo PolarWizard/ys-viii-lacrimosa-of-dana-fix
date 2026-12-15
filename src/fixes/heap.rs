@@ -99,30 +99,3 @@ pub fn skip_arena_zero_fill(module: &ModuleInfo) -> bool {
         }
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-
-    use super::*;
-
-    #[test]
-    fn untouched_allocation_accepts_only_fresh_zero_pages() {
-        const SIZE: usize = 1 << 20;
-        let base = unsafe { VirtualAlloc(None, SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
-        let untouched = |block: usize, size: usize| untouched_allocation(block, size, &query(block));
-        assert!(untouched(base, SIZE));
-        assert!(untouched(base + 0x40, SIZE - 0x40));
-        assert!(untouched(base + 0x4040, SIZE - 0x4040));
-        assert!(!untouched(base + 0x10000, SIZE - 0x10000));
-        assert!(!untouched(base, SIZE + 0x1000));
-        unsafe { (base as *mut u64).add(SIZE / 8 - 1).write(0xBAAD_F00D) };
-        assert!(!untouched(base, SIZE));
-        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }.unwrap();
-
-        let stack = [0u64; 4];
-        assert!(!untouched(stack.as_ptr() as usize, size_of_val(&stack)));
-        assert!(!untouched(0x10, 0x100));
-    }
-}

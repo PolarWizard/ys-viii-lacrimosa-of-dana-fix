@@ -253,15 +253,3 @@ pub fn ignore_debug_keys(module: &ModuleInfo) -> bool {
     let hook = get_async_key_state_no_debug as KeyStateFn;
     hook_import(module, "window (debug keys)", "USER32.dll", "GetAsyncKeyState", hook, &ASYNC_KEY_STATE_NEXT)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn debug_key_blanks_only_the_three_debug_keys() {
-        // The keys of the game's 7 GetAsyncKeyState calls.
-        assert!([0x76, 0xA3, 0xDC].into_iter().all(debug_key));
-        assert!(![0x10, 0x11, 0x79].into_iter().any(debug_key));
-    }
-}

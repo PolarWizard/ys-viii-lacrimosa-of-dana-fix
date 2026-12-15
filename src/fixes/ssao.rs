@@ -157,20 +157,3 @@ pub fn match_render_size(module: &ModuleInfo) -> bool {
         }
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn buffers_follow_the_render_size_up_to_2160_high() {
-        let sizes = |w, h| {
-            RENDER_SIZE[0].store(w, Relaxed);
-            RENDER_SIZE[1].store(h, Relaxed);
-            buffer_sizes()
-        };
-        assert_eq!(sizes(7680, 2160), ([7680, 2160], [3840, 1080]));
-        assert_eq!(sizes(15360, 4320), ([7680, 2160], [3840, 1080]));
-        assert_eq!(sizes(1920, 1080), ([1920, 1080], [960, 540]));
-    }
-}

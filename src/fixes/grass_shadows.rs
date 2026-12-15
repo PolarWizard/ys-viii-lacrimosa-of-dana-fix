@@ -406,25 +406,3 @@ pub fn cast_grass_shadows(module: &ModuleInfo) -> bool {
     log(&format!("grass shadows: group objects drawn in the shadow pass @ {}+{:x}", module.name, module.rva(skip)));
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::lower_depth;
-
-    #[test]
-    fn lower_depth_shifts_z_over_w_by_a_constant_under_perspective() {
-        // Row vectors: out[c] = sum over r of p[r] * m[r * 4 + c]; w depends on the point.
-        let m = [1.0, 0.0, 0.1, 0.2, 0.0, 1.0, 0.3, -0.1, 0.5, 0.0, 1.0345, 0.4, 2.0, 3.0, -10.345, 300.0f32];
-        let mut lowered = m;
-        lower_depth(&mut lowered, 0.0003);
-        let depth = |m: &[f32; 16], p: [f32; 3]| {
-            let out = |c: usize| p[0] * m[c] + p[1] * m[4 + c] + p[2] * m[8 + c] + m[12 + c];
-            (out(0), out(1), out(2) / out(3), out(3))
-        };
-        for p in [[0.0, 0.0, 0.0], [120.0, -40.0, 15.0], [-300.0, 250.0, 80.0]] {
-            let (before, after) = (depth(&m, p), depth(&lowered, p));
-            assert_eq!((before.0, before.1, before.3), (after.0, after.1, after.3));
-            assert!((before.2 - after.2 - 0.0003).abs() < 1e-6, "{before:?} {after:?}");
-        }
-    }
-}

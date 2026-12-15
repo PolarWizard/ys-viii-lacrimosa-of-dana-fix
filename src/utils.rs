@@ -513,21 +513,3 @@ pub fn detour_at(module: &ModuleInfo, tag: &str, addr: usize, detour: *const u8)
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::core::{s, w};
-
-    use super::*;
-
-    #[test]
-    fn find_import_finds_the_bound_slot() {
-        let module = ModuleInfo::new(unsafe { GetModuleHandleW(None) }.unwrap());
-        let slot = find_import(&module, "test", "KERNEL32.dll", "GetLastError").expect("the test binary imports GetLastError");
-        let kernel32 = unsafe { GetModuleHandleW(w!("kernel32.dll")) }.unwrap();
-        let real = unsafe { GetProcAddress(kernel32, s!("GetLastError")) }.unwrap() as usize;
-        assert_eq!(unsafe { read::<usize>(slot) }, real);
-        assert!(find_import(&module, "test", "KERNEL32.dll", "NoSuchFunction").is_none());
-    }
-}

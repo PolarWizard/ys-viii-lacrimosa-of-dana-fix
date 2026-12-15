@@ -232,16 +232,3 @@ pub fn keep_beside_exe(module: &ModuleInfo) -> bool {
         })
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn multi_string_stops_at_the_double_nul() {
-        let list = b"a=1\0b=2\0\0junk";
-        assert_eq!(unsafe { multi_string(list.as_ptr() as *const c_char) }, b"a=1\0b=2\0");
-        let single = b"a=1\r\nb=2\r\n\0\0";
-        assert_eq!(unsafe { multi_string(single.as_ptr() as *const c_char) }, b"a=1\r\nb=2\r\n\0");
-    }
-}

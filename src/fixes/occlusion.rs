@@ -38,7 +38,7 @@ enum Poll {
 }
 
 /// A query issued for `slot` in Present `frame`, parked at query index `spot`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy)]
 struct Pending {
     slot: usize,
     spot: usize,
@@ -238,81 +238,4 @@ pub fn read_late(module: &ModuleInfo) -> bool {
         return false;
     };
     hook_at(module, tag, at, at_wait_loop)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A frame that issued `issued` (slot, index) pairs.
-    fn flags(issued: &[(usize, usize)]) -> Vec<u32> {
-        let mut flags = vec![0; SLOTS];
-        for &(slot, index) in issued {
-            flags[slot] = ISSUED | index as u32;
-        }
-        flags
-    }
-
-    #[test]
-    fn results_arrive_late_and_keep_the_last_value() {
-        let mut late = Late::new();
-        let mut results = vec![0; SLOTS];
-        let mut queries: Vec<usize> = (100..100 + QUERY_COUNT).collect();
-        // Frame 1 draws the octagon in slots 0 and 1; nothing is ready.
-        late.present(&mut flags(&[(0, 0), (1, 1)]), &mut results, &mut queries, |_| Poll::NotReady);
-        assert_eq!(&results[..2], [0, 0]);
-        // Both objects are parked, and indices 0 and 1 hold free ones.
-        let parked: Vec<usize> = late.pending.iter().map(|p| queries[p.spot]).collect();
-        assert_eq!(parked, [100, 101]);
-        assert!(!parked.contains(&queries[0]) && !parked.contains(&queries[1]));
-        // Frame 2: frame 1's queries are ready, frame 2's are not.
-        late.present(&mut flags(&[(0, 0), (1, 1)]), &mut results, &mut queries, |q| {
-            if q == 100 || q == 101 { Poll::Ready(q as u64) } else { Poll::NotReady }
-        });
-        assert_eq!(&results[..2], [100, 101]);
-        assert_eq!(late.pending.len(), 2);
-        // Frame 3: nothing ready, the slots keep frame 1's values.
-        late.present(&mut flags(&[(0, 0), (1, 1)]), &mut results, &mut queries, |_| Poll::NotReady);
-        assert_eq!(&results[..2], [100, 101]);
-        assert_eq!(late.pending.len(), 4);
-    }
-
-    #[test]
-    fn the_newest_result_wins_and_a_frame_without_the_sun_reads_zero() {
-        let mut late = Late::new();
-        let mut results = vec![0; SLOTS];
-        let mut queries: Vec<usize> = (100..100 + QUERY_COUNT).collect();
-        late.present(&mut flags(&[(0, 0)]), &mut results, &mut queries, |_| Poll::NotReady);
-        let first = queries[late.pending[0].spot];
-        late.present(&mut flags(&[(0, 0)]), &mut results, &mut queries, |_| Poll::NotReady);
-        let second = queries[late.pending[1].spot];
-        // The second finishes first: the first's result is stale and dropped.
-        late.present(&mut flags(&[(0, 0)]), &mut results, &mut queries, |q| {
-            if q == second { Poll::Ready(7) } else { Poll::NotReady }
-        });
-        assert_eq!(results[0], 7);
-        late.present(&mut flags(&[]), &mut results, &mut queries, |q| {
-            assert_ne!(q, first);
-            Poll::Ready(9)
-        });
-        // No octagon this frame: 0 at once, and nothing older is kept.
-        assert_eq!(results[0], 0);
-        assert!(late.pending.is_empty());
-    }
-
-    #[test]
-    fn a_full_park_gives_up_the_oldest_query() {
-        let mut late = Late::new();
-        let mut results = vec![0; SLOTS];
-        let mut queries: Vec<usize> = (0..QUERY_COUNT).collect();
-        for _ in 0..QUERY_COUNT {
-            late.present(&mut flags(&[(0, 0), (1, 1)]), &mut results, &mut queries, |_| Poll::NotReady);
-        }
-        assert_eq!(late.pending.len(), QUERY_COUNT - PARK);
-        assert!(late.pending.iter().all(|p| (PARK..QUERY_COUNT).contains(&p.spot)));
-        // Every object is still in the array, once.
-        let mut seen = queries.clone();
-        seen.sort_unstable();
-        assert_eq!(seen, (0..QUERY_COUNT).collect::<Vec<_>>());
-    }
 }

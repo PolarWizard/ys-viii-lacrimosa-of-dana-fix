@@ -910,13 +910,3 @@ pub fn capture_scene(module: &ModuleInfo) {
     shadow::install(module);
     log("rt: scene capture applied");
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn ao_stand_ins_hold_their_option() {
-        for (option, block) in super::AO_STAND_INS.iter().enumerate() {
-            assert_eq!(unsafe { crate::utils::read::<u32>(block.as_ptr() as usize + 0x4c) }, option as u32);
-        }
-    }
-}

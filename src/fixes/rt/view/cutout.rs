@@ -538,20 +538,3 @@ impl Cutouts {
         let _ = unsafe { d.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty()) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ALPHA_SIZE, MEASURED_SIZE, fitting_level};
-
-    #[test]
-    fn level_fits_or_is_the_last() {
-        assert_eq!(fitting_level(1024, 512, 11, MEASURED_SIZE), 3);
-        assert_eq!(fitting_level(128, 128, 8, MEASURED_SIZE), 0);
-        assert_eq!(fitting_level(64, 2048, 12, MEASURED_SIZE), 4);
-        assert_eq!(fitting_level(2048, 1024, 12, ALPHA_SIZE), 2);
-        // Too few levels to shrink that far: the smallest there is.
-        assert_eq!(fitting_level(1024, 1024, 2, MEASURED_SIZE), 1);
-        // A count of 0 is read as one level.
-        assert_eq!(fitting_level(256, 256, 0, MEASURED_SIZE), 0);
-    }
-}

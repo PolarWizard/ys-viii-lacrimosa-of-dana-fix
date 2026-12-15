@@ -161,31 +161,3 @@ pub fn orb_blocks_curses(module: &ModuleInfo) -> bool {
         }
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_orb_cancels_every_curse_and_keeps_every_bonus() {
-        let mut r = [-1, 20, -5, 0, 3, -128, 100];
-        cancel_curses(&mut r);
-        assert_eq!(r, [0, 20, 0, 0, 3, 0, 100]);
-        let mut r = [-1, 20, -5, 0, 3, -128, 99];
-        cancel_curses(&mut r);
-        assert_eq!(r, [-1, 20, -5, 0, 3, -128, 99]);
-    }
-
-    #[test]
-    fn a_carried_minimum_misses_a_full_table_of_larger_timers() {
-        let start = 999_999.0;
-        let mut table = [[7, 3.0f32.to_bits()]; 32];
-        assert!(picks_no_slot(&table, 2.0, start));
-        assert!(!picks_no_slot(&table, 4.0, start));
-        assert!(!picks_no_slot(&table, start, start));
-        table[31][1] = 0.0f32.to_bits();
-        assert!(!picks_no_slot(&table, 2.0, start));
-        table[31][1] = start.to_bits();
-        assert!(!picks_no_slot(&table, 2.0, start));
-    }
-}

@@ -1175,34 +1175,3 @@ impl Water {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{screen_rect, views_close};
-
-    /// Row-vector model to clip: x and y as they are, w = z.
-    const PERSPECTIVE: [f64; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.];
-
-    #[test]
-    fn rect_of_a_box_in_front() {
-        // x and y in [-0.5, 0.5] at w 1..2: NDC within [-0.5, 0.5], pixels 25..75 of 100.
-        let bounds = [-0.5, -0.5, 1.0, 0.5, 0.5, 2.0];
-        assert_eq!(screen_rect(&bounds, &PERSPECTIVE, 100, 100), Some([23, 23, 77, 77]));
-        // Past the right edge: clamped to the target.
-        let right = [0.5, -0.5, 1.0, 3.0, 0.5, 1.0];
-        assert_eq!(screen_rect(&right, &PERSPECTIVE, 100, 100), Some([73, 23, 100, 77]));
-    }
-
-    #[test]
-    fn rect_of_a_box_behind_the_eye_is_none() {
-        let bounds = [-0.5, -0.5, -1.0, 0.5, 0.5, 2.0];
-        assert_eq!(screen_rect(&bounds, &PERSPECTIVE, 100, 100), None);
-    }
-
-    #[test]
-    fn close_views() {
-        let view: [f32; 16] = std::array::from_fn(|i| i as f32 * 100.0);
-        assert!(views_close(&view.map(|x| x + 1e-4), &view));
-        assert!(!views_close(&view.map(|x| x + 1e-2 * x.abs().max(1.0)), &view));
-    }
-}

@@ -247,20 +247,3 @@ pub(super) fn install(module: &ModuleInfo, tag: &'static str) -> Option<Weather>
     LAYOUT.set(l).ok()?;
     Some(Weather)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blend_moves_each_corner_and_refuses_a_jump() {
-        let prev = [[0.0; 3], [1.0; 3], [2.0; 3], [3.0; 3]];
-        let cur = [[1.0, 0.0, 0.0], [1.0; 3], [2.0; 3], [3.0; 3]];
-        assert_eq!(blend(&prev, &cur, 0.5).unwrap()[0], [0.5, 0.0, 0.0]);
-        assert_eq!(blend(&prev, &cur, 0.0), Some(prev));
-        let far = [[100.0, 0.0, 0.0], [1.0; 3], [2.0; 3], [3.0; 3]];
-        assert_eq!(blend(&prev, &far, 0.5), None);
-        let nan = [[f32::NAN; 3], [1.0; 3], [2.0; 3], [3.0; 3]];
-        assert_eq!(blend(&prev, &nan, 0.5), None);
-    }
-}

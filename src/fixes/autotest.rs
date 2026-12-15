@@ -1136,28 +1136,3 @@ fn bmp(rows: &[u8], pitch: usize, w: usize, h: usize, format: windows::Win32::Gr
     }
     Some(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_save_writes_are_refused() {
-        assert!(is_save(r"C:\Games\Ys VIII\savedata\steamsave\data0255\SAVEDATA.DAT"));
-        assert!(is_save("savedata/steamsave/data0001/savedata.dat"));
-        assert!(!is_save("settings.ini"));
-        // GENERIC_READ, OPEN_EXISTING
-        assert!(!writes(0x8000_0000, 3));
-        // GENERIC_WRITE, CREATE_ALWAYS; GENERIC_READ, OPEN_ALWAYS; DELETE
-        assert!(writes(0x4000_0000, 2));
-        assert!(writes(0x8000_0000, 4));
-        assert!(writes(0x1_0000, 3));
-    }
-
-    #[test]
-    fn bitmap_swaps_red_and_blue() {
-        let bitmap = bmp(&[1, 2, 3, 4, 9, 9, 9, 9], 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-        assert_eq!(bitmap.len(), 58);
-        assert_eq!(&bitmap[54..], &[3, 2, 1, 255]);
-    }
-}

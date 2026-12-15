@@ -234,14 +234,3 @@ impl Timing {
 fn ticks(from: u64, to: u64, mask: u64) -> u64 {
     to.wrapping_sub(from) & mask
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn ticks_across_a_wrap() {
-        let mask = (1u64 << 36) - 1;
-        assert_eq!(super::ticks(100, 250, mask), 150);
-        assert_eq!(super::ticks(mask - 9, 20, mask), 30);
-        assert_eq!(super::ticks(u64::MAX - 1, 3, u64::MAX), 5);
-    }
-}

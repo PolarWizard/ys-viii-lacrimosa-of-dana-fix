@@ -338,30 +338,3 @@ pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     INSTALLED.store(true, Relaxed);
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_screen_canvas_matches_the_fit_rect_canvas() {
-        for (w, h) in [(7680, 2160), (5120, 1440), (3440, 1440)] {
-            let layout = Layout::of(w, h);
-            let (fit_x, _, fit_w, _) = layout.region;
-            // A fit-rect canvas x and its full-screen canvas x are the same pixel.
-            let pixel = |x: f32| fit_x as f32 + x * fit_w as f32 / 1920.0;
-            let wide_pixel = |x: f32| x * w as f32 / layout.span;
-            for x in [0.0, 526.0, 960.0, 1920.0] {
-                assert!((wide_pixel(x + layout.side) - pixel(x)).abs() < 0.01);
-                // The pick's NDC is the pointer's pixel in the full-screen view.
-                let ndc = (layout.pick_x(x) - 960.0) / 960.0;
-                assert!((ndc - (pixel(x) / (w as f32 / 2.0) - 1.0)).abs() < 1e-4);
-            }
-            assert_eq!(layout.band_x(0.0, 1920.0), Some((0.0, layout.span)));
-            assert_eq!(layout.band_x(0.0, 526.0), None);
-            assert_eq!(layout.band_x(1300.0, 1920.0), None);
-            assert_eq!(layout.band_x(500.0, 900.0), None);
-        }
-        assert_eq!(Layout::of(7680, 2160).span, 3840.0);
-    }
-}

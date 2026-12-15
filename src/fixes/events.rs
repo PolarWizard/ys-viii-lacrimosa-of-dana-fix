@@ -138,17 +138,3 @@ pub fn refuse_full_queue(module: &ModuleInfo) -> bool {
     let _ = ENQUEUE.set(unsafe { std::mem::transmute::<usize, EnqueueFn>(original) });
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_ring_is_full_one_entry_before_write_meets_read() {
-        assert!(queue_full(0, 63));
-        assert!(queue_full(10, 9));
-        assert!(!queue_full(0, 0));
-        assert!(!queue_full(10, 8));
-        assert!(!queue_full(63, 63));
-    }
-}

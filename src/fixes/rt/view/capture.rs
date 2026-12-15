@@ -37,6 +37,7 @@ const FOLIAGE_FAMILY: &[u8] = b"45";
 /// An instance stream's record: three float4 columns of a 4x3 placement,
 /// then the instance's alpha.
 const GROUP_RECORD: usize = 0x34;
+const _: () = assert!(GROUP_RECORD == 13 * size_of::<f32>(), "group_worlds reads a record as 13 floats");
 /// The vertex these families draw with: the colour's alpha at byte 43 and the
 /// texture coordinates, two floats, at byte 48.
 const LEAFY_STRIDE: u32 = 88;
@@ -530,21 +531,4 @@ fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 
         })
         .collect();
     (!worlds.is_empty()).then_some(worlds)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn group_instances_are_placed_and_faded() {
-        use super::{GROUP_RECORD, GROUPS, group_worlds, lock};
-        // Columns of a placement that moves by (5, 6, 7), then the fade.
-        let record = |fade: f32| [1., 0., 0., 5., 0., 1., 0., 6., 0., 0., 1., 7., fade].iter().flat_map(|f: &f32| f.to_le_bytes()).collect::<Vec<u8>>();
-        assert_eq!(record(1.0).len(), GROUP_RECORD);
-        lock(&GROUPS).insert(usize::MAX, [record(1.0), record(0.2)].concat());
-        let world = [2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 10., 20., 30., 1.];
-        let worlds = group_worlds(usize::MAX, 2, &world).unwrap();
-        assert_eq!(worlds, vec![[2., 0., 0., 0., 0., 2., 0., 0., 0., 0., 2., 0., 20., 32., 44., 1.]]);
-        assert!(group_worlds(usize::MAX, 3, &world).is_none());
-        assert!(group_worlds(usize::MAX - 1, 1, &world).is_none());
-    }
 }

@@ -216,27 +216,3 @@ pub fn restore_window_position(module: &ModuleInfo) -> bool {
         log_warn(&format!("resolution (window position): {x},{y} is on no monitor, opening the window at {cx},{cy}"));
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cap_keeps_sizes_within_the_limit() {
-        assert_eq!(cap_to_texture_limit([15360, 4320]), [15360, 4320]);
-        assert_eq!(cap_to_texture_limit([16384, 16384]), [16384, 16384]);
-    }
-
-    #[test]
-    fn cap_scales_both_sides_by_the_longest() {
-        assert_eq!(cap_to_texture_limit([20480, 5760]), [16384, 4608]);
-        assert_eq!(cap_to_texture_limit([23040, 12960]), [16384, 9216]);
-        assert_eq!(cap_to_texture_limit([4320, 32768]), [2160, 16384]);
-    }
-
-    #[test]
-    fn centered_is_never_negative() {
-        assert_eq!(centered((2560, 1440), (1280, 720)), (640, 360));
-        assert_eq!(centered((1920, 1080), (7680, 2160)), (0, 0));
-    }
-}

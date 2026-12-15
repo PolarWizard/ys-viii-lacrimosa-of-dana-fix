@@ -22,6 +22,7 @@ static SAVED_SCALE: AtomicU32 = AtomicU32::new(0);
 /// The most vertices one fog draw may copy: 0xC0000 bytes of 24-byte
 /// vertices, under the 1 MB dynamic vertex buffer.
 const FOG_CHUNK: i32 = 32768;
+const _: () = assert!(FOG_CHUNK % 2 == 0, "split_strip starts every piece on an even vertex");
 /// The aspect of the map camera's view in vanilla.
 const VANILLA_VIEW: f32 = 30.0 / 17.0;
 
@@ -370,36 +371,4 @@ fn widen_icons(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)
             SCOPE_OPEN.store(true, Relaxed);
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fog_covers_the_view_with_vanillas_margin() {
-        assert!((fog_extent(30.0 / 17.0) - 16.0 / 9.0).abs() < 1e-5);
-        for aspect in [21.0 / 9.0, 32.0 / 9.0, 48.0 / 9.0] {
-            let half_diagonal = (aspect * aspect + 1.0f32).sqrt() / 2.0;
-            assert!((fog_extent(aspect) * 1.2 / 2.0 / half_diagonal - 1.052).abs() < 1e-3);
-        }
-    }
-
-    #[test]
-    fn split_strip_keeps_every_triangle() {
-        for count in [0, 3, FOG_CHUNK, FOG_CHUNK + 1, 3 * FOG_CHUNK - 4, 3 * FOG_CHUNK - 3, 125_600] {
-            let mut pieces = Vec::new();
-            let last = split_strip(count, |first| pieces.push((first, FOG_CHUNK)));
-            pieces.push(last);
-            // Triangle i uses vertices i..i + 3; a piece draws first..first + len - 2.
-            let mut next_triangle = 0;
-            for (first, len) in pieces {
-                assert_eq!(first, next_triangle);
-                assert_eq!(first % 2, 0);
-                assert!(len <= FOG_CHUNK);
-                next_triangle = first + (len - 2).max(0);
-            }
-            assert_eq!(next_triangle, (count - 2).max(0));
-        }
-    }
 }

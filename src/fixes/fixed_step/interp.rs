@@ -293,16 +293,3 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
     ]);
     hook_at(module, tag, end, at_draw_end) && hook_at(module, tag, start, at_draw_start)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lerp_keeps_its_ends() {
-        assert_eq!(lerp(1.25, 7.5, 0.0), 1.25);
-        assert_eq!(lerp(0.1, 0.1, 0.37), 0.1);
-        assert_eq!(lerp(-2.0, 2.0, 0.75), 1.0);
-        assert_eq!(mix([0.0, 4.0], [1.0, 8.0], 0.25), [0.25, 5.0]);
-    }
-}

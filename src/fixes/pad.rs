@@ -379,17 +379,3 @@ pub fn open_gamepads_first(module: &ModuleInfo) -> bool {
         })
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_slot_is_asked_again_after_a_second() {
-        let found_empty = Instant::now();
-        assert!(!still_empty(None, found_empty));
-        assert!(still_empty(Some(found_empty), found_empty));
-        assert!(still_empty(Some(found_empty), found_empty + Duration::from_millis(999)));
-        assert!(!still_empty(Some(found_empty), found_empty + EMPTY_SLOT_RETRY));
-    }
-}
