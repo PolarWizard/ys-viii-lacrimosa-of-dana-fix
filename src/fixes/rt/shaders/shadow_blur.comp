@@ -10,7 +10,14 @@
 // predicts there; samples where the shadow map's answer stands alone
 // (width 0) are left out. The shadow map's share rides along untouched.
 // The pass across hands its widths on to the pass down.
+//
+// The characters' samples (SPREAD 1) also spread outward: a place without
+// a sample takes the nearest sample along the axis, within REACH, as it is.
+// The samples are of the pose the scene holds, the frame before's, so a
+// character that has moved since covers places beside its old outline, and
+// reads there what its nearest part had.
 layout(constant_id = 0) const int AXIS = 0;
+layout(constant_id = 1) const int SPREAD = 0;
 layout(local_size_x = 8, local_size_y = 8) in;
 // Visibility, width (0 where the map's answer stands alone), view depth (0
 // where no surface), the shadow map's share; after the pass across the
@@ -21,6 +28,9 @@ layout(binding = 5, rgba16f) uniform writeonly image2D down;
 
 // Taps each way, every sample: two of the widest gaussian width.
 const int TAPS = 6;
+// How far a character's samples spread, in samples: past the first four,
+// every other place is looked at.
+const int REACH = 16;
 
 vec4 source(ivec2 p) {
     return AXIS == 0 ? imageLoad(traced, p) : imageLoad(across, p);
@@ -73,6 +83,20 @@ void main() {
             }
         }
         open = sum / weight;
+    } else if (SPREAD != 0 && z == 0.0) {
+        for (int j = 1; j <= REACH && self.b == 0.0; j += j < 4 ? 1 : 2) {
+            for (int side = -1; side <= 1 && self.b == 0.0; side += 2) {
+                ivec2 p = h + side * j * step;
+                if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size))) {
+                    vec4 o = source(p);
+                    if (o.b > 0.0) {
+                        self = o;
+                    }
+                }
+            }
+        }
+        open = self.x;
+        width = self.y;
     }
     if (AXIS == 0) {
         imageStore(across, h, vec4(open, width, self.ba));

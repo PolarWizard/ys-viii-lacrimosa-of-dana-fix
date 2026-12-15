@@ -11,7 +11,10 @@
 // The visibility at a texel is the lesser of each sample's blurred trace
 // and shadow map share, upsampled from the samples on the texel's surface:
 // taken per sample, as a sample the traced scene shadows and one the map
-// alone shadows each leave the other channel open.
+// alone shadows each leave the other channel open. Where the nearest
+// sample holds no surface, as the characters' samples away from any
+// character, the texel is worked out from a second set of samples instead,
+// the static surfaces'; for their own mask the two sets are the same.
 //
 // With one row, a pixel's centre lies between two texel rows and the
 // diagonal taps the mask's height over its width of a row above and below
@@ -41,6 +44,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r8) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
 layout(binding = 5, rgba16f) uniform readonly image2D down;
+// The static surfaces' samples, the same four values.
+layout(binding = 7, rgba16f) uniform readonly image2D behind;
 
 layout(push_constant) uniform Params {
     // Unused, and the width and height of the game's target in pixels.
@@ -74,11 +79,15 @@ float visibility(vec2 pixel) {
     ivec2 base = ivec2(floor(at));
     vec2 f = at - vec2(base);
     float zref = imageLoad(down, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
+    bool other = zref == 0.0;
+    if (other) {
+        zref = imageLoad(behind, clamp(ivec2(round(at)), ivec2(0), tsize - 1)).b;
+    }
     vec2 sum = vec2(0.0);
     for (int y = 0; y < 2; y++) {
         for (int x = 0; x < 2; x++) {
             ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
-            vec4 t = imageLoad(down, q);
+            vec4 t = other ? imageLoad(behind, q) : imageLoad(down, q);
             float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
             if (abs(t.b - zref) > 0.02 * zref + 0.05) {
                 w = 0.0;

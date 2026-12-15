@@ -42,7 +42,7 @@ const _: () = assert!(GROUP_RECORD == 13 * size_of::<f32>(), "group_worlds reads
 /// texture coordinates, two floats, at byte 48.
 const LEAFY_STRIDE: u32 = 88;
 /// Vertex shader families whose vertices bones move, by the palette in cb1.
-const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
+pub(super) const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.

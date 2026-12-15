@@ -67,6 +67,12 @@
 //! from a point on a skinned mesh can pass it by. The copies of the game's
 //! buffers are held until the frame that reads them is done.
 //!
+//! Each geometry has a group, the character it is part of, in a table the
+//! sun shadows' rays read by the geometry's index, so a ray from a body can
+//! pass that body's own meshes: the draws that share a world matrix, bit for
+//! bit, are one group. The frame's own commands write the table, after the
+//! passes that trace the last bottom level and before the build.
+//!
 //! While a frame lays out the same skinned draws as the last, in the same
 //! order, with the same meshes at the same places in the input buffer, the
 //! bottom level is updated in place from the new positions instead of built
@@ -98,7 +104,7 @@ use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 
-use super::super::gpu::{Buffer, Plain, Res, bytes_of, compute_pipeline, err};
+use super::super::gpu::{Buffer, Plain, Res, bytes, bytes_of, compute_pipeline, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
 use super::tracer::vulkan_buffer;
@@ -163,6 +169,10 @@ pub static LAST_SKINNED: AtomicU32 = AtomicU32::new(0);
 pub static LAST_SKIN_VERTICES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_SKIN_SKIPPED: AtomicU32 = AtomicU32::new(0);
+/// For the test harness: logs the next frame's skinned draws, each with its
+/// group, triangle count and world matrix's translation.
+#[cfg(feature = "autotest")]
+pub static TEST_LOG_GROUPS: AtomicBool = AtomicBool::new(false);
 
 /// Counts a skinned draw left out.
 pub(super) fn skip() {
@@ -297,6 +307,10 @@ pub(super) struct Skins {
     positions: Option<Grown>,
     scratch: Option<Grown>,
     storage: Option<Grown>,
+    /// Each geometry's group, a u32 per job, as the commands write it, and
+    /// the buffer the rays read it from.
+    groups: Vec<u32>,
+    table: Option<Grown>,
     bottom: vk::AccelerationStructureKHR,
     address: vk::DeviceAddress,
     /// The copies into `input`: source buffer and region.
@@ -328,6 +342,8 @@ impl Skins {
             positions: None,
             scratch: None,
             storage: None,
+            groups: Vec::new(),
+            table: None,
             bottom: vk::AccelerationStructureKHR::null(),
             address: 0,
             copies: Vec::new(),
@@ -343,9 +359,20 @@ impl Skins {
     /// them.
     pub(super) unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
         unsafe { accel.destroy_acceleration_structure(self.bottom, None) };
-        for grown in [self.input, self.palettes, self.positions, self.scratch, self.storage].into_iter().flatten() {
+        for grown in [self.input, self.palettes, self.positions, self.scratch, self.storage, self.table].into_iter().flatten() {
             unsafe { grown.buffer.destroy(d) };
         }
+    }
+
+    /// Whether the bottom level holds a draw of `mesh`.
+    pub(super) fn holds(&self, mesh: MeshKey) -> bool {
+        self.last.iter().any(|&(key, ..)| key == mesh)
+    }
+
+    /// The device address of the geometries' groups; 0 before the first
+    /// skinned frame.
+    pub(super) fn groups(&self) -> vk::DeviceAddress {
+        self.table.as_ref().map_or(0, |table| table.buffer.address)
     }
 
     /// Lets go of the last frame's draws, once it is done.
@@ -399,6 +426,7 @@ impl Skins {
     ) -> Res<Option<vk::DeviceAddress>> {
         self.copies.clear();
         self.jobs.clear();
+        self.groups.clear();
         self.held = draws;
         // Where each draw's rest mesh, palette and positions go: a mesh drawn
         // twice is copied once.
@@ -468,6 +496,7 @@ impl Skins {
             (&mut self.input, input_size, built_from | U::TRANSFER_DST, false),
             (&mut self.palettes, palette_size, U::STORAGE_BUFFER, true),
             (&mut self.positions, position_size, built_from, false),
+            (&mut self.table, (MAX_DRAWS * 4) as u64, U::STORAGE_BUFFER | U::TRANSFER_DST, false),
         ]
         .into_iter()
         .try_fold(false, |any, (slot, size, usage, host)| Ok(any | grow(d, memory, slot, size, usage, host)?));
@@ -479,8 +508,23 @@ impl Skins {
             return Err("skin buffers missing".into());
         };
         let wide_view = view.map(f64::from);
+        let mut worlds: HashMap<[u32; 16], u32> = HashMap::new();
         for (at, vb_at, ib_at, vertices, palette_at, positions_at) in layout {
             let draw = &self.held[at];
+            let next = worlds.len() as u32;
+            self.groups.push(*worlds.entry(std::array::from_fn(|i| draw.matrices[i].to_bits())).or_insert(next));
+            #[cfg(feature = "autotest")]
+            if TEST_LOG_GROUPS.load(Relaxed) {
+                log(&format!(
+                    "rt: skinned draw {}: group {}, {} triangles, {} bones, world at {:?}, x axis {:?}",
+                    self.groups.len() - 1,
+                    self.groups[self.groups.len() - 1],
+                    draw.indices / 3,
+                    draw.bones.as_deref().map_or(0, |b| b.len() / 4),
+                    &draw.matrices[12..15],
+                    &draw.matrices[..3]
+                ));
+            }
             let bones = draw.bones.as_deref().unwrap_or_default();
             unsafe { std::ptr::copy_nonoverlapping(bones.as_ptr(), (palettes.buffer.mapped + palette_at as usize) as *mut [f32; 4], bones.len()) };
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
@@ -500,6 +544,8 @@ impl Skins {
             });
         }
 
+        #[cfg(feature = "autotest")]
+        TEST_LOG_GROUPS.store(false, Relaxed);
         let geometries = self.geometries();
         let info = build_info(&geometries);
         let counts: Vec<u32> = self.jobs.iter().map(|job| job.indices / 3).collect();
@@ -559,6 +605,9 @@ impl Skins {
         barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
         for (source, region) in &self.copies {
             unsafe { d.cmd_copy_buffer(cmd, *source, input.buffer.buffer, std::slice::from_ref(region)) };
+        }
+        if let Some(table) = &self.table {
+            unsafe { d.cmd_update_buffer(cmd, table.buffer.buffer, 0, bytes(&self.groups)) };
         }
         barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER | build);
         unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
