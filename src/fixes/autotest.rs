@@ -57,7 +57,13 @@
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
 //!   traced with the fills untraced, only the light the trace takes away,
-//!   every bit set (`rt::view::point`).
+//!   every light whole (`rt::view::point`). `ptune [size] [blur] [reach]`:
+//!   the radius of the sphere a light's rays aim at, the mask filter's
+//!   deviation in mask texels, and how far from the light nothing blocks it;
+//!   none, or a word that is not a number, keeps the built-in one.
+//!   `precords [x y]`: the next mask pass logs a 16 x 9 grid of its
+//!   samples' lights and blockers, over the target or every 12 pixels around
+//!   (x, y), and what each light's probe met.
 //! - `shsoft <degrees>`: the sun's radius for the traced shadows' penumbrae.
 //!   `shscale <scale> <radius>`: their trace scale and sun radius in
 //!   degrees; 0 keeps the built-in ones. `shrows 1|4`: 1 forces one shadow
@@ -912,6 +918,17 @@ fn execute(line: &str, shots: &Path) {
         }
         "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "plight" => super::rt::view::point::MODE.store(arg(0, 0).clamp(0, 4) as u8, Relaxed),
+        "ptune" => {
+            for (i, test) in super::rt::view::point::TEST_TUNE.iter().enumerate() {
+                test.store(args.get(i).and_then(|s| s.parse::<f32>().ok()).map_or(u32::MAX, f32::to_bits), Relaxed);
+            }
+        }
+        "precords" => {
+            for (i, at) in super::rt::view::point::TEST_RECORDS_AT.iter().enumerate() {
+                at.store(args.get(i).and_then(|s| s.parse::<u32>().ok()).map_or(0, |v| v + 1), Relaxed);
+            }
+            super::rt::view::point::TEST_RECORDS.store(true, Relaxed);
+        }
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));
             let frames = arg(1, 1).clamp(1, 64) as usize;
@@ -1016,10 +1033,11 @@ fn execute(line: &str, shots: &Path) {
                     line += &format!(", Adol at {at:?}");
                 }
                 line += &format!(
-                    ", map {}, SF_ENTRY {:#x}, yaw goal {}, AO strength {}",
+                    ", map {}, SF_ENTRY {:#x}, yaw goal {}, pitch goal {}, AO strength {}",
                     narrow((game_main + MAP_PATH) as *const u8),
                     unsafe { read::<i32>(cgame + SF_ENTRY) },
                     unsafe { read::<f32>(game_main + YAW_GOAL) },
+                    unsafe { read::<f32>(game_main + PITCH_GOAL) },
                     unsafe { read::<f32>(area(game_main) + AO_STRENGTH) }
                 );
                 let fishing = cgame + FISHING;

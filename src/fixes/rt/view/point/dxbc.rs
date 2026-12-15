@@ -1,5 +1,5 @@
-//! A model pixel shader's bytecode, patched so its point-light loop skips
-//! each light whose bit a per-pixel mask clears.
+//! A model pixel shader's bytecode, patched so its point-light loop scales
+//! each light's attenuation by its visibility in a per-pixel mask.
 //!
 //! # How it was found
 //!
@@ -19,21 +19,29 @@
 //!   ...
 //!   ge rT, dist, cb0[rI + 10].w
 //!   if_nz rT ; iadd ; mov ; continue ; endif
+//!   ...
+//!   add rT, -r.w, l(1) ; log rT, rT ; mul rT, rT, cb0[rI + 11].w ; exp rT, rT
 //! ```
 //!
 //! `rC` counts the lights; the `ge` is the radius test, after which
-//! `if_nz` skips the light. All three declare `SV_Position` with x and y,
-//! use t0 to t3 at most, and use no input in the patch's place.
+//! `if_nz` skips the light; the `exp` leaves the light's attenuation,
+//! `pow(1 - d/r, e)`, in `rT`, which every term of the light's diffuse and
+//! specular share is then multiplied by. All three declare `SV_Position`
+//! with x and y, use t0 to t3 at most and only cb0, and use no input in the
+//! patch's place.
 //!
 //! # Why it works
 //!
-//! The patch declares `t<slot>` as a `uint` 2D texture and one temp more,
-//! `rM`. Before `loop` it loads the mask's two words at the pixel into
-//! `rM.xy` (`ftoi`, `mov`, `ld`). After the radius test it picks the word of
-//! light `rC` (`ult`, `movc`), shifts the light's bit down (`ushr` uses the
-//! low five bits of the count) and ORs "bit clear" into `rT`, so the game's
-//! own `continue` skips a masked light. With every bit set, `rT` is what it
-//! was and the shader computes what the game's does, bit for bit. Only the
+//! The patch declares `t<slot>` as a `uint` 2D texture, `cb2` as 64
+//! dynamically indexed registers and one temp more, `rM`. Before `loop` it
+//! loads the mask's two words at the pixel's position shifted down by
+//! `SHIFT` into `rM.xy` (`ftoi`, `ushr`, `mov`, `ld`). After the radius test
+//! it reads light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the
+//! shift (bits 0-4) of its four bits, takes that word (`movc`), shifts and
+//! masks the field down and turns it into fifteenths, saturated, in `rM.w`;
+//! after the `exp` it multiplies `rT` by `rM.w`. A field of 15 is 1.0
+//! exactly, and a product by 1.0 is the factor itself, so where every field
+//! is 15 the shader computes what the game's does, bit for bit. Only the
 //! shader chunk, the container's sizes and offsets and its checksum change.
 //! The checksum is MD5's compression run over the bytes after it, with the
 //! last block padded DXBC's way (the bit count first in it, a final word of
@@ -47,9 +55,12 @@
 const ADD: u32 = 0x00;
 const AND: u32 = 0x01;
 const BREAKC: u32 = 0x03;
+const EXP: u32 = 0x19;
+const MUL: u32 = 0x38;
+const UTOF: u32 = 0x56;
+const DCL_CONSTANT_BUFFER: u32 = 0x59;
 const FTOI: u32 = 0x1b;
 const GE: u32 = 0x1d;
-const IEQ: u32 = 0x20;
 const IF: u32 = 0x1f;
 const IGE: u32 = 0x21;
 const ISHL: u32 = 0x29;
@@ -58,8 +69,6 @@ const LOOP: u32 = 0x30;
 const CUSTOMDATA: u32 = 0x35;
 const MOV: u32 = 0x36;
 const MOVC: u32 = 0x37;
-const OR: u32 = 0x3c;
-const ULT: u32 = 0x4f;
 const USHR: u32 = 0x55;
 const DCL_RESOURCE: u32 = 0x58;
 const DCL_INPUT_PS_SIV: u32 = 0x64;
@@ -67,6 +76,10 @@ const DCL_TEMPS: u32 = 0x68;
 
 /// `SV_Position`'s system-value name.
 const POSITION: u32 = 1;
+
+/// The mask holds one texel per `1 << SHIFT` pixels each way: the pixel
+/// position is shifted down by it.
+pub(super) const SHIFT: u32 = 1;
 
 /// One instruction: its opcode and the operand tokens that follow.
 fn op(code: u32, operands: &[u32]) -> Vec<u32> {
@@ -113,10 +126,15 @@ fn temp_component(t: &[u32]) -> Option<(u32, u32)> {
     Some((*t.get(1)?, c))
 }
 
+/// The constant buffer slot of the lights' fields.
+pub(super) const FIELDS: u32 = 2;
+
 /// The shader with its light loop masked by a `uint` 2D texture at
-/// `t<slot>`, read at the pixel: light i is skipped where bit i of the
-/// texel's two words (x the lights 0-31, y 32-63) is clear. None when the
-/// bytecode is not a container whose shader has the light loop above.
+/// `t<slot>`, read at the pixel's position shifted down by `SHIFT`: light
+/// i's attenuation is scaled by the four bits of the texel's two words that
+/// `cb2[i].x` names, word (bit 5) and shift (bits 0-4), as fifteenths. None
+/// when the bytecode is not a container whose shader has the light loop
+/// above.
 pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let u32_at = |at: usize| Some(u32::from_le_bytes(dxbc.get(at..at + 4)?.try_into().ok()?));
     if dxbc.get(..4)? != b"DXBC" || u32_at(24)? as usize != dxbc.len() {
@@ -170,23 +188,33 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let (_, ge) = at_op(test)?;
     let (rt, ct) = temp_component(&ge[1..])?;
     let (rc, cc) = counter;
+    // The attenuation: the first `exp` into the test's component after it.
+    let attenuation = (test + 2..instructions.len()).find(|&n| at_op(n).is_some_and(|(c, e)| c == EXP && temp_component(&e[1..]) == Some((rt, ct))))?;
+    let constants = instructions.iter().rposition(|&(code, ..)| code == DCL_CONSTANT_BUFFER)?;
 
     let declare = op(DCL_RESOURCE | 3 << 11, &[0x0010_7000, slot, 0x4444]);
+    // dcl_constantbuffer cb2[64], dynamicIndexed.
+    let declare_fields = op(DCL_CONSTANT_BUFFER | 1 << 11, &[0x0020_8e46, FIELDS, 64]);
     let load = [
         op(FTOI, &[dst(m, 0x3), [0x0010_1006 | 0x04 << 4, position]].concat()),
+        op(USHR, &[&dst(m, 0x3)[..], &swizzled(m, 0x04)[..], &[0x0000_4002, SHIFT, SHIFT, 0, 0]].concat()),
         op(MOV, &[&dst(m, 0xc)[..], &[0x0000_4002, 0, 0, 0, 0]].concat()),
         op(LD, &[dst(m, 0x3), swizzled(m, 0xe4), [0x0010_7006 | 0xe4 << 4, slot]].concat()),
     ]
     .concat();
-    let skip = [
-        op(ULT, &[dst(m, 4), one(rc, cc), imm(32)].concat()),
-        op(MOVC, &[dst(m, 4), one(m, 2), one(m, 0), one(m, 1)].concat()),
-        op(USHR, &[dst(m, 4), one(m, 2), one(rc, cc)].concat()),
-        op(AND, &[dst(m, 4), one(m, 2), imm(1)].concat()),
-        op(IEQ, &[dst(m, 4), one(m, 2), imm(0)].concat()),
-        op(OR, &[dst(rt, 1 << ct), one(rt, ct), one(m, 2)].concat()),
+    let visibility = [
+        // mov rM.z, cb2[rC + 0].x
+        op(MOV, &[&dst(m, 4)[..], &[0x0620_800a, FIELDS, 0], &one(rc, cc)[..]].concat()),
+        op(USHR, &[dst(m, 8), one(m, 2), imm(5)].concat()),
+        op(MOVC, &[dst(m, 8), one(m, 3), one(m, 1), one(m, 0)].concat()),
+        op(USHR, &[dst(m, 8), one(m, 3), one(m, 2)].concat()),
+        op(AND, &[dst(m, 8), one(m, 3), imm(15)].concat()),
+        op(UTOF, &[dst(m, 8), one(m, 3)].concat()),
+        // mul_sat by 1/15: 15 fifteenths round to 1.0 exactly once saturated.
+        op(MUL | 1 << 13, &[dst(m, 8), one(m, 3), imm(0x3d88_8889)].concat()),
     ]
     .concat();
+    let scale = op(MUL, &[dst(rt, 1 << ct), one(rt, ct), one(m, 3)].concat());
 
     let mut out: Vec<u32> = tokens[..2].to_vec();
     for (n, &(_, s, len)) in instructions.iter().enumerate() {
@@ -201,8 +229,14 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         if n == resources {
             out.extend_from_slice(&declare);
         }
+        if n == constants {
+            out.extend_from_slice(&declare_fields);
+        }
         if n == test {
-            out.extend_from_slice(&skip);
+            out.extend_from_slice(&visibility);
+        }
+        if n == attenuation {
+            out.extend_from_slice(&scale);
         }
     }
     out[1] = out.len() as u32;
