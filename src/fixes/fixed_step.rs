@@ -192,7 +192,7 @@ impl State {
                 key("F4"),
                 key("F3"),
             ));
-        } else {
+        } else if cfg!(feature = "dev-keys") {
             log("fixed step: off (F8)");
         }
     }
@@ -394,7 +394,8 @@ pub fn frame_hook_in() -> bool {
 
 /// Limiter call in the main loop (RAX = timer, XMM1 = target, RDI =
 /// CGlobal): runs the other modules' per-frame work, then, once every hook of
-/// the step is in, latches the keys and owns the target.
+/// the step is in, polls the developer keys, in builds that have them, and
+/// owns the target.
 fn at_limiter(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
     #[cfg(feature = "dev-keys")]
@@ -864,9 +865,9 @@ where
 ///   log line every 5 s counts the frames, the steps per frame, the movie
 ///   frames and each of these events.
 ///
-/// The limiter hook reads the key once per frame, before the frame, and
-/// every site follows that value until the next frame; a toggle empties the
-/// accumulator. Off, the game behaves as without the hooks: P runs the NOPed
+/// The limiter hook is the one place that switches the step, before the
+/// frame, and every site follows that value until the next frame; a switch
+/// empties the accumulator. Off, the game behaves as without the hooks: P runs the NOPed
 /// producers in order with the frame function's arguments (nothing between
 /// the calls reads their output, and the counter CGlobal+0x172400 that gates
 /// the last call goes from 0 to 1 every frame, so it always runs), H calls
@@ -875,7 +876,7 @@ where
 /// The limiter hook goes in first and on its own: it also runs quick start,
 /// the test harness and other modules' developer keys before every frame,
 /// whatever becomes of the rest. Its own part waits until every other hook
-/// is in, so a failed install leaves the key unread.
+/// is in, so a failed install leaves the step off.
 pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
     START_ON.store(on, Relaxed);
     if (1..MIN_CAP).contains(&cap) {

@@ -65,7 +65,8 @@ const MAX_UV: f32 = 0.1;
 const MAX_AXES: f32 = 0.35;
 const MAX_SPIN: f32 = 90.0;
 
-/// Interpolation on and F4 not off, set before each frame.
+/// Interpolation on, and not switched off by the developer key F4; set
+/// before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// A sets it and B clears it.
 static IN_DRAW: AtomicBool = AtomicBool::new(false);

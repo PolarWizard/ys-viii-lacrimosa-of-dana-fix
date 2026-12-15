@@ -66,8 +66,9 @@ static WINDOW: Mutex<Window> =
     Mutex::new(Window { active: false, alpha: 0.0, jump: false, channels: Vec::new(), stats: Stats::NEW });
 
 /// Called by the limiter hook before every frame: `active` with the fixed
-/// step and F5 both on, `models` with F9 on, `effects` with F4 on, `hud`
-/// with F3 on.
+/// step and the interpolation both on, and `models`, `effects` and `hud`
+/// with that share of it on. All are on with the step, but for the developer
+/// keys F5, F9, F4 and F3 of builds that have them.
 pub(super) fn begin_frame(active: bool, models: bool, effects: bool, hud: bool, alpha: f32) {
     let mut w = lock(&WINDOW);
     if active != w.active {

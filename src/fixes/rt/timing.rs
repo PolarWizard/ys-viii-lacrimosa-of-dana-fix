@@ -5,7 +5,7 @@
 //! (with their input copies), the top-level build, the trace (the occlusion,
 //! or the debug view of builds with developer keys), the filter and the
 //! composite (with the blit over the target). The colour copy before HBAO+,
-//! when the debug switch on Delete keeps HBAO+, has two of its own. Each
+//! when those builds' debug switch on Delete keeps HBAO+, has two of its own. Each
 //! timestamp waits for all earlier work on the queue (`BOTTOM_OF_PIPE`), and
 //! the parts are separated by barriers, so the difference of two neighbours
 //! is the part between them. The tracer waits for its frame's fence before
@@ -208,7 +208,7 @@ impl Timing {
         }
         let parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
         let sum: f64 = (0..PARTS.len()).map(mean).sum();
-        let save = if self.saves == 0 { String::new() } else { format!(", HBAO+ colour save {:.3} ms ({} frames)", mean(PARTS.len()), self.saves) };
+        let save = if !cfg!(feature = "dev-keys") || self.saves == 0 { String::new() } else { format!(", HBAO+ colour save {:.3} ms ({} frames)", mean(PARTS.len()), self.saves) };
         let water = if self.water_passes == 0 {
             String::new()
         } else {

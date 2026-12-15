@@ -86,7 +86,8 @@ const MOVIE_VARIABLE: u64 = 0x8000; // in a track's flags: the target is no inst
 /// `Project_WorldToVirtual(position, out, projection, view)`.
 type ProjectFn = unsafe extern "system" fn(usize, usize, usize, usize);
 
-/// Interpolation on and F3 not off, set before each frame.
+/// Interpolation on, and not switched off by the developer key F3; set
+/// before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// `g_CStrPopupList` and its count.
 static POPUP_LIST: AtomicUsize = AtomicUsize::new(0);

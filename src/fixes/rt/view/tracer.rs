@@ -441,7 +441,8 @@ pub(super) struct Tracer {
     instances: Buffer,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    /// The debug view's, and the occlusion's trace, filter and composite.
+    /// The debug view's, null in builds without developer keys, and the
+    /// occlusion's trace, filter and composite.
     pipelines: [vk::Pipeline; 4],
     pub(super) sampler: vk::Sampler,
     cmd: vk::CommandBuffer,
@@ -623,7 +624,9 @@ impl Tracer {
         }
         .map_err(err("pipeline layout"))?;
         let pipeline = |spv| compute_pipeline(d, layout, spv, None, "compute pipeline");
-        let pipelines = [pipeline(VIEW_SHADER)?, pipeline(AO_SHADER)?, pipeline(FILTER_SHADER)?, pipeline(COMPOSITE_SHADER)?];
+        // The debug view exists only in builds with developer keys.
+        let view = if cfg!(feature = "dev-keys") { pipeline(VIEW_SHADER)? } else { vk::Pipeline::null() };
+        let pipelines = [view, pipeline(AO_SHADER)?, pipeline(FILTER_SHADER)?, pipeline(COMPOSITE_SHADER)?];
         let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("sampler"))?;
 
         let command_pool = unsafe {

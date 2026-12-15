@@ -50,7 +50,8 @@ type Mtx = [f32; 16];
 static IN_STEP: AtomicBool = AtomicBool::new(false);
 /// A sets it and B clears it.
 static IN_DRAW: AtomicBool = AtomicBool::new(false);
-/// Interpolation on and F9 not off, set before each frame.
+/// Interpolation on, and not switched off by the developer key F9; set
+/// before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// `Actor_PerFrameFlagReset` 0x140250e60, the slot-13 function of the actor
 /// classes.

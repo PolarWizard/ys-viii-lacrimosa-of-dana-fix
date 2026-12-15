@@ -25,7 +25,8 @@ struct Layout {
 }
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
-/// Interpolation on and F4 not off, set before each frame.
+/// Interpolation on, and not switched off by the developer key F4; set
+/// before each frame.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// No other thread takes it. A and B take it while they hold the window's.

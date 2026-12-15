@@ -2,8 +2,8 @@
 //! are captured into a traced scene, which the ambient occlusion traced here
 //! in place of the game's SSAO or HBAO+, the sun shadows ([`shadow`]) and
 //! the water reflections ([`water`]) trace. The `[ray_tracing]` config
-//! switches each of the three; builds with developer keys also have a debug
-//! view of the scene.
+//! switches each of the three; builds with developer keys also have a key
+//! for each, a debug view of the scene and a switch that keeps HBAO+.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -471,8 +471,8 @@ enum Pass {
     ///
     /// # Why it works
     ///
-    /// HBAO+ does not run, unless the debug switch on Delete keeps it for the
-    /// points the traced scene does not hold: then a Vulkan submission of its
+    /// HBAO+ does not run, unless the debug switch on Delete, of builds with
+    /// developer keys, keeps it for the points the traced scene does not hold: then a Vulkan submission of its
     /// own first copies the target's colour, and HBAO+ darkens the target as
     /// usual.
     ///
