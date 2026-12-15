@@ -94,7 +94,6 @@ pub static TEST_NO_KEPT: AtomicBool = AtomicBool::new(false);
 /// pose, and those of them it drew again within 120 frames.
 #[cfg(feature = "autotest")]
 pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-/// For the test harness: logs the next frame's late-only static draws.
 /// For the test harness: whether the scene stays the one the last frame
 /// built, with no pass of the tracer's own.
 #[cfg(feature = "autotest")]
@@ -105,6 +104,7 @@ pub static TEST_HOLD_SCENE: AtomicBool = AtomicBool::new(false);
 /// static ones whose mesh the scene holds only at other places.
 #[cfg(feature = "autotest")]
 pub static LAST_LAG: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// For the test harness: logs the next frame's late-only static draws.
 #[cfg(feature = "autotest")]
 pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
 /// Whether the map changed since the last traced frame, which then empties
