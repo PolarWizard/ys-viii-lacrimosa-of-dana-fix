@@ -1,5 +1,6 @@
-//! A frame profiler behind a development key: where each drawn frame spends
-//! its time on the main thread and on the GPU.
+//! A frame profiler behind a developer key, compiled only into builds with
+//! the `dev-keys` feature: where each drawn frame spends its time on the main
+//! thread and on the GPU.
 
 mod gpu;
 
@@ -18,7 +19,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
 use windows::core::Interface;
 
-use crate::fixes::window::{dev_key, game_in_front};
+use crate::fixes::window::DevKey;
 use crate::utils::{
     ModuleInfo, SignatureHook, detour_at, find, hook_at, log, log_error, module_path, read, readable, write_code,
 };
@@ -100,7 +101,7 @@ static TICKS_PER_MS: OnceLock<f64> = OnceLock::new();
 
 /// F11's state. Each hook reads it first and does nothing else while it is off.
 static ON: AtomicBool = AtomicBool::new(false);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static KEY: DevKey = DevKey::new(VK_F11);
 static MODULES_LOGGED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -801,13 +802,6 @@ fn log_modules() {
     log(&format!("profile: {count} modules: {}", names.join(", ")));
 }
 
-/// F11 pressed since the last frame, with the game window in front.
-fn key_pressed() -> bool {
-    let down = dev_key(VK_F11);
-    let was_down = KEY_DOWN.swap(down, Relaxed);
-    down && !was_down && game_in_front()
-}
-
 fn toggle() {
     if ON.swap(false, Relaxed) {
         with(|p| {
@@ -848,7 +842,7 @@ fn timed(bucket: usize, call: impl FnOnce() -> usize) -> usize {
 }
 
 unsafe extern "system" fn run_frame(cglobal: usize, b: usize, c: usize, d: usize) -> usize {
-    if key_pressed() {
+    if KEY.pressed() {
         toggle();
     }
     let call = || unsafe { original(RUN_FRAME_FN)(cglobal, b, c, d) };

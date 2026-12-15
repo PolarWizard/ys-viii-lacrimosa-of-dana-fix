@@ -3,19 +3,19 @@
 //! the whole screen, and the one 2D element whose geometry depends on the
 //! camera aspect: the full-screen map's fog of war.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_END;
 
 use crate::fixes::commands::{self, side_canvas};
-use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, read, rip_target, write};
+use crate::fixes::window::DevSwitch;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, inject_hook, read, rip_target, write};
 
 /// The renderer R, noted at every 2D pass entry by [`fix_hud_viewport`].
 static RENDERER: AtomicUsize = AtomicUsize::new(0);
-/// Whether [`show_world_ui_in_side_areas`] is on: on until End switches it.
-static SIDE_AREAS: AtomicBool = AtomicBool::new(true);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// Whether [`show_world_ui_in_side_areas`] is on. In builds with developer
+/// keys, End switches it.
+static SIDE_AREAS: DevSwitch<true> = DevSwitch::new(VK_END);
 /// The world-UI draw in progress, one of the scopes below.
 static SCOPE: AtomicU8 = AtomicU8::new(NO_SCOPE);
 /// R+0x644e8 as the open scope found it.
@@ -142,16 +142,13 @@ pub fn fix_world_anchored_ui(module: &ModuleInfo, region: (i32, i32, i32, i32)) 
     })
 }
 
-/// Called once per drawn frame from the main loop: End, edge-triggered with
-/// the game window in front, switches [`show_world_ui_in_side_areas`] off and
-/// on.
+/// Called once per drawn frame from the main loop, in builds with developer
+/// keys: End switches [`show_world_ui_in_side_areas`] off and on.
+#[cfg(feature = "dev-keys")]
 pub fn poll_key() {
-    let down = dev_key(VK_END);
-    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
-        let on = !SIDE_AREAS.fetch_xor(true, Relaxed);
-        log(&format!("hud: world UI in the side areas {} (End)", if on { "on" } else { "off" }));
+    if let Some(on) = SIDE_AREAS.poll() {
+        crate::utils::log(&format!("hud: world UI in the side areas {} (End)", if on { "on" } else { "off" }));
     }
-    KEY_DOWN.store(down, Relaxed);
 }
 
 /// What a world-UI scope switches: the output size, the fit rect, and the
@@ -167,7 +164,7 @@ impl SideAreas {
     /// Opens `scope`: a full-screen viewport, and R+0x644e8 scaled so that
     /// the textured and colour converters map `span` canvas units onto it.
     fn open(self, scope: u8) {
-        if !SIDE_AREAS.load(Relaxed) {
+        if !SIDE_AREAS.on() {
             return;
         }
         let (w, h) = self.screen;
@@ -196,8 +193,8 @@ fn quad_centre(scope: u8, span: f32) -> Option<f32> {
 
 /// Draws the overhead HP gauges, part and rock gauges, overhead ailment
 /// icons and timers, damage numbers and lock-on sights of characters in the
-/// side areas too, while the rest of the 2D pass stays in the fit rect. On
-/// until End switches it off and on, with the game window in front.
+/// side areas too, while the rest of the 2D pass stays in the fit rect. In
+/// builds with developer keys, End switches it off and on.
 ///
 /// # How it was found
 ///

@@ -1,9 +1,13 @@
 //! The game window.
 
 use std::sync::OnceLock;
+#[cfg(feature = "dev-keys")]
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY};
+#[cfg(feature = "dev-keys")]
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, hook_import, log, write_code};
@@ -58,17 +62,71 @@ pub fn game_in_front() -> bool {
     pid == unsafe { GetCurrentProcessId() }
 }
 
-/// Whether the developer hotkey `key` is down. The A/B switches on these keys
-/// exist only in builds with the `dev-keys` feature; a release reacts to none
-/// of them.
-pub fn dev_key(key: VIRTUAL_KEY) -> bool {
-    if !cfg!(feature = "dev-keys") {
-        return false;
+/// A developer hotkey and its edge trigger. The keys, and the A/B switches
+/// on them, exist only in builds with the `dev-keys` feature.
+#[cfg(feature = "dev-keys")]
+pub struct DevKey {
+    key: VIRTUAL_KEY,
+    down: AtomicBool,
+}
+
+#[cfg(feature = "dev-keys")]
+impl DevKey {
+    pub const fn new(key: VIRTUAL_KEY) -> Self {
+        Self { key, down: AtomicBool::new(false) }
     }
-    let down = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0;
-    #[cfg(feature = "autotest")]
-    let down = down || super::autotest::key_down(i32::from(key.0));
-    down
+
+    /// Whether the key went down since the last call, with the game window
+    /// in front. Call it once a frame.
+    pub fn pressed(&self) -> bool {
+        let down = unsafe { GetAsyncKeyState(i32::from(self.key.0)) } as u16 & 0x8000 != 0;
+        #[cfg(feature = "autotest")]
+        let down = down || super::autotest::key_down(i32::from(self.key.0));
+        let was_down = self.down.swap(down, Relaxed);
+        down && !was_down && game_in_front()
+    }
+}
+
+/// An on/off state that starts as `DEFAULT` and that a developer hotkey
+/// flips. Builds without the `dev-keys` feature have neither the key nor the
+/// state: there `on` is the constant `DEFAULT`, so the code the other state
+/// selects is not compiled in.
+pub struct DevSwitch<const DEFAULT: bool> {
+    #[cfg(feature = "dev-keys")]
+    on: AtomicBool,
+    #[cfg(feature = "dev-keys")]
+    key: DevKey,
+}
+
+impl<const DEFAULT: bool> DevSwitch<DEFAULT> {
+    #[cfg(feature = "dev-keys")]
+    pub const fn new(key: VIRTUAL_KEY) -> Self {
+        Self { on: AtomicBool::new(DEFAULT), key: DevKey::new(key) }
+    }
+
+    #[cfg(not(feature = "dev-keys"))]
+    pub const fn new(_key: VIRTUAL_KEY) -> Self {
+        Self {}
+    }
+
+    pub fn on(&self) -> bool {
+        #[cfg(feature = "dev-keys")]
+        return self.on.load(Relaxed);
+        #[cfg(not(feature = "dev-keys"))]
+        DEFAULT
+    }
+
+    #[cfg(feature = "dev-keys")]
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Relaxed);
+    }
+
+    /// Flips the state if the key went down since the last call; the new
+    /// state then. Call it once a frame.
+    #[cfg(feature = "dev-keys")]
+    pub fn poll(&self) -> Option<bool> {
+        self.key.pressed().then(|| !self.on.fetch_xor(true, Relaxed))
+    }
 }
 
 /// The game's pad merger, `Input_ReadPad(input, n)`.

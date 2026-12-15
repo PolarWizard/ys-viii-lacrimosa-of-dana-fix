@@ -5,12 +5,9 @@
 
 #[cfg(feature = "autotest")]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use grapnel::Context;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD5;
-
-use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, read, rip_target, write, write_code};
 
 /// The `JNZ` that skips the group objects in the shadow pass, once found.
@@ -22,13 +19,14 @@ static FILTER_AT: AtomicUsize = AtomicUsize::new(0);
 /// the game's filter), `NONE` (the game's picture).
 static MODE: AtomicU8 = AtomicU8::new(SHARP);
 const NONE: u8 = 0;
+#[cfg(feature = "dev-keys")]
 const SOFT: u8 = 1;
 const SHARP: u8 = 2;
 /// For the test harness: the mode to switch to between frames, if not 0xff.
 #[cfg(feature = "autotest")]
 pub static TEST_MODE: AtomicU8 = AtomicU8::new(0xff);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "dev-keys")]
 const ORIGINAL: [u8; 2] = [0x75, 0x32];
 const NOP2: [u8; 2] = [0x66, 0x90];
 
@@ -133,19 +131,24 @@ fn lower_depth(m: &mut [f32; 16], by: f32) {
     }
 }
 
-/// Called once per drawn frame from the main loop, between frames, so the
-/// patched bytes never change under the draw that runs them.
+/// Called once per drawn frame from the main loop, in builds with developer
+/// keys: Numpad 5 steps the mode. It runs between frames, so the patched
+/// bytes never change under the draw that runs them.
+#[cfg(feature = "dev-keys")]
 pub fn poll_key() {
-    let down = dev_key(VK_NUMPAD5);
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD5;
+
+    use crate::fixes::window::DevKey;
+
+    static KEY: DevKey = DevKey::new(VK_NUMPAD5);
     let mut mode = None;
-    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
+    if KEY.pressed() {
         mode = Some(match MODE.load(Relaxed) {
             SHARP => SOFT,
             SOFT => NONE,
             _ => SHARP,
         });
     }
-    KEY_DOWN.store(down, Relaxed);
     #[cfg(feature = "autotest")]
     if let wanted @ NONE..=SHARP = TEST_MODE.swap(0xff, Relaxed) {
         mode = Some(wanted);

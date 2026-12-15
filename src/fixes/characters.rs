@@ -1,17 +1,15 @@
 //! How characters show when the camera comes near them.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME;
 
-use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, log, read, write};
+use crate::fixes::window::DevSwitch;
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, write};
 
-/// Whether characters stay drawn near the camera; Home switches back to the
-/// game's fades to compare.
-static KEEP: AtomicBool = AtomicBool::new(true);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// Whether characters stay drawn near the camera. In builds with developer
+/// keys, Home switches back to the game's fades to compare.
+static KEEP: DevSwitch<true> = DevSwitch::new(VK_HOME);
 
 type ForcedFadeFn = unsafe extern "system" fn(usize) -> u64;
 static FORCED_FADE: OnceLock<ForcedFadeFn> = OnceLock::new();
@@ -19,20 +17,18 @@ static FORCED_FADE: OnceLock<ForcedFadeFn> = OnceLock::new();
 const NEAR_FADE: usize = 0xcdc;
 const FORCE_FADE_OUT: usize = 0xf0c;
 
-/// Called once per drawn frame from the main loop: Home, edge-triggered with
-/// the game window in front, switches between kept and the game's fades.
+/// Called once per drawn frame from the main loop, in builds with developer
+/// keys: Home switches between kept and the game's fades.
+#[cfg(feature = "dev-keys")]
 pub fn poll_key() {
-    let down = dev_key(VK_HOME);
-    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
-        let keep = !KEEP.fetch_xor(true, Relaxed);
-        log(&format!("characters: near fade {} (Home)", if keep { "off" } else { "the game's" }));
+    if let Some(keep) = KEEP.poll() {
+        crate::utils::log(&format!("characters: near fade {} (Home)", if keep { "off" } else { "the game's" }));
     }
-    KEY_DOWN.store(down, Relaxed);
 }
 
 unsafe extern "system" fn forced_fade(actor: usize) -> u64 {
     unsafe {
-        if KEEP.load(Relaxed) && read::<u8>(actor + FORCE_FADE_OUT) == 0 {
+        if KEEP.on() && read::<u8>(actor + FORCE_FADE_OUT) == 0 {
             write(actor + NEAR_FADE, (read::<f32>(actor + NEAR_FADE) + 0.2).clamp(0.0, 1.0));
             return 1;
         }

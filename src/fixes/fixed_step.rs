@@ -1,6 +1,6 @@
 //! A fixed 60 Hz simulation step under a free draw rate, on unless the config's
-//! `[decoupled_rendering]` is off, with development keys to switch it and its
-//! parts.
+//! `[decoupled_rendering]` is off. Builds with developer keys can switch it
+//! and its parts.
 
 mod draw_side;
 mod interp;
@@ -10,10 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use grapnel::Context;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
 
 use crate::fixes::commands::{CGAME, GAME_MAIN, GM_CGAME};
-use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read, rip_target, write, write_code};
 
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
@@ -63,6 +61,7 @@ static FRAME_HOOK: AtomicBool = AtomicBool::new(false);
 /// only the other modules' per-frame work.
 static READY: AtomicBool = AtomicBool::new(false);
 /// The frame caps F6 steps through, in order, before it turns the cap off.
+#[cfg(feature = "dev-keys")]
 const CAPS: [f64; 3] = [60.0, 40.0, 30.0];
 const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
 /// A 5-byte NOP over a `CALL rel32`.
@@ -77,28 +76,20 @@ const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 struct State {
-    /// The key's latched value. The limiter hook sets it before each frame,
+    /// Whether the step runs. The limiter hook sets it before each frame,
     /// and every other site in that frame reads it.
     on: bool,
     /// Whether the first limiter call has switched the step on.
     started: bool,
-    key_down: bool,
-    /// Interpolation (`interp`); on whenever F8 turns `on` on.
+    /// Interpolation (`interp`), and the models', the effects' and the HUD
+    /// channel's shares of it: each on whenever `on` turns on, and off only
+    /// by its key ([`State::poll_keys`]).
     interp: bool,
-    interp_key_down: bool,
-    /// The models' share of the interpolation; on whenever F8 turns `on` on.
     models: bool,
-    models_key_down: bool,
-    /// The effects' share of the interpolation; on whenever F8 turns `on` on.
     effects: bool,
-    effects_key_down: bool,
-    /// The HUD channel's share of the interpolation; on whenever F8 turns `on`
-    /// on.
     hud: bool,
-    hud_key_down: bool,
     /// F6's frame cap, applied with the fixed step on or off.
     cap: Option<f64>,
-    cap_key_down: bool,
     /// Steps owed, in 60 FPS frames.
     owed: f32,
     /// What the snapped frames measured beyond 1.0, short of a whole step.
@@ -157,17 +148,11 @@ impl State {
         Self {
             on: false,
             started: false,
-            key_down: false,
             interp: false,
-            interp_key_down: false,
             models: false,
-            models_key_down: false,
             effects: false,
-            effects_key_down: false,
             hud: false,
-            hud_key_down: false,
             cap: None,
-            cap_key_down: false,
             owed: 0.0,
             drift: 0.0,
             paid: 0,
@@ -371,7 +356,47 @@ impl Game {
     }
 }
 
+/// The developer keys, which exist only in builds with the `dev-keys`
+/// feature.
+#[cfg(feature = "dev-keys")]
+impl State {
+    /// F8 switches the step, and while it is on F5 the interpolation, F9 the
+    /// models, F4 the effects and F3 the HUD channel; F6 steps the frame cap.
+    fn poll_keys(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
+
+        use crate::fixes::window::DevKey;
+
+        static STEP: DevKey = DevKey::new(VK_F8);
+        static CAP_KEY: DevKey = DevKey::new(VK_F6);
+        static PARTS: [(DevKey, &str); 4] = [
+            (DevKey::new(VK_F5), "interpolation on (F5)"),
+            (DevKey::new(VK_F9), "models on (F9)"),
+            (DevKey::new(VK_F4), "effects on (F4)"),
+            (DevKey::new(VK_F3), "hud on (F3)"),
+        ];
+        if STEP.pressed() {
+            self.toggle();
+        }
+        let on = self.on;
+        for ((key, name), part) in PARTS.iter().zip([&mut self.interp, &mut self.models, &mut self.effects, &mut self.hud]) {
+            if key.pressed() && on {
+                *part = !*part;
+                log(&format!("fixed step: {}", if *part { name.to_string() } else { name.replace(" on ", " off ") }));
+            }
+        }
+        if CAP_KEY.pressed() {
+            self.cap = next_cap(self.cap);
+            match self.cap {
+                Some(cap) => log(&format!("fixed step: frames capped at {cap} Hz (F6)")),
+                None => log("fixed step: frame cap off (F6)"),
+            }
+        }
+    }
+}
+
 /// The cap after `cap` in F6's cycle: off, then each of `CAPS`, then off.
+#[cfg(feature = "dev-keys")]
 fn next_cap(cap: Option<f64>) -> Option<f64> {
     match cap {
         None => Some(CAPS[0]),
@@ -395,10 +420,13 @@ pub fn frame_hook_in() -> bool {
 /// the step is in, latches the keys and owns the target.
 fn at_limiter(ctx: &mut Context) {
     let cglobal = ctx.rdi as usize;
-    super::gpu::poll_key();
-    super::characters::poll_key();
-    super::grass_shadows::poll_key();
-    super::hud::poll_key();
+    #[cfg(feature = "dev-keys")]
+    {
+        super::gpu::poll_key();
+        super::characters::poll_key();
+        super::grass_shadows::poll_key();
+        super::hud::poll_key();
+    }
     #[cfg(feature = "autotest")]
     super::autotest::frame(cglobal);
     super::quickboot::frame(cglobal);
@@ -412,47 +440,8 @@ fn at_limiter(ctx: &mut Context) {
             s.toggle();
         }
     }
-    if game_in_front() {
-        let pressed = |key: VIRTUAL_KEY| dev_key(key);
-        let down = pressed(VK_F8);
-        if down && !s.key_down {
-            s.toggle();
-        }
-        s.key_down = down;
-        let down = pressed(VK_F5);
-        if down && !s.interp_key_down && s.on {
-            s.interp = !s.interp;
-            log(if s.interp { "fixed step: interpolation on (F5)" } else { "fixed step: interpolation off (F5)" });
-        }
-        s.interp_key_down = down;
-        let down = pressed(VK_F9);
-        if down && !s.models_key_down && s.on {
-            s.models = !s.models;
-            log(if s.models { "fixed step: models on (F9)" } else { "fixed step: models off (F9)" });
-        }
-        s.models_key_down = down;
-        let down = pressed(VK_F4);
-        if down && !s.effects_key_down && s.on {
-            s.effects = !s.effects;
-            log(if s.effects { "fixed step: effects on (F4)" } else { "fixed step: effects off (F4)" });
-        }
-        s.effects_key_down = down;
-        let down = pressed(VK_F3);
-        if down && !s.hud_key_down && s.on {
-            s.hud = !s.hud;
-            log(if s.hud { "fixed step: hud on (F3)" } else { "fixed step: hud off (F3)" });
-        }
-        s.hud_key_down = down;
-        let down = pressed(VK_F6);
-        if down && !s.cap_key_down {
-            s.cap = next_cap(s.cap);
-            match s.cap {
-                Some(cap) => log(&format!("fixed step: frames capped at {cap} Hz (F6)")),
-                None => log("fixed step: frame cap off (F6)"),
-            }
-        }
-        s.cap_key_down = down;
-    }
+    #[cfg(feature = "dev-keys")]
+    s.poll_keys();
     // K: the vanilla draws the last batch stands for, one per paid step.
     let k = s.steps_since_draw.min(u32::from(s.paid));
     // With the blend on, the steps the drawn picture moves by: K plus the

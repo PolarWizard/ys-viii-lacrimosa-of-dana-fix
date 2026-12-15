@@ -1,17 +1,16 @@
 //! GPU work the game spends on a shadow-map colour target nobody samples and
-//! on redrawing the minimap on frames that follow no game step, behind one
-//! development key (F1) that cycles the fixes so each can be timed against
-//! the vanilla frame with the profiler.
+//! on redrawing the minimap on frames that follow no game step. In builds
+//! with developer keys, F1 cycles the fixes so each can be timed against the
+//! vanilla frame with the profiler.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
-
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
+#[cfg(feature = "dev-keys")]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::fixes::commands::{GM_CGAME, MAP_MODE};
-use crate::fixes::window::{dev_key, game_in_front};
 use crate::fixes::fixed_step::idle_frame;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, lock, log, log_error, read, write};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, lock, log_error, read, write};
 
 // The renderer R (CGame+0x28) and its pending render-target bind.
 const TARGET_COUNT: usize = 0x647c0; // i32, render-target views in the pending bind
@@ -30,35 +29,41 @@ const SHADOW: u8 = 1;
 const MINIMAP: u8 = 2;
 
 /// The states F1 steps through, in order and back to the first.
+#[cfg(feature = "dev-keys")]
 const CYCLE: [u8; 4] = [SHADOW | MINIMAP, SHADOW, MINIMAP, 0];
 
-/// Which fixes are on. Starts with all of them.
+/// Which fixes are on, in builds with developer keys. Starts with all of
+/// them.
+#[cfg(feature = "dev-keys")]
 static MODE: AtomicU8 = AtomicU8::new(CYCLE[0]);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 /// CGame, from the shadow target's creation.
 static CGAME: AtomicUsize = AtomicUsize::new(0);
 
-/// The state after `mode` in F1's cycle; an unknown one restarts it.
-fn next_mode(mode: u8) -> u8 {
-    let at = CYCLE.iter().position(|&m| m == mode).map_or(0, |i| i + 1);
-    CYCLE[at % CYCLE.len()]
+/// Which fixes are on: both, but for F1's cycle in builds with developer
+/// keys.
+fn mode() -> u8 {
+    #[cfg(feature = "dev-keys")]
+    return MODE.load(Relaxed);
+    #[cfg(not(feature = "dev-keys"))]
+    (SHADOW | MINIMAP)
 }
 
-fn describe(mode: u8) -> String {
-    let on = |bit| if mode & bit != 0 { "on" } else { "off" };
-    format!("shadow depth-only {}, minimap on step frames only {}", on(SHADOW), on(MINIMAP))
-}
-
-/// Called once per drawn frame from the main loop: F1, edge-triggered with the
-/// game window in front, steps to the next state.
+/// Called once per drawn frame from the main loop, in builds with developer
+/// keys: F1 steps to the next state of `CYCLE`.
+#[cfg(feature = "dev-keys")]
 pub fn poll_key() {
-    let down = dev_key(VK_F1);
-    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
-        let mode = next_mode(MODE.load(Relaxed));
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_F1;
+
+    use crate::fixes::window::DevKey;
+
+    static KEY: DevKey = DevKey::new(VK_F1);
+    if KEY.pressed() {
+        let at = CYCLE.iter().position(|&m| m == MODE.load(Relaxed)).map_or(0, |i| i + 1);
+        let mode = CYCLE[at % CYCLE.len()];
         MODE.store(mode, Relaxed);
-        log(&format!("gpu: {} (F1)", describe(mode)));
+        let on = |bit| if mode & bit != 0 { "on" } else { "off" };
+        crate::utils::log(&format!("gpu: shadow depth-only {}, minimap on step frames only {} (F1)", on(SHADOW), on(MINIMAP)));
     }
-    KEY_DOWN.store(down, Relaxed);
 }
 
 /// Draws the shadow map without its colour target: the pass's colour clear
@@ -113,7 +118,7 @@ fn install_shadow(module: &ModuleInfo) -> bool {
     };
     hook_at(module, create.tag, create_at, |ctx| CGAME.store(ctx.rcx as usize, Relaxed))
         && hook_at(module, bind.tag, bind_at, |ctx| {
-            if MODE.load(Relaxed) & SHADOW != 0 {
+            if mode() & SHADOW != 0 {
                 drop_shadow_colour(ctx.rbx as usize, CGAME.load(Relaxed));
             }
         })
@@ -200,7 +205,7 @@ unsafe extern "system" fn minimap_pass(game_main: usize) {
     let target = (record, if record == 0 { 0 } else { unsafe { read::<i32>(record + RECORD_TEXTURE) } });
     let mut drawn = lock(&DRAWN);
     let map = unsafe { read::<i32>(cgame + MAP_MODE) };
-    if skip_minimap(MODE.load(Relaxed), idle_frame(), map, target, *drawn) {
+    if skip_minimap(mode(), idle_frame(), map, target, *drawn) {
         return;
     }
     // The full-screen map's pass draws to the back buffer, not the target.

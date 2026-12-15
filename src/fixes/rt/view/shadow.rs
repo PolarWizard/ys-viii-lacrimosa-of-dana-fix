@@ -23,7 +23,6 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
 use windows::core::Interface;
 
 use super::super::gpu::{self, Res, bytes_of, compute_pipeline, err, image_view, wait};
@@ -32,7 +31,6 @@ use super::capture::{MeshKey, STATIC_FAMILIES, bound_shader, copy_mapped, instan
 use super::math::{invert, multiply};
 use super::tracer::{Image, Surface};
 use super::TRACER;
-use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
 
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
@@ -87,7 +85,6 @@ const PS_LEAST: usize = 0x60;
 /// developer keys. The test wins when both are on.
 static CHECKER: AtomicBool = AtomicBool::new(false);
 pub(super) static TRACED: AtomicBool = AtomicBool::new(false);
-static KEYS_DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 /// Set once a target too large for the mask has been logged.
 static TOO_LARGE: AtomicBool = AtomicBool::new(false);
 /// Set once the game's shadow casters being off has been logged.
@@ -1043,21 +1040,37 @@ unsafe fn after_draw(r: usize) {
     }
 }
 
-/// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
-/// switches the shadow modes on their keys, publishes the tallies and lets
-/// the next frame write its mask.
-pub fn after_main_pass(renderer: usize) {
-    let keys = [(VK_NUMPAD3, &CHECKER, "shadow checkerboard test (Numpad 3)"), (VK_NUMPAD2, &TRACED, "ray-traced sun shadows (Numpad 2)")];
+/// In builds with developer keys, switches the shadow modes on their keys,
+/// once both draw hooks are in; whether one switched.
+#[cfg(feature = "dev-keys")]
+fn poll_keys() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD2, VK_NUMPAD3};
+
+    use crate::fixes::window::DevKey;
+
+    static KEYS: [(DevKey, &AtomicBool, &str); 2] = [
+        (DevKey::new(VK_NUMPAD3), &CHECKER, "shadow checkerboard test (Numpad 3)"),
+        (DevKey::new(VK_NUMPAD2), &TRACED, "ray-traced sun shadows (Numpad 2)"),
+    ];
     let mut switched = false;
-    for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
-        let down = dev_key(key);
-        if down && !was_down.load(Relaxed) && game_in_front() && INSTALLED.load(Relaxed) {
+    for (key, state, name) in &KEYS {
+        if key.pressed() && INSTALLED.load(Relaxed) {
             let on = !state.fetch_xor(true, Relaxed);
             switched = true;
             log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
         }
-        was_down.store(down, Relaxed);
     }
+    switched
+}
+
+/// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
+/// polls the developer keys, publishes the tallies and lets the next frame
+/// write its mask.
+pub fn after_main_pass(renderer: usize) {
+    #[cfg(feature = "dev-keys")]
+    let switched = poll_keys();
+    #[cfg(not(feature = "dev-keys"))]
+    let switched = false;
     WINDOW.with(|w| {
         let w = &mut *w.borrow_mut();
         let tally = std::mem::take(&mut w.tally);

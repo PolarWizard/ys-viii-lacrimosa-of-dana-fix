@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_NEXT, VK_NUMPAD1, VK_NUMPAD6, VK_PRIOR};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_PRIOR};
 use windows::core::Interface;
 
 #[cfg(feature = "autotest")]
@@ -23,7 +23,7 @@ use self::tracer::{Camera, Tracer};
 use super::INTEROP;
 use super::gpu::Res;
 use crate::fixes::grass_shadows;
-use crate::fixes::window::{dev_key, game_in_front};
+use crate::fixes::window::DevSwitch;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
 mod capture;
@@ -36,14 +36,14 @@ pub mod water;
 
 /// The debug view ([`Pass::View`]), switched with Page Up; it exists only in
 /// builds with developer keys.
-static VIEW: AtomicBool = AtomicBool::new(false);
+static VIEW: DevSwitch<false> = DevSwitch::new(VK_PRIOR);
 /// Ray-traced ambient occlusion in place of the game's SSAO or HBAO+: on
 /// from the config, switched with Page Down in builds with developer keys.
 static AO: AtomicBool = AtomicBool::new(false);
 /// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
 /// the traced scene does not hold: a debug switch on Delete, only in builds
 /// with developer keys.
-static HBAO_KEPT: AtomicBool = AtomicBool::new(false);
+static HBAO_KEPT: DevSwitch<false> = DevSwitch::new(VK_DELETE);
 /// The occlusion traced and averaged at a third of the target's resolution
 /// instead of half, for less than half the rays: creases come out softer and
 /// lighter, as each occlusion pixel and each averaged block then covers one
@@ -151,7 +151,6 @@ fn groups_traced() -> bool {
     }
     grass_shadows::casting()
 }
-static KEYS_DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 // The draws, the scene target and the tracer belong to the thread that
 // records the game's commands and replays them, the main thread. They are
@@ -167,22 +166,33 @@ thread_local! {
     static TRACER: ManuallyDrop<RefCell<Option<Tracer>>> = const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
+/// In builds with developer keys, switches the effects and the debug
+/// switches on their keys. A switch drops the draws captured so far.
+#[cfg(feature = "dev-keys")]
 fn poll_keys() {
-    let keys = [
-        (VK_PRIOR, &VIEW, "debug view (Page Up)"),
-        (VK_NEXT, &AO, "ray-traced ambient occlusion (Page Down)"),
-        (VK_DELETE, &HBAO_KEPT, "HBAO+ for points the traced scene does not hold (Delete)"),
-        (VK_NUMPAD1, &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1, with NumLock on)"),
-        (VK_NUMPAD6, &THIRD, "occlusion at a third of the resolution (Numpad 6, with NumLock on)"),
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_NUMPAD1, VK_NUMPAD6};
+
+    use crate::fixes::window::DevKey;
+
+    static KEYS: [(DevKey, &AtomicBool, &str); 3] = [
+        (DevKey::new(VK_NEXT), &AO, "ray-traced ambient occlusion (Page Down)"),
+        (DevKey::new(VK_NUMPAD1), &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1, with NumLock on)"),
+        (DevKey::new(VK_NUMPAD6), &THIRD, "occlusion at a third of the resolution (Numpad 6, with NumLock on)"),
     ];
-    for ((key, state, name), was_down) in keys.into_iter().zip(&KEYS_DOWN) {
-        let down = dev_key(key);
-        if down && !was_down.load(Relaxed) && game_in_front() {
-            let on = !state.fetch_xor(true, Relaxed);
-            DRAWS.with(|d| d.borrow_mut().clear());
-            log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
+    let switched = |name: &str, on: bool| {
+        DRAWS.with(|d| d.borrow_mut().clear());
+        log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
+    };
+    for (key, state, name) in &KEYS {
+        if key.pressed() {
+            switched(name, !state.fetch_xor(true, Relaxed));
         }
-        was_down.store(down, Relaxed);
+    }
+    if let Some(on) = VIEW.poll() {
+        switched("debug view (Page Up)", on);
+    }
+    if let Some(on) = HBAO_KEPT.poll() {
+        switched("HBAO+ for points the traced scene does not hold (Delete)", on);
     }
 }
 
@@ -209,14 +219,14 @@ static AO_STAND_INS: [[u32; 20]; 3] = {
 
 /// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    VIEW.load(Relaxed) || AO.load(Relaxed) || shadow::on() || water::reflecting()
+    VIEW.on() || AO.load(Relaxed) || shadow::on() || water::reflecting()
 }
 
 /// Whether a pass whose rays test the leaves is on: the sun's, the water's
 /// reflected ones and the debug view's. The occlusion's rays pass the
 /// leaves, so with it alone no leaf is captured, copied or built.
 fn leaves_traced() -> bool {
-    VIEW.load(Relaxed) || shadow::on() || water::reflecting()
+    VIEW.on() || shadow::on() || water::reflecting()
 }
 
 /// Whether the hook that puts the fog into the normals target is in.
@@ -226,7 +236,7 @@ static FOG_HOOKED: AtomicBool = AtomicBool::new(false);
 /// target's blue: while the traced occlusion runs without HBAO+, the
 /// target's one reader, which takes it as normals.
 fn fog_in_normals() -> bool {
-    FOG_HOOKED.load(Relaxed) && AO.load(Relaxed) && !HBAO_KEPT.load(Relaxed)
+    FOG_HOOKED.load(Relaxed) && AO.load(Relaxed) && !HBAO_KEPT.on()
 }
 
 /// Makes the model pixel shaders write the fog into the normals target while
@@ -640,10 +650,11 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     let frame = FRAMES.fetch_add(1, Relaxed);
     skin::next_frame();
+    #[cfg(feature = "dev-keys")]
     poll_keys();
     shadow::after_main_pass(renderer);
     let scene = SCENE.with(|s| s.borrow_mut().take());
-    let work = if VIEW.load(Relaxed) {
+    let work = if VIEW.on() {
         scene.map(|target| (target, Pass::View))
     } else if AO.load(Relaxed) && occluded {
         unsafe { occlusion(payload) }
@@ -726,7 +737,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             LAST_CUT_OUT.store(tracer.cutouts.left_out, Relaxed);
             // HBAO+ still darkens the target, for the points the traced scene
             // does not hold; the colour before it is kept for those it does.
-            if let (Pass::Occlusion { .. }, true, Some(hbao)) = (&work, HBAO_KEPT.load(Relaxed), pass.take()) {
+            if let (Pass::Occlusion { .. }, true, Some(hbao)) = (&work, HBAO_KEPT.on(), pass.take()) {
                 tracer.save_colour(interop, &target)?;
                 let hbao_started = Instant::now();
                 result = hbao();
@@ -740,7 +751,8 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
         })();
         if let Err(e) = traced {
             log_error(&format!("rt: ray tracing off: {e}"));
-            VIEW.store(false, Relaxed);
+            #[cfg(feature = "dev-keys")]
+            VIEW.set(false);
             AO.store(false, Relaxed);
             shadow::off();
             water::REFLECT.store(false, Relaxed);

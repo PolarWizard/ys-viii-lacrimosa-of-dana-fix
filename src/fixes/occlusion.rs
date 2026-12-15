@@ -1,7 +1,7 @@
 //! The sun's occlusion queries, read back without waiting for the GPU.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::AtomicU32;
 use std::sync::Mutex;
 
 use grapnel::Context;
@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_ASYNC_GETDATA_DONOTFLUSH, ID3D1
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_F2;
 use windows::core::Interface;
 
-use crate::fixes::window::{dev_key, game_in_front};
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log, read};
+use crate::fixes::window::DevSwitch;
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read};
 
 // The renderer R, which RBX holds in the command executor.
 const CONTEXT: usize = 0x1cc8; // the immediate ID3D11DeviceContext*
@@ -131,25 +131,18 @@ fn poll(context: &ID3D11DeviceContext, query: usize) -> Poll {
     }
 }
 
-static LATE_ON: AtomicBool = AtomicBool::new(true);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
-
-/// Whether the queries are read late: on until F2, edge-triggered with the
-/// game window in front, switches it.
-fn late_queries() -> bool {
-    let down = dev_key(VK_F2);
-    if down && !KEY_DOWN.swap(down, Relaxed) && game_in_front() {
-        let on = !LATE_ON.fetch_xor(true, Relaxed);
-        log(&format!("occlusion: queries read late {} (F2)", if on { "on" } else { "off" }));
-    }
-    KEY_DOWN.store(down, Relaxed);
-    LATE_ON.load(Relaxed)
-}
+/// Whether the queries are read late. In builds with developer keys, F2
+/// switches back to the game's wait to compare.
+static LATE_ON: DevSwitch<true> = DevSwitch::new(VK_F2);
 
 /// The wait loop's head, past `MOV R14D,0x200` (RBX = R).
 fn at_wait_loop(ctx: &mut Context) {
     let mut late = lock(&LATE);
-    if !late_queries() {
+    #[cfg(feature = "dev-keys")]
+    if let Some(on) = LATE_ON.poll() {
+        crate::utils::log(&format!("occlusion: queries read late {} (F2)", if on { "on" } else { "off" }));
+    }
+    if !LATE_ON.on() {
         late.pending.clear();
         return;
     }
@@ -173,8 +166,8 @@ fn at_wait_loop(ctx: &mut Context) {
 
 /// Reads the sun's occlusion queries a frame or more late instead of waiting
 /// for the GPU after every Present. The lens flare and the sun's share of
-/// the lighting follow the sun 1 to 3 drawn frames late. On by default; F2
-/// switches it.
+/// the lighting follow the sun 1 to 3 drawn frames late. In builds with
+/// developer keys, F2 switches it off and on.
 ///
 /// # How it was found
 ///

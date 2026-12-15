@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
@@ -25,7 +24,6 @@ use super::math::{invert, multiply};
 use super::tracer::{Mesh, Surface, Tracer};
 use super::{TRACER, VIEW};
 use crate::fixes::commands;
-use crate::fixes::window::{dev_key, game_in_front};
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 
 const WATER_SHADER: &[u8] = include_bytes!("../shaders/water.spv");
@@ -69,7 +67,6 @@ const AFTER_LAYER_2: i32 = 3;
 /// Water reflections: on from the config, switched with Numpad 4 in builds
 /// with developer keys.
 pub(super) static REFLECT: AtomicBool = AtomicBool::new(false);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 /// Whether the backdrop's start marker was recorded, so its end is too.
 static BACKDROP_RECORDED: AtomicBool = AtomicBool::new(false);
 
@@ -318,19 +315,25 @@ fn record_marker(ctx: &Context, kind: i32) -> bool {
     on
 }
 
+/// In builds with developer keys, Numpad 4 switches the reflections.
+#[cfg(feature = "dev-keys")]
 fn poll_key() {
-    let down = dev_key(VK_NUMPAD4);
-    if down && !KEY_DOWN.load(Relaxed) && game_in_front() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
+
+    use crate::fixes::window::DevKey;
+
+    static KEY: DevKey = DevKey::new(VK_NUMPAD4);
+    if KEY.pressed() {
         let on = !REFLECT.fetch_xor(true, Relaxed);
         log(&format!("rt: water reflections (Numpad 4) {}", if on { "on" } else { "off" }));
     }
-    KEY_DOWN.store(down, Relaxed);
 }
 
 /// After a late-pass flush, while it records: queues a water marker. The
-/// first of the frame also polls Numpad 4.
+/// first of the frame also polls the developer key.
 fn after_flush(ctx: &Context, first: bool) {
     if first {
+        #[cfg(feature = "dev-keys")]
         poll_key();
         #[cfg(feature = "autotest")]
         for (last, running) in [&LAST_WATER_DRAWS, &LAST_WATER_PLACED, &LAST_WATER_UNBUILT, &LAST_WATER_STALE, &LAST_WATER_PASSES].into_iter().zip(&RUNNING) {
@@ -1114,7 +1117,7 @@ impl Water {
             unproject: unproject.map(|x| x as f32),
             view,
             rect: [left, top, right - left, bottom - top].map(|x| x as i32),
-            show: u32::from(VIEW.load(Relaxed)),
+            show: u32::from(VIEW.on()),
             backdrop,
             unused: 0,
             records: [records as u32, (records >> 32) as u32],

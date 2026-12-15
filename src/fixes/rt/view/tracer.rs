@@ -1577,7 +1577,7 @@ impl Tracer {
             history: u32::from(reproject.is_some()),
             show: harness_views().0,
             frame,
-            hbao: u32::from(HBAO_KEPT.load(Relaxed)),
+            hbao: u32::from(HBAO_KEPT.on()),
             full: harness_views().1,
             scale,
             fog: u32::from(fog_in_normals()),
