@@ -75,7 +75,7 @@
 //!   shadows off (`_c`); then the same moment once the scene has caught up
 //!   (`_d`). Each `_a` logs how many of its skinned draws the characters'
 //!   trace does not hold, and how many static draws the scene holds
-//!   elsewhere.
+//!   elsewhere. Gives up after 120 s.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -408,9 +408,10 @@ pub fn buttons() -> u32 {
     BUTTONS.load(Relaxed)
 }
 
-/// A pending `swing`: the ticks left, each tick's length, and where the
-/// current tick stands: 0 the next Present starts one, 1 to 3 it shoots
-/// `_a`, `_b`, `_c`, 4 the scene catches up, 5 it shoots `_d`.
+/// A pending `swing`: the ticks left, each tick's length, where the current
+/// tick stands (0 the next Present starts one, 1 to 3 it shoots `_a`, `_b`,
+/// `_c`, 4 the scene catches up, 5 it shoots `_d`), and whether the traced
+/// shadows were on before `_c` switched them off.
 struct Swing {
     prefix: PathBuf,
     region: Option<[u32; 4]>,
@@ -418,9 +419,15 @@ struct Swing {
     frames: f32,
     done: u32,
     phase: u8,
+    traced: bool,
 }
 
 static SWING: Mutex<Option<Swing>> = Mutex::new(None);
+
+/// Whether a `swing` is pending, whose shots log the scene's lag.
+pub fn swinging() -> bool {
+    SWING.lock().unwrap().is_some()
+}
 
 /// Whether the virtual keyboard holds `key` down.
 pub fn key_down(key: i32) -> bool {
@@ -748,12 +755,23 @@ fn execute(line: &str, shots: &Path) {
             let region = (args.len() >= 7).then(|| [3, 4, 5, 6].map(|i| arg(i, 0) as u32));
             let frames = args.get(2).and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
             let Some(prefix) = in_shots(shots, args.first().copied().unwrap_or("swing")) else { return };
-            *SWING.lock().unwrap() = Some(Swing { prefix, region, ticks: arg(1, 1).clamp(1, 64) as u32, frames, done: 0, phase: 0 });
+            *SWING.lock().unwrap() = Some(Swing { prefix, region, ticks: arg(1, 1).clamp(1, 64) as u32, frames, done: 0, phase: 0, traced: true });
             for _ in 0..6000 {
                 sleep(20);
                 if SWING.lock().unwrap().is_none() {
-                    break;
+                    return;
                 }
+            }
+            // Frames stopped coming: the commands after it must not run
+            // with the scene held.
+            if let Some(s) = SWING.lock().unwrap().take() {
+                use super::rt::view::{TEST_HOLD_SCENE, shadow};
+                TEST_HOLD_SCENE.store(false, Relaxed);
+                shadow::TEST_NO_CHARACTERS.store(false, Relaxed);
+                if s.phase == 3 {
+                    shadow::test_switch(s.traced);
+                }
+                log_error(&format!("autotest: swing gave up at tick {} phase {}", s.done, s.phase));
             }
         }
         "shadowmap" => {
@@ -1239,11 +1257,11 @@ fn swing(chain: &IDXGISwapChain) {
         2 => {
             shoot(s, "b");
             shadow::TEST_NO_CHARACTERS.store(false, Relaxed);
-            shadow::test_switch(false);
+            s.traced = shadow::test_switch(false);
         }
         3 => {
             shoot(s, "c");
-            shadow::test_switch(true);
+            shadow::test_switch(s.traced);
             TEST_HOLD_SCENE.store(false, Relaxed);
         }
         4 => {}

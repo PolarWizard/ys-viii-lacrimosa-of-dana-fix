@@ -98,10 +98,11 @@ pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// built, with no pass of the tracer's own.
 #[cfg(feature = "autotest")]
 pub static TEST_HOLD_SCENE: AtomicBool = AtomicBool::new(false);
-/// For the test harness, the last frame's draws with its own view against
-/// the scene its shadow mask traced: the skinned ones, those of them whose
-/// mesh and world matrix the characters it traced do not hold, and the
-/// static ones whose mesh the scene holds only at other places.
+/// For the test harness, while a `swing` is pending, the last frame's draws
+/// with its own view against the scene its shadow mask traced: the skinned
+/// ones, those of them whose mesh and world matrix the characters it traced
+/// do not hold, and the static ones whose mesh the scene holds only at
+/// other places.
 #[cfg(feature = "autotest")]
 pub static LAST_LAG: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 /// For the test harness: logs the next frame's late-only static draws.
@@ -664,6 +665,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     #[cfg(feature = "autotest")]
     {
         DRAWS.with(|d| {
+            if !crate::fixes::autotest::swinging() {
+                return;
+            }
             TRACER.with(|t| {
                 let (d, t) = (d.borrow(), t.borrow());
                 let Some(t) = t.as_ref() else { return };
