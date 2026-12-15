@@ -28,6 +28,8 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, rea
 
 mod capture;
 mod cutout;
+#[cfg(feature = "autotest")]
+pub mod lights;
 mod math;
 pub mod shadow;
 pub mod skin;
@@ -643,6 +645,10 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     if !CAPTURING.load(Relaxed) {
         return pass();
     }
+    #[cfg(feature = "autotest")]
+    unsafe {
+        lights::at_hbao(renderer)
+    };
     let payload = unsafe { read::<usize>(entry + 8) };
     let occluded = !(unsafe { read::<f32>(payload + 0x98) } <= 0.0);
     let pass = move || if AO_OPTION.load(Relaxed) == 2 && occluded { pass() } else { 0 };
@@ -918,6 +924,10 @@ pub fn capture_scene(module: &ModuleInfo) {
     let next = rip_target(record + 0x42, 3, 7);
     let hooked = hook_at(module, "rt (constant record)", record, move |ctx| unsafe { record_constants(ctx, mapped, next) })
         && hook_at(module, "rt (draw)", draw, |ctx| {
+            #[cfg(feature = "autotest")]
+            unsafe {
+                lights::census_draw(ctx.rcx as usize)
+            };
             if tracing() {
                 unsafe { capture(ctx.rcx as usize, ctx.rdx as usize) };
             }

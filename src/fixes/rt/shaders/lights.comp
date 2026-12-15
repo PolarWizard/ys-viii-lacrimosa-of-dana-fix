@@ -1,0 +1,290 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "leaf.glsl"
+
+// For the test harness: the game's point lights against the traced scene,
+// at full resolution after the occlusion's composite. Each pixel's point is
+// rebuilt from the depth buffer and found in the traced scene as the
+// occlusion finds it. For each light of the frame's upload list it counts
+// whether the point is within the light's radius (the cut the game's pixel
+// shaders make), whether it faces the light, whether the light's diffuse
+// there reaches 2/255, and whether a ray from the point to the light reaches
+// it past the static and skinned meshes and the leaves the scene holds.
+// Counts go into a buffer the host reads: per 8x8 block (one workgroup),
+// totals, histograms, per light; workgroup (0, 0) also casts 64 rays out of
+// each light to find meshes around it. `show` paints one count over the
+// scene, for the harness's shots.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 1, rgba8) uniform image2D result;
+layout(binding = 2) uniform sampler2D depth;
+
+layout(push_constant) uniform Params {
+    mat4 unproject;
+    // The device address of `Data`.
+    uvec2 data;
+    // The device address of the scene's leaf records.
+    uvec2 records;
+    // 0 the scene as composited; 1 the lights in range, 2 those the point
+    // faces, 3 those a ray reaches, each over the scene in grey; 4 the share
+    // of the facing lights blocked near the light in red, blocked elsewhere
+    // in blue, reached in green; 5 the scene in grey; each with the lights
+    // in view marked. 6 traces as the others but counts nothing and paints
+    // the lights reached, for timing the rays alone; 7 the same with no
+    // light, for timing the rest.
+    uint show;
+};
+
+const uint MAX_LIGHTS = 64u;
+const uint HIST = 65u;
+// Per light: in range, facing, significant, reached, blocked within
+// NEAR_LIGHT of the light, blocked within NEAR_SURFACE of the point,
+// blocked elsewhere, the blocker a skinned mesh.
+const uint PER_LIGHT = 8u;
+// Per light, of PROBE_RAYS rays out of it: nearest hit within 0.1, 0.3, 1
+// and PROBE_LENGTH; back faces among those; misses; skinned hits.
+const uint PER_PROBE = 8u;
+const uint PROBE_RAYS = 64u;
+const float PROBE_LENGTH = 4.0;
+const float NEAR_LIGHT = 0.5;
+const float NEAR_SURFACE = 0.1;
+const float SIGNIFICANT = 2.0 / 255.0;
+
+// totals: pixels not sky, held by the scene, then the sums of the four
+// counts (in range, facing, significant, reached), then their maxima.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Data {
+    uint count;
+    uint gridWidth;
+    uint unused0;
+    uint unused1;
+    // Per light: view position and radius; colour times intensity and the
+    // falloff exponent.
+    vec4 light[2 * MAX_LIGHTS];
+    uint totals[16];
+    uint hist[4 * HIST];
+    uint perLight[MAX_LIGHTS * PER_LIGHT];
+    uint probe[MAX_LIGHTS * PER_PROBE];
+    // Per 8x8 block, two entries: pixels not sky and the sums of the first
+    // three counts; the sum of the fourth and the pixels the scene holds.
+    uvec4 grid[];
+};
+
+shared uint sTotals[16];
+shared uint sHist[4 * HIST];
+shared uint sLight[MAX_LIGHTS * PER_LIGHT];
+
+vec3 at(ivec2 p, ivec2 size) {
+    p = clamp(p, ivec2(0), size - 1);
+    vec4 v = unproject * vec4(ndcOf(p, size), texelFetch(depth, p, 0).r, 1.0);
+    return v.xyz / v.w;
+}
+
+// The nearest blocker between `origin` and `t_max` along `dir`: the static
+// and skinned meshes, and the leaves by their alpha. Its distance, or -1;
+// `skinned` and `back` tell what it is.
+float blocker(vec3 origin, vec3 dir, float tMax, out bool skinned, out bool back) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, SOLID_INSTANCES | LEAF_INSTANCES, origin, 0.0, dir, tMax);
+    while (rayQueryProceedEXT(q)) {
+        float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
+            rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false));
+        if (alpha >= LEAF_SOLID) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    skinned = false;
+    back = false;
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return -1.0;
+    }
+    skinned = (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED_INDEX) != 0u;
+    back = !rayQueryGetIntersectionFrontFaceEXT(q, true);
+    return rayQueryGetIntersectionTEXT(q, true);
+}
+
+vec3 heat(float x) {
+    x = clamp(x, 0.0, 1.0);
+    return clamp(vec3(1.5 - abs(4.0 * x - 3.0), 1.5 - abs(4.0 * x - 2.0), 1.5 - abs(4.0 * x - 1.0)), 0.0, 1.0);
+}
+
+void main() {
+    Data d = Data(data);
+    uint li = gl_LocalInvocationIndex;
+    for (uint k = li; k < 4u * HIST; k += 64u) {
+        sHist[k] = 0u;
+    }
+    for (uint k = li; k < MAX_LIGHTS * PER_LIGHT; k += 64u) {
+        sLight[k] = 0u;
+    }
+    if (li < 16u) {
+        sTotals[li] = 0u;
+    }
+    barrier();
+
+    ivec2 size = imageSize(result);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dsize = textureSize(depth, 0);
+    uint lights = show == 7u ? 0u : min(d.count, MAX_LIGHTS);
+    uint counts[4] = uint[4](0u, 0u, 0u, 0u);
+    uint near = 0u;
+    bool inside = all(lessThan(px, size));
+    ivec2 dp = min(px * dsize / max(size, ivec2(1)), dsize - 1);
+    float z = inside ? texelFetch(depth, dp, 0).r : 0.0;
+    bool solid = inside && !isSky(z);
+    if (solid) {
+        vec3 p = at(dp, dsize);
+        float distance = length(p);
+        float tolerance = 0.003 * distance + 0.01;
+        rayQueryEXT eye;
+        rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT, SOLID_INSTANCES, vec3(0.0),
+            max(distance - tolerance, 0.0), p / distance, distance + tolerance);
+        while (rayQueryProceedEXT(eye)) {}
+        bool held = rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+        vec3 n;
+        vec3 surface = p;
+        if (held) {
+            vec3 corner[3];
+            rayQueryGetIntersectionTriangleVertexPositionsEXT(eye, true, corner);
+            n = facet(rayQueryGetIntersectionObjectToWorldEXT(eye, true), corner);
+            surface = p / distance * rayQueryGetIntersectionTEXT(eye, true);
+        } else {
+            n = cross(at(dp + ivec2(1, 0), dsize) - at(dp - ivec2(1, 0), dsize), at(dp + ivec2(0, 1), dsize) - at(dp - ivec2(0, 1), dsize));
+        }
+        n = dot(n, n) > 0.0 ? normalize(n) : -p / distance;
+        if (dot(n, p) > 0.0) {
+            n = -n;
+        }
+        atomicAdd(sTotals[0], 1u);
+        atomicAdd(sTotals[1], held ? 1u : 0u);
+        vec3 origin = surface + n * (0.02 + 0.002 * distance);
+        for (uint i = 0u; i < lights; i++) {
+            vec4 l = d.light[2u * i];
+            vec4 c = d.light[2u * i + 1u];
+            vec3 to = l.xyz - surface;
+            float dist = length(to);
+            if (!(dist < l.w)) {
+                continue;
+            }
+            counts[0]++;
+            atomicAdd(sLight[i * PER_LIGHT], 1u);
+            float facing = dot(n, to / max(dist, 1e-6));
+            if (facing <= 0.0) {
+                continue;
+            }
+            counts[1]++;
+            atomicAdd(sLight[i * PER_LIGHT + 1u], 1u);
+            float att = pow(max(1.0 - dist / l.w, 0.0), max(c.w, 0.0));
+            if (att * max(c.r, max(c.g, c.b)) * facing >= SIGNIFICANT) {
+                counts[2]++;
+                atomicAdd(sLight[i * PER_LIGHT + 2u], 1u);
+            }
+            vec3 ray = l.xyz - origin;
+            float length_ = length(ray);
+            bool skinned, back;
+            float t = length_ > 0.02 ? blocker(origin, ray / length_, length_ - 0.01, skinned, back) : -1.0;
+            if (t < 0.0) {
+                counts[3]++;
+                atomicAdd(sLight[i * PER_LIGHT + 3u], 1u);
+            } else if (length_ - t < NEAR_LIGHT) {
+                near++;
+                atomicAdd(sLight[i * PER_LIGHT + 4u], 1u);
+            } else if (t < NEAR_SURFACE) {
+                atomicAdd(sLight[i * PER_LIGHT + 5u], 1u);
+            } else {
+                atomicAdd(sLight[i * PER_LIGHT + 6u], 1u);
+            }
+            if (t >= 0.0 && skinned) {
+                atomicAdd(sLight[i * PER_LIGHT + 7u], 1u);
+            }
+        }
+        for (uint k = 0u; k < 4u; k++) {
+            atomicAdd(sTotals[2u + k], counts[k]);
+            atomicMax(sTotals[6u + k], counts[k]);
+            atomicAdd(sHist[k * HIST + min(counts[k], HIST - 1u)], 1u);
+        }
+    }
+    // Whether a light lies on the pixel's eye ray, in front of its surface:
+    // within 0.25 of the ray, or 0.4 % of its distance, so each light shows
+    // as a small disc wherever it is in view.
+    bool marked = false;
+    if (inside && show != 0u && show < 6u) {
+        vec4 v = unproject * vec4(ndcOf(dp, dsize), solid ? z : 1.0, 1.0);
+        vec3 ray = normalize(v.xyz / v.w);
+        float depthHere = solid ? length(v.xyz / v.w) : 1.0e9;
+        for (uint i = 0u; i < lights; i++) {
+            vec3 l = d.light[2u * i].xyz;
+            float along = dot(l, ray);
+            marked = marked || (along > 0.0 && along < depthHere && length(l - ray * along) < 0.25 + 0.004 * along);
+        }
+    }
+    if (inside && show != 0u) {
+        vec4 c = imageLoad(result, px);
+        vec3 grey = vec3(dot(c.rgb, vec3(0.299, 0.587, 0.114)) * 0.4);
+        vec3 painted = grey;
+        if (solid && show >= 6u) {
+            painted = heat(float(counts[3]) / 16.0);
+        } else if (solid && show <= 3u) {
+            float n = float(counts[show == 3u ? 3u : show - 1u]);
+            painted = n > 0.0 ? mix(grey, heat(n / 16.0), 0.8) : grey;
+        } else if (solid && show == 4u && counts[1] > 0u) {
+            float f = float(counts[1]);
+            painted = vec3(float(near), float(counts[3]), float(counts[1] - counts[3] - near)) / f;
+        }
+        imageStore(result, px, vec4(marked ? vec3(1.0, 0.0, 1.0) : painted, c.a));
+    }
+    barrier();
+    if (show >= 6u) {
+        return;
+    }
+
+    for (uint k = li; k < 4u * HIST; k += 64u) {
+        if (sHist[k] != 0u) {
+            atomicAdd(d.hist[k], sHist[k]);
+        }
+    }
+    for (uint k = li; k < MAX_LIGHTS * PER_LIGHT; k += 64u) {
+        if (sLight[k] != 0u) {
+            atomicAdd(d.perLight[k], sLight[k]);
+        }
+    }
+    if (li < 6u) {
+        atomicAdd(d.totals[li], sTotals[li]);
+    } else if (li < 10u) {
+        atomicMax(d.totals[li], sTotals[li]);
+    }
+    if (li == 0u) {
+        uint cell = gl_WorkGroupID.y * d.gridWidth + gl_WorkGroupID.x;
+        d.grid[2u * cell] = uvec4(sTotals[0], sTotals[2], sTotals[3], sTotals[4]);
+        d.grid[2u * cell + 1u] = uvec4(sTotals[5], sTotals[1], 0u, 0u);
+    }
+
+    // Workgroup (0, 0): rays out of each light, over a Fibonacci sphere.
+    if (gl_WorkGroupID.xy == uvec2(0u) && li < lights) {
+        vec3 centre = d.light[2u * li].xyz;
+        uint hits[PER_PROBE] = uint[PER_PROBE](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        for (uint k = 0u; k < PROBE_RAYS; k++) {
+            float y = 1.0 - (float(k) + 0.5) * 2.0 / float(PROBE_RAYS);
+            float r = sqrt(max(1.0 - y * y, 0.0));
+            float phi = float(k) * 2.3999632;
+            vec3 dir = vec3(r * cos(phi), y, r * sin(phi));
+            bool skinned, back;
+            float t = blocker(centre, dir, PROBE_LENGTH, skinned, back);
+            if (t < 0.0) {
+                hits[5]++;
+                continue;
+            }
+            hits[0] += t < 0.1 ? 1u : 0u;
+            hits[1] += t < 0.3 ? 1u : 0u;
+            hits[2] += t < 1.0 ? 1u : 0u;
+            hits[3]++;
+            hits[4] += back ? 1u : 0u;
+            hits[6] += skinned ? 1u : 0u;
+        }
+        for (uint k = 0u; k < PER_PROBE; k++) {
+            d.probe[li * PER_PROBE + k] = hits[k];
+        }
+    }
+}

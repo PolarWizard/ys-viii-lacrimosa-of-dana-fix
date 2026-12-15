@@ -43,6 +43,17 @@
 //!   area's own.
 //! - `aoshow 0|1|2|3|4|5`: the scene, the occlusion alone, the frames
 //!   averaged, the points held, HBAO+ alone, the normals target's blue.
+//! - `lights <show> [name]`: the point lights per pixel, from the frame's
+//!   upload list against the traced scene, while the traced occlusion runs:
+//!   `show` 0 paints nothing, 1 the lights in range, 2 those facing, 3
+//!   those a traced ray reaches, 4 the facing ones blocked near the light
+//!   (red), reached (green) and blocked elsewhere (blue), 5 the scene in
+//!   grey, each with the lights in view marked; 6 and 7 trace with and
+//!   without the light rays but count nothing, for timing; with a name, the
+//!   next traced frame's counts and the projection's inverse go to that
+//!   file (`rt::view::lights`).
+//!   `pscensus <name>`: the samples each pixel shader draws in the next
+//!   main pass, per draw, into that file.
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //! - `shsoft <degrees>`: the sun's radius for the traced shadows' penumbrae.
 //!   `shscale <scale> <radius>`: their trace scale and sun radius in
@@ -868,6 +879,34 @@ fn execute(line: &str, shots: &Path) {
             }
         }
         "aoshow" => super::rt::view::SHOW_OCCLUSION.store(arg(0, 1) as u32, Relaxed),
+        "lights" => {
+            use super::rt::view::lights;
+            lights::SHOW.store(arg(0, 0) as u32, Relaxed);
+            let Some(name) = args.get(1) else { return };
+            let Some(path) = in_shots(shots, name) else { return };
+            *lights::DUMP.lock().unwrap() = Some(path);
+            for _ in 0..500 {
+                sleep(20);
+                if lights::DUMP.lock().unwrap().is_none() {
+                    return;
+                }
+            }
+            lights::DUMP.lock().unwrap().take();
+            log_error("autotest: lights: no traced occlusion frame took the dump");
+        }
+        "pscensus" => {
+            use super::rt::view::lights;
+            let Some(path) = in_shots(shots, args.first().copied().unwrap_or("census.tsv")) else { return };
+            lights::arm(path);
+            for _ in 0..1000 {
+                sleep(20);
+                if lights::CENSUS.lock().unwrap().is_none() {
+                    return;
+                }
+            }
+            lights::CENSUS.lock().unwrap().take();
+            log_error("autotest: pscensus: no result in 20 s");
+        }
         "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "shot" => {
             let region = (args.len() >= 6).then(|| [2, 3, 4, 5].map(|i| arg(i, 0) as u32));

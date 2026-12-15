@@ -465,6 +465,9 @@ pub(super) struct Tracer {
     pub(super) cutouts: cutout::Cutouts,
     pub(super) timing: Option<Timing>,
     pub(super) skins: skin::Skins,
+    /// For the test harness: the point lights' pass, made when first asked for.
+    #[cfg(feature = "autotest")]
+    lights: Option<super::lights::Lights>,
 }
 
 /// The shaders' push constants, `Params` in `common.glsl`; the debug view
@@ -686,6 +689,8 @@ impl Tracer {
             cutouts,
             timing,
             skins,
+            #[cfg(feature = "autotest")]
+            lights: None,
         })
     }
 
@@ -736,6 +741,10 @@ impl Tracer {
             unsafe { self.device.reset_fences(&[self.fence]) }.map_err(err("reset fence"))?;
             self.in_flight = false;
             self.cutouts.read(&self.device);
+            #[cfg(feature = "autotest")]
+            if let Some(lights) = &mut self.lights {
+                lights.collect();
+            }
             if let Some(timing) = &mut self.timing {
                 timing.read(&self.device);
                 timing.wait(waited);
@@ -1569,9 +1578,10 @@ impl Tracer {
                 (*strength, reproject)
             }
         };
+        let unproject = invert(&projection.map(f64::from)).unwrap_or_default().map(|x| x as f32);
         let params = Params {
             projection: *projection,
-            unproject: invert(&projection.map(f64::from)).unwrap_or_default().map(|x| x as f32),
+            unproject,
             reproject: reproject.unwrap_or_default(),
             radius: AO_RADIUS,
             strength,
@@ -1613,6 +1623,20 @@ impl Tracer {
                 // No occlusion: its stamps mark nothing, so the frame's are all written.
                 stamp(timing::AO);
                 stamp(timing::FILTER);
+            }
+        }
+        #[cfg(feature = "autotest")]
+        if matches!(work, Pass::Occlusion { .. }) && super::lights::Lights::wanted() {
+            if self.lights.is_none() {
+                match super::lights::Lights::new(&d, &self.memory, self.layout) {
+                    Ok(lights) => self.lights = Some(lights),
+                    Err(e) => log_error(&format!("rt: lights pass: {e}")),
+                }
+            }
+            if let Some(lights) = &mut self.lights {
+                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+                lights.record(&d, cmd, (self.layout, self.set), unproject, self.records.address, (width, height));
+                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER | Stage::HOST);
             }
         }
         // A blit, unlike a copy, converts to the target's format.
