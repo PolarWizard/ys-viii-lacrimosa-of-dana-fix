@@ -439,9 +439,6 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             SCENE.with(|s| *s.borrow_mut() = target);
         }
         let bones = if skinned {
-            if !skin::on() {
-                return;
-            }
             if stride != skin::STRIDE {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 if !LOGGED.swap(true, Relaxed) {

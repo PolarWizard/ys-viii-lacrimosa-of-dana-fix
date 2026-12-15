@@ -73,7 +73,7 @@ layout(push_constant) uniform Params {
     // For the test harness: bit 0 casts all four rays at every point.
     uint full;
     // How many of the depth buffer's pixels each occlusion pixel spans, each
-    // way: 2, or 3 with the debug switch.
+    // way: 2.
     uint scale;
     // 1 if the normals target's blue holds the fog's share.
     uint fog;

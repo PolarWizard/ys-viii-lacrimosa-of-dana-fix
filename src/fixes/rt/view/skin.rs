@@ -43,8 +43,8 @@
 //! (buffer, first constant) key the draw binds as cb1, as cb0's matrices are
 //! kept. A key the ring hands out again is overwritten by the next draw's
 //! copy, so a draw finds its own palette as long as every upload is copied.
-//! Uploads are not copied while the skinned meshes or the tracing are off,
-//! so then every copy is dropped: a draw recorded in that time finds no
+//! Uploads are not copied while the tracing is off, so then every copy is
+//! dropped: a draw recorded in that time finds no
 //! palette, never another draw's older one under its key. Copies more than
 //! eight frames old are dropped too, so the map stays small. The frames are
 //! counted where the scene is traced, so the copies do not age while the
@@ -120,11 +120,6 @@ const MAX_VERTICES: u32 = 2 << 20;
 /// built anew.
 const REBUILD_FRAMES: u32 = 60;
 
-/// Whether skinned meshes join the traced scene: always, but for a debug
-/// switch on Numpad 1 in builds with developer keys. With NumLock off that
-/// key is End, the HUD key.
-pub static SKINNED: AtomicBool = AtomicBool::new(true);
-
 /// The palettes' largest size: 256 bones, the vertex shaders' `uBone[256]`.
 const MAX_PALETTE: u32 = 256 * 64;
 
@@ -169,10 +164,6 @@ pub static LAST_SKIN_VERTICES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_SKIN_SKIPPED: AtomicU32 = AtomicU32::new(0);
 
-pub(super) fn on() -> bool {
-    SKINNED.load(Relaxed)
-}
-
 /// Counts a skinned draw left out.
 pub(super) fn skip() {
     SKIPPED.fetch_add(1, Relaxed);
@@ -185,7 +176,7 @@ pub(super) fn palette(buffer: usize, first: u32) -> Option<Palette> {
 
 /// Copies a bone palette as `Gfx_UploadCB` copies it into the ring.
 unsafe fn record(ctx: &Context) {
-    if !tracing() || !SKINNED.load(Relaxed) || ctx.r13 as u32 != 5 || ctx.r15 as u32 != 1 {
+    if !tracing() || ctx.r13 as u32 != 5 || ctx.r15 as u32 != 1 {
         return;
     }
     let size = ctx.rdi as u32;
@@ -221,7 +212,7 @@ pub(super) fn next_frame() {
         LAST_SKIN_SKIPPED.store(skipped, Relaxed);
     }
     let generation = GENERATION.fetch_add(1, Relaxed).wrapping_add(1);
-    let copying = tracing() && SKINNED.load(Relaxed);
+    let copying = tracing();
     lock(&PALETTES).retain(|_, (made, _)| copying && generation.wrapping_sub(*made) < PALETTE_FRAMES);
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if count > 0 && (!LOGGED.swap(true, Relaxed) || generation.is_multiple_of(1800)) {

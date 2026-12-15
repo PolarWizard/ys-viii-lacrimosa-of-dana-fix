@@ -44,12 +44,6 @@ static AO: AtomicBool = AtomicBool::new(false);
 /// the traced scene does not hold: a debug switch on Delete, only in builds
 /// with developer keys.
 static HBAO_KEPT: DevSwitch<false> = DevSwitch::new(VK_DELETE);
-/// The occlusion traced and averaged at a third of the target's resolution
-/// instead of half, for less than half the rays: creases come out softer and
-/// lighter, as each occlusion pixel and each averaged block then covers one
-/// and a half times as many screen pixels in each direction. A debug switch
-/// on Numpad 6, only in builds with developer keys.
-static THIRD: AtomicBool = AtomicBool::new(false);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
@@ -170,23 +164,17 @@ thread_local! {
 /// switches on their keys. A switch drops the draws captured so far.
 #[cfg(feature = "dev-keys")]
 fn poll_keys() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_NUMPAD1, VK_NUMPAD6};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NEXT;
 
     use crate::fixes::window::DevKey;
 
-    static KEYS: [(DevKey, &AtomicBool, &str); 3] = [
-        (DevKey::new(VK_NEXT), &AO, "ray-traced ambient occlusion (Page Down)"),
-        (DevKey::new(VK_NUMPAD1), &skin::SKINNED, "skinned meshes in the traced scene (Numpad 1, with NumLock on)"),
-        (DevKey::new(VK_NUMPAD6), &THIRD, "occlusion at a third of the resolution (Numpad 6, with NumLock on)"),
-    ];
+    static AO_KEY: DevKey = DevKey::new(VK_NEXT);
     let switched = |name: &str, on: bool| {
         DRAWS.with(|d| d.borrow_mut().clear());
         log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
     };
-    for (key, state, name) in &KEYS {
-        if key.pressed() {
-            switched(name, !state.fetch_xor(true, Relaxed));
-        }
+    if AO_KEY.pressed() {
+        switched("ray-traced ambient occlusion (Page Down)", !AO.fetch_xor(true, Relaxed));
     }
     if let Some(on) = VIEW.poll() {
         switched("debug view (Page Up)", on);

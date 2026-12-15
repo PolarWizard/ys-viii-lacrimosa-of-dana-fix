@@ -5,8 +5,8 @@
 #define OCCLUSION
 #include "common.glsl"
 
-// Ambient occlusion by ray tracing, at half the depth buffer's resolution,
-// or a third with the debug switch. Each pixel's point is rebuilt in view
+// Ambient occlusion by ray tracing, at half the depth buffer's resolution.
+// Each pixel's point is rebuilt in view
 // space from the depth buffer, and the eye's ray through it finds the traced
 // surface there. Four short rays leave that surface at the ray's hit, over
 // the hit triangle's hemisphere, a quarter turn apart and each in its own
