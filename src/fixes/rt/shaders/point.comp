@@ -9,7 +9,7 @@
 // SCALE x SCALE pixels of the game's target, 4 bits of visibility (0 to 15
 // fifteenths) for each of SLOTS slots, x the slots 0-7 and y 8-15, which the
 // frame's traced lights are given in turn; slot 15 holds the lights traced
-// in no slot, always 15.
+// in no slot, always 15 (0 in mode 3).
 //
 // TRACE: a ray from the eye through the block's centre finds the scene's
 // static surface there, past the back faces the game culls and past the
@@ -70,8 +70,8 @@ layout(push_constant) uniform Params {
     vec4 tune;
 };
 
-// Pixels per mask texel, each way.
-const int SCALE = 2;
+// Pixels per mask texel, each way, as the patched shaders read the mask.
+layout(constant_id = 1) const int SCALE = 2;
 const uint SLOTS = 16u;
 const uint PROBE_RAYS = 64u;
 const float PROBE_LENGTH = 4.0;

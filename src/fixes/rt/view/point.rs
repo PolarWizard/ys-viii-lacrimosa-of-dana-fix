@@ -42,12 +42,15 @@
 //! into the scene the last HBAO+ command built (in that frame's view space,
 //! which the camera's change since is applied to), then toward a point of
 //! a 5 cm sphere round each light that turns from texel to texel, the light
-//! taken from the draw's own cb0 and moved into the scene's space. The
-//! lights nearest the eye take the mask's 15 slots of 4 bits, the fills
-//! (radius 50 or more) none; a light in no slot reads the 16th, always
-//! 15. A second dispatch averages each slot's bits over 5 x 5 texels by a
-//! gaussian, only from texels at the texel's own depth, so a shadow's edge
-//! softens over about 4 pixels, under the sun shadows' 2 to 7. A light
+//! taken from the draw's own cb0 and moved into the scene's space; nothing
+//! within 1 m of the light blocks it, so the mesh a light stands just off
+//! for its glow does not shadow it. The lights nearest the eye take the
+//! mask's 15 slots of 4 bits, the fills (radius 50 or more) none but in
+//! the harness's traced-everything mode; a light in no slot reads the
+//! 16th, 15 (whole), or 0 in the debug view, which shows only what the
+//! trace takes away. A second dispatch averages each slot's bits over
+//! 5 x 5 texels by a gaussian of one texel's deviation, only from texels
+//! at the texel's own depth. A light
 //! that a 64-ray probe finds inside a mesh, 16 back faces or more within
 //! 4 m, is not traced, nor are lights the pixel's facet faces away from or
 //! lies outside of, and lights whose share there is under one step of the
@@ -95,13 +98,14 @@ const SLOT: u32 = 8;
 const COUNT: usize = 0x1c;
 const LIST: usize = 0xa0;
 const MAX_LIGHTS: usize = 64;
-/// The radius from which a light counts as a fill, left untraced in mode 2:
-/// the designers' broad lights that light caves through their walls.
+/// The radius from which a light counts as a fill, left untraced in every
+/// mode but traced (1): the designers' broad lights that light caves
+/// through their walls.
 const FILL_RADIUS: f32 = 50.0;
 /// Pixels per mask texel, each way, as `point.comp` and the patch read it.
 const SCALE: u32 = 1 << dxbc::SHIFT;
-/// The mask's slots of four bits; the last holds 15 (all the light) for
-/// the lights traced in none.
+/// The mask's slots of four bits; the last, read by the lights traced in
+/// none, holds 15 (all the light), or 0 in the debug mode (3).
 const SLOTS: usize = 16;
 /// The radius of the sphere each light's ray aims at a point of, and the
 /// mask filter's gaussian deviation in mask texels.
@@ -110,9 +114,10 @@ const BLUR: f32 = 1.0;
 /// How far from a light nothing blocks it. The game sets a light a little
 /// off the glowing mesh it stands for: in Waterfall Grotto (mp7471) one sits
 /// 0.42 m behind a translucent crystal, which its probe meets with 27 front
-/// faces, and the crystal shadowed the rock beside it along its outline,
-/// blocking the rays 0.6 to 0.9 m from the light. The corridor lights of
-/// mp6522m meet their walls at 2.04 m.
+/// faces, and the rays from the rock beside it meet the crystal 0.6 to
+/// 0.9 m from the light; within this reach the crystal does not shadow its
+/// own glow. The corridor lights of mp6522m meet their walls at 2.04 m,
+/// beyond it.
 const LIGHT_REACH: f32 = 1.0;
 /// The harness's records: a grid of 16 x 9 samples, two words of header and
 /// two per light for up to eight lights each, after the lights, what their
@@ -293,8 +298,8 @@ impl Masker {
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None) }
             .map_err(err("point pipeline layout"))?;
         let pipeline = |stage: i32| {
-            let entries = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
-            let data = stage.to_le_bytes();
+            let entries = [0, 1].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
+            let data = [stage.to_le_bytes(), SCALE.to_le_bytes()].concat();
             compute_pipeline(d, layout, SHADER, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
         let pipelines = [pipeline(0)?, pipeline(1)?, pipeline(2)?];
@@ -625,14 +630,14 @@ fn transform(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
 /// The slot of each light of `list` (eight floats each, in view space) in
 /// `mode`, and each light's field as the patched shaders read it from cb2:
 /// the word (bit 5) and the shift (bits 0-4) of its four bits. The lights
-/// that may be traced, in mode 2 those under `FILL_RADIUS`, take the slots
-/// nearest the eye first, the nearest point of their reach; the rest share
-/// the last slot.
+/// that may be traced, in every mode but traced (1) those under
+/// `FILL_RADIUS`, take the slots nearest the eye first, the nearest point
+/// of their reach; the rest share the last slot.
 fn slots(list: &[[f32; 8]], mode: u8) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
     let mut order: Vec<(f32, usize)> = list
         .iter()
         .enumerate()
-        .filter(|(_, l)| mode != 2 || l[3] < FILL_RADIUS)
+        .filter(|(_, l)| mode == 1 || l[3] < FILL_RADIUS)
         .map(|(i, l)| (((l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt() - l[3]).max(0.0), i))
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
