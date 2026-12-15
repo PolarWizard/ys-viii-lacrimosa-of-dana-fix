@@ -4,44 +4,61 @@
 ***This project is designed exclusively for Windows due to its reliance on Windows-specific APIs.***
 
 ## Fixes
+### Ultrawide and HUD
 - Removes the pillarboxing on screens wider than 16:9: the 3D fills the screen (Hor+)
 - Constrains the HUD, menus and dialogue to a centered 16:9 region
-- Places speech bubbles, damage numbers and enemy gauges over their characters, and shows enemy gauges, damage numbers and lock-on sights over characters in the side areas too
-- Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade and the scene behind the full-screen map across the whole screen
-- Shows the area map across the whole screen and the world map across it up to 4.3:1, with their panels and buttons in the 16:9 region
-- Renders at the resolution set in the config
-- Caps the render size at D3D11's 16384 pixels a side, so a high render scale works on very wide screens
-- Removes the round blob shadow under characters while the game draws their real shadows (Shadow Casters on)
+- Places speech bubbles, damage numbers, enemy gauges and lock-on sights over their characters, in the side areas too
+- Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade, the fishing speed lines and the scene behind the full-screen map across the whole screen
+- Shows the area map across the whole screen and the world map up to 4.3:1, with their panels and buttons in the 16:9 region
+- Fixes the journal's page turn showing the page squashed and repeated
+
+### Graphics
+- Renders at the resolution set in the config, capped at D3D11's 16384 pixels a side so a high render scale works on very wide screens
 - Lets grass cast shadows and draws the sun's shadows sharper
+- Removes the round blob shadow under characters while the game draws their real shadows (Shadow Casters on)
 - Runs the game's SSAO at the render resolution, up to 2160 pixels high, instead of a fixed 1920x1080
-- Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included). This needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`). On any other GPU the game draws its own. The traced sun shadows need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`).
 - Keeps characters, enemies and party members drawn when the camera comes near them, and a party member drawn when it stands between the camera and the leader
-- Keeps the game running and audible when its window loses focus
-- Ignores the keyboard, pads and mouse buttons while another window is in front
+
+### Ray tracing
+- Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included); each can be switched off in the config
+- Sun shadows soften the farther their caster is and stay sharp where it touches; grass, bushes and leaves cast them through their cut-outs
+- Water reflects the sea and the sky beyond a zone's own water
+- Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU the game draws its own
+- The traced sun shadows need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
+
+### Frame rate and performance
 - Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS
 - Blends the camera, characters, effects, weather, sword trails and the HUD between steps for smooth motion up to the display's refresh rate
 - Draws the shadow map depth-only and the minimap only when the game updates, for higher frame rates in busy areas
 - Reads the sun's occlusion queries a frame late instead of stalling every frame
 - Uses a flip-model swap chain; with VSync off and no G-SYNC or FreeSync display this allows tearing
-- Turns off the leftover debug keys F7, \ and Right Ctrl
+- Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
+
+### Input
+- Ignores the keyboard, pads and mouse buttons while another window is in front
+- Shows Xbox or PlayStation button prompts to match the connected controller
 - Sends controller rumble at the strength the game asks for, and ignores a light trigger touch
 - Gives the second co-op player's sticks the standard dead zone and nearly full range, and ignores that pad while another window is in front
 - Picks a DirectInput gamepad over a wheel, flight stick or virtual joystick that Windows lists first
 - Asks about empty controller slots once a second instead of on every read
 - Keeps an action bound to a mouse button down while the button is held, as with a key
 - Stops a button that was already held when a map change, load or save began from counting as pressed again afterwards
-- Saves options with every system save, so changes survive a crash
-- Keeps settings.ini beside the game's exe when a launcher or shortcut starts the game from another folder
+- Turns off the leftover debug keys F7, \ and Right Ctrl
+
+### Gameplay and audio
+- Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch and an event queue overflow
+- Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison
+- Resumes a voiced party chatter line where it stopped after a menu or a loading screen, instead of showing the rest of it in silence
+
+### Window, startup and saves
+- Keeps the game running and audible when its window loses focus
 - Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
 - Falls back to windowed mode instead of crashing, then and at every later start, when a switch to fullscreen or borderless fails
-- Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
-- Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch, an event queue overflow and a crash a few seconds after launch
-- Resumes a voiced party chatter line where it stopped after a menu or a loading screen, instead of showing the rest of it in silence
-- Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison
-- Logs the engine's warnings and writes fuller crash dumps
-- Shows Xbox or PlayStation button prompts to match the connected controller
 - Optionally skips the downloadable content check's screen, the logos and the title menu at launch and loads the autosave
-- Fixes the journal's page turn showing the page squashed and repeated
+- Keeps settings.ini beside the game's exe when a launcher or shortcut starts the game from another folder
+- Saves options with every system save, so changes survive a crash
+- Fixes the original game's crash a few seconds after launch
+- Logs the engine's warnings and writes fuller crash dumps
 
 ## Build and Install
 Requires:
