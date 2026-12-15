@@ -34,8 +34,9 @@
 // the game reads the map for a character. Elsewhere the image holds no
 // sample (depth 0), only the visibility of the static surface behind with
 // the characters taken out of its sun ray: what a character's draw reads
-// where no character's sample is near at all, so never its own shadow on
-// the ground behind it.
+// where no character's sample is near at all, so not its own shadow on the
+// ground behind it, except on a facet at a grazing angle to the sun, which
+// keeps the map's answer, that shadow included.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 // Visibility of the sun (0 or 1, or the share the shadow map leaves lit by
@@ -45,7 +46,8 @@ layout(binding = 0) uniform accelerationStructureEXT scene;
 // stands alone (1 elsewhere, where it is in the visibility instead).
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
 // The same for the characters; where the eye's ray meets none, depth 0, the
-// static surface's visibility without the characters' shadows and, in place
+// static surface's visibility without the characters' shadows (the map's
+// answer, with them, on a facet at a grazing angle to the sun) and, in place
 // of the width, its view depth (0 where no surface is hit).
 layout(binding = 6, rgba16f) uniform writeonly image2D characters;
 // The group of each of the skinned instance's geometries: the character it

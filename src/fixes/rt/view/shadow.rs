@@ -1482,16 +1482,16 @@ pub fn after_main_pass(renderer: usize) {
 /// a little off its outline. Farther, the part reading it may be another,
 /// somewhere on the texel's eye ray in front of the static surface, and it
 /// is lit where either of two answers is: the static surface's visibility
-/// with the characters' shadows taken out of its sun ray, dark under that
-/// club where grass shades the ground, and the shadow map's, read
+/// with the characters' shadows taken out of its sun ray (on a facet at a
+/// grazing angle to the sun the map's answer, which holds them), dark under
+/// that club where grass shades the ground, and the shadow map's, read
 /// `CHARACTER_LIFT` nearer the sun as the game reads it for a character, at
 /// eight depths within a metre of the sample's and in front of the static
 /// surface, dark where the body's own shadow fills the air before it with
 /// the sun behind (a skill's spinning club at the same place). Where no
-/// character sample lies within 128, the texel holds the static surface
-/// with the characters' shadows taken out. A sample is of where the body
-/// was a frame ago, so a shadow edge it walks through crosses it one frame
-/// late.
+/// character sample lies within 128, the texel holds that first answer. A
+/// sample is of where the body was a frame ago, so a shadow edge it walks
+/// through crosses it one frame late.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";

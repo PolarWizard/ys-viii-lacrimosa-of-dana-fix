@@ -29,6 +29,7 @@
 // the part that reads the place lies somewhere on the place's eye ray, in
 // front of the static surface. Two answers bound it, and each errs one way:
 // the static surface's visibility with the characters' shadows taken out
+// (the map's answer, with them, on a facet at a grazing angle to the sun)
 // is dark where grass or a branch shades the ground under a part held up
 // in the sun; the shadow map's, read as the game reads it for a character
 // at STEPS depths within SPAN of the sample's and in front of the static
