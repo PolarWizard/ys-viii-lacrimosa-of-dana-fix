@@ -60,9 +60,6 @@ static FRAME_HOOK: AtomicBool = AtomicBool::new(false);
 /// Set once every hook of the step is in; until then the limiter hook runs
 /// only the other modules' per-frame work.
 static READY: AtomicBool = AtomicBool::new(false);
-/// The frame caps F6 steps through, in order, before it turns the cap off.
-#[cfg(feature = "dev-keys")]
-const CAPS: [f64; 3] = [60.0, 40.0, 30.0];
 const SUMMARY_PERIOD: Duration = Duration::from_secs(5);
 /// A 5-byte NOP over a `CALL rel32`.
 const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
@@ -88,8 +85,6 @@ struct State {
     models: bool,
     effects: bool,
     hud: bool,
-    /// F6's frame cap, applied with the fixed step on or off.
-    cap: Option<f64>,
     /// Steps owed, in 60 FPS frames.
     owed: f32,
     /// What the snapped frames measured beyond 1.0, short of a whole step.
@@ -152,7 +147,6 @@ impl State {
             models: false,
             effects: false,
             hud: false,
-            cap: None,
             owed: 0.0,
             drift: 0.0,
             paid: 0,
@@ -205,11 +199,10 @@ impl State {
 
     /// The frame limit while the fixed step runs.
     fn limit(&self) -> f64 {
-        let target = match CAP.load(Relaxed) {
+        match CAP.load(Relaxed) {
             0 => UNCAPPED,
             cap => f64::from(cap),
-        };
-        self.cap.map_or(target, |cap| target.min(cap))
+        }
     }
 
     /// The frame limit as the log gives it.
@@ -361,14 +354,13 @@ impl Game {
 #[cfg(feature = "dev-keys")]
 impl State {
     /// F8 switches the step, and while it is on F5 the interpolation, F9 the
-    /// models, F4 the effects and F3 the HUD channel; F6 steps the frame cap.
+    /// models, F4 the effects and F3 the HUD channel.
     fn poll_keys(&mut self) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F3, VK_F4, VK_F5, VK_F6, VK_F8, VK_F9};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F3, VK_F4, VK_F5, VK_F8, VK_F9};
 
         use crate::fixes::window::DevKey;
 
         static STEP: DevKey = DevKey::new(VK_F8);
-        static CAP_KEY: DevKey = DevKey::new(VK_F6);
         static PARTS: [(DevKey, &str); 4] = [
             (DevKey::new(VK_F5), "interpolation on (F5)"),
             (DevKey::new(VK_F9), "models on (F9)"),
@@ -385,24 +377,9 @@ impl State {
                 log(&format!("fixed step: {}", if *part { name.to_string() } else { name.replace(" on ", " off ") }));
             }
         }
-        if CAP_KEY.pressed() {
-            self.cap = next_cap(self.cap);
-            match self.cap {
-                Some(cap) => log(&format!("fixed step: frames capped at {cap} Hz (F6)")),
-                None => log("fixed step: frame cap off (F6)"),
-            }
-        }
     }
 }
 
-/// The cap after `cap` in F6's cycle: off, then each of `CAPS`, then off.
-#[cfg(feature = "dev-keys")]
-fn next_cap(cap: Option<f64>) -> Option<f64> {
-    match cap {
-        None => Some(CAPS[0]),
-        Some(cap) => CAPS.into_iter().find(|&next| next < cap),
-    }
-}
 
 /// Whether the frame being drawn follows no step, so the game state is what
 /// the last drawn frame showed. False with the fixed step off.
@@ -456,15 +433,6 @@ fn at_limiter(ctx: &mut Context) {
     let loading = unsafe { read::<usize>(cglobal + LOADING_CALLBACK) } != 0;
     if !s.on {
         // The game's own target, or the one-shot override that replaces it.
-        if let Some(cap) = s.cap.filter(|_| !movie && !loading) {
-            let over = ctx.rax as usize + LIMITER_OVERRIDE;
-            unsafe {
-                if read::<f64>(over) > cap {
-                    write(over, cap);
-                }
-            }
-            ctx.xmm1.f64()[0] = ctx.xmm1.f64()[0].min(cap);
-        }
         return;
     }
     if presents_at_f.is_some_and(|n| unsafe { read::<u32>(cglobal + PRESENT_COUNT) } != n) {
@@ -713,8 +681,7 @@ where
 /// too (`draw_side`). In builds with developer keys, while the game window
 /// is in front, F8 switches the step off and on, and while it runs F5
 /// switches the interpolation, F9 the models and actors alone, F4 the
-/// effects and the weather alone, and F3 the rest alone; F6 caps the frame
-/// rate at 60, 40 or 30 FPS, or not at all, with the step on or off.
+/// effects and the weather alone, and F3 the rest alone.
 ///
 /// # How it was found
 ///
@@ -813,9 +780,8 @@ where
 ///
 /// - Limiter: the target is the config's cap, or with none a rate no frame
 ///   reaches, and the one-shot override is cleared. While a movie plays the
-///   target stays 60: the movie branch runs no step and counts Presents. F6's
-///   cap lowers the target, and with the step off the override too, so the
-///   limiter waits for the cap. While the loading thread runs, a cap below 60
+///   target stays 60: the movie branch runs no step and counts Presents.
+///   While the loading thread runs, a cap below 60
 ///   gives way to 60, the game's own target, which the main loop's wait reaches
 ///   16.7 ms after the thread's mark.
 /// - C: an accumulator in 60 FPS frames takes the wall time since the last C,
