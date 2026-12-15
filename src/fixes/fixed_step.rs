@@ -5,6 +5,18 @@
 mod draw_side;
 mod interp;
 
+/// For the test harness: the frame cap, 0 for none.
+#[cfg(feature = "autotest")]
+pub fn set_cap(cap: u32) {
+    CAP.store(cap, Relaxed);
+}
+
+/// For the test harness: every object in the game's list.
+#[cfg(feature = "autotest")]
+pub fn objects(cglobal: usize) -> Vec<usize> {
+    interp::objects(cglobal)
+}
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;

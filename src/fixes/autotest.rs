@@ -57,6 +57,11 @@
 //! - `grass mode 0|2`: the grass shadows' mode (0 the game's picture, 2
 //!   cast). `grass filter|push|recv <value>`: the cast shadows' filter
 //!   value, push and receiver values.
+//! - `shchars 0|1`: 0 leaves the characters on the game's shadow map.
+//!   `skins`: logs the next frame's skinned draws with their groups.
+//!   `actors`: lists the character objects; `actors <i> x y z` moves one,
+//!   and with `pin [vx vy]` holds it there every frame, the spot moving at
+//!   that speed, until the next `actors`. `cap <fps>`: the frame cap, 0 none.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -104,6 +109,11 @@ static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
 type Change = Box<dyn FnOnce(usize) + Send>;
 /// The changes the next [`frame`] makes, between two of the game's updates.
 static ON_MAIN: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+/// An actor, by its index in the object list, where every [`frame`] puts
+/// it, and how fast that spot moves along x and y, in metres a second,
+/// since when.
+static PINNED: Mutex<Option<Pin>> = Mutex::new(None);
+type Pin = (usize, [f32; 3], [f32; 2], std::time::Instant);
 
 /// `[CGlobal+0x172178]` is CGame; its scene state at +0x251bf0 is 0x20 in
 /// gameplay, and GameMain is at +0x251bf8. The field camera is GameMain+0x1e18;
@@ -313,6 +323,12 @@ pub fn frame(cglobal: usize) {
     CGLOBAL.store(cglobal, Relaxed);
     for change in ON_MAIN.lock().unwrap().drain(..) {
         change(cglobal);
+    }
+    if let Some((index, to, speed, since)) = *PINNED.lock().unwrap()
+        && let Some(&object) = super::fixed_step::objects(cglobal).get(index)
+    {
+        let t = since.elapsed().as_secs_f32();
+        unsafe { write(object + 0x400, [to[0] + speed[0] * t, to[1] + speed[1] * t, to[2]]) };
     }
     let mut warp_to = WARP_TO.lock().unwrap();
     if let Some(row) = warp_to.as_ref() {
@@ -713,6 +729,9 @@ fn execute(line: &str, shots: &Path) {
             None => log_error("autotest: shsoft <sun radius in degrees>"),
         },
         "shrows" => super::rt::view::shadow::TEST_ONE_ROW.store(arg(0, 4) == 1, Relaxed),
+        "shchars" => super::rt::view::shadow::TEST_NO_CHARACTERS.store(arg(0, 1) == 0, Relaxed),
+        "skins" => super::rt::view::skin::TEST_LOG_GROUPS.store(true, Relaxed),
+        "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
         "shleaves" => {
             super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
             super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);
@@ -762,6 +781,37 @@ fn execute(line: &str, shots: &Path) {
                     }
                 });
             }
+        }
+        // The characters in the object list, those whose type byte +0x78 is
+        // set, with their index, id +0x18 and place +0x400; with an index
+        // and a place, puts that one there.
+        "actors" => {
+            let to = [1, 2, 3].map(|i| args.get(i).and_then(|s| s.parse::<f32>().ok()));
+            let index = args.first().and_then(|s| s.parse::<usize>().ok());
+            *PINNED.lock().unwrap() = match (index, to, args.get(4).copied()) {
+                (Some(index), [Some(x), Some(y), Some(z)], Some("pin")) => {
+                    let speed = [5, 6].map(|i| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0));
+                    Some((index, [x, y, z], speed, std::time::Instant::now()))
+                }
+                _ => None,
+            };
+            on_main(move |cglobal| {
+                for (i, object) in super::fixed_step::objects(cglobal).into_iter().enumerate() {
+                    let kind = unsafe { read::<u32>(object + 0x78) };
+                    if kind & 0xff == 0 {
+                        continue;
+                    }
+                    match (index, to) {
+                        (Some(index), [Some(x), Some(y), Some(z)]) if index == i => unsafe { write(object + 0x400, [x, y, z]) },
+                        (Some(_), _) => {}
+                        (None, _) => {
+                            let id: String = unsafe { read::<[u8; 0x20]>(object + 0x18) }.iter().take_while(|&&c| c != 0).map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
+                            let (shown, at) = unsafe { (read::<u8>(object + 0x19c), read::<[f32; 3]>(object + 0x400)) };
+                            log(&format!("autotest: actor {i} {id} kind {kind:#x} shown {shown} at {at:?}"));
+                        }
+                    }
+                }
+            });
         }
         "warp" => warp(&args),
         "map" | "worldmap" => {
