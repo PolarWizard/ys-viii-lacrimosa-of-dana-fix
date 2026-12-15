@@ -141,12 +141,15 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
         }
     }
     bool blocked = rayQueryGetIntersectionTypeEXT(sun, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-    float blocker = rayQueryGetIntersectionTEXT(sun, true);
-    if (!blocked && character) {
+    float blocker = 0.0;
+    if (blocked) {
+        blocker = rayQueryGetIntersectionTEXT(sun, true);
+        byCharacter = rayQueryGetIntersectionInstanceCustomIndexEXT(sun, true) == SKINNED_INDEX;
+    } else if (character) {
         blocked = others(origin, 0.0, 1.0e4, uint(own), blocker);
+        byCharacter = blocked;
     }
     if (blocked) {
-        byCharacter = rayQueryGetIntersectionInstanceCustomIndexEXT(sun, true) == SKINNED_INDEX;
         // The scene's own shadow: the map's edge of the same caster would
         // only widen it.
         float width = clamp(blocker * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
