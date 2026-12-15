@@ -1452,11 +1452,25 @@ pub fn after_main_pass(renderer: usize) {
 /// body reads the mask where that point was on screen in the scene's pose,
 /// its own sample, however far the character or the camera moved. What is
 /// left is what moved on the body, a limb or a weapon in a swing, and what
-/// something hid then: the blur spreads each character sample 16 samples
-/// outward over the empty ones, and where a texel still has none it holds
-/// the static surface behind it with the characters' own shadows taken out
-/// of its sun ray. A sample is of where the body was a frame ago, so a
-/// shadow edge it walks through crosses it one frame late.
+/// something hid then. A one-handed club drawn out at a swing's first step
+/// is not in the held pose at all, and reads places up to 90 samples from
+/// the body's (8K target, mp1131 at 109.7, -1349.8, yaw 135): the static
+/// surface's visibility there, the grass shadows on the ground, darkened
+/// it for that frame. So an empty sample takes its nearest character
+/// sample within 128 samples, found across then down. Within 16 it takes
+/// that sample's values, the same part a little off its outline. Farther,
+/// the part reading it may be another, somewhere on the texel's eye ray in
+/// front of the static surface, and it is lit where either of two answers
+/// is: the static surface's visibility with the characters' shadows taken
+/// out of its sun ray, dark under that club where grass shades the ground,
+/// and the shadow map's, read `CHARACTER_LIFT` nearer the sun as the game
+/// reads it for a character, at eight depths within a metre of the
+/// sample's and in front of the static surface, dark where the body's own
+/// shadow fills the air before it with the sun behind (a skill's spinning
+/// club at the same place). Where no character sample lies within 128, the
+/// texel holds the static surface with the characters' shadows taken out.
+/// A sample is of where the body was a frame ago, so a shadow edge it walks
+/// through crosses it one frame late.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";

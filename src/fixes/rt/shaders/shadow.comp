@@ -4,6 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "leaf.glsl"
+#include "mask.glsl"
 
 // Traces the sun's visibility on a grid over the game's target, at a share
 // of its pixels, for the blur and the encode passes that turn it into the
@@ -33,49 +34,23 @@
 // the game reads the map for a character. Elsewhere the image holds no
 // sample (depth 0), only the visibility of the static surface behind with
 // the characters taken out of its sun ray: what a character's draw reads
-// where it has no sample of its own near, so never its own shadow on the
-// ground behind it.
+// where no character's sample is near at all, so never its own shadow on
+// the ground behind it.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
-layout(binding = 2) uniform sampler2D shadowMap;
 // Visibility of the sun (0 or 1, or the share the shadow map leaves lit by
 // casters the scene does not hold), the penumbra's gaussian width in
 // samples (0 where the shadow map's answer stands alone), the view depth (0
 // where no surface is hit), and the shadow map's share where its answer
 // stands alone (1 elsewhere, where it is in the visibility instead).
 layout(binding = 3, rgba16f) uniform writeonly image2D traced;
-// The same for the characters; where the eye's ray meets none, depth 0 and
-// the static surface's visibility without the characters' shadows.
+// The same for the characters; where the eye's ray meets none, depth 0, the
+// static surface's visibility without the characters' shadows and, in place
+// of the width, its view depth (0 where no surface is hit).
 layout(binding = 6, rgba16f) uniform writeonly image2D characters;
 // The group of each of the skinned instance's geometries: the character it
 // is part of.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Groups { uint g[]; };
-
-// Matrices are the game's row-vector ones, which GLSL's column-major mat4
-// reads as their transposes, so a point p maps as m * p here.
-layout(push_constant) uniform Params {
-    // NDC and depth of the camera drawing to the scene's space, the view
-    // space the scene was built in.
-    mat4 unproject;
-    // The scene's space to the shadow map's UV and depth.
-    mat4 toShadow;
-    // Toward the sun, in the scene's space; w the penumbra's width in
-    // samples per unit of blocker distance at unit view depth.
-    vec4 light;
-    // The eye, in the scene's space; w how much nearer the sun, in the
-    // shadow map's depth before the divide, the game reads the map for a
-    // point on a character.
-    vec4 eye;
-    // Unused, the width and height of the game's target in pixels, and the
-    // receivers' shadow filter value (float bits).
-    uvec4 info;
-    // The device address of the scene's leaf records, one per leaf instance
-    // at its custom index; zero keeps the leaves out of the rays.
-    uvec2 records;
-    // The device address of the skinned geometries' groups; zero leaves the
-    // characters' samples out.
-    uvec2 groups;
-};
 
 // The least cosine between a facet's normal and the sun for its own ray.
 const float GRAZING = 0.1;
@@ -84,59 +59,6 @@ const float GRAZING = 0.1;
 // own filtering of the shadow map at the game's soft setting.
 const float LEAST_WIDTH = 1.0;
 const float MOST_WIDTH = 3.0;
-// The widest spiral filter value the shadow map is read with, for the
-// casters only it holds: a radius of 3.2 of its texels, against the 8 of
-// the game's widest setting, 10.
-const float FOREIGN = 4.0;
-
-// How many of the four texels around uv occlude depth z; adds to held the
-// tap's offset and their depths, times that count, and the count.
-float occluding(vec2 uv, float z, vec2 offset, inout vec4 held) {
-    vec4 texels = textureGather(shadowMap, uv, 0);
-    vec4 occluders = vec4(greaterThanEqual(vec4(z), texels));
-    float count = dot(occluders, vec4(1.0));
-    held += vec4(offset * count, dot(occluders, texels), count);
-    return count;
-}
-
-// The share of the point the game's shadow map leaves lit, as the
-// receivers' pixel shaders work it out: occluded where z - 0.0005 >= texel,
-// faded out within 0.05 of the map's edges; filter 0 gathers once, 1 five
-// times a texel apart, larger values 16 times on a spiral that widens with
-// the value, capped at FOREIGN, which they turn per pixel by interleaved
-// gradient noise and this does not, so the share is smooth across the
-// screen for the blur. s is the point in the map; held the occluding
-// texels' mean offset from it and mean depth, and their count. The point is
-// tested `lift` nearer the sun in the map's depth before the divide.
-float mapLit(vec3 hit, float lift, out vec3 s, out vec4 held) {
-    vec4 shadow = toShadow * vec4(hit, 1.0);
-    s = shadow.xyz / shadow.w;
-    held = vec4(0.0);
-    vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
-    float z = s.z - 0.0005 - lift / shadow.w;
-    float filterValue = uintBitsToFloat(info.w);
-    float occluded = 0.0;
-    if (filterValue == 0.0) {
-        occluded = occluding(s.xy, z, vec2(0.0), held);
-    } else if (filterValue == 1.0) {
-        float d = 1.0 / float(textureSize(shadowMap, 0).x);
-        occluded = 0.2 * (occluding(s.xy, z, vec2(0.0), held) + occluding(s.xy + vec2(-d, -d), z, vec2(-d, -d), held)
-            + occluding(s.xy + vec2(-d, d), z, vec2(-d, d), held) + occluding(s.xy + vec2(d, -d), z, vec2(d, -d), held)
-            + occluding(s.xy + vec2(d, d), z, vec2(d, d), held));
-    } else {
-        float radius = 0.000033 * min(filterValue, FOREIGN);
-        for (int i = 0; i < 16; i++) {
-            float a = float(i) * 2.4;
-            vec2 offset = radius * 3.0 * 0.25 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a));
-            occluded += occluding(s.xy + offset, z, offset, held);
-        }
-        occluded *= 0.0625;
-    }
-    if (held.w > 0.0) {
-        held.xyz /= held.w;
-    }
-    return 1.0 - occluded * fade.x * fade.y;
-}
 
 // Whether a skinned mesh of another group than `own` blocks the ray from
 // `origin` toward the sun between `from` and `to` along it, and how far
@@ -278,10 +200,8 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
 // The static surface's sample at `ndc`, and in `character` the sample of
 // the character in front of it, if any.
 vec4 trace(vec2 ndc, out vec4 character) {
-    vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
-    vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
-    vec4 centre = unproject * vec4(0.0, 0.0, 0.5, 1.0);
-    vec3 forward = normalize(centre.xyz / centre.w - eye.xyz);
+    vec3 dir = rayDir(ndc);
+    vec3 forward = rayDir(vec2(0.0));
     // From the near plane, at whichever end of the depth range it is: nearer,
     // the scene holds what the game's near plane clips away. Past the back
     // faces, as the game's rasterizer culls them: where the camera is behind
@@ -341,7 +261,7 @@ vec4 trace(vec2 ndc, out vec4 character) {
     if (groups != uvec2(0u) && character.b == 0.0) {
         bool unused;
         float bare = byCharacter ? shade(eye.xyz + dir * t, t, t * dot(dir, forward), n, -2, unused).x : min(seen.x, seen.a);
-        character = vec4(bare, 0.0, 0.0, 1.0);
+        character = vec4(bare, seen.b, 0.0, 1.0);
     }
     return seen;
 }
