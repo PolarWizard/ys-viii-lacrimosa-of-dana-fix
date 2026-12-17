@@ -663,14 +663,14 @@ struct Slot {
 /// draws, skinned into a bottom level of their own, and a top level holding
 /// it, built from the instance in `instance`. Only the slot's own passes
 /// trace them, so they are rebuilt once its last pass is done.
-struct Posed {
-    skins: Skins,
-    tlas: TopLevel,
-    instance: Buffer,
+pub(super) struct Posed {
+    pub(super) skins: Skins,
+    pub(super) tlas: TopLevel,
+    pub(super) instance: Buffer,
 }
 
 impl Posed {
-    fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties) -> Res<Self> {
+    pub(super) fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties) -> Res<Self> {
         let skins = Skins::new(d, "shadow pass")?;
         let tlas = TopLevel::new(d, accel, memory, 1, "create the characters' top level")?;
         let instance = Buffer::new(d, memory, 64, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
@@ -679,7 +679,7 @@ impl Posed {
 
     /// Lays out `casters`, seen with `view`, for the slot's next pass: the
     /// device address of their groups, 0 without any.
-    fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
+    pub(super) fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
         // The slot's last pass, the only other work that traces them, is done.
         let Some(address) = self.skins.prepare(d, accel, memory, casters, view, &|| Ok(()))? else { return Ok(0) };
         unsafe { (self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR).write(skin::instance(address)) };
@@ -687,7 +687,7 @@ impl Posed {
     }
 
     /// Frees them; the GPU must be done with them.
-    unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+    pub(super) unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
         unsafe {
             self.skins.destroy(d, accel);
             self.tlas.destroy(d, accel);
@@ -718,7 +718,7 @@ pub(super) fn cast(r: usize, draw: Draw) {
 
 /// The shadow pass's skinned draws of the frame of Present count
 /// `presents`.
-fn casters(presents: u32) -> Vec<Draw> {
+pub(super) fn casters(presents: u32) -> Vec<Draw> {
     CASTERS.with(|c| {
         let (at, draws) = &*c.borrow();
         if *at == presents { draws.clone() } else { Vec::new() }

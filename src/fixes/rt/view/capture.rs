@@ -302,6 +302,12 @@ pub(super) unsafe fn foliage(r: usize) -> bool {
     matches!(unsafe { shader_kind(r) }, FOLIAGE | FOLIAGE_UNLIT)
 }
 
+/// Whether the bound vertex shader is a skinned model's.
+#[cfg(feature = "dev-keys")]
+pub(super) unsafe fn skinned(r: usize) -> bool {
+    unsafe { shader_kind(r) == SKINNED }
+}
+
 /// The bound vertex shader's index in the game's shader table.
 pub(super) unsafe fn bound_shader(r: usize) -> i32 {
     unsafe { read::<i32>(r + 0x1ec8) }
@@ -379,7 +385,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         }
         let kind = shader_kind(r);
         if kind == CASTER {
-            if shadow::on() {
+            if shadow::on() || super::points() {
                 caster(r, vb, ib, indices, stride);
             }
             return;

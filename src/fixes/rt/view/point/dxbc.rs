@@ -7,10 +7,11 @@
 //! (`XLibShd_LoadShader` 0x140009f00 reads it into a `shaderbuf` buffer kept
 //! at table entry +0x38, its size at +0x40, and passes it unchanged to
 //! `ID3D11Device::CreatePixelShader`). The map shaders `23_p`, `120_p` to
-//! `150_p` (3MAT) and `00_p` (BASIC), with the sun's shadow map and without
-//! it (`r`), are `ps_4_1` with one dynamically indexed cb0. Each loops over
-//! the frame's point lights, whose count is cb0 +0x1c and whose entries are
-//! two registers from cb0[10] (cb0[7] in `00_p`):
+//! `150_p` (3MAT) and `00_p` (BASIC), and the characters' toon shaders
+//! `15_p` and `17_p`, with the sun's shadow map and without it (`r`), are
+//! `ps_4_1` with one dynamically indexed cb0. Each loops over the frame's
+//! point lights, whose count is cb0 +0x1c and whose entries are two
+//! registers from cb0[10] (cb0[7] in `00_p` and the toon shaders):
 //!
 //! ```text
 //! loop
@@ -28,8 +29,10 @@
 //! `if_nz` skips the light; the first `exp` after it leaves the light's
 //! attenuation, `pow(1 - d/r, e)`, in `rA`, which every term of the
 //! light's diffuse and specular share is then multiplied by (in `00_p`
-//! `rA` is not `rT`). Each declares `SV_Position` with x and y, uses t0 to
-//! t4 at most and only cb0, and uses no input in the patch's place. In the
+//! `rA` is not `rT`). Each declares `SV_Position` with x and y, but `15r_p`
+//! and `17r_p`, which hold it only in their input signature (ISGN, system
+//! value 1, after their seven inputs), uses t0 to t4 at most and only cb0,
+//! and uses no input in the patch's place. In the
 //! shadow-map variants (`00_p`, `23_p`, `120_p` to `150_p`) the shadow
 //! map's filter loop comes first but has `itof` after its `breakc`, so the
 //! pattern skips it.
@@ -38,7 +41,8 @@
 //!
 //! The patch declares `t<slot>` as a `uint` 2D texture, `cb2` as 64
 //! dynamically indexed registers, two temps more, `rM` and `rN`, and the
-//! `w` of `SV_Position`, the pixel's clip w, which DXVK gives as the
+//! `w` of `SV_Position` (its x, y and w where the shader declares none, at
+//! the signature's register), the pixel's clip w, which DXVK gives as the
 //! reciprocal of Vulkan's `FragCoord.w`: its view depth. Before `loop` it
 //! loads the mask's texel at the pixel's position shifted down by
 //! `cb2[0].w` into `rM` (`ftoi`, `ushr`, `mov`, `ld`): two words of fields,
@@ -86,7 +90,10 @@ const MOV: u32 = 0x36;
 const MOVC: u32 = 0x37;
 const USHR: u32 = 0x55;
 const DCL_RESOURCE: u32 = 0x58;
+const DCL_INPUT_PS: u32 = 0x62;
 const DCL_INPUT_PS_SIV: u32 = 0x64;
+/// `D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE`, as `SV_Position` is read.
+const NOPERSPECTIVE: u32 = 4;
 const DCL_TEMPS: u32 = 0x68;
 
 /// `SV_Position`'s system-value name.
@@ -189,10 +196,15 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let m = temps_tokens[1];
     let rn = m + 1;
     let resources = instructions.iter().rposition(|&(code, ..)| code == DCL_RESOURCE).unwrap_or_else(|| temps.saturating_sub(1));
-    let (declared, position) = instructions.iter().enumerate().find_map(|(n, &(code, start, len))| {
+    let declared = instructions.iter().enumerate().find_map(|(n, &(code, start, len))| {
         let t = &tokens[start..start + len];
         (code == DCL_INPUT_PS_SIV && len == 4 && t[3] == POSITION && (t[1] >> 12) & 0xff == 1 && (t[1] >> 4) & 3 == 3).then(|| (n, t[2]))
-    })?;
+    });
+    // Without a declaration, the signature's register, declared after the last input.
+    let (declared, added, position) = match declared {
+        Some((n, position)) => (Some(n), None, position),
+        None => (None, Some(instructions.iter().rposition(|&(code, ..)| code == DCL_INPUT_PS)?), signature_position(dxbc, &offsets)?),
+    };
     // The light loop: loop, ige, breakc, ishl rI, rC, l(1); then its radius
     // test, a ge into one component whose second source is cb0, followed by
     // if_nz of that component.
@@ -252,11 +264,15 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         }
         if n == temps {
             out.extend_from_slice(&[tokens[s], m + 2]);
-        } else if n == declared {
+        } else if Some(n) == declared {
             // The position's w too.
             out.extend_from_slice(&[tokens[s], tokens[s + 1] | 0x80, tokens[s + 2], tokens[s + 3]]);
         } else {
             out.extend_from_slice(&tokens[s..s + len]);
+        }
+        if Some(n) == added {
+            // dcl_input_ps_siv linear noperspective v.xyw, position
+            out.extend_from_slice(&op(DCL_INPUT_PS_SIV | NOPERSPECTIVE << 11, &[0x0010_10b2, position, POSITION]));
         }
         if n == resources {
             out.extend_from_slice(&declare);
@@ -289,6 +305,16 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let sum = checksum(&patched[20..]);
     patched[4..20].copy_from_slice(&sum);
     Some(patched)
+}
+
+/// The register of `SV_Position` in the input signature of the container
+/// `dxbc`, whose chunks start at `offsets`: an `ISGN` chunk, its element
+/// count, then 24 bytes per element from its eighth byte, the system value
+/// at +8 and the register at +16.
+fn signature_position(dxbc: &[u8], offsets: &[usize]) -> Option<u32> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dxbc.get(at..at + 4)?.try_into().ok()?));
+    let data = offsets.iter().find(|&&o| matches!(dxbc.get(o..o + 4), Some(b"ISGN")))? + 8;
+    (0..u32_at(data)? as usize).map(|i| data + 8 + 24 * i).find(|&e| u32_at(e + 8) == Some(POSITION)).and_then(|e| u32_at(e + 16))
 }
 
 /// The DXBC checksum of the container bytes after it: MD5's block function

@@ -1,7 +1,8 @@
 //! Traced shadows for the game's point lights on the map's 3MAT and BASIC
-//! surfaces and its foliage, an experiment in builds with developer keys: the
-//! pixel shaders `23_p`, `120_p` to `150_p` and `00_p`, with the sun's
-//! shadow map and without it (`r`), are drawn as copies patched to scale
+//! surfaces, its foliage and the characters, an experiment in builds with
+//! developer keys: the pixel shaders `23_p`, `120_p` to `150_p`, `00_p` and
+//! the toon `15_p` and `17_p`, with the sun's shadow map and without it
+//! (`r`), are drawn as copies patched to scale
 //! each light by its visibility in a per-pixel mask, and the mask is traced
 //! before the first such draw of each frame. Numpad 3 steps through off,
 //! traced with the fill lights untraced, and a view of only the light the
@@ -27,6 +28,9 @@
 //! (120r_p, 125r_p), 92 in Castaway Village at night (150_p, 23_p) and 72
 //! at the Nameless Coast camp at night (23_p, 150_p; most of the rest is
 //! 00_p's instanced foliage, drawn with `45_vv`, and its cut-out leaves).
+//! The characters' toon shaders `15_p` and `17_p` (and their `r` kin) hold
+//! the light count at cb0 +0x1c and the list from cb0[7], as BASIC; the
+//! boned characters draw with `00_p` too.
 //! Family 45 draws all the instanced foliage: grass, flowers, ferns,
 //! bushes, the jungle's canopy cards and the group objects.
 //! Their vertex shaders, `23_vv`, `04_vv`, `45_vv` and their `r` and `u`
@@ -45,32 +49,40 @@
 //! a patched shader, by the FNV-1 hash of its bytecode, gets the patched
 //! copy, the mask at t8 and the lights' fields at cb2, all three put back
 //! after it so the game's state caches hold, if the traced scene holds its
-//! mesh whole at the draw's world matrix, or if it is family 45's foliage.
-//! The eye's ray passes see-through and cut-out surfaces, so the mask at
-//! one is of what lies behind it. The foliage reads a mask of its own, a
-//! texel per 2 x 2 pixels, the visibility averaged over a gaussian of one
-//! texel, which also holds per texel the view depth of the surface traced
-//! and how far off that surface's plane a unit of view depth in front of it
-//! lies, so the patched shader knows how far a pixel stands off the surface
-//! whose visibility it reads; a foliage pixel takes the mask whole within
+//! mesh whole at the draw's world matrix, if it is foliage (family 45's, or
+//! a cut-out leaf the scene holds), or if it is a character's (a skinned
+//! family's vertex shader) that the mask pass traced. The eye's ray passes
+//! see-through and cut-out surfaces, so the mask there is of what lies
+//! behind. The foliage reads a mask of its own, a texel per 2 x 2 pixels:
+//! where the eye's ray through the texel meets a solid leaf texel (by the
+//! leaf's alpha, as the shadow rays test it) before the surface, the
+//! visibility traced from that leaf, else the surface's, averaged over a
+//! gaussian of one texel among texels at its depth, with per texel the view
+//! depth of the leaf or surface and how far off its plane a unit of view
+//! depth in front of it lies, so the patched shader knows how far a pixel
+//! stands off what it reads; a foliage pixel takes the mask whole within
 //! `FOLIAGE_OFF` of it, and the game's light back over `FOLIAGE_RAMP`
-//! beyond. A blade of grass then shares the light of the ground it grows
-//! from, while a bush's upper leaves, a tree's canopy or a frond in front of
-//! a rock keep the game's light rather than the shadow of a surface behind
-//! them. The ground a blade reads lies behind it along the view, not under
-//! it, up to metres back at a grazing view, so the foliage's mask is soft:
-//! read per pixel, it laid the ground's shadow edges as straight lines
-//! across the Nameless Coast camp's flower field (fine horizontal structure
-//! 4 % above the vertical, against the game's picture; 2 % with the soft
-//! one). A cut-out leaf card of the other families, such as the leaves over
-//! the camp's tent, stays the game's.
+//! beyond. A leaf's own mesh never blocks it: at the Nameless Coast camp
+//! the tent's poles and leaf panels are one cut-out mesh of layered cards,
+//! and with its own cards blocking, the poles lost 18 % of their light
+//! (mean RGB 67/70/49; 80/82/54 passing them, as with the game's shader;
+//! 82/83/55 off), which the game lights whole. The ferns in the camp's card field
+//! then keep 34/40/25 of their 49/52/30, the field's other meshes shading
+//! them, where the ground's mask gave them 26/34/23. Where a leaf's ray
+//! meets nothing solid, a blade of grass shares the light of the ground it
+//! grows from, read soft as it lies behind the blade along the view (per
+//! pixel, the ground's shadow edges lay as straight lines across the
+//! camp's flower field: fine horizontal structure 4 % above the vertical,
+//! against the game's picture; 2 % soft).
 //! Before the first patched draw of a frame and camera that is not foliage,
 //! a Vulkan submission of its own, after DXVK's work so far, traces the
 //! mask, one texel per pixel of the target. Into the scene the last HBAO+
 //! command built (in that frame's view space, which the camera's change
-//! since is applied to), rays from the eye through the centre of each 4 x 4
-//! block find the surface, ending where the ray leaves the last light's
-//! sphere. Per 2 x 2 block, where the four such samples round its centre
+//! since is applied to), and the characters as this frame's shadow pass
+//! drew them, skinned into a scene of their own, rays from the eye through
+//! the centre of each 4 x 4 block find the surface, a character's (either
+//! face) if one stands before the static one, ending where the ray leaves
+//! the last light's sphere. Per 2 x 2 block, where the four such samples round its centre
 //! lie on the plane of the nearest (within 1 cm and a five-hundredth of its
 //! distance, normals alike), the block's surface is where its own ray meets
 //! that plane; elsewhere, at creases and silhouettes, its own eye ray finds
@@ -136,8 +148,20 @@
 //! of the texels that grows with the share, so its shadow fades in rather
 //! than stopping at a line. The late passes of the frame, which share its
 //! camera, read the same mask, so one submission serves the frame. Later
-//! draws whose list differs from the one traced stay the game's. The scene
-//! is the last frame's, so a moving character's shadows lag a frame.
+//! draws whose list differs from the one traced stay the game's. The
+//! characters' scene replaces the static scene's skinned instance, of the
+//! frame before, in every ray, so a character's shadow and the light on it
+//! follow it in the frame it moves; a character draw whose mesh and world
+//! matrix the shadow pass did not draw stays the game's. A ray from a
+//! character passes the character itself, its group (the draws of one
+//! world matrix), as the sun's rays do: at the Nameless Coast camp a
+//! character 1.6 m from the campfire shades the side of one 3.2 m away
+//! that faces the fire, and on neither does its own body block a ray. A
+//! character's facet turned from the light starts its ray toward the
+//! light, into its own body, so a sole's ray does not start under the
+//! ground. Without the shadow pass's characters (its casters off), the
+//! static scene's skinned instance of the frame before stands in, and the
+//! characters stay the game's.
 
 mod dxbc;
 
@@ -162,7 +186,8 @@ use windows::core::Interface;
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, wait};
 use super::super::{INTEROP, Interop};
 use super::TRACER;
-use super::capture::{MeshKey, shader_name};
+use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
+use super::shadow::Posed;
 use super::math::{invert, multiply};
 use super::tracer::Image;
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
@@ -173,7 +198,7 @@ const SHADER: &[u8] = include_bytes!("../shaders/point.spv");
 /// their bytecode: the map's 3MAT family without the sun's shadow map,
 /// `23r_p`, `120r_p` to `150r_p`, and with it, `23_p`, `120_p` to `150_p`;
 /// the BASIC map shaders `00r_p` and `00_p`.
-const PATCHED: [u64; 18] = [
+const PATCHED: [u64; 22] = [
     0x1a36_b24c_8cb5_1a4d, // 23r_p
     0x3b41_6260_42af_562e, // 120r_p
     0x5e05_ddbb_2690_ea1d, // 125r_p
@@ -192,9 +217,13 @@ const PATCHED: [u64; 18] = [
     0x2bb3_1cc4_d70c_46e1, // 150_p
     0xc1fa_dc3c_1ab8_fe22, // 00r_p
     0x24e3_aa74_c4fd_8879, // 00_p
+    0x43c2_5160_58d7_f84e, // 15_p
+    0x72cf_ac7b_7fa7_7c1b, // 15r_p
+    0xa58e_90ab_6506_c917, // 17_p
+    0x941e_7c0a_b506_b233, // 17r_p
 ];
-/// The BASIC ones of [`PATCHED`], whose lights start at cb0[7].
-const BASIC: [u64; 2] = [0xc1fa_dc3c_1ab8_fe22, 0x24e3_aa74_c4fd_8879];
+/// The ones of [`PATCHED`] whose lights start at cb0[7]: BASIC and toon.
+const BASIC: [u64; 6] = [0xc1fa_dc3c_1ab8_fe22, 0x24e3_aa74_c4fd_8879, 0x43c2_5160_58d7_f84e, 0x72cf_ac7b_7fa7_7c1b, 0xa58e_90ab_6506_c917, 0x941e_7c0a_b506_b233];
 /// The texture slot the mask is read at, free in every lit model shader.
 const SLOT: u32 = 8;
 /// Their pixel cb0: the light count, a float, and the lights, from cb0[10]
@@ -258,6 +287,8 @@ const LEAST_SHARE: f32 = 3.0 / 255.0;
 /// bit 12 (each 2 x 2 block casts its own eye ray), the harness sets
 /// through its sixth tuning value.
 const RECORDS_FLAG: u32 = 1 << 8;
+/// `point.comp`'s flag for no leaf's own surface to be traced.
+const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the surface the mask was traced at,
 /// along that surface's normal, and still take its mask whole, and over how
 /// much farther the game's light comes back to it.
@@ -286,12 +317,15 @@ const RECORD_WORDS: usize = 2 + 2 * 8;
 const PROBED: usize = 16 + 2 * MAX_LIGHTS * 16;
 const LIGHT_SLOTS: usize = PROBED + MAX_LIGHTS * 16;
 const PIXELS: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
-const LIGHTS_BYTES: usize = PIXELS + 16;
+const POSED: usize = PIXELS + 16;
+const LIGHTS_BYTES: usize = POSED + 16;
 
 /// For the test harness, as f32 bits, NaN keeping the built-in value: the
 /// light size, the filter's deviation, the light reach, the turned facets'
 /// cosine, the least share, flags (a number: bit 0 leaves the foliage the
-/// game's, bits 9 to 12 are `point.comp`'s, the rest are ignored), the
+/// game's, bit 1 traces no leaf's or character's own surface and leaves the
+/// characters and the cut-out leaves the game's, bits 9 to 12 are
+/// `point.comp`'s, the rest are ignored), the
 /// foliage's offset and ramp, the filter's least deviation, the deviation
 /// below which edges are traced per pixel and a hard edge's deviation, in
 /// place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE`,
@@ -346,11 +380,13 @@ pub(super) fn off() {
 /// Whether the vertex shader at `index` of renderer `r`'s table is one the
 /// patched pixel shaders are drawn with, whose cb0 the record hook copies
 /// (the sun's receivers, `23_vv` and `04_vv`, are copied anyway): the
-/// grass's `45_vv` and `45r_vv` among them.
+/// grass's `45_vv` and `45r_vv` among them, and the skinned families'.
 pub(super) unsafe fn copies_vertex(r: usize, index: i32) -> bool {
     let Ok(index) = usize::try_from(index) else { return false };
     let name = unsafe { shader_name(r, index) };
-    [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0", b"45_vv.shd\0", b"45r_vv.shd\0"].iter().any(|n| name.starts_with(n))
+    let digits = name.iter().take_while(|c| c.is_ascii_digit()).count();
+    SKINNED_FAMILIES.contains(&&name[..digits])
+        || [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0", b"45_vv.shd\0", b"45r_vv.shd\0"].iter().any(|n| name.starts_with(n))
 }
 
 /// FNV-1, 64-bit, from 0, as the shader hashes above are taken.
@@ -371,8 +407,9 @@ struct Window {
     vanilla: u32,
     /// Patched draws the scene does not hold whole, left the game's.
     unheld: u32,
-    /// The foliage's draws drawn patched.
+    /// The foliage's and the characters' draws drawn patched.
     foliage: u32,
+    characters: u32,
     passes: u32,
     submit: Duration,
     logged: Option<Instant>,
@@ -382,7 +419,8 @@ struct Window {
 /// Vulkan images, a texel per pixel for the draws the scene holds whole and
 /// one per traced texel for the foliage, and their views; the image the
 /// trace writes its slots' bits, depths, slopes and normals to; the
-/// per-pixel bits and depths the filter reads; the eye's samples; and the
+/// per-pixel bits and depths the filter reads; the eye's samples; the
+/// foliage's own surfaces' bits, depths and slopes per traced texel; and the
 /// constant buffers of the lights' fields, for the draws the scene holds
 /// whole and for the foliage.
 struct Mask {
@@ -392,6 +430,7 @@ struct Mask {
     traced: Image,
     fine: Image,
     eyes: Image,
+    leafy: Image,
     fields: [ID3D11Buffer; 2],
     size: (u32, u32),
 }
@@ -400,6 +439,10 @@ struct Mask {
 /// turn.
 struct Masker {
     device: ash::Device,
+    accel: ash::khr::acceleration_structure::Device,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    /// Per slot, the characters its pass traces, as the frame draws them.
+    posed: [Posed; 2],
     layout: vk::PipelineLayout,
     /// The trace, the probe, the filter, the refinement and the eye's
     /// samples, by `point.comp`'s `STAGE`.
@@ -412,13 +455,14 @@ struct Masker {
     lights: [Buffer; 2],
     next: usize,
     mask: Option<Mask>,
-    /// Six timestamps per slot, their valid bits, ms per tick, and the GPU
-    /// time of the probe, the eye's samples, the trace, the refinement and
-    /// the filter and the count of the passes since the last log line.
+    /// `STAMPS` timestamps per slot, their valid bits, ms per tick, and the
+    /// GPU time of the characters' build, the probe, the eye's samples, the
+    /// trace, the refinement and the filter and the count of the passes
+    /// since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
-    gpu_ms: [f64; 5],
+    gpu_ms: [f64; 6],
     timed: u32,
     /// The enclosed lights' bits the last settled pass's probe found.
     enclosed: u64,
@@ -440,6 +484,9 @@ struct Taken {
     slots: Vec<u32>,
     words: Vec<u32>,
 }
+
+/// Timestamps per mask pass: its start and the end of each of its six parts.
+const STAMPS: u32 = 7;
 
 /// `Params` in `point.comp`.
 #[repr(C)]
@@ -477,14 +524,23 @@ thread_local! {
 
 impl Masker {
     // shortcut: objects made before a failing step are not freed, a one-off leak when the pass cannot start.
-    fn new(d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, vk_: &Interop) -> Res<Self> {
+    fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, vk_: &Interop) -> Res<Self> {
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
-        let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::STORAGE_IMAGE), binding(3, T::STORAGE_IMAGE), binding(4, T::STORAGE_IMAGE), binding(5, T::STORAGE_IMAGE)];
+        let bindings = [
+            binding(0, T::ACCELERATION_STRUCTURE_KHR),
+            binding(1, T::STORAGE_IMAGE),
+            binding(2, T::STORAGE_IMAGE),
+            binding(3, T::STORAGE_IMAGE),
+            binding(4, T::STORAGE_IMAGE),
+            binding(5, T::STORAGE_IMAGE),
+            binding(6, T::ACCELERATION_STRUCTURE_KHR),
+            binding(7, T::STORAGE_IMAGE),
+        ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("point descriptor set layout"))?;
-        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 2), (T::STORAGE_IMAGE, 10)].map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
+        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 12)].map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None) }
             .map_err(err("point descriptor pool"))?;
         let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 2])) }
@@ -506,7 +562,7 @@ impl Masker {
             .map_err(err("point command buffer"))?;
         let fence = || unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("point fence"));
         let buffer = || Buffer::new(d, memory, (LIGHTS_BYTES + RECORDS * RECORD_WORDS * 16) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true);
-        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(12), None) }
+        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * STAMPS), None) }
             .map_err(err("point timestamps"))?;
         let instance = vk_.load_instance();
         let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
@@ -514,6 +570,9 @@ impl Masker {
         let bits = families.get(vk_.queue_family as usize).map_or(0, |f| f.timestamp_valid_bits);
         Ok(Masker {
             device: d.clone(),
+            accel: accel.clone(),
+            memory: *memory,
+            posed: [Posed::new(d, accel, memory)?, Posed::new(d, accel, memory)?],
             layout,
             pipelines,
             sets: [sets[0], sets[1]],
@@ -526,7 +585,7 @@ impl Masker {
             stamps,
             stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(bits)).unwrap_or(0),
             tick_ms,
-            gpu_ms: [0.0; 5],
+            gpu_ms: [0.0; 6],
             timed: 0,
             enclosed: 0,
             records: [false; 2],
@@ -545,8 +604,8 @@ impl Masker {
         wait(d, self.fences[i], "point wait")?;
         unsafe { d.reset_fences(&[self.fences[i]]) }.map_err(err("point reset fence"))?;
         self.in_flight[i] = false;
-        let mut ticks = [0u64; 6];
-        if unsafe { d.get_query_pool_results(self.stamps, 6 * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+        let mut ticks = [0u64; STAMPS as usize];
+        if unsafe { d.get_query_pool_results(self.stamps, STAMPS * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
             for (stage, ms) in self.gpu_ms.iter_mut().enumerate() {
                 *ms += (ticks[stage + 1].wrapping_sub(ticks[stage]) & self.stamp_mask) as f64 * self.tick_ms;
             }
@@ -588,12 +647,14 @@ impl Masker {
                 self.device.destroy_image_view(old.fine.view, None);
                 self.device.destroy_image_view(old.eyes.view, None);
                 self.device.destroy_image_view(old.soft.view, None);
+                self.device.destroy_image_view(old.leafy.view, None);
             }
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
         let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let leafy = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let view = |texture| {
@@ -616,25 +677,38 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, fields, size });
+        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, fields, size });
         Ok(())
     }
 
     /// Traces the mask by `params` with `lights` (eight floats each, in the
-    /// scene's space), their `slots` and the filter's `pixels` in a
-    /// submission of its own, after DXVK's work so far. Returns the CPU time
-    /// of the flush and the submit.
+    /// scene's space), their `slots` and the filter's `pixels`, and the shadow
+    /// pass's skinned draws `casters` skinned into the scene's space, the
+    /// view space of `view`, in a submission of its own, after DXVK's work so
+    /// far. Returns the CPU time of the flush and the submit.
     #[allow(clippy::too_many_arguments)]
-    fn pass(&mut self, vk_: &Interop, mut params: Params, lights: &[[f32; 8]], slots: &[u32; MAX_LIGHTS], pixels: [f32; 4], scene: vk::AccelerationStructureKHR) -> Res<Duration> {
+    fn pass(
+        &mut self,
+        vk_: &Interop,
+        mut params: Params,
+        lights: &[[f32; 8]],
+        slots: &[u32; MAX_LIGHTS],
+        pixels: [f32; 4],
+        scene: vk::AccelerationStructureKHR,
+        view: &[f32; 16],
+        casters: Vec<Draw>,
+    ) -> Res<Duration> {
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
+        let groups = self.posed[i].prepare(&self.device, &self.accel, &self.memory, casters, view)?;
         let buffer = &self.lights[i];
         unsafe {
             std::ptr::write_bytes(buffer.mapped as *mut u8, 0, 16);
             std::ptr::copy_nonoverlapping(lights.as_ptr() as *const u8, (buffer.mapped + 16) as *mut u8, lights.len() * 32);
             std::ptr::write((buffer.mapped + LIGHT_SLOTS) as *mut [u32; MAX_LIGHTS], *slots);
             std::ptr::write((buffer.mapped + PIXELS) as *mut [f32; 4], pixels);
+            std::ptr::write((buffer.mapped + POSED) as *mut [u64; 2], [groups, 0]);
         }
         #[cfg(feature = "autotest")]
         if TEST_RECORDS.swap(false, Relaxed) {
@@ -650,29 +724,44 @@ impl Masker {
         let d = &self.device;
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
         let (set, cmd) = (self.sets[i], self.cmds[i]);
-        let tlas = [scene];
+        let posed = &self.posed[i];
+        // Without characters the scene stands in, as the shader reads none.
+        let (tlas, characters) = ([scene], [if groups != 0 { posed.tlas.structure } else { scene }]);
         let mut structures = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlas);
+        let mut posed_structures = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&characters);
         let info = |view| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
         let (image, traced, fine, eyes, soft) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view), info(mask.soft.view));
+        let leafy = info(mask.leafy.view);
         let writes = [
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut structures),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(6).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut posed_structures),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(7).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&leafy),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&traced),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&fine),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&eyes),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(5).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&soft),
         ];
-        let lent = [mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent()];
+        let lent = [mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent()];
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(err("begin"))?;
-            d.cmd_reset_query_pool(cmd, self.stamps, 6 * i as u32, 6);
+            let first = STAMPS * i as u32;
+            d.cmd_reset_query_pool(cmd, self.stamps, first, STAMPS);
             // After the draws that read the last mask.
             gpu::barrier(d, cmd, all, compute);
             Interop::relayout(d, cmd, &lent, false);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 6 * i as u32);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
+            // The characters, skinned and built before the rays meet them.
+            if groups != 0 {
+                let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
+                posed.skins.record(d, &self.accel, cmd, &barrier);
+                posed.tlas.build(&self.accel, cmd, posed.instance.address, 1);
+                barrier(vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, compute);
+            }
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
             let [trace, probe, filter, refine, eye] = self.pipelines;
@@ -680,16 +769,16 @@ impl Masker {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
             d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
             gpu::barrier(d, cmd, compute, compute);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 6 * i as u32 + 1);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 2);
             // The eye's samples, one per two traced texels each way; the
             // trace, the refinement and the filter per traced texel.
             let traced = (mask.size.0.div_ceil(TRACE_SCALE), mask.size.1.div_ceil(TRACE_SCALE));
             let sampled = (traced.0.div_ceil(2), traced.1.div_ceil(2));
-            for (stamp, pipeline, (w, h)) in [(2, eye, sampled), (3, trace, traced), (4, refine, traced), (5, filter, traced)] {
+            for (stamp, pipeline, (w, h)) in [(3, eye, sampled), (4, trace, traced), (5, refine, traced), (6, filter, traced)] {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 d.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
                 gpu::barrier(d, cmd, compute, compute);
-                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 6 * i as u32 + stamp);
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + stamp);
             }
             Interop::relayout(d, cmd, &lent, true);
             gpu::barrier(d, cmd, compute, all);
@@ -740,6 +829,10 @@ pub(super) unsafe fn release() {
                 masker.device.destroy_image_view(mask.fine.view, None);
                 masker.device.destroy_image_view(mask.eyes.view, None);
                 masker.device.destroy_image_view(mask.soft.view, None);
+                masker.device.destroy_image_view(mask.leafy.view, None);
+            }
+            for posed in masker.posed {
+                posed.destroy(&masker.device, &masker.accel);
             }
             for buffer in masker.lights {
                 buffer.destroy(&masker.device);
@@ -804,27 +897,33 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             return Ok(());
         };
         let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
-        // Only draws the scene holds whole, by mesh and world matrix, and
-        // family 45's foliage, whose patched shader takes the mask only near
-        // the surface it was traced at: the eye's ray finds no see-through
-        // surface, so the mask there is of what lies behind it. Behind a
-        // cut-out leaf of the other families it can be a surface far off or
-        // in its shadow, so those stay the game's.
+        // Only draws the scene holds whole, by mesh and world matrix; the
+        // foliage, family 45's and the cut-out leaves the scene holds, whose
+        // patched shader takes the mask of the first solid leaf texel the
+        // eye's ray meets, or of the surface behind, only near the surface
+        // it was traced at; and the characters the mask pass traced as the
+        // shadow pass drew them.
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
-        let whole = TRACER.with(|t| {
+        let held = TRACER.with(|t| {
             let t = t.try_borrow();
-            t.ok().and_then(|t| t.as_ref().map(|t| t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none())))
-        }) == Some(true);
-        let foliage = !whole && foliage_patched() && super::capture::foliage(r);
-        if !whole && !foliage {
+            t.ok().and_then(|t| t.as_ref().and_then(|t| t.kept.get(&(key, world)).filter(|_| t.meshes.contains_key(&key)).map(|kept| kept.0.leaf.is_some())))
+        });
+        let whole = held == Some(false);
+        let foliage = !whole && foliage_patched() && (held == Some(true) && own_surfaces() || super::capture::foliage(r));
+        let character = !whole && !foliage && own_surfaces() && super::capture::skinned(r) && super::capture::instance_stream(r).is_none();
+        if !whole && !foliage && !character {
             WINDOW.with(|w| w.borrow_mut().unheld += 1);
             return Ok(());
         }
         // A foliage draw does not trace the mask: it takes the frame's mask
         // only where its constants hold the camera it was traced for.
-        if !ensure_written(context, colour, &m, read::<u32>(r + PRESENTS), &ps[COUNT..COUNT + 4], list, whole)? {
+        if !ensure_written(context, colour, &m, read::<u32>(r + PRESENTS), &ps[COUNT..COUNT + 4], list, !foliage)? {
             vanilla();
+            return Ok(());
+        }
+        if character && !MASKER.with(|k| k.borrow().as_ref().is_some_and(|k| k.posed[k.next ^ 1].skins.holds(key, &m[..16]))) {
+            WINDOW.with(|w| w.borrow_mut().unheld += 1);
             return Ok(());
         }
         let bound = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|mask| (mask.srvs[usize::from(foliage)].clone(), mask.fields[usize::from(foliage)].clone()))));
@@ -844,6 +943,7 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             let w = &mut *w.borrow_mut();
             w.swapped += 1;
             w.foliage += u32::from(foliage);
+            w.characters += u32::from(character);
         });
         Ok(())
     }
@@ -923,17 +1023,18 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 return Ok(false);
             }
             let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
-                t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address)))
+                t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address)))
             }) else {
                 return Ok(false);
             };
             let Some(scene_view) = scene_view else { return Ok(false) };
             let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
-            if let Some((d, memory)) = made {
-                *slot = Some(Masker::new(&d, &memory, vk_)?);
+            if let Some((d, accel, memory)) = made {
+                *slot = Some(Masker::new(&d, &accel, &memory, vk_)?);
             }
             let masker = slot.as_mut().unwrap();
             let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
+            let posed_view = scene_view;
             let (view, scene_view) = (wide(&m[16..32]), wide(&scene_view));
             let (Some(unproject), Some(camera_to_world)) = (invert(&multiply(&view, &wide(&m[32..48]))), invert(&view)) else { return Ok(false) };
             let unproject = multiply(&unproject, &scene_view);
@@ -954,7 +1055,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
-                info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0x1ff), lights.len() as u32],
+                info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0x1ff) | if own_surfaces() { 0 } else { NO_LEAVES }, lights.len() as u32],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
                 tune: [size, soft, least, reach],
@@ -979,7 +1080,8 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                     context.Unmap(buffer, 0);
                 }
             }
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, 0.0], tlas)?;
+            let casters = if own_surfaces() { super::shadow::casters(presents) } else { Vec::new() };
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, 0.0], tlas, &posed_view, casters)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;
@@ -1012,19 +1114,20 @@ pub fn after_main_pass(renderer: usize) {
             w.logged = Some(Instant::now());
             let (stages, enclosed) = MASKER.with(|m| {
                 let mut m = m.borrow_mut();
-                m.as_mut().map_or(([0.0; 5], 0), |m| {
+                m.as_mut().map_or(([0.0; 6], 0), |m| {
                     let stages = m.gpu_ms.map(|ms| ms / f64::from(m.timed.max(1)));
-                    (m.gpu_ms, m.timed) = ([0.0; 5], 0);
+                    (m.gpu_ms, m.timed) = ([0.0; 6], 0);
                     (stages, m.enclosed)
                 })
             });
             let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched ({} of foliage), {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (probe {:.3}, eye {:.3}, trace {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
+                "rt: point lights ({}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
                 w.foliage,
+                w.characters,
                 w.vanilla + w.unheld,
                 w.unheld,
                 w.passes,
@@ -1033,10 +1136,11 @@ pub fn after_main_pass(renderer: usize) {
                 stages[1],
                 stages[2],
                 stages[3],
-                stages[4]
+                stages[4],
+                stages[5]
             ));
         }
-        (w.swapped, w.foliage, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, Duration::ZERO);
+        (w.swapped, w.foliage, w.characters, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, 0, Duration::ZERO);
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
@@ -1047,6 +1151,13 @@ pub fn after_main_pass(renderer: usize) {
 /// flag 1.
 fn foliage_patched() -> bool {
     tune()[5] as u32 & 1 == 0
+}
+
+/// Whether the foliage's and the characters' own surfaces are traced, and the
+/// characters and the cut-out leaves drawn patched: but for the harness's
+/// flag 2.
+fn own_surfaces() -> bool {
+    tune()[5] as u32 & 2 == 0
 }
 
 /// Mode `mode`'s name.

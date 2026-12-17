@@ -10,28 +10,34 @@
 // fifteenths) for each of SLOTS slots, x the slots 0-7 and y 8-15, which the
 // frame's traced lights are given in turn; slot 15 holds the lights traced
 // in no slot, always 15 (0 in mode 3). The foliage reads `soft`, one texel
-// per traced texel: those fields averaged over a gaussian of one texel, and
-// in z the view depth of the surface traced there and in w the metres off
-// that surface's plane per unit of view depth in front of it, by which a
-// foliage pixel finds how far it stands off the surface whose visibility it
-// would read (both 0 where none).
+// per traced texel: the fields of the first solid leaf texel the eye's ray
+// meets before the surface (`leafy`), else the surface's, averaged over a
+// gaussian of one texel, and in z the view depth of that leaf or surface
+// and in w the metres off its plane per unit of view depth in front of it,
+// by which a foliage pixel finds how far it stands off what it reads (both
+// 0 where none). A surface is a static one or a character as the frame
+// draws it (`characters`), which stands in for the scene's skinned instance
+// of the frame before in every ray.
 //
 // EYE, one sample per 2 SCALE x 2 SCALE pixels: a ray from the eye through
-// the block's centre finds the scene's static surface there, past the back
-// faces the game culls and past the characters and the leaves, up to where
-// it leaves the last sphere of a light in a slot (a surface past it keeps
-// every light): its distance, normal and instance.
+// the block's centre finds the surface there, a static one past the back
+// faces the game culls, or a character before it through either face, past
+// the leaves, up to where it leaves the last sphere of a light in a slot (a
+// surface past it keeps every light): its distance, normal and instance
+// (CHARACTER and its group on a character).
 // TRACE, one texel per SCALE x SCALE pixels: where the four samples round
 // the block's centre all lie on the plane of the nearest, within a
 // centimetre and a five-hundredth of its distance, with normals alike, the
 // surface is where the block's ray meets that plane; else the eye's ray
-// finds it as EYE does. From it, one ray toward each light in a slot that is in
-// range, aimed at a point of a sphere of radius tune.x round the light that
-// turns from texel to texel, finds whether the static, skinned or leaf
-// meshes block it within all but tune.w of its length, passing the light's
-// body and, on a facet turned from the light, the facet's own mesh and
-// anything within tune.w of the facet. The first blocker found ends the
-// ray, unless it is one of those passed. Each slot's answer is one bit; the
+// finds it as EYE does; then the first solid leaf texel before it, from
+// which the lights are traced again into `leafy`. From it, one ray toward
+// each light in a slot that is in range, aimed at a point of a sphere of
+// radius tune.x round the light that turns from texel to texel, finds
+// whether the static, character or leaf meshes block it within all but
+// tune.w of its length, passing the light's body; on a static facet turned
+// from the light, the facet's own mesh and anything within tune.w of the
+// facet; from a leaf, its own mesh; and from a character, its own group.
+// The first blocker found ends the ray, unless it is one of those passed. Each slot's answer is one bit; the
 // image holds them with the eye's instance, the view depth, the plane's
 // slope and the facet's normal. A light enclosed by a mesh, to which the
 // facet's cosine is eye.w or less, or whose share at the point is under
@@ -68,6 +74,12 @@ layout(binding = 2, rgba32ui) uniform uimage2D traced;
 layout(binding = 3, rg32ui) uniform uimage2D fine;
 layout(binding = 4, rgba32ui) uniform uimage2D eyes;
 layout(binding = 5, rgba32ui) uniform writeonly uimage2D soft;
+// The characters as the frame draws them, from the shadow pass's skinned
+// draws: one skinned instance, its geometries' groups in `posed` below.
+layout(binding = 6) uniform accelerationStructureEXT characters;
+// Per traced texel, the first solid leaf texel the eye's ray meets before
+// the surface: its slot bits, view depth, slope, and 1 (all 0 for none).
+layout(binding = 7, rgba32ui) uniform uimage2D leafy;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -77,7 +89,10 @@ layout(binding = 5, rgba32ui) uniform writeonly uimage2D soft;
 // distance, and the back and front faces hit (8 bits each); each light's
 // slot, four to an entry (SLOTS - 1 for none); the filter's least
 // deviation, the deviation below which REFINE traces a pixel and the
-// deviation a hard edge already shows on the target, all in pixels; then,
+// deviation a hard edge already shows on the target, all in pixels; in
+// posed.xy the device address of the characters' geometries' groups, the
+// character each is part of, 0 where none are traced (the scene's skinned
+// instance, of the frame before, then stands for them); then,
 // for the test harness, the records of a grid of GRID_X x GRID_Y samples
 // (zeroed before).
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
@@ -86,6 +101,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
     uvec4 probed[64];
     uvec4 slots[16];
     vec4 pixels;
+    uvec4 posed;
     uvec4 diag[];
 };
 
@@ -147,6 +163,12 @@ const uint EYE_ONLY = 1u << 9u;
 const uint NEAREST = 1u << 10u;
 const uint EYE_RAYS = 1u << 11u;
 const uint EYE_TEXELS = 1u << 12u;
+// No leaf's own surface is traced.
+const uint NO_LEAVES = 1u << 13u;
+// The instance a surface on a character is given: this bit and its group;
+// and the bit a leaf's surface is given with its instance id.
+const uint CHARACTER = 0x8000u;
+const uint LEAF = 0x10000u;
 
 // The probe's rays: per ray the instance met plus one (0 none), its custom
 // index, the distance and whether a front face.
@@ -285,17 +307,20 @@ vec3 unpackNormal(uint w) {
     return normalize(n);
 }
 
-// The static surface the eye's ray through point `at` of the target meets,
-// from the near plane up to where it leaves the last sphere of a light in a
-// slot: its distance, instance and triangle, and its facet's normal turned
-// to face the eye. False where it meets none.
-bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, out vec3 n) {
-    t = 0.0;
-    seen = NONE;
-    triangle = 0u;
-    n = -dir;
+// The groups of the characters' geometries, zero where none are traced.
+uvec2 groups() {
+    return Lights(lights).posed.xy;
+}
+
+bool onCharacter(uint seen) {
+    return seen != NONE && (seen & CHARACTER) != 0u;
+}
+
+// The distance from the eye to the near plane along the ray through point
+// `at` of the target, at whichever end of the depth range it is, and to
+// where the ray `dir` leaves the last sphere of a light in a slot.
+float nearAt(vec2 at) {
     vec2 ndc = (2.0 * at / vec2(info.xy) - 1.0) * vec2(1.0, -1.0);
-    // From the near plane, at whichever end of the depth range it is.
     float near = 1.0e30;
     for (int k = 0; k < 2; k++) {
         vec4 p = unproject * vec4(ndc, float(k), 1.0);
@@ -303,7 +328,10 @@ bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, ou
             near = min(near, length(p.xyz / p.w - eye.xyz));
         }
     }
-    near = near < 1.0e29 ? near : 0.0;
+    return near < 1.0e29 ? near : 0.0;
+}
+
+float reachOf(vec3 dir) {
     Lights d = Lights(lights);
     uvec2 enclosed = d.enclosed.xy;
     uint count = min(info.w, 64u);
@@ -317,18 +345,115 @@ bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, ou
             reach = max(reach, along + sqrt(h));
         }
     }
+    return reach;
+}
+
+// The surface the eye's ray through point `at` of the target meets, from
+// the near plane up to where it leaves the last sphere of a light in a
+// slot: a static one, past the back faces the game culls, or a character
+// before it, through either face, as some of their meshes show both. Its
+// distance, instance (CHARACTER and the group on a character) and
+// triangle, and its facet's normal turned to face the eye. False where it
+// meets none.
+bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, out vec3 n) {
+    t = 0.0;
+    seen = NONE;
+    triangle = 0u;
+    n = -dir;
+    float near = nearAt(at);
+    float reach = reachOf(dir);
     if (reach <= near) {
         return false;
     }
+    vec3 corner[3];
+    bool hit = false;
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near, dir, reach);
     while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        hit = true;
+        t = rayQueryGetIntersectionTEXT(q, true);
+        seen = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+        triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, corner);
+        n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
+    }
+    if (groups() != uvec2(0u)) {
+        rayQueryEXT c;
+        rayQueryInitializeEXT(c, characters, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, eye.xyz, near, dir, hit ? t : reach);
+        while (rayQueryProceedEXT(c)) {}
+        if (rayQueryGetIntersectionTypeEXT(c, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            hit = true;
+            t = rayQueryGetIntersectionTEXT(c, true);
+            seen = CHARACTER | Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(c, true)];
+            triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(c, true));
+            rayQueryGetIntersectionTriangleVertexPositionsEXT(c, true, corner);
+            n = facet(rayQueryGetIntersectionObjectToWorldEXT(c, true), corner);
+        }
+    }
+    if (!hit) {
+        return false;
+    }
+    n = dot(n, n) > 0.0 ? normalize(n) : -dir;
+    if (dot(n, dir) > 0.0) {
+        n = -n;
+    }
+    return true;
+}
+
+// Whether a character other than group `own` (NONE: any) blocks the ray
+// from `origin` along `dir` between `tMin` and `tMax`. With `own` set every
+// skinned triangle the ray crosses is a candidate, and the answer is kept
+// from the candidates themselves: the opaque skinned triangles leave no
+// committed hit under gl_RayFlagsNoOpaqueEXT on this driver.
+bool others(vec3 origin, vec3 dir, float tMin, float tMax, uint own) {
+    if (groups() == uvec2(0u) || tMax <= tMin) {
+        return false;
+    }
+    rayQueryEXT q;
+    if (own == NONE) {
+        rayQueryInitializeEXT(q, characters, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, SKINNED_INSTANCES, origin, tMin, dir, tMax);
+        while (rayQueryProceedEXT(q)) {}
+        return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    }
+    rayQueryInitializeEXT(q, characters, gl_RayFlagsNoOpaqueEXT, SKINNED_INSTANCES, origin, tMin, dir, tMax);
+    bool found = false;
+    while (rayQueryProceedEXT(q)) {
+        if (Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(q, false)] != own) {
+            found = true;
+            rayQueryTerminateEXT(q);
+        }
+    }
+    return found;
+}
+
+// The first solid leaf texel the eye's ray through point `at` meets before
+// `far`, as the game draws it: by the leaves' alpha, a one-sided leaf only
+// from its front. Its distance, instance and facet normal facing the eye.
+bool leafHit(vec2 at, vec3 dir, float far, out float t, out uint seen, out vec3 n) {
+    t = 0.0;
+    seen = NONE;
+    n = -dir;
+    float near = nearAt(at);
+    if (far <= near) {
+        return false;
+    }
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LEAF_INSTANCES, eye.xyz, near, dir, far);
+    while (rayQueryProceedEXT(q)) {
+        int custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+        if (Leaves(records).l[custom].oneSided != 0u && !rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+            continue;
+        }
+        if (leafAlpha(records, custom, rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false)) >= LEAF_SOLID) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return false;
     }
     t = rayQueryGetIntersectionTEXT(q, true);
     seen = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
-    triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     vec3 corner[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, corner);
     n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
@@ -377,20 +502,35 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             float turn = 6.2831853 * fract(noise + 0.618034 * float(slot));
             float spread = tune.x * sqrt(fract(noise * 7.0 + 0.381966 * float(slot)));
             vec3 aim = l.xyz + spread * (cos(turn) * side + sin(turn) * cross(axis, side));
-            vec3 ray = aim - origin;
+            // A character's facet turned from the light is left toward the
+            // light instead, into its own body, which never blocks it: off
+            // along its normal, a sole's ray would start under the ground.
+            bool turned = cosine <= 0.0;
+            bool character = onCharacter(seen);
+            vec3 from = character && turned ? surface + axis * (0.02 + 0.002 * t) : origin;
+            vec3 ray = aim - from;
             float length_ = length(ray);
             // The light's body: the static mesh it stands just off for its
             // glow, such as a crystal, which does not shadow its own light.
             uvec4 near = d.probed[i];
             uint body = near.x != 0u && uintBitsToFloat(near.z) < tune.w ? near.x - 1u : NONE;
-            // A facet turned from the light is lit only through the smoothed
-            // normals: its own mesh, and what lies within tune.w of it, such
-            // as another mesh of its model laid over it, which the game
-            // shades the same way, do not shadow it.
-            bool turned = cosine <= 0.0;
-            shadowed = length_ > (turned ? 2.0 : 1.0) * tune.w
-                && blocked(origin, ray / length_, turned ? tune.w : 0.0, length_ - tune.w, SOLID_INSTANCES | LEAF_INSTANCES, body, turned ? seen : NONE,
-                    (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
+            // A static facet turned from the light is lit only through the
+            // smoothed normals: its own mesh, and what lies within tune.w of
+            // it, such as another mesh of its model laid over it, which the
+            // game shades the same way, do not shadow it. The characters, as
+            // the frame draws them where they are traced, block every ray
+            // but those from their own body.
+            // A leaf's own mesh never blocks it either: a thatch or a field of
+            // cards is one mesh of many layered cards, each of which the game
+            // lights whole.
+            bool skip = turned && !character;
+            bool leaf = seen != NONE && (seen & LEAF) != 0u;
+            uint mine = leaf || skip ? seen & ~LEAF : NONE;
+            float tMin = skip ? tune.w : 0.0;
+            uint scenery = (groups() != uvec2(0u) ? STATIC_INSTANCES : SOLID_INSTANCES) | LEAF_INSTANCES;
+            shadowed = length_ > (skip ? 2.0 : 1.0) * tune.w
+                && (blocked(from, ray / length_, tMin, length_ - tune.w, scenery, body, mine, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit)
+                    || others(from, ray / length_, tMin, length_ - tune.w, character ? seen & ~CHARACTER : NONE));
             if (shadowed) {
                 bits &= ~(1u << slot);
             }
@@ -515,6 +655,26 @@ uvec4 trace(ivec2 px, ivec2 size) {
     return uvec4(bits | own, floatBitsToUint(depth), slope, packNormal(n));
 }
 
+// The foliage's own surface at traced texel px: the first solid leaf texel
+// before the texel's surface, `depth` deep (0 for none), its slot bits from
+// there, view depth and slope, and 1; 0 where none.
+uvec4 leafTexel(ivec2 px, float depth) {
+    if (mode() == 4u || (info.z & (EYE_ONLY | NO_LEAVES)) != 0u || records == uvec2(0u)) {
+        return uvec4(0u);
+    }
+    vec2 at = vec2(px * SCALE) + 0.5 * float(SCALE);
+    vec3 dir = rayAt(at);
+    float ahead = max(dot(dir, forwardOf()), 1.0e-3);
+    float t;
+    uint seen;
+    vec3 n;
+    if (!leafHit(at, dir, depth > 0.0 ? depth / ahead : reachOf(dir), t, seen, n)) {
+        return uvec4(0u);
+    }
+    uint bits = shade(eye.xyz + dir * t, t, seen | LEAF, n, noiseAt(px), -1, 0xffffu);
+    return uvec4(bits, floatBitsToUint(t * ahead), floatBitsToUint(abs(dot(dir, n)) / ahead), 1u);
+}
+
 // World offsets on the plane through `p` with normal `n` (facing the eye)
 // between where the rays through pixel point `at` and through the points one
 // pixel right and one pixel down of it meet the plane.
@@ -551,11 +711,51 @@ uvec2 packed(float open[15]) {
     return words;
 }
 
-// Writes traced texel t's `soft` texel, and the mask of its pixels where its
-// neighbours hold its bits, or fills `fine` for them.
+// Writes traced texel t's `soft` texel from its leaf `l`: the leaf's bits
+// averaged with those of the leaf texels round it at its depth by a
+// gaussian of one texel, its depth and slope.
+void softLeaf(ivec2 t, uvec4 l) {
+    float z = uintBitsToFloat(l.y);
+    float tolerance = 0.03 * z + 0.05;
+    ivec2 size = imageSize(leafy);
+    float open[15];
+    for (int s = 0; s < 15; s++) {
+        open[s] = float((l.x >> uint(s)) & 1u);
+    }
+    float weight = 1.0;
+    for (int dy = -REACH; dy <= REACH; dy++) {
+        for (int dx = -REACH; dx <= REACH; dx++) {
+            ivec2 q = t + ivec2(dx, dy);
+            if ((dx == 0 && dy == 0) || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+                continue;
+            }
+            uvec4 o = imageLoad(leafy, q);
+            if (o.w == 0u || abs(uintBitsToFloat(o.y) - z) > tolerance) {
+                continue;
+            }
+            float w = SOFT_WEIGHT[abs(dx)] * SOFT_WEIGHT[abs(dy)];
+            weight += w;
+            for (int s = 0; s < 15; s++) {
+                open[s] += w * float((o.x >> uint(s)) & 1u);
+            }
+        }
+    }
+    for (int s = 0; s < 15; s++) {
+        open[s] /= weight;
+    }
+    imageStore(soft, t, uvec4(packed(open), l.yz));
+}
+
+// Writes traced texel t's `soft` texel, from its leaf where it has one, and
+// the mask of its pixels where its neighbours hold its bits, or fills `fine`
+// for them.
 void refine(ivec2 t, ivec2 size) {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
     uvec4 c = imageLoad(traced, t);
+    uvec4 l = imageLoad(leafy, t);
+    if (l.w != 0u) {
+        softLeaf(t, l);
+    }
     float z = uintBitsToFloat(c.y);
     uint own = c.x & 0x7fffu;
     ivec2 full = imageSize(fine);
@@ -593,7 +793,9 @@ void refine(ivec2 t, ivec2 size) {
     }
     if (z <= 0.0 || vary == 0u || mode() == 4u) {
         uvec4 m = uvec4(packed(open), c.yz);
-        imageStore(soft, t, m);
+        if (l.w == 0u) {
+            imageStore(soft, t, m);
+        }
         for (int k = 0; k < SCALE * SCALE; k++) {
             ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
             if (all(lessThan(p, full))) {
@@ -623,7 +825,9 @@ void refine(ivec2 t, ivec2 size) {
     for (int s = 0; s < 15; s++) {
         open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : open[s];
     }
-    imageStore(soft, t, uvec4(packed(open), c.yz));
+    if (l.w == 0u) {
+        imageStore(soft, t, uvec4(packed(open), c.yz));
+    }
     Lights d = Lights(lights);
     vec3 n = unpackNormal(c.w);
     vec3 forward = forwardOf();
@@ -760,7 +964,9 @@ void main() {
     if (STAGE == EYE) {
         imageStore(eyes, px, mode() == 4u ? uvec4(0u) : sample_(px));
     } else if (STAGE == TRACE) {
-        imageStore(traced, px, trace(px, size));
+        uvec4 c = trace(px, size);
+        imageStore(traced, px, c);
+        imageStore(leafy, px, leafTexel(px, uintBitsToFloat(c.y)));
     } else if (STAGE == REFINE) {
         refine(px, size);
     } else {
