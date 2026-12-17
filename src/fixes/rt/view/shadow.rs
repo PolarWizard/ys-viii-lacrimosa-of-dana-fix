@@ -38,13 +38,9 @@ use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, loc
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
 const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
-/// The trace and the encode built with `SCENE_ELSEWHERE`, for the sun on
-/// the point lights' path: the trace keeps only the shadow map's share of
-/// the casters the scene lacks and of a character's own body, marking the
-/// samples the scene shadows, and the encode takes the scene's shadows from
-/// the point lights' mask, upsampling only the unmarked samples.
-#[cfg(feature = "dev-keys")]
-const SUN_TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow_sun.spv");
+/// The encode built with `SCENE_ELSEWHERE`, for the sun on the point
+/// lights' path: it takes the visibility from their mask's sun slot, which
+/// holds the shadow map's share of the casters the scene lacks, alone.
 #[cfg(feature = "dev-keys")]
 const SUN_ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode_sun.spv");
 
@@ -100,7 +96,7 @@ const PS_LEAST: usize = 0x60;
 /// from farther than that. At the Baja Tower moat (mp6326) every character
 /// is drawn unlifted, its shadow matrix the static receivers' own and its
 /// offset 0, so one of those conditions fails there.
-const CHARACTER_LIFT: f32 = 0.44;
+pub(super) const CHARACTER_LIFT: f32 = 0.44;
 
 /// How far apart, in the shadow map's depth before the divide, two depth
 /// translations may lie and count as `CHARACTER_LIFT` apart: well over f32's
@@ -213,10 +209,6 @@ fn trace_scale() -> f64 {
     #[cfg(feature = "autotest")]
     if let Some(scale) = tested(&TEST_SCALE) {
         return scale;
-    }
-    #[cfg(feature = "dev-keys")]
-    if super::point::sun() {
-        return FOREIGN_SCALE;
     }
     TRACE_SCALE
 }
@@ -505,12 +497,6 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
     Some(d.map(|x| -x * deeper.signum() / length))
 }
 
-#[cfg(feature = "dev-keys")]
-thread_local! {
-    /// The shadow matrix of the last receiver drawn.
-    static SUN_MATRIX: std::cell::Cell<Option<[f32; 16]>> = const { std::cell::Cell::new(None) };
-}
-
 /// Waits for the passes in flight that trace the characters of the point
 /// lights' slot `slot`, before that slot lays them out again.
 #[cfg(feature = "dev-keys")]
@@ -528,15 +514,6 @@ pub(super) fn settle_reading(slot: usize) -> Res<()> {
     })
 }
 
-/// The trace scale while the point lights' pass traces the sun's scene
-/// shadows and this one only the shadow map's share of the casters the
-/// scene lacks: that share is soft, and at a cove and a canyon of map
-/// `mp1131` (7680 x 2160) 0.3 against 0.45 changes 0.03 to 0.12 % of the
-/// pixels by more than 8 levels while the pass takes about 1.0 to 1.2 ms
-/// instead of 2.0 to 2.4.
-#[cfg(feature = "dev-keys")]
-const FOREIGN_SCALE: f64 = 0.3;
-
 /// The sun's angular radius, in degrees, on the point lights' path: none,
 /// every ray aimed at the disc's centre. Their one ray per texel aims at a
 /// point of the disc that turns from texel to texel, and their filter spans
@@ -551,17 +528,43 @@ const FOREIGN_SCALE: f64 = 0.3;
 #[cfg(feature = "dev-keys")]
 const POINT_SUN_RADIUS: f64 = 0.0;
 
-/// Toward the sun in the view space of `scene_view`, by the shadow matrix of
-/// the last receiver drawn, and the tangent of its angular radius on the
-/// point lights' path (the harness's `shsoft` radius, if it set another).
+/// Toward the sun in the view space of `scene_view`, by a receiver's shadow
+/// matrix `shadow`, and the tangent of its angular radius on the point
+/// lights' path (the harness's `shsoft` radius, if it set another).
 #[cfg(feature = "dev-keys")]
-pub(super) fn toward_sun(scene_view: &[f32; 16]) -> Option<([f32; 3], f32)> {
-    let sun = sun_direction(&wide(&SUN_MATRIX.with(std::cell::Cell::get)?))?;
+pub(super) fn toward_sun(shadow: &[f32; 16], scene_view: &[f32; 16]) -> Option<([f32; 3], f32)> {
+    let sun = sun_direction(&wide(shadow))?;
     let scene_view = wide(scene_view);
     let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
     let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
     let radius = if sun_radius() == SOFT_RADIUS { POINT_SUN_RADIUS } else { sun_radius() };
     (length > 0.0).then(|| (light.map(|x| (x / length) as f32), radius.to_radians().tan() as f32))
+}
+
+/// Whether renderer `r`'s draw is a static receiver's, not instanced.
+#[cfg(feature = "dev-keys")]
+pub(super) fn receives_sun(r: usize) -> bool {
+    unsafe { receiver(r, bound_shader(r)) == Some(false) && instance_stream(r).is_none() }
+}
+
+/// The sun's inputs of a static receiver's draw on `context` with cb0
+/// copies `vs` and `ps`, as its swap reads them: the shadow map bound at t1
+/// or t2, the shadow matrix and the shadow filter value; none with the
+/// casters off.
+#[cfg(feature = "dev-keys")]
+pub(super) fn sun_inputs(context: &ID3D11DeviceContext1, vs: &[u8], ps: &[u8]) -> Option<super::point::SunInputs> {
+    let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    if vs.len() < SHADOW_MATRIX + 64 || ps.len() < PS_LEAST {
+        return None;
+    }
+    let filter = float(ps, FILTER_MODE);
+    if ![0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter) {
+        return None;
+    }
+    let mut views = [None, None];
+    unsafe { context.PSGetShaderResources(1, Some(&mut views)) };
+    let map: ID3D11Texture2D = unsafe { views.into_iter().flatten().find(is_shadow_map)?.GetResource() }.ok()?.cast().ok()?;
+    Some((map, std::array::from_fn(|i| float(vs, SHADOW_MATRIX + 4 * i)), filter))
 }
 
 /// The traced mask's push constants for a draw's `view`, `projection` and
@@ -700,18 +703,19 @@ struct Masker {
     /// The trace, the blur across and down, the encode, and the blur across
     /// and down that also spreads the characters' samples.
     pipelines: [vk::Pipeline; 6],
-    /// The `SCENE_ELSEWHERE` trace and encode, swapped with those in
-    /// `pipelines` while `swapped`; the point lights' mask and its surface
-    /// for the next pass, if it takes the sun from there.
+    /// The `SCENE_ELSEWHERE` encode, swapped with the one in `pipelines`
+    /// while `swapped`; the point lights' mask and its surface for the next
+    /// pass, if it takes the sun from there, which then only encodes it.
     #[cfg(feature = "dev-keys")]
-    sun_pipelines: [vk::Pipeline; 2],
+    sun_encode: vk::Pipeline,
     #[cfg(feature = "dev-keys")]
     swapped: bool,
     #[cfg(feature = "dev-keys")]
     sun: Option<(vk::ImageView, super::super::Lent)>,
     /// With the sun on the point lights' path, the characters their pass of
     /// the frame traced: their groups' device address, top level and slot,
-    /// which the next pass traces in place of its own.
+    /// which the next pass binds in place of its own, skinning none, and
+    /// whose draws its mask serves.
     #[cfg(feature = "dev-keys")]
     shared: Option<(vk::DeviceAddress, vk::AccelerationStructureKHR, usize)>,
     /// Two submissions' worth, used in turn, so the second pass between two
@@ -752,9 +756,9 @@ struct Slot {
 /// The characters as a slot's pass traces them: the shadow pass's skinned
 /// draws, skinned into a bottom level of their own, and a top level holding
 /// it, built from the instance in `instance`. They are rebuilt once every
-/// pass that traces them is done: the slot's own, and, for the point
+/// pass that binds them is done: the slot's own, and, for the point
 /// lights' slots with the sun on their path, the traced sun shadows' passes
-/// that read them in place of their own, which `settle_reading` waits for.
+/// that bind them in place of their own, which `settle_reading` waits for.
 pub(super) struct Posed {
     pub(super) skins: Skins,
     pub(super) tlas: TopLevel,
@@ -917,7 +921,7 @@ impl Masker {
             pipeline(BLUR_SHADER, 1, 1)?,
         ];
         #[cfg(feature = "dev-keys")]
-        let sun_pipelines = [pipeline(SUN_TRACE_SHADER, 0, 0)?, pipeline(SUN_ENCODE_SHADER, 0, 0)?];
+        let sun_encode = pipeline(SUN_ENCODE_SHADER, 0, 0)?;
         let command_pool = unsafe {
             d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
@@ -960,7 +964,7 @@ impl Masker {
             layout,
             pipelines,
             #[cfg(feature = "dev-keys")]
-            sun_pipelines,
+            sun_encode,
             #[cfg(feature = "dev-keys")]
             swapped: false,
             #[cfg(feature = "dev-keys")]
@@ -1082,8 +1086,7 @@ impl Masker {
         let started = Instant::now();
         #[cfg(feature = "dev-keys")]
         if self.sun.is_some() != self.swapped {
-            std::mem::swap(&mut self.pipelines[0], &mut self.sun_pipelines[0]);
-            std::mem::swap(&mut self.pipelines[3], &mut self.sun_pipelines[1]);
+            std::mem::swap(&mut self.pipelines[3], &mut self.sun_encode);
             self.swapped = !self.swapped;
         }
         let i = self.next;
@@ -1184,6 +1187,12 @@ impl Masker {
                     d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[sets[1]], &[]);
                 }
                 for &(pipeline, width, height) in passes.iter().filter(|_| characters || part < 3) {
+                    // The sun from the point lights' mask: the encode alone,
+                    // whose mask the characters read too.
+                    #[cfg(feature = "dev-keys")]
+                    if self.sun.is_some() && part != 2 {
+                        continue;
+                    }
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);
                     d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
                     barrier(compute, compute);
@@ -1310,8 +1319,6 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         let views = [(1, t1), (2, t2)].map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v)));
         let Some((_, shadow_map)) = views.iter().flatten().next() else { return vanilla() };
 
-        #[cfg(feature = "dev-keys")]
-        SUN_MATRIX.with(|c| c.set(Some(std::array::from_fn(|i| m[48 + i]))));
         let written = ensure_written(colour, &m, key, filter, read::<u32>(r + PRESENTS), shadow_map, skinned);
         #[cfg(feature = "autotest")]
         if skinned && let Ok(read_mask) = written {
@@ -1457,7 +1464,7 @@ unsafe fn ensure_written(
             // must hold it, as their pass traces it first.
             #[cfg(feature = "dev-keys")]
             let sun = match super::point::sun() {
-                true => match super::point::sun_mask(presents, &camera) {
+                true => match super::point::sun_mask(presents, &camera, target) {
                     Some(sun) => Some(sun),
                     None => return Ok(false),
                 },
@@ -1527,6 +1534,9 @@ unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps
         context.VSSetConstantBuffers(0, Some(&[Some(masker.vs.clone())]));
         context.PSSetConstantBuffers(0, Some(&[Some(masker.ps.clone())]));
         let srv = if skinned { &mask.character_srv } else { &mask.srv };
+        // With the sun from the point lights' mask there is one mask.
+        #[cfg(feature = "dev-keys")]
+        let srv = if masker.sun.is_some() { &mask.srv } else { srv };
         for (slot, _) in game.views.iter().flatten() {
             context.PSSetShaderResources(*slot, Some(&[Some(srv.clone())]));
         }

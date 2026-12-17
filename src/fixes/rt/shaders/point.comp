@@ -66,6 +66,20 @@
 // faces or more within PROBE_LENGTH sits inside a mesh, such as a brazier's
 // flame inside its bowl or a fill behind a wall, and is left untraced. The
 // mesh met nearest is the light's body if within tune.w of it.
+//
+// The sun (SUN) also takes the share of it the game's shadow map leaves at
+// each traced texel (`share`): the map filtered as the receivers' pixel
+// shaders filter it, unturned, read sunMap.y nearer the sun on a character
+// as the game reads it there. On a static facet at a grazing angle to the
+// sun, which keeps the sun's bit, that is the map's answer whole. Where
+// the scene shadows the texel it is SCENE_SHADOWED, left out below. Else
+// it counts only for casters the scene lacks and a character's body on
+// itself: a ray toward the sun from under the map's occluders' centre, over
+// the stretch where their depth puts them, that meets a static mesh, a
+// leaf's triangle whole or another character, or one over the stretch just
+// before it that meets a leaf, where the game pushes grass, makes it 1.
+// REFINE and FILTER take the lesser of a pixel's sun visibility and the
+// share bilinear between the texels round it on its surface.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const int STAGE = 0;
 const int TRACE = 0;
@@ -85,6 +99,10 @@ layout(binding = 6) uniform accelerationStructureEXT characters;
 // Per traced texel, the first solid leaf texel the eye's ray meets before
 // the surface: its slot bits, view depth, slope, and 1 (all 0 for none).
 layout(binding = 7, rgba32ui) uniform uimage2D leafy;
+// Per traced texel, the sun's share of the shadow map; and the map (any
+// sampled image while the sun is not traced, which is then not read).
+layout(binding = 8, r32f) uniform image2D share;
+layout(binding = 9) uniform sampler2D shadowMap;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -98,9 +116,12 @@ layout(binding = 7, rgba32ui) uniform uimage2D leafy;
 // the distance from a leaf within which no leaf blocks it; in
 // posed.xy the device address of the characters' geometries' groups, the
 // character each is part of, 0 where none are traced (the scene's skinned
-// instance, of the frame before, then stands for them); then,
-// for the test harness, the records of a grid of GRID_X x GRID_Y samples
-// (zeroed before).
+// instance, of the frame before, then stands for them); the scene's space
+// to the shadow map's UV and depth (the game's row-vector matrix), and in
+// sunMap the receivers' shadow filter value and how much nearer the sun,
+// in the map's depth before the divide, the game reads it on a character;
+// then, for the test harness, the records of a grid of GRID_X x GRID_Y
+// samples (zeroed before).
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
     uvec4 enclosed;
     vec4 light[128];
@@ -108,6 +129,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
     uvec4 slots[16];
     vec4 pixels;
     uvec4 posed;
+    mat4 toShadow;
+    vec4 sunMap;
     uvec4 diag[];
 };
 
@@ -119,7 +142,7 @@ layout(push_constant) uniform Params {
     // turned from a light is traced.
     vec4 eye;
     // The target's width and height; the mode (3 only the light the trace
-    // takes away, 4 every light kept, else traced) in the low byte and the
+    // takes away, 4 every light but the sun kept, else traced) in the low byte and the
     // flags above it; and the lights' count.
     uvec4 info;
     // The device addresses of the lights and of the scene's leaf records.
@@ -199,6 +222,17 @@ const float GRAZING = 0.1;
 // and the bit a leaf's surface is given with its instance id.
 const uint CHARACTER = 0x8000u;
 const uint LEAF = 0x10000u;
+// The share of a texel the scene shadows from the sun.
+const float SCENE_SHADOWED = 2.0;
+
+// The sun's share at the texel TRACE shades; and for its records, whether
+// it was worked out (bit 0), a ray found the map's occluders to be the
+// scene's (bit 1) or pushed grass (bit 2), and the map's share before
+// that, its occluders' mean offset in its texels, their distance toward
+// the sun and the map coordinate's w.
+float sunShare = 1.0;
+uint mapFlags = 0u;
+vec4 mapSeen = vec4(0.0);
 
 // The probe's rays: per ray the instance met plus one (0 none), its custom
 // index, the distance and whether a front face.
@@ -210,6 +244,11 @@ shared uvec2 tile[TILE * TILE];
 
 uint mode() {
     return info.z & 0xffu;
+}
+
+// Mode 4 without the sun: nothing is traced. With it, the sun is.
+bool whole() {
+    return mode() == 4u && (info.z & SUN) == 0u;
 }
 
 // The probe's ray k, of a spiral even over the sphere.
@@ -519,11 +558,141 @@ bool leafHit(vec2 at, vec3 dir, float far, out float t, out uint seen, out vec3 
     return true;
 }
 
+// How many of the four texels around uv occlude depth z; adds to held the
+// tap's offset and their depths, times that count, and the count.
+float occluding(vec2 uv, float z, vec2 offset, inout vec4 held) {
+    vec4 texels = textureGather(shadowMap, uv, 0);
+    vec4 occluders = vec4(greaterThanEqual(vec4(z), texels));
+    float count = dot(occluders, vec4(1.0));
+    held += vec4(offset * count, dot(occluders, texels), count);
+    return count;
+}
+
+// The share of point p the game's shadow map leaves lit, as the receivers'
+// pixel shaders work it out: occluded where z - 0.0005 >= texel, faded out
+// within 0.05 of the map's edges; filter 0 gathers once, 1 five times a
+// texel apart on the diagonals, larger values 16 times on a golden-angle
+// spiral of radius 0.000033 value sqrt(i + 0.5) 0.75, which they turn per
+// pixel by interleaved gradient noise and this does not, so the share is
+// smooth across the screen. p is tested `lift` nearer the sun in the map's
+// depth before the divide. s is p in the map, w its coordinate's w; held
+// the occluding texels' mean offset from it and mean depth, and their count.
+float mapLit(vec3 p, float lift, out vec3 s, out float w, out vec4 held) {
+    Lights d = Lights(lights);
+    vec4 shadow = d.toShadow * vec4(p, 1.0);
+    w = shadow.w;
+    s = shadow.xyz / shadow.w;
+    held = vec4(0.0);
+    vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
+    float z = s.z - 0.0005 - lift / shadow.w;
+    float filterValue = d.sunMap.x;
+    float occluded = 0.0;
+    if (filterValue == 0.0) {
+        occluded = occluding(s.xy, z, vec2(0.0), held);
+    } else if (filterValue == 1.0) {
+        float e = 1.0 / float(textureSize(shadowMap, 0).x);
+        for (int k = 0; k < 5; k++) {
+            vec2 offset = k == 0 ? vec2(0.0) : e * vec2((k & 1) != 0 ? 1.0 : -1.0, (k & 2) != 0 ? 1.0 : -1.0);
+            occluded += occluding(s.xy + offset, z, offset, held);
+        }
+        occluded *= 0.2;
+    } else {
+        for (int i = 0; i < 16; i++) {
+            float a = float(i) * 2.4;
+            vec2 offset = 0.000033 * filterValue * 0.75 * sqrt(float(i) + 0.5) * vec2(cos(a), sin(a));
+            occluded += occluding(s.xy + offset, z, offset, held);
+        }
+        occluded *= 0.0625;
+    }
+    if (held.w > 0.0) {
+        held.xyz /= held.w;
+    }
+    return 1.0 - occluded * fade.x * fade.y;
+}
+
+// The sun's share of the shadow map at `surface`, `t` from the eye, of
+// instance `seen` with facet normal `n` facing the eye, whose sun ray along
+// `toward` leaves from `from`: the map's answer at a `grazing` static
+// facet; SCENE_SHADOWED where the scene `shadowed` it; else as the header
+// says. Sets mapFlags and mapSeen.
+float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from, bool grazing, bool shadowed) {
+    mapFlags = 1u;
+    if (shadowed) {
+        return SCENE_SHADOWED;
+    }
+    bool character = onCharacter(seen);
+    vec3 s;
+    float w;
+    vec4 held;
+    float lit = mapLit(surface, character ? Lights(lights).sunMap.y : 0.0, s, w, held);
+    float size = float(textureSize(shadowMap, 0).x);
+    // The occluders' distance toward the sun from their mean depth, and
+    // their offset in the world: along the sun the map coordinate's w
+    // holds, so its depth and UV after the divide change by 1 / w of the
+    // matrix's own.
+    mat3 m = mat3(Lights(lights).toShadow);
+    float deeper = (m * toward).z;
+    float tOcc = held.w > 0.0 && deeper < 0.0 ? max((held.z - s.z) * w / deeper, 0.0) : 0.0;
+    mapSeen = vec4(lit, length(held.xy) * size, tOcc, w);
+    if (grazing || lit >= 1.0) {
+        return lit;
+    }
+    float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
+    vec3 aside = inverse(m) * vec3(held.xy * w, 0.0);
+    vec3 start = from + aside + n * max(-dot(aside, n), 0.0);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        records != uvec2(0u) ? STATIC_INSTANCES | LEAF_INSTANCES : STATIC_INSTANCES, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
+    while (rayQueryProceedEXT(q)) {}
+    uint group;
+    float unused;
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT
+        || others(start, toward, max(tOcc - margin, 0.0), tOcc + margin, character ? seen & ~CHARACTER : NONE, group, unused)) {
+        mapFlags |= 2u;
+        return 1.0;
+    }
+    if (records != uvec2(0u) && tOcc > margin) {
+        rayQueryEXT pushed;
+        rayQueryInitializeEXT(pushed, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, LEAF_INSTANCES,
+            start, max(tOcc - margin - MAP_PUSH, 0.0), toward, tOcc - margin);
+        while (rayQueryProceedEXT(pushed)) {}
+        if (rayQueryGetIntersectionTypeEXT(pushed, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            mapFlags |= 4u;
+            return 1.0;
+        }
+    }
+    return lit;
+}
+
+// The sun's share at pixel p, `z` deep: bilinear between the four traced
+// texels round its centre on its surface, leaving out those the scene
+// shadows; 1 without any.
+float shareAt(ivec2 p, float z) {
+    vec2 at = (vec2(p) + 0.5) / float(SCALE) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    ivec2 last = imageSize(share) - 1;
+    float tolerance = 0.03 * z + 0.05;
+    vec2 sum = vec2(0.0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 q = clamp(base + o, ivec2(0), last);
+        float s = imageLoad(share, q).x;
+        float zq = uintBitsToFloat(imageLoad(traced, q).y);
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        if (s > 1.0 || !(zq > 0.0 && abs(zq - z) <= tolerance)) {
+            w = 0.0;
+        }
+        sum += vec2(s, 1.0) * w;
+    }
+    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
+}
+
 // The slot bits (bit 15 set) of the surface point `surface`, `t` from the
 // eye, of instance `seen` (NONE if unknown) with normal `n` facing the eye,
 // by `noise`, for the slots of `want` (the others set); its lights' records
-// from `record` if 0 or more.
-uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, uint want) {
+// from `record` if 0 or more. With `map`, sets sunShare for the sun.
+uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, uint want, bool map) {
     uint bits = 0xffffu;
     Lights d = Lights(lights);
     uvec2 enclosed = d.enclosed.xy;
@@ -552,8 +721,9 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
         // game lights a leaf turned from the light too, through its card,
         // and a character's facet takes the sun's ray whichever way it faces.
         bool turnedAway = sun ? cosine < GRAZING && !onCharacter(seen) : cosine <= eye.w;
+        // 16: mode 4, every light but the sun whole.
         uint kept = ((enclosed[i >> 5u] & (1u << (i & 31u))) != 0u ? 1u : 0u) | (slot >= SLOTS - 1u ? 2u : 0u)
-            | (turnedAway && (!leaf || plain) ? 4u : 0u) | (share < least ? 8u : 0u);
+            | (turnedAway && (!leaf || plain) ? 4u : 0u) | (share < least ? 8u : 0u) | (mode() == 4u && !sun ? 16u : 0u);
         uvec4 hit = uvec4(0u);
         float tHit = 0.0;
         bool shadowed = false;
@@ -601,10 +771,24 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
                 bits &= ~(1u << slot);
             }
         }
+        // The sun's ray leaves a character's facet turned from it toward
+        // it, as above.
+        bool mapped = sun && map;
+        if (mapped) {
+            vec3 toward = to / distance;
+            vec3 from = onCharacter(seen) && cosine <= 0.0 ? surface + toward * (0.02 + 0.002 * t) : origin;
+            sunShare = mapShare(surface, t, seen, n, toward, from, (kept & 4u) != 0u, shadowed);
+        }
         if (record >= 0 && recorded < RECORD_LIGHTS) {
             int at = record + 2 + 2 * int(recorded);
-            d.diag[at] = uvec4(i | kept << 8u | (shadowed ? 1u << 12u : 0u) | hit.w << 13u, shadowed ? hit.x + 1u : 0u, hit.y, hit.z);
-            d.diag[at + 1] = floatBitsToUint(vec4(distance, l.w, cosine, tHit));
+            // The sun's: the map's share in place of its distance, its
+            // occluders' distance in place of its radius, and where the
+            // scene leaves it open, the map's own share, its occluders'
+            // offset and w in place of the blocker.
+            bool open = mapped && !shadowed;
+            d.diag[at] = uvec4(i | (kept & 15u) << 8u | (shadowed ? 1u << 12u : 0u) | hit.w << 13u | (mapped ? mapFlags << 16u : 0u),
+                open ? floatBitsToUint(mapSeen.x) : shadowed ? hit.x + 1u : 0u, open ? floatBitsToUint(mapSeen.y) : hit.y, open ? floatBitsToUint(mapSeen.w) : hit.z);
+            d.diag[at + 1] = floatBitsToUint(vec4(mapped ? sunShare : distance, mapped ? mapSeen.z : l.w, cosine, tHit));
             recorded++;
         }
     }
@@ -703,7 +887,7 @@ void header(int record, ivec2 px, uint seen, uint triangle, float t, vec3 n) {
 // recordAt() gives it.
 uvec4 trace(ivec2 px, int record) {
     uint bits = 0xffffu;
-    if (mode() == 4u) {
+    if (whole()) {
         return uvec4(bits, 0u, 0u, 0u);
     }
     // The centre of the texel's block of pixels.
@@ -728,7 +912,7 @@ uvec4 trace(ivec2 px, int record) {
     }
     uint own = seen < 0xfffeu ? (seen + 1u) << 16u : 0u;
     if ((info.z & EYE_ONLY) == 0u) {
-        bits = shade(eye.xyz + dir * t, t, seen, n, noiseAt(px), record, 0xffffu);
+        bits = shade(eye.xyz + dir * t, t, seen, n, noiseAt(px), record, 0xffffu, (info.z & SUN) != 0u);
     }
     return uvec4(bits | own, floatBitsToUint(depth), slope, packNormal(n));
 }
@@ -753,7 +937,7 @@ uvec4 leafTexel(ivec2 px, float depth, int record) {
     if (record >= 0) {
         header(record, px, seen | LEAF, 0u, t, n);
     }
-    uint bits = shade(eye.xyz + dir * t, t, seen | LEAF, n, noiseAt(px), record, 0xffffu);
+    uint bits = shade(eye.xyz + dir * t, t, seen | LEAF, n, noiseAt(px), record, 0xffffu, false);
     return uvec4(bits, floatBitsToUint(t * ahead), floatBitsToUint(abs(dot(dir, n)) / ahead), 1u);
 }
 
@@ -888,14 +1072,20 @@ void refine(ivec2 t, ivec2 size) {
     for (int s = 0; s < 15; s++) {
         open[s] = float((own >> uint(s)) & 1u);
     }
-    if (z <= 0.0 || vary == 0u || mode() == 4u) {
+    if (z <= 0.0 || vary == 0u || whole()) {
         uvec4 m = uvec4(packed(open), c.yz);
         if (l.w == 0u) {
             imageStore(soft, t, m);
         }
+        bool sun = (info.z & SUN) != 0u && z > 0.0;
+        float whole = open[SUN_SLOT];
         for (int k = 0; k < SCALE * SCALE; k++) {
             ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
             if (all(lessThan(p, full))) {
+                if (sun) {
+                    open[SUN_SLOT] = min(whole, shareAt(p, z));
+                    m.xy = packed(open);
+                }
                 imageStore(mask, p, m);
             }
         }
@@ -964,7 +1154,7 @@ void refine(ivec2 t, ivec2 size) {
             }
             // The texel's noise: its pixels aim at one point of each light,
             // so the sphere's sampling stays as coarse as the filter is wide.
-            bits = hit ? (bits & ~want) | (shade(surface, along, seen, normal, noiseAt(t), -1, want) & want) : 0xffffu;
+            bits = hit ? (bits & ~want) | (shade(surface, along, seen, normal, noiseAt(t), -1, want, false) & want) : 0xffffu;
             depth = hit ? floatBitsToUint(along * dot(dir, forward)) : 0u;
         }
         imageStore(fine, p, uvec4(bits | vary << 16u, depth, 0u, 0u));
@@ -1035,6 +1225,9 @@ void filtered(ivec2 t, ivec2 size) {
         for (int s = 0; s < 15; s++) {
             open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : float((self.x >> uint(s)) & 1u);
         }
+        if ((info.z & SUN) != 0u && z > 0.0) {
+            open[SUN_SLOT] = min(open[SUN_SLOT], shareAt(p, z));
+        }
         imageStore(mask, p, uvec4(packed(open), 0u, 0u));
     }
 }
@@ -1059,11 +1252,12 @@ void main() {
         return;
     }
     if (STAGE == EYE) {
-        imageStore(eyes, px, mode() == 4u ? uvec4(0u) : sample_(px));
+        imageStore(eyes, px, whole() ? uvec4(0u) : sample_(px));
     } else if (STAGE == TRACE) {
         int record = recordAt(px, size);
         uvec4 c = trace(px, record);
         imageStore(traced, px, c);
+        imageStore(share, px, vec4(sunShare));
         imageStore(leafy, px, leafTexel(px, uintBitsToFloat(c.y), record));
     } else if (STAGE == REFINE) {
         refine(px, size);
