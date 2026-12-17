@@ -93,7 +93,7 @@ const POSITION: u32 = 1;
 
 /// The mask holds one texel per `1 << SHIFT` pixels each way: the pixel
 /// position is shifted down by it.
-pub(super) const SHIFT: u32 = 1;
+pub(super) const SHIFT: u32 = 0;
 
 /// One instruction: its opcode and the operand tokens that follow.
 fn op(code: u32, operands: &[u32]) -> Vec<u32> {

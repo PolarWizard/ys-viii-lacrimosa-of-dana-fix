@@ -5,8 +5,8 @@
 #include "common.glsl"
 #include "leaf.glsl"
 
-// The point lights' visibility mask the patched map pixel shaders read: per
-// SCALE x SCALE pixels of the game's target, 4 bits of visibility (0 to 15
+// The point lights' visibility mask the patched map pixel shaders read, one
+// texel per pixel of the game's target: 4 bits of visibility (0 to 15
 // fifteenths) for each of SLOTS slots, x the slots 0-7 and y 8-15, which the
 // frame's traced lights are given in turn; slot 15 holds the lights traced
 // in no slot, always 15 (0 in mode 3). z is the view depth of the surface
@@ -14,24 +14,40 @@
 // depth in front of it, by which a foliage pixel finds how far it stands
 // off the surface whose visibility it would read (both 0 where none).
 //
-// TRACE: a ray from the eye through the block's centre finds the scene's
-// static surface there, past the back faces the game culls and past the
-// characters and the leaves, up to where it leaves the last sphere of a
-// light in a slot (a surface past it keeps every light); from it, one ray toward each light in a slot
-// that is in range, aimed at a point of a sphere of radius tune.x round the
-// light that turns from texel to texel, finds whether the static, skinned
-// or leaf meshes block it within all but tune.w of its length, passing the
-// light's body and, on a facet turned from the light, the facet's own mesh
-// and anything within tune.w of the facet. The first blocker found ends the
+// EYE, one sample per 2 SCALE x 2 SCALE pixels: a ray from the eye through
+// the block's centre finds the scene's static surface there, past the back
+// faces the game culls and past the characters and the leaves, up to where
+// it leaves the last sphere of a light in a slot (a surface past it keeps
+// every light): its distance, normal and instance.
+// TRACE, one texel per SCALE x SCALE pixels: where the four samples round
+// the block's centre all lie on the plane of the nearest, within a
+// centimetre and a five-hundredth of its distance, with normals alike, the
+// surface is where the block's ray meets that plane; else the eye's ray
+// finds it as EYE does. From it, one ray toward each light in a slot that is in
+// range, aimed at a point of a sphere of radius tune.x round the light that
+// turns from texel to texel, finds whether the static, skinned or leaf
+// meshes block it within all but tune.w of its length, passing the light's
+// body and, on a facet turned from the light, the facet's own mesh and
+// anything within tune.w of the facet. The first blocker found ends the
 // ray, unless it is one of those passed. Each slot's answer is one bit; the
-// image holds them, the view depth and the plane's slope. A light enclosed by a mesh, to which
-// the facet's cosine is eye.w or less, or whose share at the point is under
+// image holds them with the eye's instance, the view depth, the plane's
+// slope and the facet's normal. A light enclosed by a mesh, to which the
+// facet's cosine is eye.w or less, or whose share at the point is under
 // tune.z (from there to twice that, traced in a part of the texels that
 // grows with the share, by the texel's noise) keeps its light.
-// FILTER: each slot's visibility is the mean of the bits round the texel,
-// weighted by a gaussian of deviation tune.y texels and taken only from
-// texels at the texel's depth, rounded to fifteenths; the texel's depth and
-// slope pass through.
+// REFINE, per traced texel: where the texels round it at its depth hold
+// its bits, it writes its pixels' mask and flags its first pixel of `fine`
+// UNIFORM. Else each pixel takes the texel's bits and depth into `fine`,
+// but a pixel between texels at its depth whose bits differ, where its
+// filter is narrower than pixels.y pixels on either axis, traces the slots
+// that differ again: its surface is where its own ray meets the texel's
+// plane, or, beside a texel at another depth or at a grazing angle, where
+// the eye's ray meets the scene.
+// FILTER, per pixel of a texel not UNIFORM: each slot's visibility is the
+// mean of the bits round the pixel, at the pixel's depth, weighted by a
+// gaussian of deviation
+// tune.y metres on the surface's plane, but at least pixels.x pixels,
+// rounded to fifteenths; the depth and slope pass through.
 // PROBE: one work group per light casts PROBE_RAYS rays out of it, one per
 // invocation, at the static meshes: a light whose rays meet ENCLOSED back
 // faces or more within PROBE_LENGTH sits inside a mesh, such as a brazier's
@@ -42,9 +58,13 @@ layout(constant_id = 0) const int STAGE = 0;
 const int TRACE = 0;
 const int PROBE = 1;
 const int FILTER = 2;
+const int REFINE = 3;
+const int EYE = 4;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1, rgba32ui) uniform writeonly uimage2D mask;
 layout(binding = 2, rgba32ui) uniform uimage2D traced;
+layout(binding = 3, rg32ui) uniform uimage2D fine;
+layout(binding = 4, rgba32ui) uniform uimage2D eyes;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -52,13 +72,16 @@ layout(binding = 2, rgba32ui) uniform uimage2D traced;
 // position and radius, and its colour and falloff exponent; per light what
 // its probe met: the nearest hit's instance id plus one, custom index and
 // distance, and the back and front faces hit (8 bits each); each light's
-// slot, four to an entry (SLOTS - 1 for none); then, for the test harness,
-// the records of a grid of GRID_X x GRID_Y samples (zeroed before).
+// slot, four to an entry (SLOTS - 1 for none); the filter's least
+// deviation and the deviation below which REFINE traces a pixel, both in
+// pixels; then, for the test harness, the records of a grid of GRID_X x
+// GRID_Y samples (zeroed before).
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
     uvec4 enclosed;
     vec4 light[128];
     uvec4 probed[64];
     uvec4 slots[16];
+    vec4 pixels;
     uvec4 diag[];
 };
 
@@ -76,19 +99,25 @@ layout(push_constant) uniform Params {
     // The device addresses of the lights and of the scene's leaf records.
     uvec2 lights;
     uvec2 records;
-    // The lights' radius, the filter's deviation in texels, the least share
-    // traced, and how far from the light nothing blocks it.
+    // The lights' radius, the filter's deviation in metres on the surface,
+    // the least share traced, and how far from the light nothing blocks it.
     vec4 tune;
 };
 
-// Pixels per mask texel, each way, as the patched shaders read the mask.
+// Pixels per traced texel, each way.
 layout(constant_id = 1) const int SCALE = 2;
 const uint SLOTS = 16u;
 const uint PROBE_RAYS = 64u;
 const float PROBE_LENGTH = 4.0;
 const uint ENCLOSED = 16u;
-// The filter's reach each way, in texels.
+// The filter's reach each way, in steps of one or two pixels, and the
+// deviation in pixels from which it steps two.
 const int REACH = 2;
+const float WIDE = 1.5;
+// The flag of a texel's first pixel of `fine` where the texel's neighbours
+// at its depth hold its bits: its pixels are as the texel. Else each pixel
+// holds in bits 16-30 the slots in which those neighbours differ.
+const uint UNIFORM = 1u << 31u;
 // The grid of samples whose records the harness reads, and the lights each
 // holds: a header of two words, then two per light.
 const int GRID_X = 16;
@@ -101,15 +130,22 @@ const int LOCAL_STEP = 6;
 const uint NONE = 0xffffffffu;
 const uint PASSES = 4u;
 // The flags: the grid's records are written; for the harness, only the
-// eye's rays are traced, and every ray finds its nearest blocker (set
-// through the harness's sixth tuning value).
+// eye's rays are traced, every ray finds its nearest blocker, and REFINE
+// casts the eye's ray for every pixel it traces, and TRACE for every texel
+// (set through the harness's sixth tuning value).
 const uint RECORDS = 1u << 8u;
 const uint EYE_ONLY = 1u << 9u;
 const uint NEAREST = 1u << 10u;
+const uint EYE_RAYS = 1u << 11u;
+const uint EYE_TEXELS = 1u << 12u;
 
 // The probe's rays: per ray the instance met plus one (0 none), its custom
 // index, the distance and whether a front face.
 shared uvec4 met[PROBE_RAYS];
+// REFINE's work group's traced texels and those within REACH round them:
+// their bits and depth (0 outside the image).
+const int TILE = 8 + 2 * REACH;
+shared uvec2 tile[TILE * TILE];
 
 uint mode() {
     return info.z & 0xffu;
@@ -204,36 +240,52 @@ void probe() {
     }
 }
 
-// The texel's slot bits (bit 15 set), view depth and slope (as the mask's z
-// and w), 0 where no surface.
-uvec3 trace(ivec2 px, ivec2 size) {
-    uint bits = 0xffffu;
-    // The grid sample this texel is, if the harness asked for records.
-    int record = -1;
-    if ((info.z & RECORDS) != 0u) {
-        uvec2 centre = Lights(lights).enclosed.zw;
-        if (centre.x == 0u) {
-            ivec2 g = px * ivec2(GRID_X, GRID_Y) / size;
-            if (px == ivec2((vec2(g) + 0.5) * vec2(size) / vec2(GRID_X, GRID_Y))) {
-                record = (g.y * GRID_X + g.x) * int(2u + 2u * RECORD_LIGHTS);
-            }
-        } else {
-            // Every LOCAL_STEP texels around the pixel.
-            ivec2 g = px - (ivec2(centre - 1u) / SCALE - ivec2(GRID_X / 2, GRID_Y / 2) * LOCAL_STEP);
-            if (all(greaterThanEqual(g, ivec2(0))) && g.x % LOCAL_STEP == 0 && g.y % LOCAL_STEP == 0 && g.x < GRID_X * LOCAL_STEP && g.y < GRID_Y * LOCAL_STEP) {
-                record = (g.y / LOCAL_STEP * GRID_X + g.x / LOCAL_STEP) * int(2u + 2u * RECORD_LIGHTS);
-            }
-        }
-    }
-    if (mode() == 4u) {
-        return uvec3(bits, 0u, 0u);
-    }
-    // The centre of the texel's block of pixels.
-    vec2 ndc = (2.0 * (vec2(px * SCALE) + 0.5 * float(SCALE)) / vec2(info.xy) - 1.0) * vec2(1.0, -1.0);
+// The ray from the eye through point `at` of the target, in pixels.
+vec3 rayAt(vec2 at) {
+    vec2 ndc = (2.0 * at / vec2(info.xy) - 1.0) * vec2(1.0, -1.0);
     vec4 ahead = unproject * vec4(ndc, 0.5, 1.0);
-    vec3 dir = normalize(ahead.xyz / ahead.w - eye.xyz);
+    return normalize(ahead.xyz / ahead.w - eye.xyz);
+}
+
+// The direction the camera looks.
+vec3 forwardOf() {
     vec4 middle = unproject * vec4(0.0, 0.0, 0.5, 1.0);
-    vec3 forward = normalize(middle.xyz / middle.w - eye.xyz);
+    return normalize(middle.xyz / middle.w - eye.xyz);
+}
+
+// Interleaved gradient noise of a texel or pixel.
+float noiseAt(ivec2 at) {
+    return fract(52.9829189 * fract(dot(vec2(at), vec2(0.06711056, 0.00583715))));
+}
+
+// A unit normal in 32 bits, octahedral, and back.
+uint packNormal(vec3 n) {
+    vec2 o = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.z < 0.0) {
+        o = (1.0 - abs(o.yx)) * vec2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return packSnorm2x16(o);
+}
+
+vec3 unpackNormal(uint w) {
+    vec2 o = unpackSnorm2x16(w);
+    vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return normalize(n);
+}
+
+// The static surface the eye's ray through point `at` of the target meets,
+// from the near plane up to where it leaves the last sphere of a light in a
+// slot: its distance, instance and triangle, and its facet's normal turned
+// to face the eye. False where it meets none.
+bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, out vec3 n) {
+    t = 0.0;
+    seen = NONE;
+    triangle = 0u;
+    n = -dir;
+    vec2 ndc = (2.0 * at / vec2(info.xy) - 1.0) * vec2(1.0, -1.0);
     // From the near plane, at whichever end of the depth range it is.
     float near = 1.0e30;
     for (int k = 0; k < 2; k++) {
@@ -243,8 +295,6 @@ uvec3 trace(ivec2 px, ivec2 size) {
         }
     }
     near = near < 1.0e29 ? near : 0.0;
-    // The ray ends where it leaves the last sphere of a light in a slot: a
-    // surface beyond, or off every sphere, keeps every light.
     Lights d = Lights(lights);
     uvec2 enclosed = d.enclosed.xy;
     uint count = min(info.w, 64u);
@@ -259,42 +309,37 @@ uvec3 trace(ivec2 px, ivec2 size) {
         }
     }
     if (reach <= near) {
-        return uvec3(bits, 0u, 0u);
+        return false;
     }
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near, dir, reach);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        return uvec3(bits, 0u, 0u);
+        return false;
     }
-    float t = rayQueryGetIntersectionTEXT(q, true);
-    uint seen = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    t = rayQueryGetIntersectionTEXT(q, true);
+    seen = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     vec3 corner[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, corner);
-    vec3 n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
+    n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
     n = dot(n, n) > 0.0 ? normalize(n) : -dir;
     if (dot(n, dir) > 0.0) {
         n = -n;
     }
-    vec3 surface = eye.xyz + dir * t;
+    return true;
+}
+
+// The slot bits (bit 15 set) of the surface point `surface`, `t` from the
+// eye, of instance `seen` (NONE if unknown) with normal `n` facing the eye,
+// by `noise`, for the slots of `want` (the others set); its lights' records
+// from `record` if 0 or more.
+uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, uint want) {
+    uint bits = 0xffffu;
+    Lights d = Lights(lights);
+    uvec2 enclosed = d.enclosed.xy;
+    uint count = min(info.w, 64u);
     vec3 origin = surface + n * (0.02 + 0.002 * t);
-    float depth = t * dot(dir, forward);
-    // A point ahead of the surface along the ray by d of view depth lies
-    // d / dot(dir, forward) along it, which is |dot(dir, n)| of that off the
-    // surface's plane.
-    uint slope = floatBitsToUint(abs(dot(dir, n)) / max(dot(dir, forward), 1.0e-3));
-    if (record >= 0) {
-        d.diag[record] = uvec4(uint(px.x * SCALE + SCALE / 2), uint(px.y * SCALE + SCALE / 2),
-            seen + 1u, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)));
-        d.diag[record + 1] = floatBitsToUint(vec4(t, n));
-    }
-    if ((info.z & EYE_ONLY) != 0u) {
-        return uvec3(bits, floatBitsToUint(depth), slope);
-    }
-    // Interleaved gradient noise, which turns the point aimed at on each
-    // light's sphere from texel to texel and sets where between tune.z and
-    // twice that a light's share starts to be traced.
-    float noise = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
     float least = tune.z * (1.0 + noise);
     uint recorded = 0u;
     for (uint i = 0u; i < count; i++) {
@@ -303,7 +348,7 @@ uvec3 trace(ivec2 px, ivec2 size) {
         vec4 c = d.light[2u * i + 1u];
         vec3 to = l.xyz - surface;
         float distance = length(to);
-        if (!(distance < l.w)) {
+        if (!(distance < l.w) || ((want >> slot) & 1u) == 0u) {
             continue;
         }
         float cosine = dot(n, to) / max(distance, 1.0e-6);
@@ -351,62 +396,137 @@ uvec3 trace(ivec2 px, ivec2 size) {
     if (record >= 0) {
         d.diag[record].x |= recorded << 16u;
     }
-    return uvec3(bits, floatBitsToUint(depth), slope);
+    return bits;
 }
 
-// Whether the filter of the texel at px, at view depth z, takes its
-// neighbour at offset `at`, traced bits and depth `o`: one at the texel's
-// depth.
-bool taken(ivec2 px, ivec2 at, ivec2 size, float z, float tolerance, out uvec2 o) {
-    ivec2 p = px + at;
-    o = uvec2(0u);
-    if (at == ivec2(0) || any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
+// EYE's sample e: the eye's ray through its block's centre, as its
+// distance (0 for none), packed normal and instance plus one.
+uvec4 sample_(ivec2 e) {
+    vec2 at = vec2(e * 2 * SCALE) + float(SCALE);
+    vec3 dir = rayAt(at);
+    float t;
+    uint seen;
+    uint triangle;
+    vec3 n;
+    if (!eyeHit(at, dir, t, seen, triangle, n)) {
+        return uvec4(0u);
+    }
+    return uvec4(floatBitsToUint(t), packNormal(n), seen + 1u, 0u);
+}
+
+// Whether the four samples of EYE round point `at` lie on the plane of the
+// nearest: then where the ray `dir` through `at` meets it, its distance `t`,
+// the nearest's instance and normal.
+bool onSamples(vec2 at, vec3 dir, out float t, out uint seen, out vec3 n) {
+    t = 0.0;
+    seen = NONE;
+    n = -dir;
+    vec2 g = (at - float(SCALE)) / float(2 * SCALE);
+    ivec2 e0 = ivec2(floor(g));
+    ivec2 last = imageSize(eyes) - 1;
+    ivec2 nearest = clamp(ivec2(round(g)), ivec2(0), last);
+    uvec4 a = imageLoad(eyes, nearest);
+    if (a.x == 0u) {
         return false;
     }
-    o = imageLoad(traced, p).xy;
-    float zo = uintBitsToFloat(o.y);
-    return zo > 0.0 && abs(zo - z) <= tolerance;
-}
-
-// The texel's slots, filtered and packed four bits each, and its depth and
-// slope.
-uvec4 filtered(ivec2 px, ivec2 size) {
-    uvec4 traced_ = imageLoad(traced, px);
-    uvec2 self = traced_.xy;
-    float z = uintBitsToFloat(self.y);
-    float open[15];
-    for (int s = 0; s < 15; s++) {
-        open[s] = float((self.x >> uint(s)) & 1u);
-    }
-    float weight = 1.0;
-    float deviation = tune.y;
-    float tolerance = 0.03 * z + 0.05;
-    // Where every texel taken holds the texel's own bits, so does the mean.
-    bool same = true;
-    for (int dy = -REACH; dy <= REACH && same && z > 0.0 && deviation > 0.0; dy++) {
-        for (int dx = -REACH; dx <= REACH; dx++) {
-            uvec2 o;
-            same = same && (!taken(px, ivec2(dx, dy), size, z, tolerance, o) || ((o.x ^ self.x) & 0x7fffu) == 0u);
+    vec3 pa = eye.xyz + rayAt(vec2(nearest * 2 * SCALE) + float(SCALE)) * uintBitsToFloat(a.x);
+    n = unpackNormal(a.y);
+    float tolerance = 0.01 + 0.002 * uintBitsToFloat(a.x);
+    for (int k = 0; k < 4; k++) {
+        ivec2 e = clamp(e0 + ivec2(k & 1, k >> 1), ivec2(0), last);
+        uvec4 o = imageLoad(eyes, e);
+        if (o.x == 0u) {
+            return false;
+        }
+        vec3 po = eye.xyz + rayAt(vec2(e * 2 * SCALE) + float(SCALE)) * uintBitsToFloat(o.x);
+        if (abs(dot(po - pa, n)) > tolerance || dot(unpackNormal(o.y), n) < 0.95) {
+            return false;
         }
     }
-    if (z > 0.0 && deviation > 0.0 && !same) {
-        for (int dy = -REACH; dy <= REACH; dy++) {
-            for (int dx = -REACH; dx <= REACH; dx++) {
-                uvec2 o;
-                if (!taken(px, ivec2(dx, dy), size, z, tolerance, o)) {
-                    continue;
-                }
-                float w = exp(-0.5 * float(dx * dx + dy * dy) / (deviation * deviation));
-                weight += w;
-                for (int s = 0; s < 15; s++) {
-                    open[s] += w * float((o.x >> uint(s)) & 1u);
-                }
+    float facing = dot(dir, n);
+    if (facing > -0.05) {
+        return false;
+    }
+    t = dot(pa - eye.xyz, n) / facing;
+    seen = a.z - 1u;
+    return true;
+}
+
+// The texel's slot bits (bit 15 set) and the eye's instance plus one in the
+// high half (0 if none or too high), view depth, slope (as the mask's z and
+// w) and facet normal, 0 but the bits where no surface.
+uvec4 trace(ivec2 px, ivec2 size) {
+    uint bits = 0xffffu;
+    // The grid sample this texel is, if the harness asked for records.
+    int record = -1;
+    if ((info.z & RECORDS) != 0u) {
+        uvec2 centre = Lights(lights).enclosed.zw;
+        if (centre.x == 0u) {
+            ivec2 g = px * ivec2(GRID_X, GRID_Y) / size;
+            if (px == ivec2((vec2(g) + 0.5) * vec2(size) / vec2(GRID_X, GRID_Y))) {
+                record = (g.y * GRID_X + g.x) * int(2u + 2u * RECORD_LIGHTS);
+            }
+        } else {
+            // Every LOCAL_STEP texels around the pixel.
+            ivec2 g = px - (ivec2(centre - 1u) / SCALE - ivec2(GRID_X / 2, GRID_Y / 2) * LOCAL_STEP);
+            if (all(greaterThanEqual(g, ivec2(0))) && g.x % LOCAL_STEP == 0 && g.y % LOCAL_STEP == 0 && g.x < GRID_X * LOCAL_STEP && g.y < GRID_Y * LOCAL_STEP) {
+                record = (g.y / LOCAL_STEP * GRID_X + g.x / LOCAL_STEP) * int(2u + 2u * RECORD_LIGHTS);
             }
         }
     }
-    for (int s = 0; s < 15; s++) {
-        open[s] /= weight;
+    if (mode() == 4u) {
+        return uvec4(bits, 0u, 0u, 0u);
     }
+    // The centre of the texel's block of pixels.
+    vec2 at = vec2(px * SCALE) + 0.5 * float(SCALE);
+    vec3 dir = rayAt(at);
+    float t;
+    uint seen;
+    uint triangle = 0u;
+    vec3 n;
+    bool planed = record < 0 && (info.z & EYE_TEXELS) == 0u && onSamples(at, dir, t, seen, n);
+    if (!planed && !eyeHit(at, dir, t, seen, triangle, n)) {
+        return uvec4(bits, 0u, 0u, 0u);
+    }
+    vec3 forward = forwardOf();
+    float depth = t * dot(dir, forward);
+    // A point ahead of the surface along the ray by d of view depth lies
+    // d / dot(dir, forward) along it, which is |dot(dir, n)| of that off the
+    // surface's plane.
+    uint slope = floatBitsToUint(abs(dot(dir, n)) / max(dot(dir, forward), 1.0e-3));
+    if (record >= 0) {
+        Lights d = Lights(lights);
+        d.diag[record] = uvec4(uint(px.x * SCALE + SCALE / 2), uint(px.y * SCALE + SCALE / 2), seen + 1u, triangle);
+        d.diag[record + 1] = floatBitsToUint(vec4(t, n));
+    }
+    uint own = seen < 0xfffeu ? (seen + 1u) << 16u : 0u;
+    if ((info.z & EYE_ONLY) == 0u) {
+        bits = shade(eye.xyz + dir * t, t, seen, n, noiseAt(px), record, 0xffffu);
+    }
+    return uvec4(bits | own, floatBitsToUint(depth), slope, packNormal(n));
+}
+
+// World offsets on the plane through `p` with normal `n` (facing the eye)
+// between where the rays through pixel point `at` and through the points one
+// pixel right and one pixel down of it meet the plane.
+void footprint(vec2 at, vec3 p, vec3 n, out vec3 right, out vec3 down) {
+    float h = dot(p - eye.xyz, n);
+    vec3 r = rayAt(at + vec2(1.0, 0.0));
+    vec3 u = rayAt(at + vec2(0.0, 1.0));
+    right = eye.xyz + r * (h / min(dot(r, n), -1.0e-4)) - p;
+    down = eye.xyz + u * (h / min(dot(u, n), -1.0e-4)) - p;
+}
+
+// The filter's deviation in pixels along the target's x and y, for offsets
+// `right` and `down` of one pixel on the surface: tune.y metres, at least
+// pixels.x.
+vec2 deviation(vec3 right, vec3 down) {
+    return max(tune.y / max(vec2(length(right), length(down)), vec2(1.0e-6)), vec2(Lights(lights).pixels.x));
+}
+
+// The mask's two words of fields for visibilities `open` of the slots
+// 0-14, in fifteenths, the last slot whole.
+uvec2 packed(float open[15]) {
     uvec2 words = uvec2(0u);
     for (int s = 0; s < 16; s++) {
         uint q = s == 15 ? 15u : uint(round(open[min(s, 14)] * 15.0));
@@ -416,7 +536,176 @@ uvec4 filtered(ivec2 px, ivec2 size) {
         }
         words[s >> 3] |= q << (4u * uint(s & 7));
     }
-    return uvec4(words, traced_.yz);
+    return words;
+}
+
+// Writes the mask of the pixels of traced texel t whose neighbours hold its
+// bits, or fills `fine` for them.
+void refine(ivec2 t, ivec2 size) {
+    ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
+    uvec4 c = imageLoad(traced, t);
+    float z = uintBitsToFloat(c.y);
+    uint own = c.x & 0x7fffu;
+    ivec2 full = imageSize(fine);
+    float tolerance = 0.03 * z + 0.05;
+    // The slots in which the texels round it at its depth differ from its
+    // own, the bits of the eight beside it (its own where at another depth),
+    // and whether one beside it lies at another depth.
+    uint vary = 0u;
+    uint beside[9];
+    bool apart = false;
+    for (int k = 0; k < 9; k++) {
+        beside[k] = own;
+    }
+    for (int dy = -REACH; dy <= REACH && z > 0.0; dy++) {
+        for (int dx = -REACH; dx <= REACH; dx++) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            uvec2 o = tile[(local.y + dy) * TILE + local.x + dx];
+            float zo = uintBitsToFloat(o.y);
+            bool close = abs(dx) <= 1 && abs(dy) <= 1;
+            if (zo > 0.0 && abs(zo - z) <= tolerance) {
+                vary |= (o.x & 0x7fffu) ^ own;
+                if (close) {
+                    beside[(dy + 1) * 3 + dx + 1] = o.x & 0x7fffu;
+                }
+            } else if (close) {
+                apart = true;
+            }
+        }
+    }
+    if (z <= 0.0 || vary == 0u || mode() == 4u) {
+        float open[15];
+        for (int s = 0; s < 15; s++) {
+            open[s] = float((own >> uint(s)) & 1u);
+        }
+        uvec4 m = uvec4(packed(open), c.yz);
+        for (int k = 0; k < SCALE * SCALE; k++) {
+            ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
+            if (all(lessThan(p, full))) {
+                imageStore(mask, p, m);
+            }
+        }
+        imageStore(fine, t * SCALE, uvec4(c.x | UNIFORM, c.y, 0u, 0u));
+        return;
+    }
+    Lights d = Lights(lights);
+    vec3 n = unpackNormal(c.w);
+    vec3 forward = forwardOf();
+    vec3 dirT = rayAt(vec2(t * SCALE) + 0.5 * float(SCALE));
+    vec3 s = eye.xyz + dirT * (z / max(dot(dirT, forward), 1.0e-3));
+    for (int k = 0; k < SCALE * SCALE; k++) {
+        ivec2 sub = ivec2(k % SCALE, k / SCALE);
+        ivec2 p = t * SCALE + sub;
+        if (any(greaterThanEqual(p, full))) {
+            continue;
+        }
+        uint bits = c.x & 0xffffu;
+        uint depth = c.y;
+        // The slots in which the texels whose centres surround the pixel's
+        // differ.
+        ivec2 side = 2 * sub - 1;
+        uint want = (beside[4 + side.x] ^ own) | (beside[4 + 3 * side.y] ^ own) | (beside[4 + side.x + 3 * side.y] ^ own);
+        vec2 at = vec2(p) + 0.5;
+        vec3 dir = rayAt(at);
+        float facing = dot(dir, n);
+        float along = dot(s - eye.xyz, n) / min(facing, -1.0e-4);
+        vec3 surface = eye.xyz + dir * along;
+        vec3 right;
+        vec3 down;
+        if (want != 0u) {
+            footprint(at, surface, n, right, down);
+        }
+        vec2 width = want != 0u ? deviation(right, down) : vec2(0.0);
+        if (want != 0u && min(width.x, width.y) < d.pixels.y && (info.z & EYE_ONLY) == 0u) {
+            uint seen = (c.x >> 16u) - 1u;
+            vec3 normal = n;
+            bool hit = true;
+            if (apart || facing > -0.05 || (info.z & EYE_RAYS) != 0u) {
+                uint triangle;
+                hit = eyeHit(at, dir, along, seen, triangle, normal);
+                surface = eye.xyz + dir * along;
+            }
+            // The texel's noise: its pixels aim at one point of each light,
+            // so the sphere's sampling stays as coarse as the filter is wide.
+            bits = hit ? (bits & ~want) | (shade(surface, along, seen, normal, noiseAt(t), -1, want) & want) : 0xffffu;
+            depth = hit ? floatBitsToUint(along * dot(dir, forward)) : 0u;
+        }
+        imageStore(fine, p, uvec4(bits | vary << 16u, depth, 0u, 0u));
+    }
+}
+
+// Pixel p's bits and depth: its texel's where that is UNIFORM.
+uvec2 fineAt(ivec2 p) {
+    uvec2 head = imageLoad(fine, (p / SCALE) * SCALE).xy;
+    return (head.x & UNIFORM) != 0u ? head : imageLoad(fine, p).xy;
+}
+
+// Writes the slots of traced texel t's pixels, filtered and packed four
+// bits each, and their depth and slope, unless REFINE wrote them.
+void filtered(ivec2 t, ivec2 size) {
+    if ((imageLoad(fine, t * SCALE).x & UNIFORM) != 0u) {
+        return;
+    }
+    uvec4 c = imageLoad(traced, t);
+    vec3 n = unpackNormal(c.w);
+    vec3 forward = forwardOf();
+    float least = Lights(lights).pixels.x;
+    for (int k = 0; k < SCALE * SCALE; k++) {
+        ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
+        if (any(greaterThanEqual(p, size))) {
+            continue;
+        }
+        uvec2 self = imageLoad(fine, p).xy;
+        float z = uintBitsToFloat(self.y);
+        // The other slots hold the texel's bit all round it.
+        uint vary = (self.x >> 16u) & 0x7fffu;
+        float open[15];
+        for (int s = 0; s < 15; s++) {
+            open[s] = float((self.x >> uint(s)) & 1u);
+        }
+        float weight = 1.0;
+        if (z > 0.0 && tune.y > 0.0) {
+            vec2 at = vec2(p) + 0.5;
+            vec3 dir = rayAt(at);
+            vec3 surface = eye.xyz + dir * (z / max(dot(dir, forward), 1.0e-3));
+            vec3 right;
+            vec3 down;
+            footprint(at, surface, n, right, down);
+            vec2 width = deviation(right, down);
+            int step_ = max(width.x, width.y) >= WIDE ? 2 : 1;
+            float tolerance = 0.03 * z + 0.05;
+            for (int dy = -REACH; dy <= REACH; dy++) {
+                for (int dx = -REACH; dx <= REACH; dx++) {
+                    ivec2 q = p + step_ * ivec2(dx, dy);
+                    if ((dx == 0 && dy == 0) || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+                        continue;
+                    }
+                    uvec2 o = fineAt(q);
+                    float zo = uintBitsToFloat(o.y);
+                    if (!(zo > 0.0 && abs(zo - z) <= tolerance)) {
+                        continue;
+                    }
+                    // The gaussian of the offset on the surface, or in
+                    // pixels where that is narrower than the least deviation.
+                    vec2 off = vec2(step_ * dx, step_ * dy);
+                    vec3 world = off.x * right + off.y * down;
+                    float w = exp(-0.5 * min(dot(world, world) / (tune.y * tune.y), dot(off, off) / (least * least)));
+                    weight += w;
+                    for (int s = 0; s < 15; s++) {
+                        if (((vary >> uint(s)) & 1u) != 0u) {
+                            open[s] += w * float((o.x >> uint(s)) & 1u);
+                        }
+                    }
+                }
+            }
+        }
+        for (int s = 0; s < 15; s++) {
+            open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : float((self.x >> uint(s)) & 1u);
+        }
+        imageStore(mask, p, uvec4(packed(open), self.y, c.z));
+    }
 }
 
 void main() {
@@ -425,13 +714,26 @@ void main() {
         return;
     }
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size = imageSize(mask);
+    ivec2 size = STAGE == EYE ? imageSize(eyes) : imageSize(traced);
+    if (STAGE == REFINE) {
+        // The tile, by every invocation of the group before any returns.
+        ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
+        for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i += 64) {
+            ivec2 q = base + ivec2(i % TILE, i / TILE);
+            tile[i] = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? imageLoad(traced, q).xy : uvec2(0u);
+        }
+        barrier();
+    }
     if (any(greaterThanEqual(px, size))) {
         return;
     }
-    if (STAGE == TRACE) {
-        imageStore(traced, px, uvec4(trace(px, size), 0u));
+    if (STAGE == EYE) {
+        imageStore(eyes, px, mode() == 4u ? uvec4(0u) : sample_(px));
+    } else if (STAGE == TRACE) {
+        imageStore(traced, px, trace(px, size));
+    } else if (STAGE == REFINE) {
+        refine(px, size);
     } else {
-        imageStore(mask, px, filtered(px, size));
+        filtered(px, imageSize(mask));
     }
 }

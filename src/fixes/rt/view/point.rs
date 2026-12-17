@@ -47,7 +47,7 @@
 //! after it so the game's state caches hold, if the traced scene holds its
 //! mesh whole at the draw's world matrix, or if it is family 45's foliage.
 //! The eye's ray passes see-through and cut-out surfaces, so the mask at
-//! one is of what lies behind it. The mask also holds, per texel, the view
+//! one is of what lies behind it. The mask also holds, per pixel, the view
 //! depth of the surface traced and how far off that surface's plane a unit
 //! of view depth in front of it lies, so the patched shader knows how far a
 //! pixel stands off the surface whose visibility it reads; a foliage pixel
@@ -57,48 +57,72 @@
 //! canopy or a frond in front of a rock keep the game's light rather than
 //! the shadow of a surface behind them. A cut-out leaf card of the other
 //! families, such as the leaves over the camp's tent, stays the game's.
-//! Before the first patched draw of a frame and camera that is not
-//! foliage, a Vulkan submission of its own, after DXVK's work so
-//! far, traces the mask at half the target's resolution each way: from the
-//! eye through each 2 x 2 block's centre into the scene the last HBAO+
+//! Before the first patched draw of a frame and camera that is not foliage,
+//! a Vulkan submission of its own, after DXVK's work so far, traces the
+//! mask, one texel per pixel of the target. Into the scene the last HBAO+
 //! command built (in that frame's view space, which the camera's change
-//! since is applied to), ending where the ray leaves the last light's
-//! sphere, then toward a point of a 5 cm sphere round each light that turns
-//! from texel to texel, the light taken from the draw's own cb0 and moved
-//! into the scene's space; the first blocker found ends a ray. Cut-out
-//! leaves and cards block where their texture is solid, as for the sun: at
-//! the Nameless Coast camp a field of two-sided grass cards (00_p, 716
-//! triangles over 30 x 27 m) shades the boulder from the campfire. Nothing
-//! within 1 m of the light blocks it, nor does its body, the static mesh its
-//! probe meets first if within that 1 m: the game sets a glow's light just
-//! off the mesh that glows, such as a warp crystal, which would otherwise
-//! shadow its own light. A body need not be small: at Castaway Village a
-//! wall lamp's light is 0.26 m from a mesh of 3345 triangles and 7.8 m
-//! holding lamp and wall, which, taken as a blocker, shades the post below
-//! the lamp that the game lights. On a facet turned from the
-//! light, neither its own mesh nor anything within 1 m of the facet blocks
-//! it: the game shades by normals smoothed across facets, which still face
-//! the light there, so it already darkens the mesh's side away from the
-//! light, and a model may lay a second mesh just over the first (at the
-//! Nameless Coast camp a boulder facet turned 5 degrees from the campfire
-//! meets one 0.33 to 0.43 m along its ray), while other meshes shadow the
-//! facet as they do the facets beside it. The lights nearest the eye take
-//! the mask's 15 slots of 4 bits, the fills (radius 50 or more) none but in
-//! the harness's traced-everything mode; a light in no slot reads the
-//! 16th, 15 (whole), or 0 in the debug view, which shows only what the
-//! trace takes away. A second dispatch averages each slot's bits over 5 x 5
-//! texels by a gaussian of one texel's deviation, only from texels at the
-//! texel's own depth. A light that a 64-ray probe finds inside a static
-//! mesh, 16 back faces or more within 4 m, is not traced, nor are lights
-//! the pixel lies outside of or whose facet is turned more than 30 degrees
-//! past edge-on from. Nor is a light whose share there, taken without the
-//! facet's cosine, is under 3 steps of the target's colour; from 3 to 6
-//! steps it is traced in a part of the texels that grows with the share,
-//! so its shadow fades in rather than stopping at a line. The late passes
-//! of the frame, which share its camera, read the same mask, so one
-//! submission serves the frame. Later draws whose list differs from the
-//! one traced stay the game's. The scene is the last frame's, so a moving
-//! character's shadows lag a frame.
+//! since is applied to), rays from the eye through the centre of each 4 x 4
+//! block find the surface, ending where the ray leaves the last light's
+//! sphere. Per 2 x 2 block, where the four such samples round its centre
+//! lie on the plane of the nearest (within 1 cm and a five-hundredth of its
+//! distance, normals alike), the block's surface is where its own ray meets
+//! that plane; elsewhere, at creases and silhouettes, its own eye ray finds
+//! it. At Castaway Village at night this takes the mask's GPU time at 7680
+//! x 2160 (RTX 5090) from 3.15 ms, with an eye ray per block, to 2.42 ms,
+//! and about 550 pixels change by more than 8 levels, fewer than between
+//! two shots of the game's own picture (about 800). From each block's
+//! surface a ray goes toward a point of a 5 cm sphere round each light,
+//! turning from block to block, the light taken from the draw's own cb0 and
+//! moved into the scene's space; the first blocker found ends a ray.
+//! Cut-out leaves and cards block where their texture is solid, as for the
+//! sun: at the Nameless Coast camp a field of two-sided grass cards (00_p,
+//! 716 triangles over 30 x 27 m) shades the boulder from the campfire.
+//! Nothing within 1 m of the light blocks it, nor does its body, the static
+//! mesh its probe meets first if within that 1 m: the game sets a glow's
+//! light just off the mesh that glows, such as a warp crystal, which would
+//! otherwise shadow its own light. A body need not be small: at Castaway
+//! Village a wall lamp's light is 0.26 m from a mesh of 3345 triangles and
+//! 7.8 m holding lamp and wall, which, taken as a blocker, shades the post
+//! below the lamp that the game lights. On a facet turned from the light,
+//! neither its own mesh nor anything within 1 m of the facet blocks it: the
+//! game shades by normals smoothed across facets, which still face the
+//! light there, so it already darkens the mesh's side away from the light,
+//! and a model may lay a second mesh just over the first (at the Nameless
+//! Coast camp a boulder facet turned 5 degrees from the campfire meets one
+//! 0.33 to 0.43 m along its ray), while other meshes shadow the facet as
+//! they do the facets beside it. The lights nearest the eye take the mask's
+//! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
+//! harness's traced-everything mode; a light in no slot reads the 16th, 15
+//! (whole), or 0 in the debug view, which shows only what the trace takes
+//! away. Where a block's neighbours within two blocks at its depth hold its
+//! bits, its pixels take them as they are. Elsewhere a pixel between blocks
+//! whose bits differ traces again, from where its own ray meets its block's
+//! plane (or, beside a block at another depth, from its own eye ray), the
+//! slots that differ, aiming at its block's point of each light: the
+//! shadow's edge then lies where it falls at the pixel, not on the blocks'
+//! grid, while the sphere is sampled no finer than the filter below
+//! smooths. Then each slot's bits are averaged round the pixel, only from
+//! pixels at its depth, by a gaussian of 8 mm on the surface's plane, from
+//! the offsets between where the pixels' rays meet that plane, but at least
+//! half a pixel; by up to two taps each way, a pixel or, where the gaussian
+//! is wider than 1.5 pixels, two apart. A screen-sized filter covers more
+//! ground the farther and the more slanted the surface, so a far shadow
+//! blurs over more of it than a near one; on the surface, at Castaway
+//! Village at night (rows of the frame about 7.5, 13 and 20 m off) the
+//! 10-90 % width of 4000 shadow edges is 7.0, 3.8 and 3.6 pixels, 2.1, 2.0
+//! and 2.9 cm across the view at a focal length of 2494 pixels, against
+//! 6.7, 4.9 and 4.6 pixels, 2.0, 2.6 and 3.7 cm, with a two-pixel gaussian
+//! on half-resolution texels; hard edges measure 2 pixels there. A light
+//! that a 64-ray probe finds inside a static mesh, 16 back faces or more
+//! within 4 m, is not traced, nor are lights the pixel lies outside of or
+//! whose facet is turned more than 30 degrees past edge-on from. Nor is a
+//! light whose share there, taken without the facet's cosine, is under 3
+//! steps of the target's colour; from 3 to 6 steps it is traced in a part
+//! of the texels that grows with the share, so its shadow fades in rather
+//! than stopping at a line. The late passes of the frame, which share its
+//! camera, read the same mask, so one submission serves the frame. Later
+//! draws whose list differs from the one traced stay the game's. The scene
+//! is the last frame's, so a moving character's shadows lag a frame.
 
 mod dxbc;
 
@@ -117,7 +141,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_UINT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, wait};
@@ -168,15 +192,28 @@ const MAX_LIGHTS: usize = 64;
 /// mode but traced (1): the designers' broad lights that light caves
 /// through their walls.
 const FILL_RADIUS: f32 = 50.0;
-/// Pixels per mask texel, each way, as `point.comp` and the patch read it.
+/// Pixels per mask texel, each way, as `point.comp` and the patch read it,
+/// and pixels per texel of the first trace, each way.
 const SCALE: u32 = 1 << dxbc::SHIFT;
+const TRACE_SCALE: u32 = 2;
 /// The mask's slots of four bits; the last, read by the lights traced in
 /// none, holds 15 (all the light), or 0 in the debug mode (3).
 const SLOTS: usize = 16;
-/// The radius of the sphere each light's ray aims at a point of, and the
-/// mask filter's gaussian deviation in mask texels.
+/// The radius of the sphere each light's ray aims at a point of; the mask
+/// filter's gaussian deviation in metres on the surface's plane, and its
+/// least deviation in pixels; and the deviation in pixels, on either axis of
+/// the target, below which a pixel at a shadow's edge is traced again on its
+/// own.
+///
+/// 8 mm gives the shadow edges of Castaway Village at night, about 7.5 m
+/// off, the width a two-pixel gaussian on half-resolution texels gives them
+/// (7.0 pixels for 10-90 %, against 6.7; 4 mm gives 5.0). Refining only
+/// where the deviation is under one pixel saves nothing there and 0.1 ms
+/// of 2.3 at the Nameless Coast camp, so every edge pixel is refined.
 const LIGHT_SIZE: f32 = 0.05;
-const BLUR: f32 = 1.0;
+const SOFT: f32 = 0.008;
+const FLOOR: f32 = 0.5;
+const REFINE_BELOW: f32 = 1.0e9;
 /// How far from a light nothing blocks it, how near its probe must meet a
 /// static mesh for that mesh to be the light's body, which never blocks it,
 /// and how far from a facet turned from the light nothing blocks it. The
@@ -195,8 +232,10 @@ const LIGHT_REACH: f32 = 1.0;
 /// enough to show instead of stopping at an edge.
 const LEAST_SHARE: f32 = 3.0 / 255.0;
 /// `point.comp`'s flag for the grid's records to be written. Its others,
-/// bit 9 (only the eye's rays are traced) and bit 10 (every ray finds its
-/// nearest blocker), the harness sets through its sixth tuning value.
+/// bit 9 (only the eye's rays are traced), bit 10 (every ray finds its
+/// nearest blocker), bit 11 (each pixel refined casts its own eye ray) and
+/// bit 12 (each 2 x 2 block casts its own eye ray), the harness sets
+/// through its sixth tuning value.
 const RECORDS_FLAG: u32 = 1 << 8;
 /// How far a foliage pixel may stand off the surface the mask was traced at,
 /// along that surface's normal, and still take its mask whole, and over how
@@ -225,27 +264,32 @@ const RECORDS: usize = 16 * 9;
 const RECORD_WORDS: usize = 2 + 2 * 8;
 const PROBED: usize = 16 + 2 * MAX_LIGHTS * 16;
 const LIGHT_SLOTS: usize = PROBED + MAX_LIGHTS * 16;
-const LIGHTS_BYTES: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
+const PIXELS: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
+const LIGHTS_BYTES: usize = PIXELS + 16;
 
 /// For the test harness, as f32 bits, NaN keeping the built-in value: the
-/// light size, the blur, the light reach, the turned facets' cosine, the
-/// least share, flags (a number: bit 0 leaves the foliage the game's, bits
-/// 9 and 10 are `point.comp`'s, the rest are ignored), and the foliage's
-/// offset and ramp, in place of `LIGHT_SIZE`, `BLUR`, `LIGHT_REACH`,
-/// `TURNED`, `LEAST_SHARE`, none, `FOLIAGE_OFF` and `FOLIAGE_RAMP`; whether
-/// the next mask pass logs its grid's records, and the pixel they centre on
+/// light size, the filter's deviation, the light reach, the turned facets'
+/// cosine, the least share, flags (a number: bit 0 leaves the foliage the
+/// game's, bits 9 to 12 are `point.comp`'s, the rest are ignored), the
+/// foliage's offset and ramp, the filter's least deviation and the
+/// deviation below which edges are traced per pixel, in place of
+/// `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE`, none,
+/// `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR` and `REFINE_BELOW`; whether the
+/// next mask pass logs its grid's records, and the pixel they centre on
 /// plus one (0 spreads them over the target).
 #[cfg(feature = "autotest")]
-pub static TEST_TUNE: [AtomicU32; 8] = [const { AtomicU32::new(u32::MAX) }; 8];
+pub static TEST_TUNE: [AtomicU32; 10] = [const { AtomicU32::new(u32::MAX) }; 10];
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
-/// The light size, the blur, the light reach, the turned facets' cosine, the
-/// least share, the harness's flags and the foliage's offset and ramp.
-fn tune() -> [f32; 8] {
-    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP];
+/// The light size, the filter's deviation, the light reach, the turned
+/// facets' cosine, the least share, the harness's flags, the foliage's
+/// offset and ramp, the filter's least deviation and the deviation below
+/// which edges are traced per pixel.
+fn tune() -> [f32; 10] {
+    let built = [LIGHT_SIZE, SOFT, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP, FLOOR, REFINE_BELOW];
     #[cfg(feature = "autotest")]
     return std::array::from_fn(|i| Some(f32::from_bits(TEST_TUNE[i].load(Relaxed))).filter(|v| !v.is_nan()).unwrap_or(built[i]));
     #[cfg(not(feature = "autotest"))]
@@ -314,13 +358,16 @@ struct Window {
 }
 
 /// The mask: a D3D11 texture the patched shaders read, written through its
-/// Vulkan image; the image the trace writes its slots' bits, depths and
-/// slopes to, which the filter reads; and the constant buffers of the
-/// lights' fields, for the draws the scene holds whole and for the foliage.
+/// Vulkan image; the image the trace writes its slots' bits, depths, slopes
+/// and normals to; the per-pixel bits and depths the filter reads; the
+/// eye's samples; and the constant buffers of the lights' fields, for the
+/// draws the scene holds whole and for the foliage.
 struct Mask {
     image: Image,
     srv: ID3D11ShaderResourceView,
     traced: Image,
+    fine: Image,
+    eyes: Image,
     fields: [ID3D11Buffer; 2],
     size: (u32, u32),
 }
@@ -330,8 +377,9 @@ struct Mask {
 struct Masker {
     device: ash::Device,
     layout: vk::PipelineLayout,
-    /// The trace, the probe and the filter, by `point.comp`'s `STAGE`.
-    pipelines: [vk::Pipeline; 3],
+    /// The trace, the probe, the filter, the refinement and the eye's
+    /// samples, by `point.comp`'s `STAGE`.
+    pipelines: [vk::Pipeline; 5],
     sets: [vk::DescriptorSet; 2],
     cmds: [vk::CommandBuffer; 2],
     fences: [vk::Fence; 2],
@@ -340,13 +388,13 @@ struct Masker {
     lights: [Buffer; 2],
     next: usize,
     mask: Option<Mask>,
-    /// Four timestamps per slot, their valid bits, ms per tick, and the GPU
-    /// time of the probe, the trace and the filter and the count of the
-    /// passes since the last log line.
+    /// Six timestamps per slot, their valid bits, ms per tick, and the GPU
+    /// time of the probe, the eye's samples, the trace, the refinement and
+    /// the filter and the count of the passes since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
-    gpu_ms: [f64; 3],
+    gpu_ms: [f64; 5],
     timed: u32,
     /// The enclosed lights' bits the last settled pass's probe found.
     enclosed: u64,
@@ -409,10 +457,10 @@ impl Masker {
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
-        let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::STORAGE_IMAGE)];
+        let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::STORAGE_IMAGE), binding(3, T::STORAGE_IMAGE), binding(4, T::STORAGE_IMAGE)];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("point descriptor set layout"))?;
-        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 2), (T::STORAGE_IMAGE, 4)].map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
+        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 2), (T::STORAGE_IMAGE, 8)].map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None) }
             .map_err(err("point descriptor pool"))?;
         let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 2])) }
@@ -422,10 +470,10 @@ impl Masker {
             .map_err(err("point pipeline layout"))?;
         let pipeline = |stage: i32| {
             let entries = [0, 1].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
-            let data = [stage.to_le_bytes(), SCALE.to_le_bytes()].concat();
+            let data = [stage.to_le_bytes(), TRACE_SCALE.to_le_bytes()].concat();
             compute_pipeline(d, layout, SHADER, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
-        let pipelines = [pipeline(0)?, pipeline(1)?, pipeline(2)?];
+        let pipelines = [pipeline(0)?, pipeline(1)?, pipeline(2)?, pipeline(3)?, pipeline(4)?];
         let command_pool = unsafe {
             d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
         }
@@ -434,7 +482,7 @@ impl Masker {
             .map_err(err("point command buffer"))?;
         let fence = || unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("point fence"));
         let buffer = || Buffer::new(d, memory, (LIGHTS_BYTES + RECORDS * RECORD_WORDS * 16) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true);
-        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(8), None) }
+        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(12), None) }
             .map_err(err("point timestamps"))?;
         let instance = vk_.load_instance();
         let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
@@ -454,7 +502,7 @@ impl Masker {
             stamps,
             stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(bits)).unwrap_or(0),
             tick_ms,
-            gpu_ms: [0.0; 3],
+            gpu_ms: [0.0; 5],
             timed: 0,
             enclosed: 0,
             records: [false; 2],
@@ -473,8 +521,8 @@ impl Masker {
         wait(d, self.fences[i], "point wait")?;
         unsafe { d.reset_fences(&[self.fences[i]]) }.map_err(err("point reset fence"))?;
         self.in_flight[i] = false;
-        let mut ticks = [0u64; 4];
-        if unsafe { d.get_query_pool_results(self.stamps, 4 * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+        let mut ticks = [0u64; 6];
+        if unsafe { d.get_query_pool_results(self.stamps, 6 * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
             for (stage, ms) in self.gpu_ms.iter_mut().enumerate() {
                 *ms += (ticks[stage + 1].wrapping_sub(ticks[stage]) & self.stamp_mask) as f64 * self.tick_ms;
             }
@@ -497,8 +545,10 @@ impl Masker {
     }
 
     /// The mask for a target of `target`'s size, a texel per `SCALE` x
-    /// `SCALE` pixels, and the image traced into, made again when it
-    /// changes; the fields' constant buffer.
+    /// `SCALE` pixels, the image traced into, a texel per `TRACE_SCALE` x
+    /// `TRACE_SCALE` pixels, the per-pixel bits and the eye's samples, one
+    /// per two texels each way, made again when it changes; the fields'
+    /// constant buffers.
     fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32)) -> Res<()> {
         let size = (target.0.div_ceil(SCALE), target.1.div_ceil(SCALE));
         if self.mask.as_ref().is_some_and(|m| m.size == size) {
@@ -511,10 +561,15 @@ impl Masker {
             unsafe {
                 self.device.destroy_image_view(old.image.view, None);
                 self.device.destroy_image_view(old.traced.view, None);
+                self.device.destroy_image_view(old.fine.view, None);
+                self.device.destroy_image_view(old.eyes.view, None);
             }
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let traced = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
+        let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
+        let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let mut srv = None;
         unsafe { device.CreateShaderResourceView(&image.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
         let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
@@ -532,14 +587,16 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, srv, traced, fields, size });
+        self.mask = Some(Mask { image, srv, traced, fine, eyes, fields, size });
         Ok(())
     }
 
     /// Traces the mask by `params` with `lights` (eight floats each, in the
-    /// scene's space) and their `slots` in a submission of its own, after
-    /// DXVK's work so far. Returns the CPU time of the flush and the submit.
-    fn pass(&mut self, vk_: &Interop, mut params: Params, lights: &[[f32; 8]], slots: &[u32; MAX_LIGHTS], scene: vk::AccelerationStructureKHR) -> Res<Duration> {
+    /// scene's space), their `slots` and the filter's `pixels` in a
+    /// submission of its own, after DXVK's work so far. Returns the CPU time
+    /// of the flush and the submit.
+    #[allow(clippy::too_many_arguments)]
+    fn pass(&mut self, vk_: &Interop, mut params: Params, lights: &[[f32; 8]], slots: &[u32; MAX_LIGHTS], pixels: [f32; 4], scene: vk::AccelerationStructureKHR) -> Res<Duration> {
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
@@ -548,6 +605,7 @@ impl Masker {
             std::ptr::write_bytes(buffer.mapped as *mut u8, 0, 16);
             std::ptr::copy_nonoverlapping(lights.as_ptr() as *const u8, (buffer.mapped + 16) as *mut u8, lights.len() * 32);
             std::ptr::write((buffer.mapped + LIGHT_SLOTS) as *mut [u32; MAX_LIGHTS], *slots);
+            std::ptr::write((buffer.mapped + PIXELS) as *mut [f32; 4], pixels);
         }
         #[cfg(feature = "autotest")]
         if TEST_RECORDS.swap(false, Relaxed) {
@@ -566,36 +624,42 @@ impl Masker {
         let tlas = [scene];
         let mut structures = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlas);
         let info = |view| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
-        let (image, traced) = (info(mask.image.view), info(mask.traced.view));
+        let (image, traced, fine, eyes) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view));
         let writes = [
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut structures),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&traced),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&fine),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&eyes),
         ];
-        let lent = [mask.image.surface.lent(), mask.traced.surface.lent()];
+        let lent = [mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent()];
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(err("begin"))?;
-            d.cmd_reset_query_pool(cmd, self.stamps, 4 * i as u32, 4);
+            d.cmd_reset_query_pool(cmd, self.stamps, 6 * i as u32, 6);
             // After the draws that read the last mask.
             gpu::barrier(d, cmd, all, compute);
             Interop::relayout(d, cmd, &lent, false);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 4 * i as u32);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 6 * i as u32);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
-            let [trace, probe, filter] = self.pipelines;
+            let [trace, probe, filter, refine, eye] = self.pipelines;
             // The probe: a work group per light.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
             d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
             gpu::barrier(d, cmd, compute, compute);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 4 * i as u32 + 1);
-            for (stamp, pipeline) in [(2, trace), (3, filter)] {
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 6 * i as u32 + 1);
+            // The eye's samples, one per two traced texels each way; the
+            // trace, the refinement and the filter per traced texel.
+            let traced = (mask.size.0.div_ceil(TRACE_SCALE), mask.size.1.div_ceil(TRACE_SCALE));
+            let sampled = (traced.0.div_ceil(2), traced.1.div_ceil(2));
+            for (stamp, pipeline, (w, h)) in [(2, eye, sampled), (3, trace, traced), (4, refine, traced), (5, filter, traced)] {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_dispatch(cmd, mask.size.0.div_ceil(8), mask.size.1.div_ceil(8), 1);
+                d.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
                 gpu::barrier(d, cmd, compute, compute);
-                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 4 * i as u32 + stamp);
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 6 * i as u32 + stamp);
             }
             Interop::relayout(d, cmd, &lent, true);
             gpu::barrier(d, cmd, compute, all);
@@ -643,6 +707,8 @@ pub(super) unsafe fn release() {
             if let Some(mask) = masker.mask {
                 masker.device.destroy_image_view(mask.image.view, None);
                 masker.device.destroy_image_view(mask.traced.view, None);
+                masker.device.destroy_image_view(mask.fine.view, None);
+                masker.device.destroy_image_view(mask.eyes.view, None);
             }
             for buffer in masker.lights {
                 buffer.destroy(&masker.device);
@@ -853,14 +919,14 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 .collect();
             let mode = MODE.load(Relaxed);
             let (slots, fields) = slots(&viewed, mode);
-            let [size, blur, reach, turned, least, flags, foliage_off, foliage_ramp] = tune();
+            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
                 info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0x1ff), lights.len() as u32],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
-                tune: [size, blur, least, reach],
+                tune: [size, soft, least, reach],
             };
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
             masker.ensure_mask(&device, target)?;
@@ -879,7 +945,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                     context.Unmap(buffer, 0);
                 }
             }
-            w.submit += masker.pass(vk_, params, &lights, &slots, tlas)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, 0.0, 0.0], tlas)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;
@@ -912,16 +978,16 @@ pub fn after_main_pass(renderer: usize) {
             w.logged = Some(Instant::now());
             let (stages, enclosed) = MASKER.with(|m| {
                 let mut m = m.borrow_mut();
-                m.as_mut().map_or(([0.0; 3], 0), |m| {
+                m.as_mut().map_or(([0.0; 5], 0), |m| {
                     let stages = m.gpu_ms.map(|ms| ms / f64::from(m.timed.max(1)));
-                    (m.gpu_ms, m.timed) = ([0.0; 3], 0);
+                    (m.gpu_ms, m.timed) = ([0.0; 5], 0);
                     (stages, m.enclosed)
                 })
             });
             let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched ({} of foliage), {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (probe {:.3}, trace {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
+                "rt: point lights ({}): {} draws patched ({} of foliage), {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (probe {:.3}, eye {:.3}, trace {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
                 w.foliage,
@@ -931,7 +997,9 @@ pub fn after_main_pass(renderer: usize) {
                 w.submit.as_micros(),
                 stages[0],
                 stages[1],
-                stages[2]
+                stages[2],
+                stages[3],
+                stages[4]
             ));
         }
         (w.swapped, w.foliage, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, Duration::ZERO);
