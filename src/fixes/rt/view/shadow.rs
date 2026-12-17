@@ -497,7 +497,7 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
     Some(d.map(|x| -x * deeper.signum() / length))
 }
 
-/// Waits for the passes in flight that trace the characters of the point
+/// Waits for the passes in flight that bind the characters of the point
 /// lights' slot `slot`, before that slot lays them out again.
 #[cfg(feature = "dev-keys")]
 pub(super) fn settle_reading(slot: usize) -> Res<()> {
@@ -747,8 +747,8 @@ struct Slot {
     /// not see the pass.
     shadow_view: Option<(vk::ImageView, ID3D11Texture2D)>,
     posed: Posed,
-    /// The point lights' slot whose characters the pass in flight traced in
-    /// place of `posed`.
+    /// The point lights' slot whose characters the pass in flight binds in
+    /// place of `posed`: the mask it encodes was traced with them.
     #[cfg(feature = "dev-keys")]
     reads_point: Option<usize>,
 }

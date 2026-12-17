@@ -188,10 +188,11 @@
 //! elsewhere only for casters the scene lacks and a character's body on
 //! itself, and each pixel's sun visibility is the lesser of the two. The
 //! frame's first static sun receiver traces the mask, with the lights the
-//! mask held for its camera; a patched draw whose lights it lacks traces it
-//! again with them, and with the sun until the sun's shadows have taken it.
-//! The sun's own pass then only encodes slot 14 into its mask, which the
-//! characters read too, with the characters this pass skinned, so they are
+//! mask held for its camera; a patched draw whose lights differ traces it
+//! again with that draw's lights alone, and the sun until the sun's shadows
+//! have taken it. The sun's own pass then only encodes slot 14 into its
+//! mask, which the characters read too; it skins no characters of its own
+//! but binds this pass's, which the mask was traced with, so they are
 //! skinned once a frame.
 
 mod dxbc;
@@ -622,7 +623,7 @@ type Bound = (Option<ID3D11PixelShader>, Option<ID3D11ShaderResourceView>, Optio
 // The main thread's; never dropped, as at exit the D3D11 objects may
 // outlive DXVK's device.
 thread_local! {
-    static WINDOW: RefCell<Window> = RefCell::new(Window::default());
+    static WINDOW: ManuallyDrop<RefCell<Window>> = ManuallyDrop::new(RefCell::new(Window::default()));
     static MASKER: ManuallyDrop<RefCell<Option<Masker>>> = const { ManuallyDrop::new(RefCell::new(None)) };
     /// Per pixel shader table entry: the bytecode address it was seen with
     /// and its patched copy, if it is one of [`PATCHED`].
@@ -842,7 +843,8 @@ impl Masker {
             std::ptr::write((buffer.mapped + PIXELS) as *mut [f32; 4], pixels);
             std::ptr::write((buffer.mapped + POSED) as *mut [u64; 2], [groups, 0]);
             if let Some((_, to_shadow, map)) = sun {
-                std::ptr::write((buffer.mapped + SHADOW) as *mut ([f32; 16], [f32; 4]), (to_shadow, map));
+                std::ptr::write((buffer.mapped + SHADOW) as *mut [f32; 16], to_shadow);
+                std::ptr::write((buffer.mapped + SHADOW + 64) as *mut [f32; 4], map);
             }
         }
         // The shadow map's depth aspect, as the receivers read it.
@@ -986,6 +988,7 @@ pub(super) unsafe fn release() {
                 masker.device.destroy_image_view(mask.leafy.view, None);
                 masker.device.destroy_image_view(mask.share.view, None);
             }
+            masker.device.destroy_sampler(masker.sampler, None);
             for (view, _map) in masker.shadow_views.into_iter().flatten() {
                 masker.device.destroy_image_view(view, None);
             }
@@ -1180,9 +1183,9 @@ fn slots(list: &[[f32; 8]], mode: u8, sun: bool) -> ([u32; MAX_LIGHTS], [[u32; 4
 /// it is traced and the draw, a static sun receiver, gives its `inputs`:
 /// if `trace`, traces it first when it was not traced for this frame and
 /// camera, or traced without those lights or the sun, and writes the lights'
-/// fields through `context`. Traced again for the lights, the mask keeps
-/// those it held and the sun until the sun's shadows have taken it; traced
-/// again for the sun, it keeps the lights.
+/// fields through `context`. Traced again for a draw's lights, the mask
+/// holds that draw's lights alone, and the sun until the sun's shadows have
+/// taken it; traced again for the sun, it keeps the lights it held.
 #[allow(clippy::too_many_arguments)]
 unsafe fn ensure_written(
     context: &ID3D11DeviceContext1,
