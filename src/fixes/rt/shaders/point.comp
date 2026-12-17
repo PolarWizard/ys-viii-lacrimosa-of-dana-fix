@@ -9,10 +9,12 @@
 // texel per pixel of the game's target: 4 bits of visibility (0 to 15
 // fifteenths) for each of SLOTS slots, x the slots 0-7 and y 8-15, which the
 // frame's traced lights are given in turn; slot 15 holds the lights traced
-// in no slot, always 15 (0 in mode 3). z is the view depth of the surface
-// traced there and w the metres off that surface's plane per unit of view
-// depth in front of it, by which a foliage pixel finds how far it stands
-// off the surface whose visibility it would read (both 0 where none).
+// in no slot, always 15 (0 in mode 3). The foliage reads `soft`, one texel
+// per traced texel: those fields averaged over a gaussian of one texel, and
+// in z the view depth of the surface traced there and in w the metres off
+// that surface's plane per unit of view depth in front of it, by which a
+// foliage pixel finds how far it stands off the surface whose visibility it
+// would read (both 0 where none).
 //
 // EYE, one sample per 2 SCALE x 2 SCALE pixels: a ray from the eye through
 // the block's centre finds the scene's static surface there, past the back
@@ -35,19 +37,19 @@
 // facet's cosine is eye.w or less, or whose share at the point is under
 // tune.z (from there to twice that, traced in a part of the texels that
 // grows with the share, by the texel's noise) keeps its light.
-// REFINE, per traced texel: where the texels round it at its depth hold
-// its bits, it writes its pixels' mask and flags its first pixel of `fine`
-// UNIFORM. Else each pixel takes the texel's bits and depth into `fine`,
-// but a pixel between texels at its depth whose bits differ, where its
-// filter is narrower than pixels.y pixels on either axis, traces the slots
-// that differ again: its surface is where its own ray meets the texel's
-// plane, or, beside a texel at another depth or at a grazing angle, where
-// the eye's ray meets the scene.
+// REFINE, per traced texel: it writes its `soft` texel, its bits averaged
+// with those of the texels round it at its depth. Where those hold its bits,
+// it writes its pixels' mask and flags its first pixel of `fine` UNIFORM.
+// Else each pixel takes the texel's bits and depth into `fine`, but a pixel
+// between texels at its depth whose bits differ, where its filter steps one
+// pixel each way and is narrower than pixels.y pixels, traces the slots that
+// differ again: its surface is where its own ray meets the texel's plane,
+// or, beside a texel at another depth, at a grazing angle or with the
+// EYE_RAYS flag, where the eye's ray meets the scene.
 // FILTER, per pixel of a texel not UNIFORM: each slot's visibility is the
 // mean of the bits round the pixel, at the pixel's depth, weighted by a
-// gaussian of deviation
-// tune.y metres on the surface's plane, but at least pixels.x pixels,
-// rounded to fifteenths; the depth and slope pass through.
+// gaussian along each axis of the target of deviation(), rounded to
+// fifteenths.
 // PROBE: one work group per light casts PROBE_RAYS rays out of it, one per
 // invocation, at the static meshes: a light whose rays meet ENCLOSED back
 // faces or more within PROBE_LENGTH sits inside a mesh, such as a brazier's
@@ -61,10 +63,11 @@ const int FILTER = 2;
 const int REFINE = 3;
 const int EYE = 4;
 layout(binding = 0) uniform accelerationStructureEXT scene;
-layout(binding = 1, rgba32ui) uniform writeonly uimage2D mask;
+layout(binding = 1, rg32ui) uniform writeonly uimage2D mask;
 layout(binding = 2, rgba32ui) uniform uimage2D traced;
 layout(binding = 3, rg32ui) uniform uimage2D fine;
 layout(binding = 4, rgba32ui) uniform uimage2D eyes;
+layout(binding = 5, rgba32ui) uniform writeonly uimage2D soft;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -73,9 +76,10 @@ layout(binding = 4, rgba32ui) uniform uimage2D eyes;
 // its probe met: the nearest hit's instance id plus one, custom index and
 // distance, and the back and front faces hit (8 bits each); each light's
 // slot, four to an entry (SLOTS - 1 for none); the filter's least
-// deviation and the deviation below which REFINE traces a pixel, both in
-// pixels; then, for the test harness, the records of a grid of GRID_X x
-// GRID_Y samples (zeroed before).
+// deviation, the deviation below which REFINE traces a pixel and the
+// deviation a hard edge already shows on the target, all in pixels; then,
+// for the test harness, the records of a grid of GRID_X x GRID_Y samples
+// (zeroed before).
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
     uvec4 enclosed;
     vec4 light[128];
@@ -111,9 +115,14 @@ const uint PROBE_RAYS = 64u;
 const float PROBE_LENGTH = 4.0;
 const uint ENCLOSED = 16u;
 // The filter's reach each way, in steps of one or two pixels, and the
-// deviation in pixels from which it steps two.
+// deviation in pixels from which it steps two along that axis. Two-pixel
+// steps take only pixels of the pixel's own parity, so they average two
+// pixels of one texel apart only if those hold the same bits: REFINE traces
+// no pixel there.
 const int REACH = 2;
 const float WIDE = 1.5;
+// The gaussian of one texel of `soft`, by offset in texels along an axis.
+const float SOFT_WEIGHT[3] = float[3](1.0, 0.60653066, 0.13533528);
 // The flag of a texel's first pixel of `fine` where the texel's neighbours
 // at its depth hold its bits: its pixels are as the texel. Else each pixel
 // holds in bits 16-30 the slots in which those neighbours differ.
@@ -518,10 +527,13 @@ void footprint(vec2 at, vec3 p, vec3 n, out vec3 right, out vec3 down) {
 }
 
 // The filter's deviation in pixels along the target's x and y, for offsets
-// `right` and `down` of one pixel on the surface: tune.y metres, at least
-// pixels.x.
+// `right` and `down` of one pixel on the surface: tune.y metres less, in
+// quadrature, the pixels.z pixels a hard edge already shows, so an edge is
+// as wide on the surface near and far; at least pixels.x.
 vec2 deviation(vec3 right, vec3 down) {
-    return max(tune.y / max(vec2(length(right), length(down)), vec2(1.0e-6)), vec2(Lights(lights).pixels.x));
+    vec4 p = Lights(lights).pixels;
+    vec2 s = tune.y / max(vec2(length(right), length(down)), vec2(1.0e-6));
+    return max(sqrt(max(s * s - p.z * p.z, vec2(0.0))), vec2(max(p.x, 1.0e-3)));
 }
 
 // The mask's two words of fields for visibilities `open` of the slots
@@ -539,8 +551,8 @@ uvec2 packed(float open[15]) {
     return words;
 }
 
-// Writes the mask of the pixels of traced texel t whose neighbours hold its
-// bits, or fills `fine` for them.
+// Writes traced texel t's `soft` texel, and the mask of its pixels where its
+// neighbours hold its bits, or fills `fine` for them.
 void refine(ivec2 t, ivec2 size) {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
     uvec4 c = imageLoad(traced, t);
@@ -575,12 +587,13 @@ void refine(ivec2 t, ivec2 size) {
             }
         }
     }
+    float open[15];
+    for (int s = 0; s < 15; s++) {
+        open[s] = float((own >> uint(s)) & 1u);
+    }
     if (z <= 0.0 || vary == 0u || mode() == 4u) {
-        float open[15];
-        for (int s = 0; s < 15; s++) {
-            open[s] = float((own >> uint(s)) & 1u);
-        }
         uvec4 m = uvec4(packed(open), c.yz);
+        imageStore(soft, t, m);
         for (int k = 0; k < SCALE * SCALE; k++) {
             ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
             if (all(lessThan(p, full))) {
@@ -590,6 +603,27 @@ void refine(ivec2 t, ivec2 size) {
         imageStore(fine, t * SCALE, uvec4(c.x | UNIFORM, c.y, 0u, 0u));
         return;
     }
+    // The soft texel: the slots that differ, averaged over the texels at its
+    // depth by a gaussian of one texel.
+    float weight = 1.0;
+    for (int dy = -REACH; dy <= REACH; dy++) {
+        for (int dx = -REACH; dx <= REACH; dx++) {
+            uvec2 o = tile[(local.y + dy) * TILE + local.x + dx];
+            float zo = uintBitsToFloat(o.y);
+            if ((dx == 0 && dy == 0) || !(zo > 0.0 && abs(zo - z) <= tolerance)) {
+                continue;
+            }
+            float w = SOFT_WEIGHT[abs(dx)] * SOFT_WEIGHT[abs(dy)];
+            weight += w;
+            for (int s = 0; s < 15; s++) {
+                open[s] += ((vary >> uint(s)) & 1u) != 0u ? w * float((o.x >> uint(s)) & 1u) : 0.0;
+            }
+        }
+    }
+    for (int s = 0; s < 15; s++) {
+        open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : open[s];
+    }
+    imageStore(soft, t, uvec4(packed(open), c.yz));
     Lights d = Lights(lights);
     vec3 n = unpackNormal(c.w);
     vec3 forward = forwardOf();
@@ -618,7 +652,7 @@ void refine(ivec2 t, ivec2 size) {
             footprint(at, surface, n, right, down);
         }
         vec2 width = want != 0u ? deviation(right, down) : vec2(0.0);
-        if (want != 0u && min(width.x, width.y) < d.pixels.y && (info.z & EYE_ONLY) == 0u) {
+        if (want != 0u && max(width.x, width.y) < min(d.pixels.y, WIDE) && (info.z & EYE_ONLY) == 0u) {
             uint seen = (c.x >> 16u) - 1u;
             vec3 normal = n;
             bool hit = true;
@@ -643,7 +677,7 @@ uvec2 fineAt(ivec2 p) {
 }
 
 // Writes the slots of traced texel t's pixels, filtered and packed four
-// bits each, and their depth and slope, unless REFINE wrote them.
+// bits each, unless REFINE wrote them.
 void filtered(ivec2 t, ivec2 size) {
     if ((imageLoad(fine, t * SCALE).x & UNIFORM) != 0u) {
         return;
@@ -651,7 +685,6 @@ void filtered(ivec2 t, ivec2 size) {
     uvec4 c = imageLoad(traced, t);
     vec3 n = unpackNormal(c.w);
     vec3 forward = forwardOf();
-    float least = Lights(lights).pixels.x;
     for (int k = 0; k < SCALE * SCALE; k++) {
         ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
         if (any(greaterThanEqual(p, size))) {
@@ -674,7 +707,7 @@ void filtered(ivec2 t, ivec2 size) {
             vec3 down;
             footprint(at, surface, n, right, down);
             vec2 width = deviation(right, down);
-            int step_ = max(width.x, width.y) >= WIDE ? 2 : 1;
+            ivec2 step_ = ivec2(1) + ivec2(greaterThanEqual(width, vec2(WIDE)));
             float tolerance = 0.03 * z + 0.05;
             for (int dy = -REACH; dy <= REACH; dy++) {
                 for (int dx = -REACH; dx <= REACH; dx++) {
@@ -687,11 +720,8 @@ void filtered(ivec2 t, ivec2 size) {
                     if (!(zo > 0.0 && abs(zo - z) <= tolerance)) {
                         continue;
                     }
-                    // The gaussian of the offset on the surface, or in
-                    // pixels where that is narrower than the least deviation.
-                    vec2 off = vec2(step_ * dx, step_ * dy);
-                    vec3 world = off.x * right + off.y * down;
-                    float w = exp(-0.5 * min(dot(world, world) / (tune.y * tune.y), dot(off, off) / (least * least)));
+                    vec2 off = vec2(step_ * ivec2(dx, dy)) / width;
+                    float w = exp(-0.5 * dot(off, off));
                     weight += w;
                     for (int s = 0; s < 15; s++) {
                         if (((vary >> uint(s)) & 1u) != 0u) {
@@ -704,7 +734,7 @@ void filtered(ivec2 t, ivec2 size) {
         for (int s = 0; s < 15; s++) {
             open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : float((self.x >> uint(s)) & 1u);
         }
-        imageStore(mask, p, uvec4(packed(open), self.y, c.z));
+        imageStore(mask, p, uvec4(packed(open), 0u, 0u));
     }
 }
 

@@ -58,18 +58,19 @@
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
 //!   traced with the fills untraced, only the light the trace takes away,
 //!   every light whole (`rt::view::point`). `ptune [size] [soft] [reach]
-//!   [turned] [least] [flags] [off] [ramp] [floor] [refine]`: the radius of
-//!   the sphere a light's rays aim at, the mask filter's deviation in metres
-//!   on the surface, how far from the light nothing blocks it, the cosine
+//!   [turned] [least] [flags] [off] [ramp] [floor] [refine] [grid]`: the
+//!   radius of the sphere a light's rays aim at, the mask filter's deviation
+//!   in metres on the surface, how far from the light nothing blocks it, the cosine
 //!   down to which a facet turned from a light is traced, the least share
 //!   traced, flags (1 leaves the foliage the game's, 512 traces only the
 //!   eye's rays, 1024 finds every ray's nearest blocker, 2048 casts an eye
 //!   ray for every pixel refined, 4096 one for every 2 x 2 block), how far
 //!   off the traced surface a foliage pixel takes the mask whole and over
 //!   how much more the game's light comes back, the filter's least
-//!   deviation in pixels, and the deviation in pixels below which a pixel
-//!   at a shadow's edge is traced again (0 never); none, or a word that is
-//!   not a number, keeps the built-in one.
+//!   deviation in pixels, the deviation in pixels below which a pixel at a
+//!   shadow's edge is traced again (0 never), and the deviation in pixels a
+//!   hard edge already shows, taken off the filter's in quadrature; none,
+//!   or a word that is not a number, keeps the built-in one.
 //!   `precords [x y]`: the next mask pass logs a 16 x 9 grid of its
 //!   samples' lights and blockers, over the target or every 12 pixels around
 //!   (x, y), and what each light's probe met.

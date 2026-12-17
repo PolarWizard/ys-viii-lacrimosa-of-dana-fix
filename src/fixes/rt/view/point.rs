@@ -47,16 +47,23 @@
 //! after it so the game's state caches hold, if the traced scene holds its
 //! mesh whole at the draw's world matrix, or if it is family 45's foliage.
 //! The eye's ray passes see-through and cut-out surfaces, so the mask at
-//! one is of what lies behind it. The mask also holds, per pixel, the view
-//! depth of the surface traced and how far off that surface's plane a unit
-//! of view depth in front of it lies, so the patched shader knows how far a
-//! pixel stands off the surface whose visibility it reads; a foliage pixel
-//! takes the mask whole within `FOLIAGE_OFF` of it, and the game's light
-//! back over `FOLIAGE_RAMP` beyond. A blade of grass then shares the light
-//! of the ground it grows from, while a bush's upper leaves, a tree's
-//! canopy or a frond in front of a rock keep the game's light rather than
-//! the shadow of a surface behind them. A cut-out leaf card of the other
-//! families, such as the leaves over the camp's tent, stays the game's.
+//! one is of what lies behind it. The foliage reads a mask of its own, a
+//! texel per 2 x 2 pixels, the visibility averaged over a gaussian of one
+//! texel, which also holds per texel the view depth of the surface traced
+//! and how far off that surface's plane a unit of view depth in front of it
+//! lies, so the patched shader knows how far a pixel stands off the surface
+//! whose visibility it reads; a foliage pixel takes the mask whole within
+//! `FOLIAGE_OFF` of it, and the game's light back over `FOLIAGE_RAMP`
+//! beyond. A blade of grass then shares the light of the ground it grows
+//! from, while a bush's upper leaves, a tree's canopy or a frond in front of
+//! a rock keep the game's light rather than the shadow of a surface behind
+//! them. The ground a blade reads lies behind it along the view, not under
+//! it, up to metres back at a grazing view, so the foliage's mask is soft:
+//! read per pixel, it laid the ground's shadow edges as straight lines
+//! across the Nameless Coast camp's flower field (fine horizontal structure
+//! 4 % above the vertical, against the game's picture; 2 % with the soft
+//! one). A cut-out leaf card of the other families, such as the leaves over
+//! the camp's tent, stays the game's.
 //! Before the first patched draw of a frame and camera that is not foliage,
 //! a Vulkan submission of its own, after DXVK's work so far, traces the
 //! mask, one texel per pixel of the target. Into the scene the last HBAO+
@@ -67,9 +74,9 @@
 //! lie on the plane of the nearest (within 1 cm and a five-hundredth of its
 //! distance, normals alike), the block's surface is where its own ray meets
 //! that plane; elsewhere, at creases and silhouettes, its own eye ray finds
-//! it. At Castaway Village at night this takes the mask's GPU time at 7680
-//! x 2160 (RTX 5090) from 3.15 ms, with an eye ray per block, to 2.42 ms,
-//! and about 550 pixels change by more than 8 levels, fewer than between
+//! it. At Castaway Village at night this saves 0.73 ms of the mask's GPU
+//! time at 7680 x 2160 (RTX 5090) against an eye ray per block, and about
+//! 550 pixels change by more than 8 levels, fewer than between
 //! two shots of the game's own picture (about 800). From each block's
 //! surface a ray goes toward a point of a 5 cm sphere round each light,
 //! turning from block to block, the light taken from the draw's own cb0 and
@@ -94,26 +101,36 @@
 //! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
 //! harness's traced-everything mode; a light in no slot reads the 16th, 15
 //! (whole), or 0 in the debug view, which shows only what the trace takes
-//! away. Where a block's neighbours within two blocks at its depth hold its
-//! bits, its pixels take them as they are. Elsewhere a pixel between blocks
-//! whose bits differ traces again, from where its own ray meets its block's
-//! plane (or, beside a block at another depth, from its own eye ray), the
-//! slots that differ, aiming at its block's point of each light: the
-//! shadow's edge then lies where it falls at the pixel, not on the blocks'
-//! grid, while the sphere is sampled no finer than the filter below
-//! smooths. Then each slot's bits are averaged round the pixel, only from
-//! pixels at its depth, by a gaussian of 8 mm on the surface's plane, from
-//! the offsets between where the pixels' rays meet that plane, but at least
-//! half a pixel; by up to two taps each way, a pixel or, where the gaussian
-//! is wider than 1.5 pixels, two apart. A screen-sized filter covers more
-//! ground the farther and the more slanted the surface, so a far shadow
-//! blurs over more of it than a near one; on the surface, at Castaway
-//! Village at night (rows of the frame about 7.5, 13 and 20 m off) the
-//! 10-90 % width of 4000 shadow edges is 7.0, 3.8 and 3.6 pixels, 2.1, 2.0
-//! and 2.9 cm across the view at a focal length of 2494 pixels, against
-//! 6.7, 4.9 and 4.6 pixels, 2.0, 2.6 and 3.7 cm, with a two-pixel gaussian
-//! on half-resolution texels; hard edges measure 2 pixels there. A light
-//! that a 64-ray probe finds inside a static mesh, 16 back faces or more
+//! away. Each slot's bits are averaged round the pixel, only from pixels at
+//! its depth, by a gaussian along each axis of the target whose deviation
+//! is 8 mm on the surface's plane, from where the rays one pixel over meet
+//! it, less in quadrature the 0.77 pixels a hard edge already shows, but at
+//! least half a pixel; by up to two taps each way, a pixel or, along an axis
+//! where the gaussian is 1.5 pixels or wider, two apart. A screen-sized
+//! filter covers more ground the farther and the more slanted the surface,
+//! so a far shadow blurs over more of it than a near one. Where a block's
+//! neighbours within two blocks at its depth hold its bits, its pixels take
+//! them as they are. Elsewhere, where the filter steps one pixel each way, a
+//! pixel between blocks whose bits differ traces again, from where its own
+//! ray meets its block's plane (or, beside a block at another depth or at a
+//! grazing angle, from its own eye ray), the slots that differ, aiming at
+//! its block's point of each light: the shadow's edge then lies where it
+//! falls at the pixel, not on the blocks' grid. Where the filter steps two
+//! pixels a pixel averages only pixels of its own parity, which never meet
+//! the two halves of a block that such tracing split: the Nameless Coast
+//! camp's boulder, shaded through a field of grass cards, then showed a
+//! one-pixel checker (2146 pixels over a threshold in a 400 x 360 window,
+//! against 158 tracing only where the filter steps one, and 172 with a
+//! two-pixel gaussian on half-resolution texels). On the surface, at
+//! Castaway Village at night (rows of the frame about 7.5, 13 and 20 m off)
+//! the 10-90 % width of shadow edges is 7.1, 3.8 and 3.4 pixels, 2.1, 2.0
+//! and 2.7 cm across the view at a focal length of 2494 pixels, against
+//! 7.4, 3.9 and 3.7 without the quadrature; without the light's sphere
+//! 6.8, 3.4 and 2.9 pixels, 2.0, 1.8 and 2.3 cm. Hard edges measure 1.9 to
+//! 2.0 pixels, and with the sphere alone 2.3, 2.4 and 2.5: the sphere's
+//! penumbra is 0.4 cm on the near edges and 1.3 cm on the far ones, as it
+//! is wider the farther a blocker stands off the surface. A light that a
+//! 64-ray probe finds inside a static mesh, 16 back faces or more
 //! within 4 m, is not traced, nor are lights the pixel lies outside of or
 //! whose facet is turned more than 30 degrees past edge-on from. Nor is a
 //! light whose share there, taken without the facet's cosine, is under 3
@@ -192,27 +209,28 @@ const MAX_LIGHTS: usize = 64;
 /// mode but traced (1): the designers' broad lights that light caves
 /// through their walls.
 const FILL_RADIUS: f32 = 50.0;
-/// Pixels per mask texel, each way, as `point.comp` and the patch read it,
-/// and pixels per texel of the first trace, each way.
-const SCALE: u32 = 1 << dxbc::SHIFT;
+/// Pixels per texel of the first trace and of the foliage's mask, each way;
+/// the mask the others read has a texel per pixel.
 const TRACE_SCALE: u32 = 2;
 /// The mask's slots of four bits; the last, read by the lights traced in
 /// none, holds 15 (all the light), or 0 in the debug mode (3).
 const SLOTS: usize = 16;
 /// The radius of the sphere each light's ray aims at a point of; the mask
-/// filter's gaussian deviation in metres on the surface's plane, and its
-/// least deviation in pixels; and the deviation in pixels, on either axis of
-/// the target, below which a pixel at a shadow's edge is traced again on its
-/// own.
+/// filter's gaussian deviation in metres on the surface's plane, its least
+/// deviation in pixels, and the deviation in pixels a hard edge already
+/// shows, taken off in quadrature; and the deviation in pixels, on both axes
+/// of the target, below which a pixel at a shadow's edge is traced again on
+/// its own (and never where the filter steps two pixels).
 ///
 /// 8 mm gives the shadow edges of Castaway Village at night, about 7.5 m
 /// off, the width a two-pixel gaussian on half-resolution texels gives them
-/// (7.0 pixels for 10-90 %, against 6.7; 4 mm gives 5.0). Refining only
-/// where the deviation is under one pixel saves nothing there and 0.1 ms
-/// of 2.3 at the Nameless Coast camp, so every edge pixel is refined.
+/// (7.0 pixels for 10-90 %, against 6.7; 4 mm gives 5.0). Edges traced at
+/// every pixel without filter or sphere measure 1.96 pixels for 10-90 %
+/// there, the width of a gaussian of 0.77 pixels.
 const LIGHT_SIZE: f32 = 0.05;
 const SOFT: f32 = 0.008;
 const FLOOR: f32 = 0.5;
+const GRID: f32 = 0.77;
 const REFINE_BELOW: f32 = 1.0e9;
 /// How far from a light nothing blocks it, how near its probe must meet a
 /// static mesh for that mesh to be the light's body, which never blocks it,
@@ -271,14 +289,14 @@ const LIGHTS_BYTES: usize = PIXELS + 16;
 /// light size, the filter's deviation, the light reach, the turned facets'
 /// cosine, the least share, flags (a number: bit 0 leaves the foliage the
 /// game's, bits 9 to 12 are `point.comp`'s, the rest are ignored), the
-/// foliage's offset and ramp, the filter's least deviation and the
-/// deviation below which edges are traced per pixel, in place of
-/// `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE`, none,
-/// `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR` and `REFINE_BELOW`; whether the
-/// next mask pass logs its grid's records, and the pixel they centre on
-/// plus one (0 spreads them over the target).
+/// foliage's offset and ramp, the filter's least deviation, the deviation
+/// below which edges are traced per pixel and a hard edge's deviation, in
+/// place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE`,
+/// none, `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR`, `REFINE_BELOW` and `GRID`;
+/// whether the next mask pass logs its grid's records, and the pixel they
+/// centre on plus one (0 spreads them over the target).
 #[cfg(feature = "autotest")]
-pub static TEST_TUNE: [AtomicU32; 10] = [const { AtomicU32::new(u32::MAX) }; 10];
+pub static TEST_TUNE: [AtomicU32; 11] = [const { AtomicU32::new(u32::MAX) }; 11];
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
@@ -286,10 +304,10 @@ pub static TEST_RECORDS_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// The light size, the filter's deviation, the light reach, the turned
 /// facets' cosine, the least share, the harness's flags, the foliage's
-/// offset and ramp, the filter's least deviation and the deviation below
-/// which edges are traced per pixel.
-fn tune() -> [f32; 10] {
-    let built = [LIGHT_SIZE, SOFT, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP, FLOOR, REFINE_BELOW];
+/// offset and ramp, the filter's least deviation, the deviation below which
+/// edges are traced per pixel and a hard edge's deviation.
+fn tune() -> [f32; 11] {
+    let built = [LIGHT_SIZE, SOFT, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP, FLOOR, REFINE_BELOW, GRID];
     #[cfg(feature = "autotest")]
     return std::array::from_fn(|i| Some(f32::from_bits(TEST_TUNE[i].load(Relaxed))).filter(|v| !v.is_nan()).unwrap_or(built[i]));
     #[cfg(not(feature = "autotest"))]
@@ -357,14 +375,17 @@ struct Window {
     logged: Option<Instant>,
 }
 
-/// The mask: a D3D11 texture the patched shaders read, written through its
-/// Vulkan image; the image the trace writes its slots' bits, depths, slopes
-/// and normals to; the per-pixel bits and depths the filter reads; the
-/// eye's samples; and the constant buffers of the lights' fields, for the
-/// draws the scene holds whole and for the foliage.
+/// The mask: D3D11 textures the patched shaders read, written through their
+/// Vulkan images, a texel per pixel for the draws the scene holds whole and
+/// one per traced texel for the foliage, and their views; the image the
+/// trace writes its slots' bits, depths, slopes and normals to; the
+/// per-pixel bits and depths the filter reads; the eye's samples; and the
+/// constant buffers of the lights' fields, for the draws the scene holds
+/// whole and for the foliage.
 struct Mask {
     image: Image,
-    srv: ID3D11ShaderResourceView,
+    soft: Image,
+    srvs: [ID3D11ShaderResourceView; 2],
     traced: Image,
     fine: Image,
     eyes: Image,
@@ -457,10 +478,10 @@ impl Masker {
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
-        let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::STORAGE_IMAGE), binding(3, T::STORAGE_IMAGE), binding(4, T::STORAGE_IMAGE)];
+        let bindings = [binding(0, T::ACCELERATION_STRUCTURE_KHR), binding(1, T::STORAGE_IMAGE), binding(2, T::STORAGE_IMAGE), binding(3, T::STORAGE_IMAGE), binding(4, T::STORAGE_IMAGE), binding(5, T::STORAGE_IMAGE)];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("point descriptor set layout"))?;
-        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 2), (T::STORAGE_IMAGE, 8)].map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
+        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 2), (T::STORAGE_IMAGE, 10)].map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None) }
             .map_err(err("point descriptor pool"))?;
         let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 2])) }
@@ -544,13 +565,13 @@ impl Masker {
         Ok(())
     }
 
-    /// The mask for a target of `target`'s size, a texel per `SCALE` x
-    /// `SCALE` pixels, the image traced into, a texel per `TRACE_SCALE` x
-    /// `TRACE_SCALE` pixels, the per-pixel bits and the eye's samples, one
-    /// per two texels each way, made again when it changes; the fields'
-    /// constant buffers.
+    /// The masks for a target of `target`'s size, a texel per pixel and the
+    /// foliage's a texel per `TRACE_SCALE` x `TRACE_SCALE` pixels, the image
+    /// traced into, as the foliage's, the per-pixel bits and the eye's
+    /// samples, one per two traced texels each way, made again when it
+    /// changes; the fields' constant buffers.
     fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32)) -> Res<()> {
-        let size = (target.0.div_ceil(SCALE), target.1.div_ceil(SCALE));
+        let size = target;
         if self.mask.as_ref().is_some_and(|m| m.size == size) {
             return Ok(());
         }
@@ -563,16 +584,21 @@ impl Masker {
                 self.device.destroy_image_view(old.traced.view, None);
                 self.device.destroy_image_view(old.fine.view, None);
                 self.device.destroy_image_view(old.eyes.view, None);
+                self.device.destroy_image_view(old.soft.view, None);
             }
         }
-        let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
         let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let mut srv = None;
-        unsafe { device.CreateShaderResourceView(&image.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
-        let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
+        let view = |texture| {
+            let mut srv = None;
+            unsafe { device.CreateShaderResourceView(texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
+            srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())
+        };
+        let srvs = [view(&image.texture)?, view(&soft.texture)?];
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: (MAX_LIGHTS * 16) as u32,
             Usage: D3D11_USAGE_DYNAMIC,
@@ -587,7 +613,7 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, srv, traced, fine, eyes, fields, size });
+        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, fields, size });
         Ok(())
     }
 
@@ -624,15 +650,16 @@ impl Masker {
         let tlas = [scene];
         let mut structures = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlas);
         let info = |view| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
-        let (image, traced, fine, eyes) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view));
+        let (image, traced, fine, eyes, soft) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view), info(mask.soft.view));
         let writes = [
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut structures),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&traced),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&fine),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&eyes),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(5).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&soft),
         ];
-        let lent = [mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent()];
+        let lent = [mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent()];
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
@@ -709,6 +736,7 @@ pub(super) unsafe fn release() {
                 masker.device.destroy_image_view(mask.traced.view, None);
                 masker.device.destroy_image_view(mask.fine.view, None);
                 masker.device.destroy_image_view(mask.eyes.view, None);
+                masker.device.destroy_image_view(mask.soft.view, None);
             }
             for buffer in masker.lights {
                 buffer.destroy(&masker.device);
@@ -796,7 +824,7 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             vanilla();
             return Ok(());
         }
-        let bound = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|mask| (mask.srv.clone(), mask.fields[usize::from(foliage)].clone()))));
+        let bound = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|mask| (mask.srvs[usize::from(foliage)].clone(), mask.fields[usize::from(foliage)].clone()))));
         let Some((srv, fields)) = bound else { return Ok(()) };
         let mut shader = None;
         context.PSGetShader(&mut shader, None, None);
@@ -885,7 +913,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 }
             };
             let key = [count, list].concat();
-            if w.camera == Some((presents, camera)) && slot.as_ref().is_some_and(|s| s.mask.as_ref().is_some_and(|mask| mask.size == (target.0.div_ceil(SCALE), target.1.div_ceil(SCALE)))) {
+            if w.camera == Some((presents, camera)) && slot.as_ref().is_some_and(|s| s.mask.as_ref().is_some_and(|mask| mask.size == target)) {
                 return Ok(w.lights == key);
             }
             if !trace || w.passes >= 2 {
@@ -919,7 +947,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 .collect();
             let mode = MODE.load(Relaxed);
             let (slots, fields) = slots(&viewed, mode);
-            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine] = tune();
+            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
@@ -933,11 +961,14 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
             if let Some(mask) = &masker.mask {
                 // The foliage's fields hold in cb2[0].yz the scale and offset
                 // that turn its distance off the traced surface into the part
-                // of the light given back; the others' give back none.
+                // of the light given back, and in cb2[0].w the shift from its
+                // pixel to its mask's texel; the others' give back none and
+                // read a texel per pixel.
                 let ramp = foliage_ramp.max(1.0e-3);
                 let mut foliage = fields;
                 foliage[0][1] = (1.0 / ramp).to_bits();
                 foliage[0][2] = (-foliage_off / ramp).to_bits();
+                foliage[0][3] = TRACE_SCALE.trailing_zeros();
                 for (buffer, fields) in mask.fields.iter().zip([fields, foliage]) {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
@@ -945,7 +976,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                     context.Unmap(buffer, 0);
                 }
             }
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, 0.0, 0.0], tlas)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, 0.0], tlas)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;

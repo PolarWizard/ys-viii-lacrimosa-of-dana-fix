@@ -40,10 +40,11 @@
 //! dynamically indexed registers, two temps more, `rM` and `rN`, and the
 //! `w` of `SV_Position`, the pixel's clip w, which DXVK gives as the
 //! reciprocal of Vulkan's `FragCoord.w`: its view depth. Before `loop` it
-//! loads the mask's texel at the pixel's position shifted down by `SHIFT`
-//! into `rM` (`ftoi`, `ushr`, `mov`, `ld`): two words of fields, the view
-//! depth of the surface traced there and the metres off that surface's
-//! plane per unit of depth in front of it. Their product with the depth
+//! loads the mask's texel at the pixel's position shifted down by
+//! `cb2[0].w` into `rM` (`ftoi`, `ushr`, `mov`, `ld`): two words of fields,
+//! and in the foliage's mask the view depth of the surface traced there and
+//! the metres off that surface's plane per unit of depth in front of it (a
+//! mask of two words reads z 0 and w 1). Their product with the depth
 //! between that surface and the pixel is how far the pixel stands off the
 //! surface; `rN.x = saturate(|off| * cb2[0].y + cb2[0].z)` is the part of
 //! the light the mask gives back to it. After the radius test it reads
@@ -90,10 +91,6 @@ const DCL_TEMPS: u32 = 0x68;
 
 /// `SV_Position`'s system-value name.
 const POSITION: u32 = 1;
-
-/// The mask holds one texel per `1 << SHIFT` pixels each way: the pixel
-/// position is shifted down by it.
-pub(super) const SHIFT: u32 = 0;
 
 /// One instruction: its opcode and the operand tokens that follow.
 fn op(code: u32, operands: &[u32]) -> Vec<u32> {
@@ -155,7 +152,7 @@ fn temp_component(t: &[u32]) -> Option<(u32, u32)> {
 pub(super) const FIELDS: u32 = 2;
 
 /// The shader with its light loop masked by a `uint` 2D texture at
-/// `t<slot>`, read at the pixel's position shifted down by `SHIFT`: light
+/// `t<slot>`, read at the pixel's position shifted down by `cb2[0].w`: light
 /// i's attenuation is scaled by the four bits of the texel's two words that
 /// `cb2[i].x` names, word (bit 5) and shift (bits 0-4), as fifteenths. None
 /// when the bytecode is not a container whose shader has the light loop
@@ -222,7 +219,7 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let declare_fields = op(DCL_CONSTANT_BUFFER | 1 << 11, &[0x0020_8e46, FIELDS, 64]);
     let load = [
         op(FTOI, &[dst(m, 0x3), [0x0010_1006 | 0x04 << 4, position]].concat()),
-        op(USHR, &[&dst(m, 0x3)[..], &swizzled(m, 0x04)[..], &[0x0000_4002, SHIFT, SHIFT, 0, 0]].concat()),
+        op(USHR, &[&dst(m, 0x3)[..], &swizzled(m, 0x04)[..], &field(3)[..]].concat()),
         op(MOV, &[&dst(m, 0xc)[..], &[0x0000_4002, 0, 0, 0, 0]].concat()),
         op(LD, &[dst(m, 0xf), swizzled(m, 0xe4), [0x0010_7006 | 0xe4 << 4, slot]].concat()),
         // rN.x = saturate(|(rM.z - v.w) * rM.w| * cb2[0].y + cb2[0].z)
