@@ -457,9 +457,11 @@ pub(super) fn sun_mask(presents: u32, camera: &[u32; 32]) -> Option<(vk::ImageVi
     MASKER.with(|m| m.try_borrow().ok()?.as_ref()?.mask.as_ref().map(|mask| (mask.image.view, mask.image.surface.lent())))
 }
 
-/// Switches the mode off, after an error.
+/// Switches the mode and the sun off, after an error: with either on,
+/// [`on`] holds and every draw would run the failed pass again.
 pub(super) fn off() {
     MODE.store(OFF, Relaxed);
+    SUN.store(false, Relaxed);
 }
 
 /// Whether the vertex shader at `index` of renderer `r`'s table is one the
@@ -727,9 +729,11 @@ impl Masker {
         if self.mask.as_ref().is_some_and(|m| m.size == size) {
             return Ok(());
         }
-        // DXVK does not see the passes, so they must be done before the mask goes.
+        // DXVK does not see the passes, so they must be done before the mask goes:
+        // its own, and the traced sun shadows', which read it with the sun on.
         self.settle(0)?;
         self.settle(1)?;
+        super::shadow::settle_all()?;
         if let Some(old) = self.mask.take() {
             unsafe {
                 self.device.destroy_image_view(old.image.view, None);
@@ -1462,7 +1466,8 @@ fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
     blockers
 }
 
-/// Logs an error of the mask pass and switches the point lights off.
+/// Logs an error of the mask pass and switches the point lights, and the sun
+/// on their path, off.
 pub(super) fn fail(e: &str) {
     log_error(&format!("rt: point lights off: {e}"));
     off();

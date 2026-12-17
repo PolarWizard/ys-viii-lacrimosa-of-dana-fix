@@ -515,7 +515,7 @@ thread_local! {
 #[cfg(feature = "dev-keys")]
 pub(super) fn settle_reading(slot: usize) -> Res<()> {
     MASKER.with(|m| {
-        let Ok(mut m) = m.try_borrow_mut() else { return Ok(()) };
+        let mut m = m.try_borrow_mut().map_err(|_| "shadow masker in use".to_string())?;
         let Some(masker) = m.as_mut() else { return Ok(()) };
         for i in 0..masker.slots.len() {
             if masker.slots[i].reads_point == Some(slot) {
@@ -530,19 +530,19 @@ pub(super) fn settle_reading(slot: usize) -> Res<()> {
 /// The trace scale while the point lights' pass traces the sun's scene
 /// shadows and this one only the shadow map's share of the casters the
 /// scene lacks: that share is soft, and at a cove and a canyon of map
-/// `mp1131` (7680 x 2160) 0.3 against 0.45 changes 0.05 to 0.15 % of the
-/// pixels by more than 8 levels while the pass takes 1.0 to 1.3 ms instead
-/// of 1.9 to 2.4.
+/// `mp1131` (7680 x 2160) 0.3 against 0.45 changes 0.03 to 0.12 % of the
+/// pixels by more than 8 levels while the pass takes about 1.0 to 1.2 ms
+/// instead of 2.0 to 2.4.
 #[cfg(feature = "dev-keys")]
 const FOREIGN_SCALE: f64 = 0.3;
 
 /// The sun's angular radius, in degrees, on the point lights' path. Their
 /// one ray per texel aims at a point of the disc that turns from texel to
-/// texel, and their filter spans 8 mm on the surface: at 0.5 degrees a
-/// palm 8 m over the sand at 20 to 30 m spreads 14 cm of grain that hides
-/// its fronds' leaflets, which the game's shadow map keeps; at 0.1 they
-/// show, as does a canopy's dapple, and the penumbra still widens with the
-/// blocker's distance.
+/// texel, and their filter spans 8 mm on the surface: at 0.5 degrees the
+/// palm shadows on the sand of a cove of map `mp1131`, 55 to 130 m from the
+/// eye, are grain that hides the fronds' leaflets, which the game's shadow
+/// map keeps; at 0.1 they show, as does a canopy's dapple 14 to 21 m off,
+/// and the penumbra still widens with the blocker's distance.
 #[cfg(feature = "dev-keys")]
 const POINT_SUN_RADIUS: f64 = 0.1;
 
@@ -746,8 +746,10 @@ struct Slot {
 
 /// The characters as a slot's pass traces them: the shadow pass's skinned
 /// draws, skinned into a bottom level of their own, and a top level holding
-/// it, built from the instance in `instance`. Only the slot's own passes
-/// trace them, so they are rebuilt once its last pass is done.
+/// it, built from the instance in `instance`. They are rebuilt once every
+/// pass that traces them is done: the slot's own, and, for the point
+/// lights' slots with the sun on their path, the traced sun shadows' passes
+/// that read them in place of their own, which `settle_reading` waits for.
 pub(super) struct Posed {
     pub(super) skins: Skins,
     pub(super) tlas: TopLevel,
@@ -765,7 +767,8 @@ impl Posed {
     /// Lays out `casters`, seen with `view`, for the slot's next pass: the
     /// device address of their groups, 0 without any.
     pub(super) fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
-        // The slot's last pass, the only other work that traces them, is done.
+        // Every pass that traces them is done: the slot's last, and those of
+        // the traced sun shadows that read a point lights' slot.
         let Some(address) = self.skins.prepare(d, accel, memory, casters, view, &|| Ok(()))? else { return Ok(0) };
         unsafe { (self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR).write(skin::instance(address)) };
         Ok(self.skins.groups())
