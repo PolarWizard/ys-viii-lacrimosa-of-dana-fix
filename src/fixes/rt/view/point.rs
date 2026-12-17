@@ -120,11 +120,15 @@ const PATCHED: [u64; 18] = [
     0xc1fa_dc3c_1ab8_fe22, // 00r_p
     0x24e3_aa74_c4fd_8879, // 00_p
 ];
+/// The BASIC ones of [`PATCHED`], whose lights start at cb0[7].
+const BASIC: [u64; 2] = [0xc1fa_dc3c_1ab8_fe22, 0x24e3_aa74_c4fd_8879];
 /// The texture slot the mask is read at, free in every lit model shader.
 const SLOT: u32 = 8;
-/// Their pixel cb0: the light count, a float, and the lights.
+/// Their pixel cb0: the light count, a float, and the lights, from cb0[10]
+/// in 3MAT and cb0[7] in BASIC.
 const COUNT: usize = 0x1c;
 const LIST: usize = 0xa0;
+const BASIC_LIST: usize = 0x70;
 const MAX_LIGHTS: usize = 64;
 /// The radius from which a light counts as a fill, left untraced in every
 /// mode but traced (1): the designers' broad lights that light caves
@@ -291,8 +295,8 @@ unsafe impl gpu::Plain for Params {}
 const _: () = assert!(size_of::<Params>() == 128);
 
 /// A pixel shader table entry's bytecode address and, if it is one of
-/// [`PATCHED`], its patched copy.
-type Seen = (usize, Option<ID3D11PixelShader>);
+/// [`PATCHED`], its patched copy and where its cb0's lights start.
+type Seen = (usize, Option<(ID3D11PixelShader, usize)>);
 /// The game's pixel shader, t8 view and cb2, put back after a draw.
 type Bound = (Option<ID3D11PixelShader>, Option<ID3D11ShaderResourceView>, Option<ID3D11Buffer>);
 
@@ -549,8 +553,9 @@ pub(super) unsafe fn release() {
 }
 
 /// The patched copy of the pixel shader at `index` of renderer `r`'s table,
-/// made the first time it is met with its bytecode.
-unsafe fn patched_shader(r: usize, index: i32, context: &ID3D11DeviceContext1) -> Option<ID3D11PixelShader> {
+/// made the first time it is met with its bytecode, and where its cb0's
+/// lights start.
+unsafe fn patched_shader(r: usize, index: i32, context: &ID3D11DeviceContext1) -> Option<(ID3D11PixelShader, usize)> {
     let entry = unsafe { read::<usize>(read::<usize>(r + 0x4098)) } + usize::try_from(index).ok()? * 0x48;
     let (code, size) = unsafe { (read::<usize>(entry + 0x38), read::<i32>(entry + 0x40)) };
     SHADERS.with(|s| {
@@ -574,7 +579,7 @@ unsafe fn patched_shader(r: usize, index: i32, context: &ID3D11DeviceContext1) -
                 Ok(()) => log(&format!("rt: point lights: pixel shader {name} ({:016x}) patched, {} bytes to {}", fnv(bytes), bytes.len(), patched.len())),
                 Err(e) => log_error(&format!("rt: point lights: CreatePixelShader for the patched {name}: {e}")),
             }
-            shader
+            shader.map(|shader| (shader, if BASIC.contains(&fnv(bytes)) { BASIC_LIST } else { LIST }))
         });
         s.insert(index, (code, shader.clone()));
         shader
@@ -588,17 +593,17 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
     unsafe {
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return Ok(()) };
-        let Some(patched) = patched_shader(r, read::<i32>(r + 0x1ed8), context) else { return Ok(()) };
+        let Some((patched, at)) = patched_shader(r, read::<i32>(r + 0x1ed8), context) else { return Ok(()) };
         let mut targets = [None, None];
         context.OMGetRenderTargets(Some(&mut targets), None);
         let [Some(colour), Some(_)] = &targets else { return Ok(()) };
         let vanilla = || WINDOW.with(|w| w.borrow_mut().vanilla += 1);
-        let Some((vs, ps)) = copies(context).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= LIST) else {
+        let Some((vs, ps)) = copies(context).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= at) else {
             vanilla();
             return Ok(());
         };
         let count = (f32::from_le_bytes(ps[COUNT..COUNT + 4].try_into().unwrap()) as usize).min(MAX_LIGHTS);
-        let Some(list) = ps.get(LIST..LIST + count * 32) else {
+        let Some(list) = ps.get(at..at + count * 32) else {
             vanilla();
             return Ok(());
         };
