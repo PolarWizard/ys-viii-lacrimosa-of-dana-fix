@@ -265,8 +265,10 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
 #ifdef SCENE_ELSEWHERE
         // Built with SCENE_ELSEWHERE, the point lights' pass traces the
         // scene's shadows, and this one keeps only the map's share of the
-        // casters the scene lacks, and of a character's own body.
-        return vec4(1.0, width, depth, 1.0);
+        // casters the scene lacks, and of a character's own body. A share
+        // of 2 marks the sample as the scene's, which the encode leaves to
+        // that pass's mask.
+        return vec4(1.0, width, depth, 2.0);
 #else
         return vec4(0.0, width, depth, 1.0);
 #endif

@@ -178,7 +178,7 @@
 //! as a light in slot 14 (the point lights then take the 14 nearest):
 //! toward the sun the shadow matrix of the last receiver drawn gives (the
 //! direction along which its UV holds, `sun_direction` in the sun's
-//! module), a disc of 0.1 degrees (`POINT_SUN_RADIUS` there), 10 km off.
+//! module), a point (`POINT_SUN_RADIUS` there, 0 degrees), 10 km off.
 //! It takes the same eye rays, trace, refinement and filter, but not the
 //! leaves' own (the sun's receivers are not foliage) while the point
 //! lights are off, is never
@@ -191,7 +191,8 @@
 //! lacks, and of a character's body on itself (at a scale of 0.3, and no
 //! ray where the map leaves a point lit), with the characters this
 //! pass skinned in place of its own, so they are skinned once a frame; its
-//! encode takes the lesser of that and slot 14.
+//! encode takes the lesser of that and slot 14, upsampling that share only
+//! from its samples the scene does not shadow.
 
 mod dxbc;
 

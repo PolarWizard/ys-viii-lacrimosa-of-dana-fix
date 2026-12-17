@@ -225,11 +225,13 @@ vec3 probeRay(uint k) {
 // on instances `passA` and `passB` (their meshes are opaque, so their hits
 // are committed before the shader sees them), and past the leaves nearer
 // than `leafReach` (a leaf's triangles come to the shader as candidates,
-// so those are never confirmed). With `any` the first
+// so those are never confirmed); with `culled`, past a one-sided leaf
+// whose front the ray meets, which has its back to the light: the game's
+// shadow pass culls it, so it casts nothing. With `any` the first
 // blocker found answers, unless it is a passed one; else the nearest.
 // `hit` is the blocker's instance id, triangle, custom index, and front
 // face (bit 0) and leaf (bit 1), and `t` its distance.
-bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint passA, uint passB, float leafReach, bool any, out uvec4 hit, out float t) {
+bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint passA, uint passB, float leafReach, bool culled, bool any, out uvec4 hit, out float t) {
     hit = uvec4(0u);
     t = 0.0;
     // A first any-hit query that meets a passed mesh adds one query.
@@ -239,7 +241,8 @@ bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint
         uint leaf = NONE;
         float leafT = 0.0;
         while (rayQueryProceedEXT(q)) {
-            if (rayQueryGetIntersectionTEXT(q, false) < leafReach) {
+            if (rayQueryGetIntersectionTEXT(q, false) < leafReach
+                || culled && Leaves(records).l[rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)].oneSided != 0u && rayQueryGetIntersectionFrontFaceEXT(q, false)) {
                 continue;
             }
             float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
@@ -285,7 +288,7 @@ void probe() {
     vec3 centre = d.light[2u * i].xyz;
     uvec4 hit;
     float t;
-    bool hits = blocked(centre, probeRay(k), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, 0.0, false, hit, t);
+    bool hits = blocked(centre, probeRay(k), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, 0.0, false, false, hit, t);
     met[k] = hits ? uvec4(hit.x + 1u, hit.z, floatBitsToUint(t), hit.w & 1u) : uvec4(0u);
     barrier();
     if (k != 0u) {
@@ -587,7 +590,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             float tMin = skip ? tune.w : 0.0;
             uint scenery = (groups() != uvec2(0u) ? STATIC_INSTANCES : SOLID_INSTANCES) | LEAF_INSTANCES;
             if (length_ > (skip ? 2.0 : 1.0) * tune.w) {
-                shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, scenery, body, mine, leaf && !plain ? d.pixels.w : 0.0, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
+                shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, scenery, body, mine, leaf && !plain ? d.pixels.w : 0.0, sun, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
                 uint group;
                 if (!shadowed && others(from, ray / length_, tMin, length_ - tune.w, character ? seen & ~CHARACTER : NONE, group, tHit)) {
                     shadowed = true;

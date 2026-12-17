@@ -40,8 +40,9 @@ const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
 const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
 /// The trace and the encode built with `SCENE_ELSEWHERE`, for the sun on
 /// the point lights' path: the trace keeps only the shadow map's share of
-/// the casters the scene lacks and of a character's own body, and the
-/// encode takes the scene's shadows from the point lights' mask.
+/// the casters the scene lacks and of a character's own body, marking the
+/// samples the scene shadows, and the encode takes the scene's shadows from
+/// the point lights' mask, upsampling only the unmarked samples.
 #[cfg(feature = "dev-keys")]
 const SUN_TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow_sun.spv");
 #[cfg(feature = "dev-keys")]
@@ -536,15 +537,19 @@ pub(super) fn settle_reading(slot: usize) -> Res<()> {
 #[cfg(feature = "dev-keys")]
 const FOREIGN_SCALE: f64 = 0.3;
 
-/// The sun's angular radius, in degrees, on the point lights' path. Their
-/// one ray per texel aims at a point of the disc that turns from texel to
-/// texel, and their filter spans 8 mm on the surface: at 0.5 degrees the
-/// palm shadows on the sand of a cove of map `mp1131`, 55 to 130 m from the
-/// eye, are grain that hides the fronds' leaflets, which the game's shadow
-/// map keeps; at 0.1 they show, as does a canopy's dapple 14 to 21 m off,
-/// and the penumbra still widens with the blocker's distance.
+/// The sun's angular radius, in degrees, on the point lights' path: none,
+/// every ray aimed at the disc's centre. Their one ray per texel aims at a
+/// point of the disc that turns from texel to texel, and their filter spans
+/// 8 mm on the surface, so a penumbra wider than a few pixels is drawn as
+/// grain. At 0.1 degrees, on the path of map `mp1116` by its first crystal,
+/// a leaf card 21.5 m up the sun ray from the ground 20 m from the eye
+/// casts its fronds' shadows as penumbrae 7.5 cm wide, wider than the
+/// fronds: a core line with specks on either side, where the game's shadow
+/// map draws clean stripes; at 0 they are clean stripes. A canopy's dapple
+/// 14 to 21 m off and the palm shadows on a cove's sand of map `mp1131`
+/// change by more than 8 levels on 0.6 % of the pixels or less.
 #[cfg(feature = "dev-keys")]
-const POINT_SUN_RADIUS: f64 = 0.1;
+const POINT_SUN_RADIUS: f64 = 0.0;
 
 /// Toward the sun in the view space of `scene_view`, by the shadow matrix of
 /// the last receiver drawn, and the tangent of its angular radius on the

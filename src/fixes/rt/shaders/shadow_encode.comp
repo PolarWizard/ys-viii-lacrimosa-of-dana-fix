@@ -48,7 +48,13 @@ layout(binding = 5, rgba16f) uniform readonly image2D down;
 // the target, whose slot 14 (bits 24 to 27 of y) is the sun's visibility
 // in fifteenths, traced from the scene. `down` then holds only the share
 // the shadow map leaves lit by casters the scene lacks, and the visibility
-// is the lesser of the two.
+// is the lesser of the two. A sample the scene shadows (share 2) is left out
+// of the upsampling, which takes the others' share, or 1 without any: the
+// sun mask is the answer there. Counted as lit, such a sample would lighten
+// the texels round it to which the point lights' pass leaves the sun whole,
+// as on a facet at a grazing angle to it, whose shadow is the map's answer
+// to this pass's samples there: along a crease between such facets and
+// ones the scene shadows, a line of light.
 layout(binding = 8, rg32ui) uniform readonly uimage2D sun;
 #endif
 
@@ -97,9 +103,19 @@ float visibility(vec2 pixel) {
             if (abs(t.b - zref) > 0.02 * zref + 0.05) {
                 w = 0.0;
             }
+#ifdef SCENE_ELSEWHERE
+            if (t.a > 1.0) {
+                w = 0.0;
+            }
+#endif
             sum += vec2(min(t.r, t.a), 1.0) * w;
         }
     }
+#ifdef SCENE_ELSEWHERE
+    if (sum.y == 0.0) {
+        return 1.0;
+    }
+#endif
     return sum.x / sum.y;
 }
 
