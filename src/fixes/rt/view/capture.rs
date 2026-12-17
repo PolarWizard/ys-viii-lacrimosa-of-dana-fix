@@ -547,9 +547,10 @@ unsafe fn matrices(context: &ID3D11DeviceContext1) -> Option<Matrices> {
     (!vanishing(&matrices[..16])).then_some(matrices)
 }
 
-/// Hands a skinned draw of the shadow pass to the sun shadows, which trace
-/// the characters at the pose the frame draws them in from these draws. The
-/// pass binds no colour target, so [`capture`] would drop it.
+/// Hands a skinned draw of the shadow pass to the sun shadows and the point
+/// lights, which trace the characters at the pose the frame draws them in
+/// from these draws. The pass binds no colour target, so [`capture`] would
+/// drop it.
 unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
     unsafe {
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;

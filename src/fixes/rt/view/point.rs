@@ -55,20 +55,30 @@
 //! see-through and cut-out surfaces, so the mask there is of what lies
 //! behind. The foliage reads a mask of its own, a texel per 2 x 2 pixels:
 //! where the eye's ray through the texel meets a solid leaf texel (by the
-//! leaf's alpha, as the shadow rays test it) before the surface, the
-//! visibility traced from that leaf, else the surface's, averaged over a
-//! gaussian of one texel among texels at its depth, with per texel the view
-//! depth of the leaf or surface and how far off its plane a unit of view
-//! depth in front of it lies, so the patched shader knows how far a pixel
-//! stands off what it reads; a foliage pixel takes the mask whole within
-//! `FOLIAGE_OFF` of it, and the game's light back over `FOLIAGE_RAMP`
-//! beyond. A leaf's own mesh never blocks it: at the Nameless Coast camp
-//! the tent's poles and leaf panels are one cut-out mesh of layered cards,
-//! and with its own cards blocking, the poles lost 18 % of their light
-//! (mean RGB 67/70/49; 80/82/54 passing them, as with the game's shader;
-//! 82/83/55 off), which the game lights whole. The ferns in the camp's card field
-//! then keep 34/40/25 of their 49/52/30, the field's other meshes shading
-//! them, where the ground's mask gave them 26/34/23. Where a leaf's ray
+//! leaf's alpha, as the shadow rays test it) before the surface, or passes
+//! between the solid texels of a leaf that the ray of a texel beside it
+//! meets (the one nearest the eye), the visibility traced from that leaf,
+//! averaged over a gaussian of one and a half texels among leaf texels
+//! within a tenth of its depth and 0.25 m; else the surface's, over one
+//! texel among texels at its depth; with per texel the view depth of the
+//! leaf or surface and how far off its plane a unit of view depth in front
+//! of it lies, so the patched shader knows how far a pixel stands off what
+//! it reads; a foliage pixel takes the mask whole within `FOLIAGE_OFF` of
+//! it, and the game's light back over `FOLIAGE_RAMP` beyond. A leaf turned
+//! from a light is traced as one facing it, the game lighting a card
+//! through it, and no leaf within `LEAF_REACH` of it blocks it. Traced as
+//! the surfaces are (a texel beside a leaf's reading the surface behind,
+//! metres back, a leaf turned from a light keeping it, a gaussian of one
+//! texel), the leaves of a flowering bush beside the Nameless Coast camp's
+//! tent showed specks of 2 to 5 pixels: 3.7 % of its pixels lit and 3.7 %
+//! dark against the 9 x 9 round them (in the share of the point lights'
+//! light left to a pixel, by more than 0.25), against 0.9 and 0.7 %, and
+//! a fern frond beside them 5.7 and 2.4 % against 0.3 and 1.6 %; a static
+//! camera over the swaying foliage and an idling character there changed
+//! 1.36 levels a frame (the game's picture 0.67) against 1.02. Most of that bush lies in the
+//! shadow of the warp crystal before it and of its own leaves, and the
+//! ferns of the camp's card field keep 33/40/28 of their 52/55/33 (mean
+//! RGB). Where a leaf's ray
 //! meets nothing solid, a blade of grass shares the light of the ground it
 //! grows from, read soft as it lies behind the blade along the view (per
 //! pixel, the ground's shadow edges lay as straight lines across the
@@ -102,8 +112,9 @@
 //! otherwise shadow its own light. A body need not be small: at Castaway
 //! Village a wall lamp's light is 0.26 m from a mesh of 3345 triangles and
 //! 7.8 m holding lamp and wall, which, taken as a blocker, shades the post
-//! below the lamp that the game lights. On a facet turned from the light,
-//! neither its own mesh nor anything within 1 m of the facet blocks it: the
+//! below the lamp that the game lights. On a static mesh's facet turned
+//! from the light, neither its own mesh nor anything within 1 m of the
+//! facet blocks it (a leaf's and a character's are below): the
 //! game shades by normals smoothed across facets, which still face the
 //! light there, so it already darkens the mesh's side away from the light,
 //! and a model may lay a second mesh just over the first (at the Nameless
@@ -197,7 +208,8 @@ const SHADER: &[u8] = include_bytes!("../shaders/point.spv");
 /// The pixel shaders patched, by the FNV-1 64 hash (offset basis 0) of
 /// their bytecode: the map's 3MAT family without the sun's shadow map,
 /// `23r_p`, `120r_p` to `150r_p`, and with it, `23_p`, `120_p` to `150_p`;
-/// the BASIC map shaders `00r_p` and `00_p`.
+/// the BASIC map shaders `00r_p` and `00_p`; the characters' toon shaders
+/// `15_p`, `15r_p`, `17_p` and `17r_p`.
 const PATCHED: [u64; 22] = [
     0x1a36_b24c_8cb5_1a4d, // 23r_p
     0x3b41_6260_42af_562e, // 120r_p
@@ -275,6 +287,17 @@ const REFINE_BELOW: f32 = 1.0e9;
 /// The corridor lights of mp6522m meet their walls at 2.04 m and the camp's
 /// campfire its nearest mesh at 1.9 to 2.0 m, beyond it.
 const LIGHT_REACH: f32 = 1.0;
+/// How far from a leaf no leaf blocks it: the game lays the cards of a
+/// plant or a thatch a few centimetres apart, of one mesh or several, and
+/// lights each whole. At the Nameless Coast camp a card of the tent's ridge
+/// garland lies 2.5 to 3 cm over the cap of a pole of the tent's other
+/// mesh. Farther leaves shade it as other meshes do, its own mesh's
+/// included: the tent's two back poles, part of its mesh, lie in its
+/// shadow from the campfire (mean R 20 and 24 against 35 and 39 with its
+/// own mesh never blocking, 79 and 71 in the game's picture), and a strip
+/// of its leaf panel lies in the shadow of its own mesh 26 to 31 cm before
+/// it.
+const LEAF_REACH: f32 = 0.25;
 /// The least share of a light at a point, `pow(1 - d / r, exponent)` times
 /// its strongest colour, that is traced there, in steps of the target's
 /// 8-bit colour; from it to twice it, a part of the texels that grows with
@@ -289,19 +312,18 @@ const LEAST_SHARE: f32 = 3.0 / 255.0;
 const RECORDS_FLAG: u32 = 1 << 8;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
-/// How far a foliage pixel may stand off the surface the mask was traced at,
-/// along that surface's normal, and still take its mask whole, and over how
-/// much farther the game's light comes back to it.
+/// How far a foliage pixel may stand off the leaf or surface its texel of
+/// the foliage's mask holds, along that one's normal, and still take its
+/// mask whole, and over how much farther the game's light comes back to it.
 ///
-/// At the Nameless Coast camp at night, with the mask whole at any distance,
-/// a flowering bush beside the tent, about 1 m tall, dropped to half its
-/// light (mean RGB 59.6/64.5/46.2 to 27.2/38.8/35.1 at 7680x2160): the
-/// ground behind it, whose mask it read, is shadowed by grass cards 0.01 to
-/// 0.21 m from it. With 0.3 and 0.3 it keeps 59.0/64.1/46.1, while the grass
-/// tufts by the stones and the ledge still darken with their ground. Foliage
-/// lower than that shares its ground's light, shadows its own field of cards
-/// casts there included: the ferns before the camp's boulder keep about half
-/// (26.2/33.9/22.7 against 48.8/51.9/30.0).
+/// It serves the foliage whose texel meets no solid leaf, such as the
+/// instanced grass the scene does not hold, which reads the surface behind
+/// it, metres back at a grazing view: within 0.3 m a blade shares its
+/// ground's light, beyond it a plant standing over shadowed ground keeps
+/// its own. With every foliage pixel reading the surface behind it (the
+/// harness's flag 2), a flowering bush about 1 m tall beside the Nameless
+/// Coast camp's tent, whose ground grass cards shadow from the campfire,
+/// keeps mean RGB 56.7/59.1/44.0 of its 59.9/61.2/44.8 at 7680x2160.
 const FOLIAGE_OFF: f32 = 0.3;
 const FOLIAGE_RAMP: f32 = 0.3;
 /// The cosine to a light down to which a facet turned from it is traced, 30
@@ -324,16 +346,17 @@ const LIGHTS_BYTES: usize = POSED + 16;
 /// light size, the filter's deviation, the light reach, the turned facets'
 /// cosine, the least share, flags (a number: bit 0 leaves the foliage the
 /// game's, bit 1 traces no leaf's or character's own surface and leaves the
-/// characters and the cut-out leaves the game's, bits 9 to 12 are
+/// characters and the cut-out leaves the game's, bits 9 to 12 and 14 are
 /// `point.comp`'s, the rest are ignored), the
 /// foliage's offset and ramp, the filter's least deviation, the deviation
-/// below which edges are traced per pixel and a hard edge's deviation, in
-/// place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE`,
-/// none, `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR`, `REFINE_BELOW` and `GRID`;
+/// below which edges are traced per pixel, a hard edge's deviation and how
+/// far from a leaf no leaf blocks it, in place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`,
+/// `TURNED`, `LEAST_SHARE`, none, `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR`,
+/// `REFINE_BELOW`, `GRID` and `LEAF_REACH`;
 /// whether the next mask pass logs its grid's records, and the pixel they
 /// centre on plus one (0 spreads them over the target).
 #[cfg(feature = "autotest")]
-pub static TEST_TUNE: [AtomicU32; 11] = [const { AtomicU32::new(u32::MAX) }; 11];
+pub static TEST_TUNE: [AtomicU32; 12] = [const { AtomicU32::new(u32::MAX) }; 12];
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
@@ -342,9 +365,10 @@ pub static TEST_RECORDS_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// The light size, the filter's deviation, the light reach, the turned
 /// facets' cosine, the least share, the harness's flags, the foliage's
 /// offset and ramp, the filter's least deviation, the deviation below which
-/// edges are traced per pixel and a hard edge's deviation.
-fn tune() -> [f32; 11] {
-    let built = [LIGHT_SIZE, SOFT, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP, FLOOR, REFINE_BELOW, GRID];
+/// edges are traced per pixel, a hard edge's deviation and how far from a
+/// leaf no leaf blocks it.
+fn tune() -> [f32; 12] {
+    let built = [LIGHT_SIZE, SOFT, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP, FLOOR, REFINE_BELOW, GRID, LEAF_REACH];
     #[cfg(feature = "autotest")]
     return std::array::from_fn(|i| Some(f32::from_bits(TEST_TUNE[i].load(Relaxed))).filter(|v| !v.is_nan()).unwrap_or(built[i]));
     #[cfg(not(feature = "autotest"))]
@@ -682,7 +706,8 @@ impl Masker {
     }
 
     /// Traces the mask by `params` with `lights` (eight floats each, in the
-    /// scene's space), their `slots` and the filter's `pixels`, and the shadow
+    /// scene's space), their `slots`, the filter's `pixels` and how far from a
+    /// leaf no leaf blocks it (the fourth of `pixels`), and the shadow
     /// pass's skinned draws `casters` skinned into the scene's space, the
     /// view space of `view`, in a submission of its own, after DXVK's work so
     /// far. Returns the CPU time of the flush and the submit.
@@ -1051,7 +1076,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 .collect();
             let mode = MODE.load(Relaxed);
             let (slots, fields) = slots(&viewed, mode);
-            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid] = tune();
+            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
@@ -1081,7 +1106,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 }
             }
             let casters = if own_surfaces() { super::shadow::casters(presents) } else { Vec::new() };
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, 0.0], tlas, &posed_view, casters)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;
@@ -1145,6 +1170,19 @@ pub fn after_main_pass(renderer: usize) {
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
     });
+    // Off, the characters the last passes traced would hold the game's
+    // buffers: let go of them once those passes are done.
+    if !on() {
+        MASKER.with(|m| {
+            let Ok(mut m) = m.try_borrow_mut() else { return };
+            let Some(masker) = m.as_mut() else { return };
+            for i in 0..masker.posed.len() {
+                if masker.settle(i).is_ok() {
+                    masker.posed[i].skins.release();
+                }
+            }
+        });
+    }
 }
 
 /// Whether the foliage's draws are drawn patched: but for the harness's
@@ -1257,10 +1295,12 @@ fn describe(_: usize, _: u32, _: bool) -> (String, Option<f32>) {
 
 /// Logs the harness's records of a mask pass, `words` as `point.comp`
 /// writes them: per grid sample its pixel, the eye's hit (instance id + 1,
+/// bit 16 set on a leaf, bit 15 on a character, whose group is below it;
 /// triangle, distance, facet normal) and per light in range its index, why
 /// it was kept or that it was blocked, the blocker (instance id + 1,
-/// triangle, custom index, front face, leaf) and the light's distance,
-/// radius, cosine to the facet and the blocker's distance. Returns the
+/// triangle, custom index, front face, leaf, character: then the group + 1
+/// in place of the instance) and the light's distance, radius, cosine to
+/// the facet and the blocker's distance. Returns the static and leaf
 /// blockers' custom indices and whether each is a leaf.
 fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
     let mut blockers = Vec::new();
@@ -1271,11 +1311,16 @@ fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
         if head[2] == 0 {
             continue;
         }
+        let seen = head[2] - 1;
+        let eye = match seen {
+            s if s & 0x1_0000 != 0 => format!("leaf instance {}", s & 0xffff),
+            s if s & 0x8000 != 0 => format!("character group {}", s & 0x7fff),
+            s => format!("instance {s}"),
+        };
         let mut line = format!(
-            "rt: point record at ({}, {}): eye instance {} triangle {} t {:.3} n ({:.3}, {:.3}, {:.3})",
+            "rt: point record at ({}, {}): eye {eye} triangle {} t {:.3} n ({:.3}, {:.3}, {:.3})",
             head[0] & 0xffff,
             head[1],
-            head[2] - 1,
             head[3],
             f(surface[0]),
             f(surface[1]),
@@ -1285,7 +1330,9 @@ fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
         for &[a, id, triangle, custom, distance, radius, cosine, t] in record.get(8..).unwrap_or(&[]).as_chunks::<8>().0.iter().take(count) {
             // Kept: 1 enclosed, 2 in no slot, 4 turned away, 8 too faint.
             let kept = (a >> 8) & 0xf;
-            let what = if a >> 12 & 1 != 0 {
+            let what = if a >> 12 & 1 != 0 && a >> 15 & 1 != 0 {
+                format!("blocked by character group {} at {:.3}", id.wrapping_sub(1), f(t))
+            } else if a >> 12 & 1 != 0 {
                 let leaf = a >> 14 & 1 != 0;
                 if !blockers.contains(&(custom, leaf)) {
                     blockers.push((custom, leaf));
@@ -1293,7 +1340,7 @@ fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
                 format!(
                     "blocked by instance {}{} triangle {triangle} custom {custom}{} {} at {:.3}",
                     id.wrapping_sub(1),
-                    if id.wrapping_sub(1) == head[2] - 1 { " (its own)" } else { "" },
+                    if id.wrapping_sub(1) == seen & 0xffff && seen & 0x8000 == 0 { " (its own)" } else { "" },
                     if leaf { " leaf" } else { "" },
                     if a >> 13 & 1 != 0 { "front" } else { "back" },
                     f(t)

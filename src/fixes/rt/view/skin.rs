@@ -3,8 +3,8 @@
 //! each frame a compute shader skins every captured skinned draw from its
 //! palette into one bottom-level acceleration structure, which is updated in
 //! place while the same meshes are drawn. The scene skins the main pass's
-//! draws; the sun shadows skin the shadow pass's in each of their two
-//! slots, each with a [`Skins`] of its own.
+//! draws; the sun shadows and the point lights each skin the shadow pass's
+//! in each of their two slots, each with a [`Skins`] of its own.
 //!
 //! # How it was found
 //!

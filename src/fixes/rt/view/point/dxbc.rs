@@ -29,10 +29,11 @@
 //! `if_nz` skips the light; the first `exp` after it leaves the light's
 //! attenuation, `pow(1 - d/r, e)`, in `rA`, which every term of the
 //! light's diffuse and specular share is then multiplied by (in `00_p`
-//! `rA` is not `rT`). Each declares `SV_Position` with x and y, but `15r_p`
-//! and `17r_p`, which hold it only in their input signature (ISGN, system
-//! value 1, after their seven inputs), uses t0 to t4 at most and only cb0,
-//! and uses no input in the patch's place. In the
+//! `rA` is not `rT`). Each uses t0 to t4 at most and only cb0, and no
+//! input in the patch's place. Each declares `SV_Position` with x and y but
+//! `15r_p` and `17r_p`, which hold it only in their input signature (ISGN,
+//! system value 1, after their other inputs: v7 in `15r_p`, v9 in
+//! `17r_p`). In the
 //! shadow-map variants (`00_p`, `23_p`, `120_p` to `150_p`) the shadow
 //! map's filter loop comes first but has `itof` after its `breakc`, so the
 //! pattern skips it.
@@ -46,11 +47,10 @@
 //! reciprocal of Vulkan's `FragCoord.w`: its view depth. Before `loop` it
 //! loads the mask's texel at the pixel's position shifted down by
 //! `cb2[0].w` into `rM` (`ftoi`, `ushr`, `mov`, `ld`): two words of fields,
-//! and in the foliage's mask the view depth of the surface traced there and
-//! the metres off that surface's plane per unit of depth in front of it (a
+//! and in the foliage's mask the view depth of the leaf or surface traced
+//! there and the metres off its plane per unit of depth in front of it (a
 //! mask of two words reads z 0 and w 1). Their product with the depth
-//! between that surface and the pixel is how far the pixel stands off the
-//! surface; `rN.x = saturate(|off| * cb2[0].y + cb2[0].z)` is the part of
+//! between it and the pixel is how far the pixel stands off it; `rN.x = saturate(|off| * cb2[0].y + cb2[0].z)` is the part of
 //! the light the mask gives back to it. After the radius test it reads
 //! light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the shift
 //! (bits 0-4) of its four bits, takes that word (`movc`), shifts and masks
