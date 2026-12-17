@@ -1,7 +1,8 @@
-//! Traced shadows for the game's point lights on the map's no-shadow 3MAT
+//! Traced shadows for the game's point lights on the map's 3MAT and BASIC
 //! surfaces, an experiment in builds with developer keys: the pixel shaders
-//! `23r_p`, `120r_p` and `125r_p` are drawn as copies patched to scale each
-//! light by its visibility in a per-pixel mask, and the mask is traced
+//! `23_p`, `120_p` to `150_p` and `00_p`, with the sun's shadow map and
+//! without it (`r`), are drawn as copies patched to scale each light by
+//! its visibility in a per-pixel mask, and the mask is traced
 //! before the first such draw of each frame. Numpad 3 steps through off,
 //! traced with the fill lights untraced, and a view of only the light the
 //! trace takes away.
@@ -18,22 +19,28 @@
 //! copies the whole list into every model draw's pixel cb0: the count as a
 //! float at +0x1c, then 32 bytes per light from +0xa0, view position and
 //! radius, colour times intensity and falloff exponent. So bit i of a mask
-//! means light i in every draw of a frame. The three shaders draw 86 to 98
-//! percent of the main pass's samples in the Dana-era Sanctuary Crypt rooms
-//! (23r_p) and 65 to 74 percent in Waterfall Grotto (120r_p and 125r_p), by
-//! a per-draw occlusion-query census; their vertex shader, `23r_vv` or
-//! `23ur_vv`, holds the world, view and projection matrices at the start of
-//! its cb0. The game has no depth prepass, and the main pass draws before
-//! the HBAO+ command, so the frame's depth is not there to trace from.
+//! means light i in every draw of a frame. By a per-draw occlusion-query
+//! census of the main pass's samples, the patched shaders draw 86 to 98
+//! percent in the Dana-era Sanctuary Crypt rooms (23r_p), 83 in Waterfall
+//! Grotto (120r_p, 125r_p), 92 in Castaway Village at night (150_p, 23_p)
+//! and 72 at the Nameless Coast camp at night (23_p, 150_p; the instanced
+//! grass, 00_p with `45_vv`, is most of the rest). Their vertex shaders,
+//! `23_vv`, `04_vv` and their `r` and `u` kin, hold the world, view and
+//! projection matrices at the start of their cb0. The game has no depth
+//! prepass, and the main pass draws before the HBAO+ command, so the
+//! frame's depth is not there to trace from.
 //!
 //! # Why it works
 //!
 //! The draw hook of the traced sun shadows calls [`before_draw`] and
-//! [`after_draw`] around each replayed draw, and the record hook copies the
-//! draws' cb0s. A main-pass draw (two targets bound) of a patched shader,
-//! by the FNV-1 hash of its bytecode, of a mesh the traced scene holds
-//! whole at the draw's world matrix (no instanced, see-through or cut-out
-//! draw, whose surface the eye's ray does not find), gets the patched copy
+//! [`after_draw`] around each replayed draw, before its own swap, which
+//! binds copies of the cb0s, and the record hook copies the draws' cb0s;
+//! the sun's swap of a shadow-map draw changes only its cb0s and shadow
+//! map, so both apply to one draw. A main-pass draw (two targets bound)
+//! of a patched shader, by the FNV-1 hash of its bytecode, of a mesh the
+//! traced scene holds whole at the draw's world matrix (no instanced,
+//! see-through or cut-out draw, whose surface the eye's ray does not find),
+//! gets the patched copy
 //! and the mask at t8 and the lights' fields at cb2, and all three are put
 //! back after it, so the game's state caches hold.
 //! Before the first such draw of a frame and camera, a Vulkan submission of
@@ -90,8 +97,29 @@ use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 const SHADER: &[u8] = include_bytes!("../shaders/point.spv");
 
 /// The pixel shaders patched, by the FNV-1 64 hash (offset basis 0) of
-/// their bytecode: `23r_p`, `120r_p`, `125r_p`.
-const PATCHED: [u64; 3] = [0x1a36_b24c_8cb5_1a4d, 0x3b41_6260_42af_562e, 0x5e05_ddbb_2690_ea1d];
+/// their bytecode: the map's 3MAT family without the sun's shadow map,
+/// `23r_p`, `120r_p` to `150r_p`, and with it, `23_p`, `120_p` to `150_p`;
+/// the BASIC map shaders `00r_p` and `00_p`.
+const PATCHED: [u64; 18] = [
+    0x1a36_b24c_8cb5_1a4d, // 23r_p
+    0x3b41_6260_42af_562e, // 120r_p
+    0x5e05_ddbb_2690_ea1d, // 125r_p
+    0x8e3d_2773_7312_12c1, // 130r_p
+    0x8bd7_0771_1f09_d93d, // 135r_p
+    0x1df3_50ce_a05f_3541, // 140r_p
+    0xae24_ec65_087a_1092, // 145r_p
+    0xfe50_7424_0680_dafc, // 150r_p
+    0x5b7c_da1b_0007_85b2, // 23_p
+    0x281c_d8c2_79b7_d07f, // 120_p
+    0x345d_0908_68ca_ecab, // 125_p
+    0xe136_ddd7_82ef_fcd9, // 130_p
+    0xefd5_0e10_3fcb_ec44, // 135_p
+    0x513f_e291_c86b_7e22, // 140_p
+    0xb88f_4a99_3521_ad90, // 145_p
+    0x2bb3_1cc4_d70c_46e1, // 150_p
+    0xc1fa_dc3c_1ab8_fe22, // 00r_p
+    0x24e3_aa74_c4fd_8879, // 00_p
+];
 /// The texture slot the mask is read at, free in every lit model shader.
 const SLOT: u32 = 8;
 /// Their pixel cb0: the light count, a float, and the lights.
@@ -179,7 +207,7 @@ pub(super) fn off() {
 pub(super) unsafe fn copies_vertex(r: usize, index: i32) -> bool {
     let Ok(index) = usize::try_from(index) else { return false };
     let name = unsafe { shader_name(r, index) };
-    name.starts_with(b"23r_vv.shd\0") || name.starts_with(b"23ur_vv.shd\0")
+    [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0"].iter().any(|n| name.starts_with(n))
 }
 
 /// FNV-1, 64-bit, from 0, as the shader hashes above are taken.

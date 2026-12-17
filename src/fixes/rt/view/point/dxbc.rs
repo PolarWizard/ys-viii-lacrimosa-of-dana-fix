@@ -6,10 +6,11 @@
 //! The game loads each shader from its `.shd` file, plain DXBC
 //! (`XLibShd_LoadShader` 0x140009f00 reads it into a `shaderbuf` buffer kept
 //! at table entry +0x38, its size at +0x40, and passes it unchanged to
-//! `ID3D11Device::CreatePixelShader`). The no-shadow map shaders `23r_p`,
-//! `120r_p` and `125r_p` are `ps_4_1` with one dynamically indexed cb0. Each
-//! loops over the frame's point lights, whose count is cb0 +0x1c and whose
-//! entries are two registers from cb0[10]:
+//! `ID3D11Device::CreatePixelShader`). The map shaders `23_p`, `120_p` to
+//! `150_p` (3MAT) and `00_p` (BASIC), with the sun's shadow map and without
+//! it (`r`), are `ps_4_1` with one dynamically indexed cb0. Each loops over
+//! the frame's point lights, whose count is cb0 +0x1c and whose entries are
+//! two registers from cb0[10] (cb0[7] in `00_p`):
 //!
 //! ```text
 //! loop
@@ -20,15 +21,17 @@
 //!   ge rT, dist, cb0[rI + 10].w
 //!   if_nz rT ; iadd ; mov ; continue ; endif
 //!   ...
-//!   add rT, -r.w, l(1) ; log rT, rT ; mul rT, rT, cb0[rI + 11].w ; exp rT, rT
+//!   add rA, -r.w, l(1) ; log rA, rA ; mul rA, rA, cb0[rI + 11].w ; exp rA, rA
 //! ```
 //!
 //! `rC` counts the lights; the `ge` is the radius test, after which
-//! `if_nz` skips the light; the `exp` leaves the light's attenuation,
-//! `pow(1 - d/r, e)`, in `rT`, which every term of the light's diffuse and
-//! specular share is then multiplied by. All three declare `SV_Position`
-//! with x and y, use t0 to t3 at most and only cb0, and use no input in the
-//! patch's place.
+//! `if_nz` skips the light; the first `exp` after it leaves the light's
+//! attenuation, `pow(1 - d/r, e)`, in `rA`, which every term of the
+//! light's diffuse and specular share is then multiplied by (in `00_p`
+//! `rA` is not `rT`). Each declares `SV_Position` with x and y, uses t0 to
+//! t4 at most and only cb0, and uses no input in the patch's place. The
+//! shadow map's filter loop in `00_p` comes first but has `itof` after its
+//! `breakc`, so the pattern skips it.
 //!
 //! # Why it works
 //!
@@ -39,7 +42,7 @@
 //! it reads light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the
 //! shift (bits 0-4) of its four bits, takes that word (`movc`), shifts and
 //! masks the field down and turns it into fifteenths, saturated, in `rM.w`;
-//! after the `exp` it multiplies `rT` by `rM.w`. A field of 15 is 1.0
+//! after that `exp` it multiplies `rA` by `rM.w`. A field of 15 is 1.0
 //! exactly, and a product by 1.0 is the factor itself, so where every field
 //! is 15 the shader computes what the game's does, bit for bit. Only the
 //! shader chunk, the container's sizes and offsets and its checksum change.
@@ -185,11 +188,10 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         let nz = branch[0] & (1 << 18) != 0;
         cb && nz && temp_component(&ge[1..]).is_some_and(|d| temp_component(&branch[1..]) == Some(d))
     })?;
-    let (_, ge) = at_op(test)?;
-    let (rt, ct) = temp_component(&ge[1..])?;
     let (rc, cc) = counter;
-    // The attenuation: the first `exp` into the test's component after it.
-    let attenuation = (test + 2..instructions.len()).find(|&n| at_op(n).is_some_and(|(c, e)| c == EXP && temp_component(&e[1..]) == Some((rt, ct))))?;
+    // The attenuation: the first `exp` after the test, into one component.
+    let attenuation = (test + 2..instructions.len()).find(|&n| at_op(n).is_some_and(|(c, _)| c == EXP))?;
+    let (rt, ct) = temp_component(&at_op(attenuation)?.1[1..])?;
     let constants = instructions.iter().rposition(|&(code, ..)| code == DCL_CONSTANT_BUFFER)?;
 
     let declare = op(DCL_RESOURCE | 3 << 11, &[0x0010_7000, slot, 0x4444]);

@@ -1728,15 +1728,16 @@ pub(super) fn install(module: &ModuleInfo) {
         if on() || point_on() {
             REPLAYED.store(true, Relaxed);
         }
-        if on() && let Err(e) = unsafe { before_draw(ctx.rbx as usize, ctx.rsi as usize) } {
-            log_error(&format!("rt: shadows off: {e}"));
-            off();
-        }
+        // First, while the game's cb0s are bound: the swap below binds copies.
         #[cfg(feature = "dev-keys")]
         if super::point::on()
             && let Err(e) = unsafe { super::point::before_draw(ctx.rbx as usize, ctx.rsi as usize, bound_copies) }
         {
             super::point::fail(&e);
+        }
+        if on() && let Err(e) = unsafe { before_draw(ctx.rbx as usize, ctx.rsi as usize) } {
+            log_error(&format!("rt: shadows off: {e}"));
+            off();
         }
     });
     let restore = hook_at(module, "rt (shadow restore)", after, |ctx| unsafe {
