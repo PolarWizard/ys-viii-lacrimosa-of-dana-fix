@@ -1,5 +1,5 @@
 //! Traced shadows for the game's point lights on the map's 3MAT and BASIC
-//! surfaces and its grass, an experiment in builds with developer keys: the
+//! surfaces and its foliage, an experiment in builds with developer keys: the
 //! pixel shaders `23_p`, `120_p` to `150_p` and `00_p`, with the sun's
 //! shadow map and without it (`r`), are drawn as copies patched to scale
 //! each light by its visibility in a per-pixel mask, and the mask is traced
@@ -26,7 +26,9 @@
 //! in the Dana-era Sanctuary Crypt rooms (23r_p), 83 in Waterfall Grotto
 //! (120r_p, 125r_p), 92 in Castaway Village at night (150_p, 23_p) and 72
 //! at the Nameless Coast camp at night (23_p, 150_p; most of the rest is
-//! 00_p's instanced grass, drawn with `45_vv`, and its cut-out leaves).
+//! 00_p's instanced foliage, drawn with `45_vv`, and its cut-out leaves).
+//! Family 45 draws all the instanced foliage: grass, flowers, ferns,
+//! bushes, the jungle's canopy cards and the group objects.
 //! Their vertex shaders, `23_vv`, `04_vv`, `45_vv` and their `r` and `u`
 //! kin, hold the world, view and projection matrices at the start of their
 //! cb0. The game has no depth
@@ -43,13 +45,20 @@
 //! a patched shader, by the FNV-1 hash of its bytecode, gets the patched
 //! copy, the mask at t8 and the lights' fields at cb2, all three put back
 //! after it so the game's state caches hold, if the traced scene holds its
-//! mesh whole at the draw's world matrix, or if it is grass. The eye's ray
-//! passes see-through and cut-out surfaces, so the mask at one is of what
-//! lies behind it: for a blade of grass the ground it grows from, whose
-//! light it should share; for a leaf card, such as the leaves over the
-//! camp's tent, a surface metres behind it in the tent's shadow, so those
-//! stay the game's. Before the first patched draw of a frame and camera
-//! that is not grass, a Vulkan submission of its own, after DXVK's work so
+//! mesh whole at the draw's world matrix, or if it is family 45's foliage.
+//! The eye's ray passes see-through and cut-out surfaces, so the mask at
+//! one is of what lies behind it. The mask also holds, per texel, the view
+//! depth of the surface traced and how far off that surface's plane a unit
+//! of view depth in front of it lies, so the patched shader knows how far a
+//! pixel stands off the surface whose visibility it reads; a foliage pixel
+//! takes the mask whole within `FOLIAGE_OFF` of it, and the game's light
+//! back over `FOLIAGE_RAMP` beyond. A blade of grass then shares the light
+//! of the ground it grows from, while a bush's upper leaves, a tree's
+//! canopy or a frond in front of a rock keep the game's light rather than
+//! the shadow of a surface behind them. A cut-out leaf card of the other
+//! families, such as the leaves over the camp's tent, stays the game's.
+//! Before the first patched draw of a frame and camera that is not
+//! foliage, a Vulkan submission of its own, after DXVK's work so
 //! far, traces the mask at half the target's resolution each way: from the
 //! eye through each 2 x 2 block's centre into the scene the last HBAO+
 //! command built (in that frame's view space, which the camera's change
@@ -108,7 +117,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_UINT;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_UINT;
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, wait};
@@ -185,9 +194,25 @@ const LIGHT_REACH: f32 = 1.0;
 /// the share traces it, so a shadow fades in where its light grows strong
 /// enough to show instead of stopping at an edge.
 const LEAST_SHARE: f32 = 3.0 / 255.0;
-/// `point.comp`'s flags: the grid's records are written; only the eye's
-/// rays are traced; every ray finds its nearest blocker.
+/// `point.comp`'s flag for the grid's records to be written. Its others,
+/// bit 9 (only the eye's rays are traced) and bit 10 (every ray finds its
+/// nearest blocker), the harness sets through its sixth tuning value.
 const RECORDS_FLAG: u32 = 1 << 8;
+/// How far a foliage pixel may stand off the surface the mask was traced at,
+/// along that surface's normal, and still take its mask whole, and over how
+/// much farther the game's light comes back to it.
+///
+/// At the Nameless Coast camp at night, with the mask whole at any distance,
+/// a flowering bush beside the tent, about 1 m tall, dropped to half its
+/// light (mean RGB 59.6/64.5/46.2 to 27.2/38.8/35.1 at 7680x2160): the
+/// ground behind it, whose mask it read, is shadowed by grass cards 0.01 to
+/// 0.21 m from it. With 0.3 and 0.3 it keeps 59.0/64.1/46.1, while the grass
+/// tufts by the stones and the ledge still darken with their ground. Foliage
+/// lower than that shares its ground's light, shadows its own field of cards
+/// casts there included: the ferns before the camp's boulder keep about half
+/// (26.2/33.9/22.7 against 48.8/51.9/30.0).
+const FOLIAGE_OFF: f32 = 0.3;
+const FOLIAGE_RAMP: f32 = 0.3;
 /// The cosine to a light down to which a facet turned from it is traced, 30
 /// degrees past edge-on: a smoothed normal that leans less than that off
 /// its facet faces away from the light beyond, where the game gives the
@@ -202,23 +227,25 @@ const PROBED: usize = 16 + 2 * MAX_LIGHTS * 16;
 const LIGHT_SLOTS: usize = PROBED + MAX_LIGHTS * 16;
 const LIGHTS_BYTES: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
 
-/// For the test harness: the light size, the blur, the light reach, the
-/// turned facets' cosine, the least share and `point.comp`'s flags from
-/// bit 9, with bit 0 for the grass left the game's (f32 bits) in place of
-/// `LIGHT_SIZE`, `BLUR`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE` and none, NaN keeping those; whether the next mask
-/// pass logs its grid's records, and the pixel they centre on plus one (0
-/// spreads them over the target).
+/// For the test harness, as f32 bits, NaN keeping the built-in value: the
+/// light size, the blur, the light reach, the turned facets' cosine, the
+/// least share, flags (a number: bit 0 leaves the foliage the game's, bits
+/// 9 and 10 are `point.comp`'s, the rest are ignored), and the foliage's
+/// offset and ramp, in place of `LIGHT_SIZE`, `BLUR`, `LIGHT_REACH`,
+/// `TURNED`, `LEAST_SHARE`, none, `FOLIAGE_OFF` and `FOLIAGE_RAMP`; whether
+/// the next mask pass logs its grid's records, and the pixel they centre on
+/// plus one (0 spreads them over the target).
 #[cfg(feature = "autotest")]
-pub static TEST_TUNE: [AtomicU32; 6] = [const { AtomicU32::new(u32::MAX) }; 6];
+pub static TEST_TUNE: [AtomicU32; 8] = [const { AtomicU32::new(u32::MAX) }; 8];
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// The light size, the blur, the light reach, the turned facets' cosine, the
-/// least share and the harness's flags.
-fn tune() -> [f32; 6] {
-    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0];
+/// least share, the harness's flags and the foliage's offset and ramp.
+fn tune() -> [f32; 8] {
+    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0, FOLIAGE_OFF, FOLIAGE_RAMP];
     #[cfg(feature = "autotest")]
     return std::array::from_fn(|i| Some(f32::from_bits(TEST_TUNE[i].load(Relaxed))).filter(|v| !v.is_nan()).unwrap_or(built[i]));
     #[cfg(not(feature = "autotest"))]
@@ -277,23 +304,24 @@ struct Window {
     target: Option<(usize, (u32, u32))>,
     swapped: u32,
     vanilla: u32,
-    /// Patched draws the scene does not hold whole, left the game's, and
-    /// the grass's draws drawn patched.
+    /// Patched draws the scene does not hold whole, left the game's.
     unheld: u32,
-    grass: u32,
+    /// The foliage's draws drawn patched.
+    foliage: u32,
     passes: u32,
     submit: Duration,
     logged: Option<Instant>,
 }
 
 /// The mask: a D3D11 texture the patched shaders read, written through its
-/// Vulkan image; the image the trace writes its slots' bits and depths to,
-/// which the filter reads; and the constant buffer of the lights' fields.
+/// Vulkan image; the image the trace writes its slots' bits, depths and
+/// slopes to, which the filter reads; and the constant buffers of the
+/// lights' fields, for the draws the scene holds whole and for the foliage.
 struct Mask {
     image: Image,
     srv: ID3D11ShaderResourceView,
     traced: Image,
-    fields: ID3D11Buffer,
+    fields: [ID3D11Buffer; 2],
     size: (u32, u32),
 }
 
@@ -485,8 +513,8 @@ impl Masker {
                 self.device.destroy_image_view(old.traced.view, None);
             }
         }
-        let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
-        let traced = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
+        let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let traced = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let mut srv = None;
         unsafe { device.CreateShaderResourceView(&image.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
         let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
@@ -497,9 +525,12 @@ impl Masker {
             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
             ..Default::default()
         };
-        let mut fields = None;
-        unsafe { device.CreateBuffer(&desc, None, Some(&mut fields)) }.map_err(|e| format!("CreateBuffer: {e}"))?;
-        let fields = fields.ok_or_else(|| "CreateBuffer gave no buffer".to_string())?;
+        let buffer = || {
+            let mut fields = None;
+            unsafe { device.CreateBuffer(&desc, None, Some(&mut fields)) }.map_err(|e| format!("CreateBuffer: {e}"))?;
+            fields.ok_or_else(|| "CreateBuffer gave no buffer".to_string())
+        };
+        let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
         self.mask = Some(Mask { image, srv, traced, fields, size });
         Ok(())
@@ -676,30 +707,30 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             return Ok(());
         };
         let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
-        // Only draws the scene holds whole, by mesh and world matrix, and the
-        // grass: the eye's ray finds no see-through surface, so the mask
-        // there is of what lies behind it. Behind a blade of grass, which the
-        // ray passes, that is the ground it grows from, whose light it takes;
-        // behind a cut-out leaf or a card it can be a surface far off or in
-        // its shadow, so those stay the game's.
+        // Only draws the scene holds whole, by mesh and world matrix, and
+        // family 45's foliage, whose patched shader takes the mask only near
+        // the surface it was traced at: the eye's ray finds no see-through
+        // surface, so the mask there is of what lies behind it. Behind a
+        // cut-out leaf of the other families it can be a surface far off or
+        // in its shadow, so those stay the game's.
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
         let whole = TRACER.with(|t| {
             let t = t.try_borrow();
             t.ok().and_then(|t| t.as_ref().map(|t| t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none())))
         }) == Some(true);
-        let grass = !whole && grass_patched() && super::capture::foliage(r);
-        if !whole && !grass {
+        let foliage = !whole && foliage_patched() && super::capture::foliage(r);
+        if !whole && !foliage {
             WINDOW.with(|w| w.borrow_mut().unheld += 1);
             return Ok(());
         }
-        // A grass draw does not trace the mask: it takes the frame's mask
+        // A foliage draw does not trace the mask: it takes the frame's mask
         // only where its constants hold the camera it was traced for.
         if !ensure_written(context, colour, &m, read::<u32>(r + PRESENTS), &ps[COUNT..COUNT + 4], list, whole)? {
             vanilla();
             return Ok(());
         }
-        let bound = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|mask| (mask.srv.clone(), mask.fields.clone()))));
+        let bound = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|mask| (mask.srv.clone(), mask.fields[usize::from(foliage)].clone()))));
         let Some((srv, fields)) = bound else { return Ok(()) };
         let mut shader = None;
         context.PSGetShader(&mut shader, None, None);
@@ -715,7 +746,7 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
         WINDOW.with(|w| {
             let w = &mut *w.borrow_mut();
             w.swapped += 1;
-            w.grass += u32::from(grass);
+            w.foliage += u32::from(foliage);
         });
         Ok(())
     }
@@ -822,11 +853,11 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 .collect();
             let mode = MODE.load(Relaxed);
             let (slots, fields) = slots(&viewed, mode);
-            let [size, blur, reach, turned, least, flags] = tune();
+            let [size, blur, reach, turned, least, flags, foliage_off, foliage_ramp] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
-                info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0xff), lights.len() as u32],
+                info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0x1ff), lights.len() as u32],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
                 tune: [size, blur, least, reach],
@@ -834,10 +865,19 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
             masker.ensure_mask(&device, target)?;
             if let Some(mask) = &masker.mask {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                context.Map(&mask.fields, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
-                std::ptr::write(mapped.pData as *mut [[u32; 4]; MAX_LIGHTS], fields);
-                context.Unmap(&mask.fields, 0);
+                // The foliage's fields hold in cb2[0].yz the scale and offset
+                // that turn its distance off the traced surface into the part
+                // of the light given back; the others' give back none.
+                let ramp = foliage_ramp.max(1.0e-3);
+                let mut foliage = fields;
+                foliage[0][1] = (1.0 / ramp).to_bits();
+                foliage[0][2] = (-foliage_off / ramp).to_bits();
+                for (buffer, fields) in mask.fields.iter().zip([fields, foliage]) {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+                    std::ptr::write(mapped.pData as *mut [[u32; 4]; MAX_LIGHTS], fields);
+                    context.Unmap(buffer, 0);
+                }
             }
             w.submit += masker.pass(vk_, params, &lights, &slots, tlas)?;
             w.passes += 1;
@@ -881,10 +921,10 @@ pub fn after_main_pass(renderer: usize) {
             let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched ({} of grass), {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (probe {:.3}, trace {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
+                "rt: point lights ({}): {} draws patched ({} of foliage), {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (probe {:.3}, trace {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
-                w.grass,
+                w.foliage,
                 w.vanilla + w.unheld,
                 w.unheld,
                 w.passes,
@@ -894,16 +934,16 @@ pub fn after_main_pass(renderer: usize) {
                 stages[2]
             ));
         }
-        (w.swapped, w.grass, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, Duration::ZERO);
+        (w.swapped, w.foliage, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, Duration::ZERO);
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
     });
 }
 
-/// Whether the grass's draws are drawn patched: but for the harness's flag
-/// 1.
-fn grass_patched() -> bool {
+/// Whether the foliage's draws are drawn patched: but for the harness's
+/// flag 1.
+fn foliage_patched() -> bool {
     tune()[5] as u32 & 1 == 0
 }
 

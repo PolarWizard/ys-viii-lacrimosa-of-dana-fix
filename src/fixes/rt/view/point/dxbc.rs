@@ -37,15 +37,24 @@
 //! # Why it works
 //!
 //! The patch declares `t<slot>` as a `uint` 2D texture, `cb2` as 64
-//! dynamically indexed registers and one temp more, `rM`. Before `loop` it
-//! loads the mask's two words at the pixel's position shifted down by
-//! `SHIFT` into `rM.xy` (`ftoi`, `ushr`, `mov`, `ld`). After the radius test
-//! it reads light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the
-//! shift (bits 0-4) of its four bits, takes that word (`movc`), shifts and
-//! masks the field down and turns it into fifteenths, saturated, in `rM.w`;
-//! after that `exp` it multiplies `rA` by `rM.w`. A field of 15 is 1.0
-//! exactly, and a product by 1.0 is the factor itself, so where every field
-//! is 15 the shader computes what the game's does, bit for bit. Only the
+//! dynamically indexed registers, two temps more, `rM` and `rN`, and the
+//! `w` of `SV_Position`, the pixel's clip w, which DXVK gives as the
+//! reciprocal of Vulkan's `FragCoord.w`: its view depth. Before `loop` it
+//! loads the mask's texel at the pixel's position shifted down by `SHIFT`
+//! into `rM` (`ftoi`, `ushr`, `mov`, `ld`): two words of fields, the view
+//! depth of the surface traced there and the metres off that surface's
+//! plane per unit of depth in front of it. Their product with the depth
+//! between that surface and the pixel is how far the pixel stands off the
+//! surface; `rN.x = saturate(|off| * cb2[0].y + cb2[0].z)` is the part of
+//! the light the mask gives back to it. After the radius test it reads
+//! light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the shift
+//! (bits 0-4) of its four bits, takes that word (`movc`), shifts and masks
+//! the field down and turns it into fifteenths, saturated, in `rM.w`, then
+//! moves it toward 1 by `rN.x` (`rM.w += (1 - rM.w) * rN.x`); after that
+//! `exp` it multiplies `rA` by `rM.w`. A field of 15 is 1.0 exactly, which
+//! the move keeps, and so is a field with `cb2[0].yz` zero, and a product
+//! by 1.0 is the factor itself, so where every field is 15 the shader
+//! computes what the game's does, bit for bit. Only the
 //! shader chunk, the container's sizes and offsets and its checksum change.
 //! The checksum is MD5's compression run over the bytes after it, with the
 //! last block padded DXBC's way (the bit count first in it, a final word of
@@ -70,6 +79,7 @@ const IGE: u32 = 0x21;
 const ISHL: u32 = 0x29;
 const LD: u32 = 0x2d;
 const LOOP: u32 = 0x30;
+const MAD: u32 = 0x32;
 const CUSTOMDATA: u32 = 0x35;
 const MOV: u32 = 0x36;
 const MOVC: u32 = 0x37;
@@ -105,6 +115,17 @@ fn one(r: u32, c: u32) -> [u32; 2] {
 /// A temp as source, swizzled.
 fn swizzled(r: u32, swizzle: u32) -> [u32; 2] {
     [0x0010_0006 | swizzle << 4, r]
+}
+
+/// An operand of one component `c` of a temp (`r`) or input (`v`) register,
+/// negated (`neg`) or its absolute value.
+fn modified(input: bool, r: u32, c: u32, neg: bool) -> [u32; 3] {
+    [0x8010_000a | u32::from(input) << 12 | c << 4, if neg { 0x41 } else { 0x81 }, r]
+}
+
+/// One component `c` of `cb<FIELDS>[0]`.
+fn field(c: u32) -> [u32; 3] {
+    [0x0020_800a | c << 4, FIELDS, 0]
 }
 
 /// A 32-bit immediate.
@@ -169,10 +190,11 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let temps = instructions.iter().position(|&(code, ..)| code == DCL_TEMPS)?;
     let (_, temps_tokens) = at_op(temps)?;
     let m = temps_tokens[1];
+    let rn = m + 1;
     let resources = instructions.iter().rposition(|&(code, ..)| code == DCL_RESOURCE).unwrap_or_else(|| temps.saturating_sub(1));
-    let position = instructions.iter().find_map(|&(code, start, len)| {
+    let (declared, position) = instructions.iter().enumerate().find_map(|(n, &(code, start, len))| {
         let t = &tokens[start..start + len];
-        (code == DCL_INPUT_PS_SIV && len == 4 && t[3] == POSITION && (t[1] >> 12) & 0xff == 1 && (t[1] >> 4) & 3 == 3).then(|| t[2])
+        (code == DCL_INPUT_PS_SIV && len == 4 && t[3] == POSITION && (t[1] >> 12) & 0xff == 1 && (t[1] >> 4) & 3 == 3).then(|| (n, t[2]))
     })?;
     // The light loop: loop, ige, breakc, ishl rI, rC, l(1); then its radius
     // test, a ge into one component whose second source is cb0, followed by
@@ -202,7 +224,11 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         op(FTOI, &[dst(m, 0x3), [0x0010_1006 | 0x04 << 4, position]].concat()),
         op(USHR, &[&dst(m, 0x3)[..], &swizzled(m, 0x04)[..], &[0x0000_4002, SHIFT, SHIFT, 0, 0]].concat()),
         op(MOV, &[&dst(m, 0xc)[..], &[0x0000_4002, 0, 0, 0, 0]].concat()),
-        op(LD, &[dst(m, 0x3), swizzled(m, 0xe4), [0x0010_7006 | 0xe4 << 4, slot]].concat()),
+        op(LD, &[dst(m, 0xf), swizzled(m, 0xe4), [0x0010_7006 | 0xe4 << 4, slot]].concat()),
+        // rN.x = saturate(|(rM.z - v.w) * rM.w| * cb2[0].y + cb2[0].z)
+        op(ADD, &[&dst(rn, 1)[..], &one(m, 2)[..], &modified(true, position, 3, true)[..]].concat()),
+        op(MUL, &[dst(rn, 1), one(rn, 0), one(m, 3)].concat()),
+        op(MAD | 1 << 13, &[&dst(rn, 1)[..], &modified(false, rn, 0, false)[..], &field(1)[..], &field(2)[..]].concat()),
     ]
     .concat();
     let visibility = [
@@ -215,6 +241,9 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         op(UTOF, &[dst(m, 8), one(m, 3)].concat()),
         // mul_sat by 1/15: 15 fifteenths round to 1.0 exactly once saturated.
         op(MUL | 1 << 13, &[dst(m, 8), one(m, 3), imm(0x3d88_8889)].concat()),
+        // rM.w += (1 - rM.w) * rN.x
+        op(ADD, &[&dst(m, 4)[..], &modified(false, m, 3, true)[..], &imm(0x3f80_0000)[..]].concat()),
+        op(MAD, &[dst(m, 8), one(m, 2), one(rn, 0), one(m, 3)].concat()),
     ]
     .concat();
     let scale = op(MUL, &[dst(rt, 1 << ct), one(rt, ct), one(m, 3)].concat());
@@ -225,7 +254,10 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
             out.extend_from_slice(&load);
         }
         if n == temps {
-            out.extend_from_slice(&[tokens[s], m + 1]);
+            out.extend_from_slice(&[tokens[s], m + 2]);
+        } else if n == declared {
+            // The position's w too.
+            out.extend_from_slice(&[tokens[s], tokens[s + 1] | 0x80, tokens[s + 2], tokens[s + 3]]);
         } else {
             out.extend_from_slice(&tokens[s..s + len]);
         }
