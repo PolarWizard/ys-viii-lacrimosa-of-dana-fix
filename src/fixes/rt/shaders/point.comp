@@ -13,20 +13,24 @@
 //
 // TRACE: a ray from the eye through the block's centre finds the scene's
 // static surface there, past the back faces the game culls and past the
-// characters; from it, one ray toward each light in a slot that is in range
-// and that the facet faces, aimed at a point of a sphere of radius tune.x
-// round the light that turns from texel to texel, finds whether the static,
-// skinned or leaf meshes block it within all but tune.w of its length. Each
-// slot's answer is one bit; the image holds them and the view depth.
-// A light enclosed by a mesh, turned away from the facet, or whose share at
-// the point is under the least step of the target's colour keeps its light.
+// characters; from it, one ray toward each light in a slot that is in
+// range, aimed at a point of a sphere of radius tune.x round the light that
+// turns from texel to texel, finds whether the static, skinned or leaf
+// meshes block it within all but tune.w of its length, passing the light's
+// body (the static mesh its probe met first, if within tune.w of it) and,
+// on a facet turned from the light, the facet's own mesh and anything
+// within tune.w of the facet. Each slot's answer is one bit; the image
+// holds them and the view depth. A light enclosed by a mesh, to which the
+// facet's cosine is eye.w or less, or whose share at the point is under
+// the least step of the target's colour keeps its light.
 // FILTER: each slot's visibility is the mean of the bits round the texel,
 // weighted by a gaussian of deviation tune.y texels and taken only from
 // texels at the texel's depth, rounded to fifteenths.
-// PROBE: one invocation per light casts PROBE_RAYS rays out of it first: a
-// light whose rays meet ENCLOSED back faces or more within PROBE_LENGTH
-// sits inside a mesh, such as a brazier's flame inside its bowl or a fill
-// behind a wall, and is left untraced.
+// PROBE: one invocation per light casts PROBE_RAYS rays out of it at the
+// static meshes first: a light whose rays meet ENCLOSED back faces or more
+// within PROBE_LENGTH sits inside a mesh, such as a brazier's flame inside
+// its bowl or a fill behind a wall, and is left untraced; the mesh met
+// nearest is the light's body if within tune.w.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const int STAGE = 0;
 const int TRACE = 0;
@@ -56,7 +60,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
 layout(push_constant) uniform Params {
     // NDC and depth of the camera drawing to the scene's space.
     mat4 unproject;
-    // The eye in the scene's space.
+    // The eye in the scene's space, and in w the cosine down to which a facet
+    // turned from a light is traced.
     vec4 eye;
     // The target's width and height, the mode (3 only the light the trace
     // takes away, 4 every light kept, else traced) and the lights' count.
@@ -87,30 +92,44 @@ const int GRID_X = 16;
 const int GRID_Y = 9;
 const uint RECORD_LIGHTS = 8u;
 const int LOCAL_STEP = 6;
+// No instance, for a ray that passes none; and how many hits on passed
+// instances a ray goes on past before it counts as open.
+const uint NONE = 0xffffffffu;
+const uint PASSES = 4u;
 
-// Whether the static, skinned or leaf meshes block the ray from `origin`
-// along `dir` before `tMax`, the leaves by their alpha. `hit` is the nearest
+// Whether the meshes of `instances` block the ray from `origin` along `dir`
+// between `tMin` and `tMax`, the leaves by their alpha, going on past hits
+// on instances `passA` and `passB` (their meshes are opaque, so their hits
+// are committed before the shader sees them). `hit` is the nearest
 // blocker's instance id, triangle, custom index and front face (1) or not
 // (0), and `t` its distance.
-bool blocked(vec3 origin, vec3 dir, float tMax, out uvec4 hit, out float t) {
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, SOLID_INSTANCES | LEAF_INSTANCES, origin, 0.0, dir, tMax);
-    while (rayQueryProceedEXT(q)) {
-        float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
-            rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false));
-        if (alpha >= LEAF_SOLID) {
-            rayQueryConfirmIntersectionEXT(q);
+bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint passA, uint passB, out uvec4 hit, out float t) {
+    hit = uvec4(0u);
+    t = 0.0;
+    for (uint k = 0u; k <= PASSES; k++) {
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, instances, origin, tMin, dir, tMax);
+        while (rayQueryProceedEXT(q)) {
+            float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
+                rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false));
+            if (alpha >= LEAF_SOLID) {
+                rayQueryConfirmIntersectionEXT(q);
+            }
         }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            return false;
+        }
+        t = rayQueryGetIntersectionTEXT(q, true);
+        hit = uvec4(uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)), rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u);
+        if (hit.x != passA && hit.x != passB) {
+            return true;
+        }
+        tMin = t + 1.0e-3;
     }
     hit = uvec4(0u);
     t = 0.0;
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-        return false;
-    }
-    t = rayQueryGetIntersectionTEXT(q, true);
-    hit = uvec4(uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)),
-        uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)), rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u);
-    return true;
+    return false;
 }
 
 void probe() {
@@ -129,7 +148,7 @@ void probe() {
         float phi = float(k) * 2.3999632;
         uvec4 hit;
         float t;
-        if (blocked(centre, vec3(r * cos(phi), y, r * sin(phi)), PROBE_LENGTH, hit, t)) {
+        if (blocked(centre, vec3(r * cos(phi), y, r * sin(phi)), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, hit, t)) {
             backs += hit.w == 0u ? 1u : 0u;
             fronts += hit.w;
             if (t < uintBitsToFloat(nearest.z)) {
@@ -188,6 +207,7 @@ uvec2 trace(ivec2 px, ivec2 size) {
         return uvec2(bits, 0u);
     }
     float t = rayQueryGetIntersectionTEXT(q, true);
+    uint seen = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     vec3 corner[3];
     rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, corner);
     vec3 n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
@@ -200,7 +220,7 @@ uvec2 trace(ivec2 px, ivec2 size) {
     Lights d = Lights(lights);
     if (record >= 0) {
         d.diag[record] = uvec4(uint(px.x * SCALE + SCALE / 2), uint(px.y * SCALE + SCALE / 2),
-            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)) + 1u, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)));
+            seen + 1u, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)));
         d.diag[record + 1] = floatBitsToUint(vec4(t, n));
     }
     // Interleaved gradient noise, which turns the point aimed at on each
@@ -218,10 +238,12 @@ uvec2 trace(ivec2 px, ivec2 size) {
             continue;
         }
         float cosine = dot(n, to) / max(distance, 1.0e-6);
-        float share = pow(max(1.0 - distance / l.w, 0.0), c.w) * max(c.x, max(c.y, c.z)) * cosine;
+        // Without the facet's cosine: the game shades by normals smoothed
+        // across facets, which can face a light more than the facet does.
+        float share = pow(max(1.0 - distance / l.w, 0.0), c.w) * max(c.x, max(c.y, c.z));
         // Kept: 1 enclosed, 2 in no slot, 4 turned away, 8 too faint.
         uint kept = ((enclosed[i >> 5u] & (1u << (i & 31u))) != 0u ? 1u : 0u) | (slot >= SLOTS - 1u ? 2u : 0u)
-            | (cosine <= 0.0 ? 4u : 0u) | (share < LEAST_SHARE ? 8u : 0u);
+            | (cosine <= eye.w ? 4u : 0u) | (share < LEAST_SHARE ? 8u : 0u);
         uvec4 hit = uvec4(0u);
         float tHit = 0.0;
         bool shadowed = false;
@@ -234,7 +256,17 @@ uvec2 trace(ivec2 px, ivec2 size) {
             vec3 aim = l.xyz + spread * (cos(turn) * side + sin(turn) * cross(axis, side));
             vec3 ray = aim - origin;
             float length_ = length(ray);
-            shadowed = length_ > tune.w && blocked(origin, ray / length_, length_ - tune.w, hit, tHit);
+            // The light's body: the static mesh it stands just off for its
+            // glow, such as a crystal, which does not shadow its own light.
+            uvec4 near = d.probed[i];
+            uint body = near.x != 0u && uintBitsToFloat(near.z) < tune.w ? near.x - 1u : NONE;
+            // A facet turned from the light is lit only through the smoothed
+            // normals: its own mesh, and what lies within tune.w of it, such
+            // as another mesh of its model laid over it, which the game
+            // shades the same way, do not shadow it.
+            bool turned = cosine <= 0.0;
+            shadowed = length_ > (turned ? 2.0 : 1.0) * tune.w
+                && blocked(origin, ray / length_, turned ? tune.w : 0.0, length_ - tune.w, SOLID_INSTANCES | LEAF_INSTANCES, body, turned ? seen : NONE, hit, tHit);
             if (shadowed) {
                 bits &= ~(1u << slot);
             }

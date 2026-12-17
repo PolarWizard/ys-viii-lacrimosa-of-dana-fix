@@ -57,10 +57,11 @@
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
 //!   traced with the fills untraced, only the light the trace takes away,
-//!   every light whole (`rt::view::point`). `ptune [size] [blur] [reach]`:
-//!   the radius of the sphere a light's rays aim at, the mask filter's
-//!   deviation in mask texels, and how far from the light nothing blocks it;
-//!   none, or a word that is not a number, keeps the built-in one.
+//!   every light whole (`rt::view::point`). `ptune [size] [blur] [reach]
+//!   [turned]`: the radius of the sphere a light's rays aim at, the mask
+//!   filter's deviation in mask texels, how far from the light nothing
+//!   blocks it, and the cosine down to which a facet turned from a light is
+//!   traced; none, or a word that is not a number, keeps the built-in one.
 //!   `precords [x y]`: the next mask pass logs a 16 x 9 grid of its
 //!   samples' lights and blockers, over the target or every 12 pixels around
 //!   (x, y), and what each light's probe met.

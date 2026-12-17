@@ -51,22 +51,32 @@
 //! into the scene the last HBAO+ command built (in that frame's view space,
 //! which the camera's change since is applied to), then toward a point of
 //! a 5 cm sphere round each light that turns from texel to texel, the light
-//! taken from the draw's own cb0 and moved into the scene's space; nothing
-//! within 1 m of the light blocks it, so the mesh a light stands just off
-//! for its glow does not shadow it. The lights nearest the eye take the
-//! mask's 15 slots of 4 bits, the fills (radius 50 or more) none but in
-//! the harness's traced-everything mode; a light in no slot reads the
-//! 16th, 15 (whole), or 0 in the debug view, which shows only what the
-//! trace takes away. A second dispatch averages each slot's bits over
-//! 5 x 5 texels by a gaussian of one texel's deviation, only from texels
-//! at the texel's own depth. A light
-//! that a 64-ray probe finds inside a mesh, 16 back faces or more within
-//! 4 m, is not traced, nor are lights the pixel's facet faces away from or
-//! lies outside of, and lights whose share there is under one step of the
-//! target's colour. The late passes of the frame, which share its camera,
-//! read the same mask, so one submission serves the frame. Later draws
-//! whose list differs from the one traced stay the game's. The scene is
-//! the last frame's, so a moving character's shadows lag a frame.
+//! taken from the draw's own cb0 and moved into the scene's space. Nothing
+//! within 1 m of the light blocks it, nor does its body, the static mesh
+//! its probe meets first if within that 1 m: the game sets a glow's light
+//! just off the mesh that glows, such as a warp crystal, which would
+//! otherwise shadow its own light. On a facet turned from the light,
+//! neither its own mesh nor anything within 1 m of the facet blocks it: the
+//! game shades by normals smoothed across facets, which still face the
+//! light there, so it already darkens the mesh's side away from the light,
+//! and a model may lay a second mesh just over the first (at the Nameless
+//! Coast camp a boulder facet turned 5 degrees from the campfire meets one
+//! 0.33 to 0.43 m along its ray), while other meshes shadow the facet as
+//! they do the facets beside it. The lights nearest the eye take the mask's
+//! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
+//! harness's traced-everything mode; a light in no slot reads the 16th, 15
+//! (whole), or 0 in the debug view, which shows only what the trace takes
+//! away. A second dispatch averages each slot's bits over 5 x 5 texels by a
+//! gaussian of one texel's deviation, only from texels at the texel's own
+//! depth. A light that a 64-ray probe finds inside a static mesh, 16 back
+//! faces or more within 4 m, is not traced, nor are lights the pixel lies
+//! outside of or whose facet is turned more than 30 degrees past edge-on
+//! from, and lights whose share there, taken without the facet's cosine, is
+//! under one step of the target's colour. The late passes of the frame,
+//! which share its camera, read the same mask, so one submission serves the
+//! frame. Later draws whose list differs from the one traced stay the
+//! game's. The scene is the last frame's, so a moving character's shadows
+//! lag a frame.
 
 mod dxbc;
 
@@ -145,14 +155,22 @@ const SLOTS: usize = 16;
 /// mask filter's gaussian deviation in mask texels.
 const LIGHT_SIZE: f32 = 0.05;
 const BLUR: f32 = 1.0;
-/// How far from a light nothing blocks it. The game sets a light a little
-/// off the glowing mesh it stands for: in Waterfall Grotto (mp7471) one sits
-/// 0.42 m behind a translucent crystal, which its probe meets with 27 front
-/// faces, and the rays from the rock beside it meet the crystal 0.6 to
-/// 0.9 m from the light; within this reach the crystal does not shadow its
-/// own glow. The corridor lights of mp6522m meet their walls at 2.04 m,
-/// beyond it.
+/// How far from a light nothing blocks it, how near its probe must meet a
+/// static mesh for that mesh to be the light's body, which never blocks it,
+/// and how far from a facet turned from the light nothing blocks it. The
+/// game sets a light a little off the glowing mesh it stands for: in
+/// Waterfall Grotto (mp7471) one sits 0.42 m behind a translucent crystal,
+/// which its probe meets with 27 front faces, and a warp crystal's light at
+/// the Nameless Coast camp (mp1105t2) 0.43 m from its crystal; rays from
+/// the ground round a warp crystal meet it more than 1 m from the light.
+/// The corridor lights of mp6522m meet their walls at 2.04 m and the camp's
+/// campfire its nearest mesh at 1.9 to 2.0 m, beyond it.
 const LIGHT_REACH: f32 = 1.0;
+/// The cosine to a light down to which a facet turned from it is traced, 30
+/// degrees past edge-on: a smoothed normal that leans less than that off
+/// its facet faces away from the light beyond, where the game gives the
+/// light no share and the bit changes nothing.
+const TURNED: f32 = -0.5;
 /// The harness's records: a grid of 16 x 9 samples, two words of header and
 /// two per light for up to eight lights each, after the lights, what their
 /// probes met and their slots.
@@ -162,20 +180,20 @@ const PROBED: usize = 16 + 2 * MAX_LIGHTS * 16;
 const LIGHT_SLOTS: usize = PROBED + MAX_LIGHTS * 16;
 const LIGHTS_BYTES: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
 
-/// For the test harness: the light size, the blur and the light reach (f32
-/// bits) in place of `LIGHT_SIZE`, `BLUR` and `LIGHT_REACH`, NaN keeping
-/// those; whether the next mask pass logs its grid's records, and the pixel
+/// For the test harness: the light size, the blur, the light reach and the
+/// turned facets' cosine (f32 bits) in place of `LIGHT_SIZE`, `BLUR`,
+/// `LIGHT_REACH` and `TURNED`, NaN keeping those; whether the next mask pass logs its grid's records, and the pixel
 /// they centre on plus one (0 spreads them over the target).
 #[cfg(feature = "autotest")]
-pub static TEST_TUNE: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
+pub static TEST_TUNE: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
-/// The light size, the blur and the light reach.
-fn tune() -> [f32; 3] {
-    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH];
+/// The light size, the blur, the light reach and the turned facets' cosine.
+fn tune() -> [f32; 4] {
+    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH, TURNED];
     #[cfg(feature = "autotest")]
     return std::array::from_fn(|i| Some(f32::from_bits(TEST_TUNE[i].load(Relaxed))).filter(|v| !v.is_nan()).unwrap_or(built[i]));
     #[cfg(not(feature = "autotest"))]
@@ -745,13 +763,14 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 .collect();
             let mode = MODE.load(Relaxed);
             let (slots, fields) = slots(&viewed, mode);
+            let [size, blur, reach, turned] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
-                eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, 0.0],
+                eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
                 info: [target.0, target.1, u32::from(mode), lights.len() as u32],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
-                tune: { let [g, s, reach] = tune(); [g, s, 0.0, reach] },
+                tune: [size, blur, 0.0, reach],
             };
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
             masker.ensure_mask(&device, target)?;
