@@ -173,6 +173,25 @@
 //! ground. Without the shadow pass's characters (its casters off), the
 //! static scene's skinned instance of the frame before stands in, and the
 //! characters stay the game's.
+//!
+//! Numpad 6, while the traced sun shadows are on, traces the sun here too,
+//! as a light in slot 14 (the point lights then take the 14 nearest):
+//! toward the sun the shadow matrix of the last receiver drawn gives (the
+//! direction along which its UV holds, `sun_direction` in the sun's
+//! module), a disc of 0.1 degrees (`POINT_SUN_RADIUS` there), 10 km off.
+//! It takes the same eye rays, trace, refinement and filter, but not the
+//! leaves' own (the sun's receivers are not foliage) while the point
+//! lights are off, is never
+//! probed or too faint, and a static facet whose cosine to it is under 0.1
+//! keeps it, as the game's shadow map answers for such a facet. The
+//! frame's first main-pass draw with its camera copied traces the mask
+//! (with no point light if that draw is not a patched one), and the sun's
+//! receivers drawn before it keep the game's shadow map. The sun's own
+//! pass then traces only the share of the shadow map's casters the scene
+//! lacks, and of a character's body on itself (at a scale of 0.3, and no
+//! ray where the map leaves a point lit), with the characters this
+//! pass skinned in place of its own, so they are skinned once a frame; its
+//! encode takes the lesser of that and slot 14.
 
 mod dxbc;
 
@@ -181,8 +200,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 #[cfg(feature = "autotest")]
-use std::sync::atomic::{AtomicBool, AtomicU32};
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -254,6 +273,11 @@ const TRACE_SCALE: u32 = 2;
 /// The mask's slots of four bits; the last, read by the lights traced in
 /// none, holds 15 (all the light), or 0 in the debug mode (3).
 const SLOTS: usize = 16;
+/// The slot the sun is traced in while [`SUN`] is on, the flag that tells
+/// the shader so, and how far away it stands (`SUN_FAR` in `point.comp`).
+const SUN_SLOT: u32 = 14;
+const SUN_FLAG: u32 = 1 << 15;
+const SUN_FAR: f32 = 1.0e4;
 /// The radius of the sphere each light's ray aims at a point of; the mask
 /// filter's gaussian deviation in metres on the surface's plane, its least
 /// deviation in pixels, and the deviation in pixels a hard edge already
@@ -393,7 +417,44 @@ pub static MODE: AtomicU8 = AtomicU8::new(OFF);
 /// constants copied: never without the draw hooks that put the game's
 /// shader and t8 back.
 pub fn on() -> bool {
-    MODE.load(Relaxed) != OFF && super::shadow::installed()
+    (MODE.load(Relaxed) != OFF || sun()) && super::shadow::installed()
+}
+
+/// The sun on this path, switched with Numpad 6 and by the harness: its
+/// shadows are traced in [`SUN_SLOT`] of the mask, and the traced sun
+/// shadows' encode takes them from there.
+pub static SUN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sun is traced here: [`SUN`], with the traced sun shadows on,
+/// whose receivers read it.
+pub(super) fn sun() -> bool {
+    SUN.load(Relaxed) && super::shadow::on()
+}
+
+/// The characters the last mask pass traced: their groups' device address
+/// (0 for none), their top level and the slot.
+pub(super) fn posed() -> Option<(vk::DeviceAddress, vk::AccelerationStructureKHR, usize)> {
+    MASKER.with(|m| {
+        let m = m.try_borrow().ok()?;
+        let m = m.as_ref()?;
+        let i = m.next ^ 1;
+        Some((m.groups[i], m.posed[i].tlas.structure, i))
+    })
+}
+
+/// Whether the characters the last mask pass traced hold a draw of `mesh`
+/// with the world matrix `world`.
+pub(super) fn holds(mesh: MeshKey, world: &[f32]) -> bool {
+    MASKER.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().map(|m| m.posed[m.next ^ 1].skins.holds(mesh, world)))).unwrap_or(false)
+}
+
+/// The mask's image and its DXVK surface, if this frame's mask for
+/// `camera`, at Present count `presents`, holds the sun.
+pub(super) fn sun_mask(presents: u32, camera: &[u32; 32]) -> Option<(vk::ImageView, super::super::Lent)> {
+    if !WINDOW.with(|w| w.borrow().sun && w.borrow().camera == Some((presents, *camera))) {
+        return None;
+    }
+    MASKER.with(|m| m.try_borrow().ok()?.as_ref()?.mask.as_ref().map(|mask| (mask.image.view, mask.image.surface.lent())))
 }
 
 /// Switches the mode off, after an error.
@@ -426,6 +487,8 @@ struct Window {
     /// count and list it was traced with.
     camera: Option<(u32, [u32; 32])>,
     lights: Vec<u8>,
+    /// Whether that mask holds the sun in `SUN_SLOT`.
+    sun: bool,
     target: Option<(usize, (u32, u32))>,
     swapped: u32,
     vanilla: u32,
@@ -494,6 +557,8 @@ struct Masker {
     /// lights' count.
     records: [bool; 2],
     count: [usize; 2],
+    /// Per slot, the device address of its characters' groups, 0 for none.
+    groups: [vk::DeviceAddress; 2],
     /// The last records pass's lights, what their probes met, their slots
     /// and its records, logged at the next HBAO+ command, where the scene
     /// can name the meshes.
@@ -614,6 +679,7 @@ impl Masker {
             enclosed: 0,
             records: [false; 2],
             count: [0; 2],
+            groups: [0; 2],
             taken: None,
         })
     }
@@ -726,7 +792,10 @@ impl Masker {
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
+        // The sun's pass may trace this slot's characters too.
+        super::shadow::settle_reading(i)?;
         let groups = self.posed[i].prepare(&self.device, &self.accel, &self.memory, casters, view)?;
+        self.groups[i] = groups;
         let buffer = &self.lights[i];
         unsafe {
             std::ptr::write_bytes(buffer.mapped as *mut u8, 0, 16);
@@ -907,10 +976,24 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
     unsafe {
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return Ok(()) };
-        let Some((patched, at)) = patched_shader(r, read::<i32>(r + 0x1ed8), context) else { return Ok(()) };
+        let patched = patched_shader(r, read::<i32>(r + 0x1ed8), context).filter(|_| MODE.load(Relaxed) != OFF);
+        if patched.is_none() && !sun() {
+            return Ok(());
+        }
         let mut targets = [None, None];
         context.OMGetRenderTargets(Some(&mut targets), None);
         let [Some(colour), Some(_)] = &targets else { return Ok(()) };
+        // The sun alone: the frame's first main-pass draw with its camera
+        // copied traces the mask, with no point light, before the sun's
+        // receivers read it.
+        // shortcut: a frame whose first such draw is not a patched one traces no point light, so its point lights stay the game's; trace again at the first patched draw if both are wanted.
+        let Some((patched, at)) = patched else {
+            if let Some((vs, _)) = copies(context).filter(|(vs, _)| vs.len() >= 192) {
+                let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
+                ensure_written(context, colour, &m, read::<u32>(r + PRESENTS), &[0; 4], &[], true)?;
+            }
+            return Ok(());
+        };
         let vanilla = || WINDOW.with(|w| w.borrow_mut().vanilla += 1);
         let Some((vs, ps)) = copies(context).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= at) else {
             vanilla();
@@ -996,8 +1079,9 @@ fn transform(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
 /// the word (bit 5) and the shift (bits 0-4) of its four bits. The lights
 /// that may be traced, in every mode but traced (1) those under
 /// `FILL_RADIUS`, take the slots nearest the eye first, the nearest point
-/// of their reach; the rest share the last slot.
-fn slots(list: &[[f32; 8]], mode: u8) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
+/// of their reach, all but [`SUN_SLOT`] with the `sun`; the rest share the
+/// last slot.
+fn slots(list: &[[f32; 8]], mode: u8, sun: bool) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
     let mut order: Vec<(f32, usize)> = list
         .iter()
         .enumerate()
@@ -1006,7 +1090,7 @@ fn slots(list: &[[f32; 8]], mode: u8) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGH
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut slots = [(SLOTS - 1) as u32; MAX_LIGHTS];
-    for (slot, &(_, i)) in order.iter().take(SLOTS - 1).enumerate() {
+    for (slot, &(_, i)) in order.iter().take(SLOTS - 1 - usize::from(sun)).enumerate() {
         if let Some(s) = slots.get_mut(i) {
             *s = slot as u32;
         }
@@ -1067,7 +1151,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
             let eye = transform([0.0; 3], &to_scene);
             let viewed: Vec<[f32; 8]> =
                 list.as_chunks::<32>().0.iter().map(|l| std::array::from_fn(|i| f32::from_le_bytes(l[i * 4..i * 4 + 4].try_into().unwrap()))).collect();
-            let lights: Vec<[f32; 8]> = viewed
+            let mut lights: Vec<[f32; 8]> = viewed
                 .iter()
                 .map(|f| {
                     let p = transform([f[0], f[1], f[2]].map(f64::from), &to_scene);
@@ -1075,12 +1159,27 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 })
                 .collect();
             let mode = MODE.load(Relaxed);
-            let (slots, fields) = slots(&viewed, mode);
+            // The sun: toward it and the tangent of its angular radius, after
+            // the point lights, the last of which it takes the place of when
+            // they fill the list.
+            let toward = if sun() { super::shadow::toward_sun(&posed_view) } else { None };
+            let (mut slots, fields) = slots(&viewed, mode, toward.is_some());
+            if let Some((dir, tan)) = toward {
+                let at = lights.len().min(MAX_LIGHTS - 1);
+                lights.truncate(at);
+                lights.push([dir[0], dir[1], dir[2], -2.0 * SUN_FAR, tan, 0.0, 0.0, 0.0]);
+                slots[at] = SUN_SLOT;
+            }
             let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
-                info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0x1ff) | if own_surfaces() { 0 } else { NO_LEAVES }, lights.len() as u32],
+                info: [
+                    target.0,
+                    target.1,
+                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if own_surfaces() && mode != OFF { 0 } else { NO_LEAVES } | if toward.is_some() { SUN_FLAG } else { 0 },
+                    lights.len() as u32,
+                ],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
                 tune: [size, soft, least, reach],
@@ -1110,6 +1209,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;
+            w.sun = toward.is_some();
             Ok(true)
         })
     })
@@ -1119,11 +1219,16 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
 /// polls Numpad 3, logs the tallies once a summary period and lets the next
 /// frame trace its mask.
 pub fn after_main_pass(renderer: usize) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD3;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD3, VK_NUMPAD6};
 
     use crate::fixes::window::DevKey;
 
     static KEY: DevKey = DevKey::new(VK_NUMPAD3);
+    static SUN_KEY: DevKey = DevKey::new(VK_NUMPAD6);
+    if SUN_KEY.pressed() {
+        let on = !SUN.fetch_xor(true, Relaxed);
+        log(&format!("rt: sun shadows (Numpad 6): {}", if on { "traced with the point lights' mask" } else { "the traced sun shadows' own" }));
+    }
     if KEY.pressed() {
         let next = KEYED.iter().position(|&m| m == MODE.load(Relaxed)).map_or(0, |i| (i + 1) % KEYED.len());
         let mode = KEYED.get(next).copied().unwrap_or(OFF);

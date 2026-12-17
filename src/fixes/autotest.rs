@@ -57,7 +57,9 @@
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
 //!   traced with the fills untraced, only the light the trace takes away,
-//!   every light whole (`rt::view::point`). `ptune [size] [soft] [reach]
+//!   every light whole (`rt::view::point`). `psun 0|1`: the sun's shadows
+//!   from the point lights' mask (1) or the traced sun shadows' own (0), as
+//!   Numpad 6 switches them. `ptune [size] [soft] [reach]
 //!   [turned] [least] [flags] [off] [ramp] [floor] [refine] [grid] [leaf]`: the
 //!   radius of the sphere a light's rays aim at, the mask filter's deviation
 //!   in metres on the surface, how far from the light nothing blocks it, the cosine
@@ -933,6 +935,7 @@ fn execute(line: &str, shots: &Path) {
         }
         "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "plight" => super::rt::view::point::MODE.store(arg(0, 0).clamp(0, 4) as u8, Relaxed),
+        "psun" => super::rt::view::point::SUN.store(arg(0, 1) != 0, Relaxed),
         "ptune" => {
             for (i, test) in super::rt::view::point::TEST_TUNE.iter().enumerate() {
                 test.store(args.get(i).and_then(|s| s.parse::<f32>().ok()).map_or(u32::MAX, f32::to_bits), Relaxed);

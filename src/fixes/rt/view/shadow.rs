@@ -38,6 +38,14 @@ use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, loc
 const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
 const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
 const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
+/// The trace and the encode built with `SCENE_ELSEWHERE`, for the sun on
+/// the point lights' path: the trace keeps only the shadow map's share of
+/// the casters the scene lacks and of a character's own body, and the
+/// encode takes the scene's shadows from the point lights' mask.
+#[cfg(feature = "dev-keys")]
+const SUN_TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow_sun.spv");
+#[cfg(feature = "dev-keys")]
+const SUN_ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode_sun.spv");
 
 /// Timestamps per mask pass: its start and the end of each of its five parts.
 const STAMPS: u32 = 6;
@@ -204,6 +212,10 @@ fn trace_scale() -> f64 {
     #[cfg(feature = "autotest")]
     if let Some(scale) = tested(&TEST_SCALE) {
         return scale;
+    }
+    #[cfg(feature = "dev-keys")]
+    if super::point::sun() {
+        return FOREIGN_SCALE;
     }
     TRACE_SCALE
 }
@@ -492,6 +504,61 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
     Some(d.map(|x| -x * deeper.signum() / length))
 }
 
+#[cfg(feature = "dev-keys")]
+thread_local! {
+    /// The shadow matrix of the last receiver drawn.
+    static SUN_MATRIX: std::cell::Cell<Option<[f32; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Waits for the passes in flight that trace the characters of the point
+/// lights' slot `slot`, before that slot lays them out again.
+#[cfg(feature = "dev-keys")]
+pub(super) fn settle_reading(slot: usize) -> Res<()> {
+    MASKER.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else { return Ok(()) };
+        let Some(masker) = m.as_mut() else { return Ok(()) };
+        for i in 0..masker.slots.len() {
+            if masker.slots[i].reads_point == Some(slot) {
+                masker.settle(i)?;
+                masker.slots[i].reads_point = None;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The trace scale while the point lights' pass traces the sun's scene
+/// shadows and this one only the shadow map's share of the casters the
+/// scene lacks: that share is soft, and at a cove and a canyon of map
+/// `mp1131` (7680 x 2160) 0.3 against 0.45 changes 0.05 to 0.15 % of the
+/// pixels by more than 8 levels while the pass takes 1.0 to 1.3 ms instead
+/// of 1.9 to 2.4.
+#[cfg(feature = "dev-keys")]
+const FOREIGN_SCALE: f64 = 0.3;
+
+/// The sun's angular radius, in degrees, on the point lights' path. Their
+/// one ray per texel aims at a point of the disc that turns from texel to
+/// texel, and their filter spans 8 mm on the surface: at 0.5 degrees a
+/// palm 8 m over the sand at 20 to 30 m spreads 14 cm of grain that hides
+/// its fronds' leaflets, which the game's shadow map keeps; at 0.1 they
+/// show, as does a canopy's dapple, and the penumbra still widens with the
+/// blocker's distance.
+#[cfg(feature = "dev-keys")]
+const POINT_SUN_RADIUS: f64 = 0.1;
+
+/// Toward the sun in the view space of `scene_view`, by the shadow matrix of
+/// the last receiver drawn, and the tangent of its angular radius on the
+/// point lights' path (the harness's `shsoft` radius, if it set another).
+#[cfg(feature = "dev-keys")]
+pub(super) fn toward_sun(scene_view: &[f32; 16]) -> Option<([f32; 3], f32)> {
+    let sun = sun_direction(&wide(&SUN_MATRIX.with(std::cell::Cell::get)?))?;
+    let scene_view = wide(scene_view);
+    let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
+    let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let radius = if sun_radius() == SOFT_RADIUS { POINT_SUN_RADIUS } else { sun_radius() };
+    (length > 0.0).then(|| (light.map(|x| (x / length) as f32), radius.to_radians().tan() as f32))
+}
+
 /// The traced mask's push constants for a draw's `view`, `projection` and
 /// `shadow` matrices, its shadow `filter` value and a target of `target`
 /// pixels, with the scene built in `scene_view`'s view space. Worked out in
@@ -628,6 +695,20 @@ struct Masker {
     /// The trace, the blur across and down, the encode, and the blur across
     /// and down that also spreads the characters' samples.
     pipelines: [vk::Pipeline; 6],
+    /// The `SCENE_ELSEWHERE` trace and encode, swapped with those in
+    /// `pipelines` while `swapped`; the point lights' mask and its surface
+    /// for the next pass, if it takes the sun from there.
+    #[cfg(feature = "dev-keys")]
+    sun_pipelines: [vk::Pipeline; 2],
+    #[cfg(feature = "dev-keys")]
+    swapped: bool,
+    #[cfg(feature = "dev-keys")]
+    sun: Option<(vk::ImageView, super::super::Lent)>,
+    /// With the sun on the point lights' path, the characters their pass of
+    /// the frame traced: their groups' device address, top level and slot,
+    /// which the next pass traces in place of its own.
+    #[cfg(feature = "dev-keys")]
+    shared: Option<(vk::DeviceAddress, vk::AccelerationStructureKHR, usize)>,
     /// Two submissions' worth, used in turn, so the second pass between two
     /// HBAO+ commands does not wait for the first.
     slots: [Slot; 2],
@@ -657,6 +738,10 @@ struct Slot {
     /// not see the pass.
     shadow_view: Option<(vk::ImageView, ID3D11Texture2D)>,
     posed: Posed,
+    /// The point lights' slot whose characters the pass in flight traced in
+    /// place of `posed`.
+    #[cfg(feature = "dev-keys")]
+    reads_point: Option<usize>,
 }
 
 /// The characters as a slot's pass traces them: the shadow pass's skinned
@@ -790,10 +875,15 @@ impl Masker {
             binding(6, T::STORAGE_IMAGE),
             binding(7, T::ACCELERATION_STRUCTURE_KHR),
         ];
+        // Binding 8 the point lights' mask, for the sun on their path.
+        #[cfg(feature = "dev-keys")]
+        let bindings = [bindings.as_slice(), &[binding(8, T::STORAGE_IMAGE)]].concat();
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
         let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 8), (T::STORAGE_IMAGE, 20), (T::COMBINED_IMAGE_SAMPLER, 4)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
+        #[cfg(feature = "dev-keys")]
+        let pool_sizes = pool_sizes.map(|size| vk::DescriptorPoolSize { descriptor_count: size.descriptor_count + if size.ty == T::STORAGE_IMAGE { 4 } else { 0 }, ..size });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
         let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 4])) }
@@ -818,6 +908,8 @@ impl Masker {
             pipeline(BLUR_SHADER, 0, 1)?,
             pipeline(BLUR_SHADER, 1, 1)?,
         ];
+        #[cfg(feature = "dev-keys")]
+        let sun_pipelines = [pipeline(SUN_TRACE_SHADER, 0, 0)?, pipeline(SUN_ENCODE_SHADER, 0, 0)?];
         let command_pool = unsafe {
             d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
@@ -829,7 +921,16 @@ impl Masker {
             .map_err(err("shadow command buffer"))?;
         let slot = |i: usize| -> Res<Slot> {
             let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("shadow fence"))?;
-            Ok(Slot { sets: [sets[2 * i], sets[2 * i + 1]], cmd: cmds[i], fence, in_flight: false, shadow_view: None, posed: Posed::new(d, accel, &memory)? })
+            Ok(Slot {
+                sets: [sets[2 * i], sets[2 * i + 1]],
+                cmd: cmds[i],
+                fence,
+                in_flight: false,
+                shadow_view: None,
+                posed: Posed::new(d, accel, &memory)?,
+                #[cfg(feature = "dev-keys")]
+                reads_point: None,
+            })
         };
         let slots = [slot(0)?, slot(1)?];
         let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
@@ -850,6 +951,14 @@ impl Masker {
             sampler,
             layout,
             pipelines,
+            #[cfg(feature = "dev-keys")]
+            sun_pipelines,
+            #[cfg(feature = "dev-keys")]
+            swapped: false,
+            #[cfg(feature = "dev-keys")]
+            sun: None,
+            #[cfg(feature = "dev-keys")]
+            shared: None,
             slots,
             next: 0,
             stamps,
@@ -963,10 +1072,26 @@ impl Masker {
     /// submit, and whether it wrote the characters' mask.
     fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, view: &[f32; 16], shadow_map: &ID3D11Texture2D, casters: Vec<Draw>) -> Res<(Duration, bool)> {
         let started = Instant::now();
+        #[cfg(feature = "dev-keys")]
+        if self.sun.is_some() != self.swapped {
+            std::mem::swap(&mut self.pipelines[0], &mut self.sun_pipelines[0]);
+            std::mem::swap(&mut self.pipelines[3], &mut self.sun_pipelines[1]);
+            self.swapped = !self.swapped;
+        }
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
-        let groups = self.slots[i].posed.prepare(&self.device, &self.accel, &self.memory, casters, view)?;
+        #[cfg(feature = "dev-keys")]
+        let casters = if self.shared.is_some() { Vec::new() } else { casters };
+        let own = self.slots[i].posed.prepare(&self.device, &self.accel, &self.memory, casters, view)?;
+        #[cfg(feature = "dev-keys")]
+        let groups = self.shared.map_or(own, |(groups, _, _)| groups);
+        #[cfg(feature = "dev-keys")]
+        {
+            self.slots[i].reads_point = self.shared.map(|(_, _, slot)| slot);
+        }
+        #[cfg(not(feature = "dev-keys"))]
+        let groups = own;
         let characters = params.info[0] != 0 && groups != 0;
         let params = Params { info: [u32::from(characters), params.info[1], params.info[2], params.info[3]], groups: [groups as u32, (groups >> 32) as u32], ..*params };
         let d = &self.device;
@@ -983,7 +1108,9 @@ impl Masker {
         let general = vk::ImageLayout::GENERAL;
         let posed = &self.slots[i].posed;
         // Without characters the scene stands in, as the shader reads none.
-        let tlases = [scene, if groups != 0 { posed.tlas.structure } else { scene }];
+        let tlases = [scene, if own != 0 { posed.tlas.structure } else { scene }];
+        #[cfg(feature = "dev-keys")]
+        let tlases = [scene, self.shared.filter(|s| s.0 != 0).map_or(tlases[1], |s| s.1)];
         let (scene, characters_scene) = (&tlases[..1], &tlases[1..]);
         let storage = |image: &Image| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: image.view, image_layout: general }];
         let images = mask.images().map(storage);
@@ -995,6 +1122,8 @@ impl Masker {
         // blur across is shared.
         let structures = |tlases| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(tlases);
         let mut scenes = [[structures(scene), structures(characters_scene)], [structures(scene), structures(characters_scene)]];
+        #[cfg(feature = "dev-keys")]
+        let sun = self.sun.map(|(view, _)| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }]);
         let mut writes = Vec::new();
         for ((set, [scene, characters_scene]), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5], [4, 5, 2, 6, 5]]) {
             let write = |binding| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding);
@@ -1004,12 +1133,18 @@ impl Masker {
             for (binding, image) in [1, 3, 4, 5, 6].into_iter().zip(bound) {
                 writes.push(write(binding).descriptor_type(T::STORAGE_IMAGE).image_info(&images[image]));
             }
+            #[cfg(feature = "dev-keys")]
+            if let Some(sun) = &sun {
+                writes.push(write(8).descriptor_type(T::STORAGE_IMAGE).image_info(sun));
+            }
         }
         let params = bytes_of(&params);
         let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
         lent.push(shadow.lent());
+        #[cfg(feature = "dev-keys")]
+        lent.extend(self.sun.map(|(_, surface)| surface));
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
@@ -1022,7 +1157,7 @@ impl Masker {
             Interop::relayout(d, cmd, &lent, false);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
             // The characters, skinned and built before the trace meets them.
-            if groups != 0 {
+            if own != 0 {
                 posed.skins.record(d, &self.accel, cmd, &barrier);
                 posed.tlas.build(&self.accel, cmd, posed.instance.address, 1);
                 barrier(vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, compute);
@@ -1167,6 +1302,8 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         let views = [(1, t1), (2, t2)].map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v)));
         let Some((_, shadow_map)) = views.iter().flatten().next() else { return vanilla() };
 
+        #[cfg(feature = "dev-keys")]
+        SUN_MATRIX.with(|c| c.set(Some(std::array::from_fn(|i| m[48 + i]))));
         let written = ensure_written(colour, &m, key, filter, read::<u32>(r + PRESENTS), shadow_map, skinned);
         #[cfg(feature = "autotest")]
         if skinned && let Ok(read_mask) = written {
@@ -1287,6 +1424,10 @@ unsafe fn ensure_written(
                 && let Some(masker) = slot.as_ref()
                 && masker.mask.as_ref().is_some_and(|mask| mask.covers(target))
             {
+                #[cfg(feature = "dev-keys")]
+                if masker.slots[w.slot].reads_point.is_some() {
+                    return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && super::point::holds(key, &m[..16]));
+                }
                 return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && masker.slots[w.slot].posed.skins.holds(key, &m[..16]));
             }
             if skinned {
@@ -1304,6 +1445,16 @@ unsafe fn ensure_written(
             if w.tally.passes >= 2 {
                 return Ok(false);
             }
+            // The sun on the point lights' path: their mask of this frame
+            // must hold it, as their pass traces it first.
+            #[cfg(feature = "dev-keys")]
+            let sun = match super::point::sun() {
+                true => match super::point::sun_mask(presents, &camera) {
+                    Some(sun) => Some(sun),
+                    None => return Ok(false),
+                },
+                false => None,
+            };
             // The scene the HBAO+ command built last, and the view space it is in.
             let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
                 t.try_borrow().ok().and_then(|t| {
@@ -1330,6 +1481,11 @@ unsafe fn ensure_written(
             }
             let shadow_map: ID3D11Texture2D = shadow_map.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
             masker.ensure_mask(&device, target)?;
+            #[cfg(feature = "dev-keys")]
+            {
+                masker.shared = sun.and_then(|_| super::point::posed());
+                masker.sun = sun;
+            }
             w.slot = masker.next;
             let (submit, characters) = masker.pass(vk_, &params, tlas, &scene_view, &shadow_map, casters(presents))?;
             w.characters = characters;

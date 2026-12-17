@@ -43,6 +43,14 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r8) uniform writeonly image2D mask;
 // The blurred visibility, unused, view depth and the shadow map's share.
 layout(binding = 5, rgba16f) uniform readonly image2D down;
+#ifdef SCENE_ELSEWHERE
+// Built with SCENE_ELSEWHERE: the point lights' mask, a texel per pixel of
+// the target, whose slot 14 (bits 24 to 27 of y) is the sun's visibility
+// in fifteenths, traced from the scene. `down` then holds only the share
+// the shadow map leaves lit by casters the scene lacks, and the visibility
+// is the lesser of the two.
+layout(binding = 8, rg32ui) uniform readonly uimage2D sun;
+#endif
 
 layout(push_constant) uniform Params {
     // Unused here, and the width and height of the game's target in pixels.
@@ -95,6 +103,25 @@ float visibility(vec2 pixel) {
     return sum.x / sum.y;
 }
 
+#ifdef SCENE_ELSEWHERE
+// The sun's visibility in the point lights' mask at a point of the target,
+// in its pixels, bilinear between the four pixels round it.
+float sunAt(vec2 pixel) {
+    ivec2 size = imageSize(sun);
+    vec2 at = clamp(pixel, vec2(0.0), vec2(info.yz)) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    float sum = 0.0;
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            uint q = (imageLoad(sun, clamp(base + ivec2(x, y), ivec2(0), size - 1)).y >> 24u) & 15u;
+            sum += float(q) / 15.0 * (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
+        }
+    }
+    return sum;
+}
+#endif
+
 // One column of one pixel row's band of texel rows per invocation.
 void main() {
     ivec2 size = imageSize(mask);
@@ -108,6 +135,9 @@ void main() {
     // k + 0.5; down, the boundary between the two pixel rows that read a
     // one-row texel, or the centre of the pixel row that reads a band.
     float v = visibility(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0));
+#ifdef SCENE_ELSEWHERE
+    v = min(v, sunAt(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0)));
+#endif
     uint lit;
     if (rows == 1) {
         lit = v > (RANKS[(at.y & 1) * 4 + (at.x & 3)] + 0.5) / 8.0 ? 1u : 0u;

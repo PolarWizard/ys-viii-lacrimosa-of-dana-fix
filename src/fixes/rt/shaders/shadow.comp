@@ -204,6 +204,13 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
     if (!character && dot(n, light.xyz) < GRAZING) {
         return vec4(1.0, 0.0, depth, lit);
     }
+#ifdef SCENE_ELSEWHERE
+    // Where the map leaves the point lit, there is no share to keep, and
+    // the scene's shadow is the other pass's: no ray.
+    if (lit >= 1.0) {
+        return vec4(1.0, LEAST_WIDTH, depth, 1.0);
+    }
+#endif
     // The map's occluders' distance toward the sun, from their mean depth,
     // and how far from it along a ray a caster may be theirs.
     mat3 m = mat3(toShadow);
@@ -255,7 +262,14 @@ vec4 shade(vec3 hit, float t, float depth, vec3 n, int own, out bool byCharacter
         // The scene's own shadow: the map's edge of the same caster would
         // only widen it.
         float width = clamp(blocker * light.w / depth, LEAST_WIDTH, MOST_WIDTH);
+#ifdef SCENE_ELSEWHERE
+        // Built with SCENE_ELSEWHERE, the point lights' pass traces the
+        // scene's shadows, and this one keeps only the map's share of the
+        // casters the scene lacks, and of a character's own body.
+        return vec4(1.0, width, depth, 1.0);
+#else
         return vec4(0.0, width, depth, 1.0);
+#endif
     }
     if (owned || own == -2) {
         lit = 1.0;

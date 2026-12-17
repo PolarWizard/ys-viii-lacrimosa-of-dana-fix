@@ -9,7 +9,9 @@
 // texel per pixel of the game's target: 4 bits of visibility (0 to 15
 // fifteenths) for each of SLOTS slots, x the slots 0-7 and y 8-15, which the
 // frame's traced lights are given in turn; slot 15 holds the lights traced
-// in no slot, always 15 (0 in mode 3). The foliage reads `soft`, one texel
+// in no slot, always 15 (0 in mode 3); with the SUN flag slot 14 is the
+// sun's, in mode 3 too, which the sun's shadow mask reads. The foliage
+// reads `soft`, one texel
 // per traced texel: the fields of the first solid leaf texel the eye's ray
 // meets before the surface (`leafy`), or beside a texel that meets one, of
 // that leaf, averaged over a gaussian of one and a half texels; else the
@@ -183,6 +185,16 @@ const uint EYE_TEXELS = 1u << 12u;
 // mesh, not the leaves near it.
 const uint NO_LEAVES = 1u << 13u;
 const uint LEAVES_PLAIN = 1u << 14u;
+// The sun is the light in SUN_SLOT: a light whose radius is negative, with
+// the direction toward it in xyz and the tangent of its angular radius in
+// its colour's x. It stands SUN_FAR from every point, its rays reach that
+// far, it is never probed and never too faint, and a static facet whose
+// cosine to it is under GRAZING keeps it, as the game's own shadow map
+// answers for such a facet.
+const uint SUN = 1u << 15u;
+const uint SUN_SLOT = 14u;
+const float SUN_FAR = 1.0e4;
+const float GRAZING = 0.1;
 // The instance a surface on a character is given: this bit and its group;
 // and the bit a leaf's surface is given with its instance id.
 const uint CHARACTER = 0x8000u;
@@ -264,6 +276,10 @@ void probe() {
     uint i = gl_WorkGroupID.x;
     uint k = gl_LocalInvocationIndex;
     if (i >= info.w) {
+        return;
+    }
+    if (d.light[2u * i].w < 0.0) {
+        d.probed[i] = uvec4(0u);
         return;
     }
     vec3 centre = d.light[2u * i].xyz;
@@ -361,6 +377,10 @@ float reachOf(vec3 dir) {
     float reach = 0.0;
     for (uint i = 0u; i < count; i++) {
         vec4 l = d.light[2u * i];
+        if (l.w < 0.0) {
+            reach = 1.0e7;
+            continue;
+        }
         vec3 to = l.xyz - eye.xyz;
         float along = dot(to, dir);
         float h = l.w * l.w - (dot(to, to) - along * along);
@@ -514,19 +534,23 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
         uint slot = d.slots[i >> 2u][i & 3u];
         vec4 l = d.light[2u * i];
         vec4 c = d.light[2u * i + 1u];
-        vec3 to = l.xyz - surface;
+        bool sun = l.w < 0.0;
+        vec3 centre = sun ? surface + l.xyz * SUN_FAR : l.xyz;
+        vec3 to = centre - surface;
         float distance = length(to);
-        if (!(distance < l.w) || ((want >> slot) & 1u) == 0u) {
+        if (!(distance < abs(l.w)) || ((want >> slot) & 1u) == 0u) {
             continue;
         }
         float cosine = dot(n, to) / max(distance, 1.0e-6);
         // Without the facet's cosine: the game shades by normals smoothed
         // across facets, which can face a light more than the facet does.
-        float share = pow(max(1.0 - distance / l.w, 0.0), c.w) * max(c.x, max(c.y, c.z));
+        float share = sun ? 1.0 : pow(max(1.0 - distance / l.w, 0.0), c.w) * max(c.x, max(c.y, c.z));
         // Kept: 1 enclosed, 2 in no slot, 4 turned away, 8 too faint. The
-        // game lights a leaf turned from the light too, through its card.
+        // game lights a leaf turned from the light too, through its card,
+        // and a character's facet takes the sun's ray whichever way it faces.
+        bool turnedAway = sun ? cosine < GRAZING && !onCharacter(seen) : cosine <= eye.w;
         uint kept = ((enclosed[i >> 5u] & (1u << (i & 31u))) != 0u ? 1u : 0u) | (slot >= SLOTS - 1u ? 2u : 0u)
-            | (cosine <= eye.w && (!leaf || plain) ? 4u : 0u) | (share < least ? 8u : 0u);
+            | (turnedAway && (!leaf || plain) ? 4u : 0u) | (share < least ? 8u : 0u);
         uvec4 hit = uvec4(0u);
         float tHit = 0.0;
         bool shadowed = false;
@@ -535,8 +559,8 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             vec3 axis = to / distance;
             vec3 side = normalize(cross(axis, abs(axis.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
             float turn = 6.2831853 * fract(noise + 0.618034 * float(slot));
-            float spread = tune.x * sqrt(fract(noise * 7.0 + 0.381966 * float(slot)));
-            vec3 aim = l.xyz + spread * (cos(turn) * side + sin(turn) * cross(axis, side));
+            float spread = (sun ? c.x * SUN_FAR : tune.x) * sqrt(fract(noise * 7.0 + 0.381966 * float(slot)));
+            vec3 aim = centre + spread * (cos(turn) * side + sin(turn) * cross(axis, side));
             // A character's facet turned from the light is left toward the
             // light instead, into its own body, which never blocks it: off
             // along its normal, a sole's ray would start under the ground.
@@ -758,7 +782,7 @@ uvec2 packed(float open[15]) {
     for (int s = 0; s < 16; s++) {
         uint q = s == 15 ? 15u : uint(round(open[min(s, 14)] * 15.0));
         // Only the light the trace takes away: what it leaves, and nothing of the lights in no slot.
-        if (mode() == 3u) {
+        if (mode() == 3u && !(s == int(SUN_SLOT) && (info.z & SUN) != 0u)) {
             q = 15u - q;
         }
         words[s >> 3] |= q << (4u * uint(s & 7));
