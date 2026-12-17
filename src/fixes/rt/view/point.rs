@@ -104,8 +104,7 @@
 //! away. Each slot's bits are averaged round the pixel, only from pixels at
 //! its depth, by a gaussian along each axis of the target whose deviation
 //! is 8 mm on the surface's plane, from where the rays one pixel over meet
-//! it, less in quadrature the 0.77 pixels a hard edge already shows, but at
-//! least half a pixel; by up to two taps each way, a pixel or, along an axis
+//! it, but at least half a pixel; by up to two taps each way, a pixel or, along an axis
 //! where the gaussian is 1.5 pixels or wider, two apart. A screen-sized
 //! filter covers more ground the farther and the more slanted the surface,
 //! so a far shadow blurs over more of it than a near one. Where a block's
@@ -120,16 +119,15 @@
 //! the two halves of a block that such tracing split: the Nameless Coast
 //! camp's boulder, shaded through a field of grass cards, then showed a
 //! one-pixel checker (2146 pixels over a threshold in a 400 x 360 window,
-//! against 158 tracing only where the filter steps one, and 172 with a
+//! against 143 tracing only where the filter steps one, and 172 with a
 //! two-pixel gaussian on half-resolution texels). On the surface, at
 //! Castaway Village at night (rows of the frame about 7.5, 13 and 20 m off)
-//! the 10-90 % width of shadow edges is 7.1, 3.8 and 3.4 pixels, 2.1, 2.0
-//! and 2.7 cm across the view at a focal length of 2494 pixels, against
-//! 7.4, 3.9 and 3.7 without the quadrature; without the light's sphere
-//! 6.8, 3.4 and 2.9 pixels, 2.0, 1.8 and 2.3 cm. Hard edges measure 1.9 to
-//! 2.0 pixels, and with the sphere alone 2.3, 2.4 and 2.5: the sphere's
-//! penumbra is 0.4 cm on the near edges and 1.3 cm on the far ones, as it
-//! is wider the farther a blocker stands off the surface. A light that a
+//! the 10-90 % width of shadow edges is 7.4, 3.9 and 3.7 pixels, 2.2, 2.0
+//! and 2.9 cm across the view at a focal length of 2494 pixels. Hard edges
+//! measure 1.9 to 2.0 pixels, 0.6, 1.0 and 1.6 cm, and with the sphere
+//! alone 2.3, 2.4 and 2.5: the sphere's penumbra is 0.4 cm on the near
+//! edges and 1.3 cm on the far ones, as it is wider the farther a blocker
+//! stands off the surface. A light that a
 //! 64-ray probe finds inside a static mesh, 16 back faces or more
 //! within 4 m, is not traced, nor are lights the pixel lies outside of or
 //! whose facet is turned more than 30 degrees past edge-on from. Nor is a
@@ -223,14 +221,19 @@ const SLOTS: usize = 16;
 /// its own (and never where the filter steps two pixels).
 ///
 /// 8 mm gives the shadow edges of Castaway Village at night, about 7.5 m
-/// off, the width a two-pixel gaussian on half-resolution texels gives them
-/// (7.0 pixels for 10-90 %, against 6.7; 4 mm gives 5.0). Edges traced at
+/// off, about the width a two-pixel gaussian on half-resolution texels
+/// gives them (7.4 pixels for 10-90 %, against 6.7 to 7.2; 4 mm gives 4.6). Edges traced at
 /// every pixel without filter or sphere measure 1.96 pixels for 10-90 %
-/// there, the width of a gaussian of 0.77 pixels.
+/// there, the width of a gaussian of 0.77 pixels, but taking that off in
+/// quadrature narrows the far filter below what hides the sphere's sampling,
+/// one point per traced texel: the 20 m edges go from 3.7 to 3.4 pixels,
+/// and a wide penumbra on a wall there shows its texels as a two-pixel
+/// dither (the shading's fine noise 80 against 70 thousandths), so none is
+/// taken off.
 const LIGHT_SIZE: f32 = 0.05;
 const SOFT: f32 = 0.008;
 const FLOOR: f32 = 0.5;
-const GRID: f32 = 0.77;
+const GRID: f32 = 0.0;
 const REFINE_BELOW: f32 = 1.0e9;
 /// How far from a light nothing blocks it, how near its probe must meet a
 /// static mesh for that mesh to be the light's body, which never blocks it,
