@@ -1,8 +1,8 @@
 //! Traced shadows for the game's point lights on the map's 3MAT and BASIC
-//! surfaces, an experiment in builds with developer keys: the pixel shaders
-//! `23_p`, `120_p` to `150_p` and `00_p`, with the sun's shadow map and
-//! without it (`r`), are drawn as copies patched to scale each light by
-//! its visibility in a per-pixel mask, and the mask is traced
+//! surfaces and its grass, an experiment in builds with developer keys: the
+//! pixel shaders `23_p`, `120_p` to `150_p` and `00_p`, with the sun's
+//! shadow map and without it (`r`), are drawn as copies patched to scale
+//! each light by its visibility in a per-pixel mask, and the mask is traced
 //! before the first such draw of each frame. Numpad 3 steps through off,
 //! traced with the fill lights untraced, and a view of only the light the
 //! trace takes away.
@@ -25,11 +25,11 @@
 //! shaders, which are drawn as the patched copies, cover 86 to 98 percent
 //! in the Dana-era Sanctuary Crypt rooms (23r_p), 83 in Waterfall Grotto
 //! (120r_p, 125r_p), 92 in Castaway Village at night (150_p, 23_p) and 72
-//! at the Nameless Coast camp at night (23_p, 150_p; the instanced grass
-//! and cut-out leaves of 00_p, which stay the game's, are most of the
-//! rest). Their vertex shaders,
-//! `23_vv`, `04_vv` and their `r` and `u` kin, hold the world, view and
-//! projection matrices at the start of their cb0. The game has no depth
+//! at the Nameless Coast camp at night (23_p, 150_p; most of the rest is
+//! 00_p's instanced grass, drawn with `45_vv`, and its cut-out leaves).
+//! Their vertex shaders, `23_vv`, `04_vv`, `45_vv` and their `r` and `u`
+//! kin, hold the world, view and projection matrices at the start of their
+//! cb0. The game has no depth
 //! prepass, and the main pass draws before the HBAO+ command, so the
 //! frame's depth is not there to trace from.
 //!
@@ -39,44 +39,57 @@
 //! [`after_draw`] around each replayed draw, before its own swap, which
 //! binds copies of the cb0s, and the record hook copies the draws' cb0s;
 //! the sun's swap of a shadow-map draw changes only its cb0s and shadow
-//! map, so both apply to one draw. A main-pass draw (two targets bound)
-//! of a patched shader, by the FNV-1 hash of its bytecode, of a mesh the
-//! traced scene holds whole at the draw's world matrix (no instanced,
-//! see-through or cut-out draw, whose surface the eye's ray does not find),
-//! gets the patched copy and the mask at t8 and the lights' fields at cb2,
-//! and all three are put back after it, so the game's state caches hold.
-//! Before the first such draw of a frame and camera, a Vulkan submission of
-//! its own, after DXVK's work so far, traces the mask at half the target's
-//! resolution each way: from the eye through each 2 x 2 block's centre
-//! into the scene the last HBAO+ command built (in that frame's view space,
-//! which the camera's change since is applied to), then toward a point of
-//! a 5 cm sphere round each light that turns from texel to texel, the light
-//! taken from the draw's own cb0 and moved into the scene's space. Nothing
-//! within 1 m of the light blocks it, nor does its body, the static mesh
-//! its probe meets first if within that 1 m: the game sets a glow's light
-//! just off the mesh that glows, such as a warp crystal, which would
-//! otherwise shadow its own light. On a facet turned from the light,
-//! neither its own mesh nor anything within 1 m of the facet blocks it: the
-//! game shades by normals smoothed across facets, which still face the
-//! light there, so it already darkens the mesh's side away from the light,
-//! and a model may lay a second mesh just over the first (at the Nameless
-//! Coast camp a boulder facet turned 5 degrees from the campfire meets one
-//! 0.33 to 0.43 m along its ray), while other meshes shadow the facet as
-//! they do the facets beside it. The lights nearest the eye take the mask's
-//! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
-//! harness's traced-everything mode; a light in no slot reads the 16th, 15
-//! (whole), or 0 in the debug view, which shows only what the trace takes
-//! away. A second dispatch averages each slot's bits over 5 x 5 texels by a
-//! gaussian of one texel's deviation, only from texels at the texel's own
-//! depth. A light that a 64-ray probe finds inside a static mesh, 16 back
-//! faces or more within 4 m, is not traced, nor are lights the pixel lies
-//! outside of or whose facet is turned more than 30 degrees past edge-on
-//! from, and lights whose share there, taken without the facet's cosine, is
-//! under one step of the target's colour. The late passes of the frame,
-//! which share its camera, read the same mask, so one submission serves the
-//! frame. Later draws whose list differs from the one traced stay the
-//! game's. The scene is the last frame's, so a moving character's shadows
-//! lag a frame.
+//! map, so both apply to one draw. A main-pass draw (two targets bound) of
+//! a patched shader, by the FNV-1 hash of its bytecode, gets the patched
+//! copy, the mask at t8 and the lights' fields at cb2, all three put back
+//! after it so the game's state caches hold, if the traced scene holds its
+//! mesh whole at the draw's world matrix, or if it is grass. The eye's ray
+//! passes see-through and cut-out surfaces, so the mask at one is of what
+//! lies behind it: for a blade of grass the ground it grows from, whose
+//! light it should share; for a leaf card, such as the leaves over the
+//! camp's tent, a surface metres behind it in the tent's shadow, so those
+//! stay the game's. Before the first patched draw of a frame and camera
+//! that is not grass, a Vulkan submission of its own, after DXVK's work so
+//! far, traces the mask at half the target's resolution each way: from the
+//! eye through each 2 x 2 block's centre into the scene the last HBAO+
+//! command built (in that frame's view space, which the camera's change
+//! since is applied to), ending where the ray leaves the last light's
+//! sphere, then toward a point of a 5 cm sphere round each light that turns
+//! from texel to texel, the light taken from the draw's own cb0 and moved
+//! into the scene's space; the first blocker found ends a ray. Cut-out
+//! leaves and cards block where their texture is solid, as for the sun: at
+//! the Nameless Coast camp a field of two-sided grass cards (00_p, 716
+//! triangles over 30 x 27 m) shades the boulder from the campfire. Nothing
+//! within 1 m of the light blocks it, nor does its body, the static mesh its
+//! probe meets first if within that 1 m: the game sets a glow's light just
+//! off the mesh that glows, such as a warp crystal, which would otherwise
+//! shadow its own light. A body need not be small: at Castaway Village a
+//! wall lamp's light is 0.26 m from a mesh of 3345 triangles and 7.8 m
+//! holding lamp and wall, which, taken as a blocker, shades the post below
+//! the lamp that the game lights. On a facet turned from the
+//! light, neither its own mesh nor anything within 1 m of the facet blocks
+//! it: the game shades by normals smoothed across facets, which still face
+//! the light there, so it already darkens the mesh's side away from the
+//! light, and a model may lay a second mesh just over the first (at the
+//! Nameless Coast camp a boulder facet turned 5 degrees from the campfire
+//! meets one 0.33 to 0.43 m along its ray), while other meshes shadow the
+//! facet as they do the facets beside it. The lights nearest the eye take
+//! the mask's 15 slots of 4 bits, the fills (radius 50 or more) none but in
+//! the harness's traced-everything mode; a light in no slot reads the
+//! 16th, 15 (whole), or 0 in the debug view, which shows only what the
+//! trace takes away. A second dispatch averages each slot's bits over 5 x 5
+//! texels by a gaussian of one texel's deviation, only from texels at the
+//! texel's own depth. A light that a 64-ray probe finds inside a static
+//! mesh, 16 back faces or more within 4 m, is not traced, nor are lights
+//! the pixel lies outside of or whose facet is turned more than 30 degrees
+//! past edge-on from. Nor is a light whose share there, taken without the
+//! facet's cosine, is under 3 steps of the target's colour; from 3 to 6
+//! steps it is traced in a part of the texels that grows with the share,
+//! so its shadow fades in rather than stopping at a line. The late passes
+//! of the frame, which share its camera, read the same mask, so one
+//! submission serves the frame. Later draws whose list differs from the
+//! one traced stay the game's. The scene is the last frame's, so a moving
+//! character's shadows lag a frame.
 
 mod dxbc;
 
@@ -166,6 +179,15 @@ const BLUR: f32 = 1.0;
 /// The corridor lights of mp6522m meet their walls at 2.04 m and the camp's
 /// campfire its nearest mesh at 1.9 to 2.0 m, beyond it.
 const LIGHT_REACH: f32 = 1.0;
+/// The least share of a light at a point, `pow(1 - d / r, exponent)` times
+/// its strongest colour, that is traced there, in steps of the target's
+/// 8-bit colour; from it to twice it, a part of the texels that grows with
+/// the share traces it, so a shadow fades in where its light grows strong
+/// enough to show instead of stopping at an edge.
+const LEAST_SHARE: f32 = 3.0 / 255.0;
+/// `point.comp`'s flags: the grid's records are written; only the eye's
+/// rays are traced; every ray finds its nearest blocker.
+const RECORDS_FLAG: u32 = 1 << 8;
 /// The cosine to a light down to which a facet turned from it is traced, 30
 /// degrees past edge-on: a smoothed normal that leans less than that off
 /// its facet faces away from the light beyond, where the game gives the
@@ -180,20 +202,23 @@ const PROBED: usize = 16 + 2 * MAX_LIGHTS * 16;
 const LIGHT_SLOTS: usize = PROBED + MAX_LIGHTS * 16;
 const LIGHTS_BYTES: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
 
-/// For the test harness: the light size, the blur, the light reach and the
-/// turned facets' cosine (f32 bits) in place of `LIGHT_SIZE`, `BLUR`,
-/// `LIGHT_REACH` and `TURNED`, NaN keeping those; whether the next mask pass logs its grid's records, and the pixel
-/// they centre on plus one (0 spreads them over the target).
+/// For the test harness: the light size, the blur, the light reach, the
+/// turned facets' cosine, the least share and `point.comp`'s flags from
+/// bit 9, with bit 0 for the grass left the game's (f32 bits) in place of
+/// `LIGHT_SIZE`, `BLUR`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE` and none, NaN keeping those; whether the next mask
+/// pass logs its grid's records, and the pixel they centre on plus one (0
+/// spreads them over the target).
 #[cfg(feature = "autotest")]
-pub static TEST_TUNE: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
+pub static TEST_TUNE: [AtomicU32; 6] = [const { AtomicU32::new(u32::MAX) }; 6];
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_RECORDS_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
-/// The light size, the blur, the light reach and the turned facets' cosine.
-fn tune() -> [f32; 4] {
-    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH, TURNED];
+/// The light size, the blur, the light reach, the turned facets' cosine, the
+/// least share and the harness's flags.
+fn tune() -> [f32; 6] {
+    let built = [LIGHT_SIZE, BLUR, LIGHT_REACH, TURNED, LEAST_SHARE, 0.0];
     #[cfg(feature = "autotest")]
     return std::array::from_fn(|i| Some(f32::from_bits(TEST_TUNE[i].load(Relaxed))).filter(|v| !v.is_nan()).unwrap_or(built[i]));
     #[cfg(not(feature = "autotest"))]
@@ -227,11 +252,13 @@ pub(super) fn off() {
 }
 
 /// Whether the vertex shader at `index` of renderer `r`'s table is one the
-/// patched pixel shaders are drawn with, whose cb0 the record hook copies.
+/// patched pixel shaders are drawn with, whose cb0 the record hook copies
+/// (the sun's receivers, `23_vv` and `04_vv`, are copied anyway): the
+/// grass's `45_vv` and `45r_vv` among them.
 pub(super) unsafe fn copies_vertex(r: usize, index: i32) -> bool {
     let Ok(index) = usize::try_from(index) else { return false };
     let name = unsafe { shader_name(r, index) };
-    [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0"].iter().any(|n| name.starts_with(n))
+    [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0", b"45_vv.shd\0", b"45r_vv.shd\0"].iter().any(|n| name.starts_with(n))
 }
 
 /// FNV-1, 64-bit, from 0, as the shader hashes above are taken.
@@ -250,8 +277,10 @@ struct Window {
     target: Option<(usize, (u32, u32))>,
     swapped: u32,
     vanilla: u32,
-    /// Patched draws the scene does not hold whole, left the game's.
+    /// Patched draws the scene does not hold whole, left the game's, and
+    /// the grass's draws drawn patched.
     unheld: u32,
+    grass: u32,
     passes: u32,
     submit: Duration,
     logged: Option<Instant>,
@@ -283,12 +312,13 @@ struct Masker {
     lights: [Buffer; 2],
     next: usize,
     mask: Option<Mask>,
-    /// Two timestamps per slot, their valid bits, ms per tick, and the GPU
-    /// time and count of the passes since the last log line.
+    /// Four timestamps per slot, their valid bits, ms per tick, and the GPU
+    /// time of the probe, the trace and the filter and the count of the
+    /// passes since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
-    gpu_ms: f64,
+    gpu_ms: [f64; 3],
     timed: u32,
     /// The enclosed lights' bits the last settled pass's probe found.
     enclosed: u64,
@@ -296,6 +326,19 @@ struct Masker {
     /// lights' count.
     records: [bool; 2],
     count: [usize; 2],
+    /// The last records pass's lights, what their probes met, their slots
+    /// and its records, logged at the next HBAO+ command, where the scene
+    /// can name the meshes.
+    taken: Option<Taken>,
+}
+
+/// A records pass's lights (eight floats each, in the scene's space), what
+/// their probes met, their slots and the records' words.
+struct Taken {
+    lights: Vec<[f32; 8]>,
+    probed: Vec<[u32; 4]>,
+    slots: Vec<u32>,
+    words: Vec<u32>,
 }
 
 /// `Params` in `point.comp`.
@@ -363,7 +406,7 @@ impl Masker {
             .map_err(err("point command buffer"))?;
         let fence = || unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("point fence"));
         let buffer = || Buffer::new(d, memory, (LIGHTS_BYTES + RECORDS * RECORD_WORDS * 16) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true);
-        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(4), None) }
+        let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(8), None) }
             .map_err(err("point timestamps"))?;
         let instance = vk_.load_instance();
         let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
@@ -383,11 +426,12 @@ impl Masker {
             stamps,
             stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(bits)).unwrap_or(0),
             tick_ms,
-            gpu_ms: 0.0,
+            gpu_ms: [0.0; 3],
             timed: 0,
             enclosed: 0,
             records: [false; 2],
             count: [0; 2],
+            taken: None,
         })
     }
 
@@ -401,23 +445,25 @@ impl Masker {
         wait(d, self.fences[i], "point wait")?;
         unsafe { d.reset_fences(&[self.fences[i]]) }.map_err(err("point reset fence"))?;
         self.in_flight[i] = false;
-        let mut ticks = [0u64; 2];
-        if unsafe { d.get_query_pool_results(self.stamps, 2 * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
-            self.gpu_ms += (ticks[1].wrapping_sub(ticks[0]) & self.stamp_mask) as f64 * self.tick_ms;
+        let mut ticks = [0u64; 4];
+        if unsafe { d.get_query_pool_results(self.stamps, 4 * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+            for (stage, ms) in self.gpu_ms.iter_mut().enumerate() {
+                *ms += (ticks[stage + 1].wrapping_sub(ticks[stage]) & self.stamp_mask) as f64 * self.tick_ms;
+            }
             self.timed += 1;
         }
         self.enclosed = unsafe { read::<u64>(self.lights[i].mapped) };
         if std::mem::take(&mut self.records[i]) {
-            // SAFETY: the buffer holds the lights, then what each light's probe met.
-            let probed = unsafe { std::slice::from_raw_parts((self.lights[i].mapped + PROBED) as *const [u32; 4], self.count[i]) };
-            for (light, &[id, custom, t, faces]) in probed.iter().enumerate() {
-                if id != 0 {
-                    log(&format!("rt: point light {light} probe: nearest instance {} custom {custom:#x} at {:.3}, {} back and {} front faces", id - 1, f32::from_bits(t), faces & 0xff, faces >> 8 & 0xff));
+            let (at, n) = (self.lights[i].mapped, self.count[i]);
+            // SAFETY: the buffer holds the lights, what each light's probe met, their slots and the records, and the pass is done.
+            self.taken = Some(unsafe {
+                Taken {
+                    lights: std::slice::from_raw_parts((at + 16) as *const [f32; 8], n).to_vec(),
+                    probed: std::slice::from_raw_parts((at + PROBED) as *const [u32; 4], n).to_vec(),
+                    slots: std::slice::from_raw_parts((at + LIGHT_SLOTS) as *const u32, n).to_vec(),
+                    words: std::slice::from_raw_parts((at + LIGHTS_BYTES) as *const u32, RECORDS * RECORD_WORDS * 4).to_vec(),
                 }
-            }
-            // SAFETY: the buffer holds the lights and then the records, and the pass is done.
-            let words = unsafe { std::slice::from_raw_parts((self.lights[i].mapped + LIGHTS_BYTES) as *const u32, RECORDS * RECORD_WORDS * 4) };
-            log_records(words);
+            });
         }
         Ok(())
     }
@@ -478,9 +524,9 @@ impl Masker {
                 std::ptr::write_bytes((buffer.mapped + LIGHTS_BYTES) as *mut u8, 0, RECORDS * RECORD_WORDS * 16);
                 std::ptr::write((buffer.mapped + 8) as *mut [u32; 2], TEST_RECORDS_AT.each_ref().map(|a| a.load(Relaxed)));
             }
-            params.tune[2] = 1.0;
+            params.info[2] |= RECORDS_FLAG;
         }
-        self.records[i] = params.tune[2] > 0.0;
+        self.records[i] = params.info[2] & RECORDS_FLAG != 0;
         self.count[i] = lights.len().min(MAX_LIGHTS);
         params.lights = [buffer.address as u32, (buffer.address >> 32) as u32];
         let d = &self.device;
@@ -501,23 +547,25 @@ impl Masker {
             d.update_descriptor_sets(&writes, &[]);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(err("begin"))?;
-            d.cmd_reset_query_pool(cmd, self.stamps, 2 * i as u32, 2);
+            d.cmd_reset_query_pool(cmd, self.stamps, 4 * i as u32, 4);
             // After the draws that read the last mask.
             gpu::barrier(d, cmd, all, compute);
             Interop::relayout(d, cmd, &lent, false);
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2 * i as u32);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 4 * i as u32);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
             let [trace, probe, filter] = self.pipelines;
+            // The probe: a work group per light.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
-            d.cmd_dispatch(cmd, 1, 1, 1);
+            d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
             gpu::barrier(d, cmd, compute, compute);
-            for pipeline in [trace, filter] {
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 4 * i as u32 + 1);
+            for (stamp, pipeline) in [(2, trace), (3, filter)] {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 d.cmd_dispatch(cmd, mask.size.0.div_ceil(8), mask.size.1.div_ceil(8), 1);
                 gpu::barrier(d, cmd, compute, compute);
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 4 * i as u32 + stamp);
             }
-            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2 * i as u32 + 1);
             Interop::relayout(d, cmd, &lent, true);
             gpu::barrier(d, cmd, compute, all);
             // The probe's enclosed bits, which `settle` reads.
@@ -628,20 +676,26 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             return Ok(());
         };
         let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
-        // Only draws the scene holds whole, by mesh and world matrix: the
-        // eye's ray finds no instanced, see-through or cut-out surface, so
-        // the mask there is of what lies behind it.
+        // Only draws the scene holds whole, by mesh and world matrix, and the
+        // grass: the eye's ray finds no see-through surface, so the mask
+        // there is of what lies behind it. Behind a blade of grass, which the
+        // ray passes, that is the ground it grows from, whose light it takes;
+        // behind a cut-out leaf or a card it can be a surface far off or in
+        // its shadow, so those stay the game's.
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
-        let held = TRACER.with(|t| {
+        let whole = TRACER.with(|t| {
             let t = t.try_borrow();
             t.ok().and_then(|t| t.as_ref().map(|t| t.meshes.contains_key(&key) && t.kept.get(&(key, world)).is_some_and(|kept| kept.0.leaf.is_none())))
         }) == Some(true);
-        if !held {
+        let grass = !whole && grass_patched() && super::capture::foliage(r);
+        if !whole && !grass {
             WINDOW.with(|w| w.borrow_mut().unheld += 1);
             return Ok(());
         }
-        if !ensure_written(context, colour, &m, read::<u32>(r + PRESENTS), &ps[COUNT..COUNT + 4], list)? {
+        // A grass draw does not trace the mask: it takes the frame's mask
+        // only where its constants hold the camera it was traced for.
+        if !ensure_written(context, colour, &m, read::<u32>(r + PRESENTS), &ps[COUNT..COUNT + 4], list, whole)? {
             vanilla();
             return Ok(());
         }
@@ -658,7 +712,11 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
         context.PSSetConstantBuffers(dxbc::FIELDS, Some(&[Some(fields)]));
         let ([view], [buffer]) = (view, buffer);
         PENDING.with(|p| *p.borrow_mut() = Some((shader, view, buffer)));
-        WINDOW.with(|w| w.borrow_mut().swapped += 1);
+        WINDOW.with(|w| {
+            let w = &mut *w.borrow_mut();
+            w.swapped += 1;
+            w.grass += u32::from(grass);
+        });
         Ok(())
     }
 }
@@ -708,8 +766,9 @@ fn slots(list: &[[f32; 8]], mode: u8) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGH
 /// vertex cb0 `m` (world, view, projection) and light count and list
 /// `count` and `list`, at a Present count of `presents`: traces it first
 /// when it was not traced for this frame and camera, and writes the
-/// lights' fields through `context`.
-unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView, m: &[f32; 48], presents: u32, count: &[u8], list: &[u8]) -> Res<bool> {
+/// lights' fields through `context`, if `trace`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView, m: &[f32; 48], presents: u32, count: &[u8], list: &[u8], trace: bool) -> Res<bool> {
     let camera: [u32; 32] = std::array::from_fn(|i| m[16 + i].to_bits());
     MASKER.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -732,7 +791,7 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
             if w.camera == Some((presents, camera)) && slot.as_ref().is_some_and(|s| s.mask.as_ref().is_some_and(|mask| mask.size == (target.0.div_ceil(SCALE), target.1.div_ceil(SCALE)))) {
                 return Ok(w.lights == key);
             }
-            if w.passes >= 2 {
+            if !trace || w.passes >= 2 {
                 return Ok(false);
             }
             let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
@@ -763,14 +822,14 @@ unsafe fn ensure_written(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTa
                 .collect();
             let mode = MODE.load(Relaxed);
             let (slots, fields) = slots(&viewed, mode);
-            let [size, blur, reach, turned] = tune();
+            let [size, blur, reach, turned, least, flags] = tune();
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
-                info: [target.0, target.1, u32::from(mode), lights.len() as u32],
+                info: [target.0, target.1, u32::from(mode) | (flags as u32 & !0xff), lights.len() as u32],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
-                tune: [size, blur, 0.0, reach],
+                tune: [size, blur, least, reach],
             };
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
             masker.ensure_mask(&device, target)?;
@@ -804,34 +863,48 @@ pub fn after_main_pass(renderer: usize) {
         MODE.store(mode, Relaxed);
         log(&format!("rt: point light shadows (Numpad 3): {}", name(mode)));
     }
+    if let Some(taken) = MASKER.with(|m| m.borrow_mut().as_mut().and_then(|m| m.taken.take())) {
+        log_taken(renderer, &taken);
+    }
     WINDOW.with(|w| {
         let w = &mut *w.borrow_mut();
         if on() && w.logged.is_none_or(|t| t.elapsed() >= SUMMARY_PERIOD) {
             w.logged = Some(Instant::now());
-            let (gpu, enclosed) = MASKER.with(|m| {
+            let (stages, enclosed) = MASKER.with(|m| {
                 let mut m = m.borrow_mut();
-                m.as_mut().map_or((0.0, 0), |m| {
-                    let gpu = m.gpu_ms / f64::from(m.timed.max(1));
-                    (m.gpu_ms, m.timed) = (0.0, 0);
-                    (gpu, m.enclosed)
+                m.as_mut().map_or(([0.0; 3], 0), |m| {
+                    let stages = m.gpu_ms.map(|ms| ms / f64::from(m.timed.max(1)));
+                    (m.gpu_ms, m.timed) = ([0.0; 3], 0);
+                    (stages, m.enclosed)
                 })
             });
+            let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched, {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass, lights left untraced as enclosed {enclosed:?}",
+                "rt: point lights ({}): {} draws patched ({} of grass), {} left the game's ({} not held whole by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (probe {:.3}, trace {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
+                w.grass,
                 w.vanilla + w.unheld,
                 w.unheld,
                 w.passes,
-                w.submit.as_micros()
+                w.submit.as_micros(),
+                stages[0],
+                stages[1],
+                stages[2]
             ));
         }
-        (w.swapped, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, Duration::ZERO);
+        (w.swapped, w.grass, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, Duration::ZERO);
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
     });
+}
+
+/// Whether the grass's draws are drawn patched: but for the harness's flag
+/// 1.
+fn grass_patched() -> bool {
+    tune()[5] as u32 & 1 == 0
 }
 
 /// Mode `mode`'s name.
@@ -839,13 +912,105 @@ fn name(mode: u8) -> &'static str {
     NAMES.get(usize::from(mode)).copied().unwrap_or("?")
 }
 
+/// Logs a records pass of renderer `r`: per light its place in the world,
+/// radius, colour times intensity, exponent and slot, what its probe met
+/// and whether that is its body, then the records, then the meshes that
+/// block the lights in them.
+fn log_taken(r: usize, taken: &Taken) {
+    let reach = tune()[2];
+    // The scene's space is the view space of its frame.
+    let to_world = TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().and_then(|t| t.camera.map(|c| c.0))))
+        .and_then(|v| invert(&v.map(f64::from)));
+    for (light, ((l, &[id, custom, t, faces]), slot)) in taken.lights.iter().zip(&taken.probed).zip(&taken.slots).enumerate() {
+        let at = to_world.map_or([f64::NAN; 3], |m| transform([l[0], l[1], l[2]].map(f64::from), &m));
+        let mut line = format!(
+            "rt: point light {light}: world ({:.2}, {:.2}, {:.2}) r {:.1} colour ({:.3}, {:.3}, {:.3}) exponent {:.2} slot {slot}",
+            at[0], at[1], at[2], l[3], l[4], l[5], l[6], l[7]
+        );
+        if id != 0 {
+            let (text, size) = describe(r, custom, false);
+            let body = f32::from_bits(t) < reach;
+            line += &format!(
+                "; probe: nearest instance {} custom {custom} at {:.3}, {} back and {} front faces{}; mesh: {text}, largest extent {size:.2?}",
+                id - 1,
+                f32::from_bits(t),
+                faces & 0xff,
+                faces >> 8 & 0xff,
+                if body { ", its body" } else { "" },
+            );
+        }
+        log(&line);
+    }
+    let blockers = log_records(&taken.words);
+    for (custom, leaf) in blockers {
+        log(&format!("rt: point blocker custom {custom}{}: {}", if leaf { " (leaf)" } else { "" }, describe(r, custom, leaf).0));
+    }
+}
+
+/// The mesh scene `t` holds at custom index `custom`, a leaf's record or a
+/// static mesh's, the first draw placing it, and that placement's least and
+/// greatest corners in the world.
+#[cfg(feature = "autotest")]
+fn placed(t: &super::tracer::Tracer, custom: u32, leaf: bool) -> Option<(MeshKey, &super::capture::Draw, [f64; 3], [f64; 3])> {
+    let (key, mesh) = if leaf {
+        let vertices = t.recorded.get(custom as usize).map(|record| record.vertices);
+        t.meshes.iter().find(|(_, m)| vertices.is_some() && m.leaf.as_ref().map(|l| l.2) == vertices)
+    } else {
+        t.meshes.iter().find(|(_, m)| m.index == custom)
+    }?;
+    let draw = t.kept.iter().find(|((k, _), _)| k == key).map(|(_, (draw, _, _))| draw)?;
+    let b = mesh.bounds?;
+    let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
+    let corners = (0..8).map(|c| transform([b[if c & 1 == 0 { 0 } else { 3 }], b[if c & 2 == 0 { 1 } else { 4 }], b[if c & 4 == 0 { 2 } else { 5 }]].map(f64::from), &world));
+    let (lo, hi) = corners.fold(([f64::MAX; 3], [f64::MIN; 3]), |(lo, hi), p| (std::array::from_fn(|i| lo[i].min(p[i])), std::array::from_fn(|i| hi[i].max(p[i]))));
+    Some((*key, draw, lo, hi))
+}
+
+/// What the scene holds as the mesh of custom index `custom`, a leaf's
+/// record or a static mesh's: its triangles and placements, the first one's
+/// bounds in the world, and that draw's pixel shader and state; and its
+/// largest extent along a world axis.
+#[cfg(feature = "autotest")]
+fn describe(r: usize, custom: u32, leaf: bool) -> (String, Option<f32>) {
+    if custom & super::tracer::SKINNED_INDEX != 0 {
+        return ("the characters".to_string(), None);
+    }
+    TRACER.with(|t| {
+        let Ok(t) = t.try_borrow() else { return ("scene in use".to_string(), None) };
+        let Some(t) = t.as_ref() else { return ("no scene".to_string(), None) };
+        let Some((key, draw, lo, hi)) = placed(t, custom, leaf) else { return ("no such mesh, or not placed".to_string(), None) };
+        let placements = t.kept.keys().filter(|(k, _)| *k == key).count();
+        let name = usize::try_from(draw.ps).map_or([0; 0x20], |ps| unsafe { shader_name(r, ps) });
+        let name = String::from_utf8_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]).into_owned();
+        let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let text = format!(
+            "{} triangles, {placements} placements, world ({:.2}, {:.2}, {:.2}) to ({:.2}, {:.2}, {:.2}), size ({:.2}, {:.2}, {:.2}); pixel shader {name}, alpha cut {:?}, leafy {}, a leaf {}, two-sided {}, {} grouped",
+            key.2 / 3,
+            lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], size[0], size[1], size[2],
+            draw.texture.as_ref().map(|t| t.1),
+            draw.leafy,
+            draw.leaf.is_some(),
+            draw.two_sided,
+            draw.group.as_ref().map_or(0, Vec::len)
+        );
+        (text, Some(size.into_iter().fold(0.0, f64::max) as f32))
+    })
+}
+
+#[cfg(not(feature = "autotest"))]
+fn describe(_: usize, _: u32, _: bool) -> (String, Option<f32>) {
+    (String::new(), None)
+}
+
 /// Logs the harness's records of a mask pass, `words` as `point.comp`
 /// writes them: per grid sample its pixel, the eye's hit (instance id + 1,
 /// triangle, distance, facet normal) and per light in range its index, why
 /// it was kept or that it was blocked, the blocker (instance id + 1,
-/// triangle, custom index, front face) and the light's distance, radius,
-/// cosine to the facet and the blocker's distance.
-fn log_records(words: &[u32]) {
+/// triangle, custom index, front face, leaf) and the light's distance,
+/// radius, cosine to the facet and the blocker's distance. Returns the
+/// blockers' custom indices and whether each is a leaf.
+fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
+    let mut blockers = Vec::new();
     let f = |w: u32| f32::from_bits(w);
     for record in words.as_chunks::<{ RECORD_WORDS * 4 }>().0 {
         let (Some(head), Some(surface)) = (record.get(..4), record.get(4..8)) else { continue };
@@ -868,10 +1033,15 @@ fn log_records(words: &[u32]) {
             // Kept: 1 enclosed, 2 in no slot, 4 turned away, 8 too faint.
             let kept = (a >> 8) & 0xf;
             let what = if a >> 12 & 1 != 0 {
+                let leaf = a >> 14 & 1 != 0;
+                if !blockers.contains(&(custom, leaf)) {
+                    blockers.push((custom, leaf));
+                }
                 format!(
-                    "blocked by instance {}{} triangle {triangle} custom {custom} {} at {:.3}",
+                    "blocked by instance {}{} triangle {triangle} custom {custom}{} {} at {:.3}",
                     id.wrapping_sub(1),
                     if id.wrapping_sub(1) == head[2] - 1 { " (its own)" } else { "" },
+                    if leaf { " leaf" } else { "" },
                     if a >> 13 & 1 != 0 { "front" } else { "back" },
                     f(t)
                 )
@@ -884,6 +1054,7 @@ fn log_records(words: &[u32]) {
         }
         log(&line);
     }
+    blockers
 }
 
 /// Logs an error of the mask pass and switches the point lights off.

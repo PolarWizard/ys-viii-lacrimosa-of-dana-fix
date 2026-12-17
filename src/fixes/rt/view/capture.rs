@@ -109,6 +109,9 @@ pub(super) struct Draw {
     pub(super) front_ccw: bool,
     /// Whether the draw's rasterizer state culls no face.
     pub(super) two_sided: bool,
+    /// For the test harness: its pixel shader's index in the shader table.
+    #[cfg(feature = "autotest")]
+    pub(super) ps: i32,
 }
 
 impl Draw {
@@ -293,6 +296,12 @@ unsafe fn shader_kind(r: usize) -> u8 {
     kind
 }
 
+/// Whether the bound vertex shader is one of the grass shaders.
+#[cfg(feature = "dev-keys")]
+pub(super) unsafe fn foliage(r: usize) -> bool {
+    matches!(unsafe { shader_kind(r) }, FOLIAGE | FOLIAGE_UNLIT)
+}
+
 /// The bound vertex shader's index in the game's shader table.
 pub(super) unsafe fn bound_shader(r: usize) -> i32 {
     unsafe { read::<i32>(r + 0x1ec8) }
@@ -472,7 +481,24 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
-        let draw = Draw { vb: vb.clone(), ib: ib.clone(), indices, stride, matrices, texture, leafy, leaf: None, leaf_only, foliage, group, bones, front_ccw, two_sided };
+        let draw = Draw {
+            vb: vb.clone(),
+            ib: ib.clone(),
+            indices,
+            stride,
+            matrices,
+            texture,
+            leafy,
+            leaf: None,
+            leaf_only,
+            foliage,
+            group,
+            bones,
+            front_ccw,
+            two_sided,
+            #[cfg(feature = "autotest")]
+            ps: read::<i32>(r + 0x1ed8),
+        };
         if far {
             return water::push_far(draw, context, colour);
         }
@@ -540,6 +566,8 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
             bones: Some(bones),
             front_ccw: false,
             two_sided: true,
+            #[cfg(feature = "autotest")]
+            ps: -1,
         };
         shadow::cast(r, draw);
     }

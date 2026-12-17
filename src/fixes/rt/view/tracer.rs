@@ -138,7 +138,7 @@ pub(super) struct Mesh {
     /// Once drawn as a leaf: the block of [`Tracer::leaf_blocks`] and the
     /// range of it that hold a copy of its vertices and indices, and their
     /// device addresses.
-    leaf: Option<(usize, Range<u64>, vk::DeviceAddress, vk::DeviceAddress)>,
+    pub(super) leaf: Option<(usize, Range<u64>, vk::DeviceAddress, vk::DeviceAddress)>,
 }
 
 /// What a ray reads at a leaf instance, whose custom index is its record's
@@ -148,8 +148,8 @@ pub(super) struct Mesh {
 /// `leaf.glsl` holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
-struct LeafRecord {
-    vertices: vk::DeviceAddress,
+pub(super) struct LeafRecord {
+    pub(super) vertices: vk::DeviceAddress,
     indices: vk::DeviceAddress,
     alpha: vk::DeviceAddress,
     size: [u16; 2],
@@ -429,7 +429,7 @@ pub(super) struct Tracer {
     starved: Option<Instant>,
     /// The scene's leaf records, in device memory, and what it holds.
     pub(super) records: Buffer,
-    recorded: Vec<LeafRecord>,
+    pub(super) recorded: Vec<LeafRecord>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
     /// after its wait for the last one: work submitted before that frame's

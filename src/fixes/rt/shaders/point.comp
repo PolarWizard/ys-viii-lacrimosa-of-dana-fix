@@ -13,24 +13,26 @@
 //
 // TRACE: a ray from the eye through the block's centre finds the scene's
 // static surface there, past the back faces the game culls and past the
-// characters; from it, one ray toward each light in a slot that is in
-// range, aimed at a point of a sphere of radius tune.x round the light that
-// turns from texel to texel, finds whether the static, skinned or leaf
-// meshes block it within all but tune.w of its length, passing the light's
-// body (the static mesh its probe met first, if within tune.w of it) and,
-// on a facet turned from the light, the facet's own mesh and anything
-// within tune.w of the facet. Each slot's answer is one bit; the image
-// holds them and the view depth. A light enclosed by a mesh, to which the
-// facet's cosine is eye.w or less, or whose share at the point is under
-// the least step of the target's colour keeps its light.
+// characters and the leaves, up to where it leaves the last sphere of a
+// light in a slot (a surface past it keeps every light); from it, one ray toward each light in a slot
+// that is in range, aimed at a point of a sphere of radius tune.x round the
+// light that turns from texel to texel, finds whether the static, skinned
+// or leaf meshes block it within all but tune.w of its length, passing the
+// light's body and, on a facet turned from the light, the facet's own mesh
+// and anything within tune.w of the facet. The first blocker found ends the
+// ray, unless it is one of those passed. Each slot's answer is one bit; the
+// image holds them and the view depth. A light enclosed by a mesh, to which
+// the facet's cosine is eye.w or less, or whose share at the point is under
+// tune.z (from there to twice that, traced in a part of the texels that
+// grows with the share, by the texel's noise) keeps its light.
 // FILTER: each slot's visibility is the mean of the bits round the texel,
 // weighted by a gaussian of deviation tune.y texels and taken only from
 // texels at the texel's depth, rounded to fifteenths.
-// PROBE: one invocation per light casts PROBE_RAYS rays out of it at the
-// static meshes first: a light whose rays meet ENCLOSED back faces or more
-// within PROBE_LENGTH sits inside a mesh, such as a brazier's flame inside
-// its bowl or a fill behind a wall, and is left untraced; the mesh met
-// nearest is the light's body if within tune.w.
+// PROBE: one work group per light casts PROBE_RAYS rays out of it, one per
+// invocation, at the static meshes: a light whose rays meet ENCLOSED back
+// faces or more within PROBE_LENGTH sits inside a mesh, such as a brazier's
+// flame inside its bowl or a fill behind a wall, and is left untraced. The
+// mesh met nearest is the light's body if within tune.w of it.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const int STAGE = 0;
 const int TRACE = 0;
@@ -63,15 +65,15 @@ layout(push_constant) uniform Params {
     // The eye in the scene's space, and in w the cosine down to which a facet
     // turned from a light is traced.
     vec4 eye;
-    // The target's width and height, the mode (3 only the light the trace
-    // takes away, 4 every light kept, else traced) and the lights' count.
+    // The target's width and height; the mode (3 only the light the trace
+    // takes away, 4 every light kept, else traced) in the low byte and the
+    // flags above it; and the lights' count.
     uvec4 info;
     // The device addresses of the lights and of the scene's leaf records.
     uvec2 lights;
     uvec2 records;
-    // The lights' radius, the filter's deviation in texels, 1 where the
-    // grid's records are written, and how far from the light nothing blocks
-    // it.
+    // The lights' radius, the filter's deviation in texels, the least share
+    // traced, and how far from the light nothing blocks it.
     vec4 tune;
 };
 
@@ -81,9 +83,6 @@ const uint SLOTS = 16u;
 const uint PROBE_RAYS = 64u;
 const float PROBE_LENGTH = 4.0;
 const uint ENCLOSED = 16u;
-// The least share of a light, in steps of the target's 8-bit colour, that is
-// traced.
-const float LEAST_SHARE = 1.0 / 255.0;
 // The filter's reach each way, in texels.
 const int REACH = 2;
 // The grid of samples whose records the harness reads, and the lights each
@@ -96,34 +95,65 @@ const int LOCAL_STEP = 6;
 // instances a ray goes on past before it counts as open.
 const uint NONE = 0xffffffffu;
 const uint PASSES = 4u;
+// The flags: the grid's records are written; for the harness, only the
+// eye's rays are traced, and every ray finds its nearest blocker.
+const uint RECORDS = 1u << 8u;
+const uint EYE_ONLY = 1u << 9u;
+const uint NEAREST = 1u << 10u;
+
+// The probe's rays: per ray the instance met plus one (0 none), its custom
+// index, the distance and whether a front face.
+shared uvec4 met[PROBE_RAYS];
+
+uint mode() {
+    return info.z & 0xffu;
+}
+
+// The probe's ray k, of a spiral even over the sphere.
+vec3 probeRay(uint k) {
+    float y = 1.0 - (float(k) + 0.5) * 2.0 / float(PROBE_RAYS);
+    float r = sqrt(max(1.0 - y * y, 0.0));
+    float phi = float(k) * 2.3999632;
+    return vec3(r * cos(phi), y, r * sin(phi));
+}
 
 // Whether the meshes of `instances` block the ray from `origin` along `dir`
 // between `tMin` and `tMax`, the leaves by their alpha, going on past hits
 // on instances `passA` and `passB` (their meshes are opaque, so their hits
-// are committed before the shader sees them). `hit` is the nearest
-// blocker's instance id, triangle, custom index and front face (1) or not
-// (0), and `t` its distance.
-bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint passA, uint passB, out uvec4 hit, out float t) {
+// are committed before the shader sees them). With `any` the first blocker
+// found answers, unless it is a passed one; else the nearest. `hit` is the
+// blocker's instance id, triangle, custom index, and front face (bit 0) and
+// leaf (bit 1), and `t` its distance.
+bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint passA, uint passB, bool any, out uvec4 hit, out float t) {
     hit = uvec4(0u);
     t = 0.0;
     for (uint k = 0u; k <= PASSES; k++) {
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, instances, origin, tMin, dir, tMax);
+        rayQueryInitializeEXT(q, scene, any && k == 0u ? gl_RayFlagsTerminateOnFirstHitEXT : gl_RayFlagsNoneEXT, instances, origin, tMin, dir, tMax);
+        uint leaf = NONE;
+        float leafT = 0.0;
         while (rayQueryProceedEXT(q)) {
             float alpha = leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
                 rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false));
             if (alpha >= LEAF_SOLID) {
                 rayQueryConfirmIntersectionEXT(q);
+                leaf = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+                leafT = rayQueryGetIntersectionTEXT(q, false);
             }
         }
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             return false;
         }
         t = rayQueryGetIntersectionTEXT(q, true);
-        hit = uvec4(uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)),
-            uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)), rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u);
-        if (hit.x != passA && hit.x != passB) {
+        uint id = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+        hit = uvec4(id, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)), uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            (rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u) | (id == leaf && t == leafT ? 2u : 0u));
+        if (id != passA && id != passB) {
             return true;
+        }
+        // The first found was a passed mesh: from the start again, nearest first.
+        if (any && k == 0u) {
+            continue;
         }
         tMin = t + 1.0e-3;
     }
@@ -134,25 +164,30 @@ bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint
 
 void probe() {
     Lights d = Lights(lights);
-    uint i = gl_LocalInvocationIndex;
+    uint i = gl_WorkGroupID.x;
+    uint k = gl_LocalInvocationIndex;
     if (i >= info.w) {
         return;
     }
     vec3 centre = d.light[2u * i].xyz;
+    uvec4 hit;
+    float t;
+    bool hits = blocked(centre, probeRay(k), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, false, hit, t);
+    met[k] = hits ? uvec4(hit.x + 1u, hit.z, floatBitsToUint(t), hit.w & 1u) : uvec4(0u);
+    barrier();
+    if (k != 0u) {
+        return;
+    }
     uint backs = 0u;
     uint fronts = 0u;
     uvec4 nearest = uvec4(0u, 0u, floatBitsToUint(PROBE_LENGTH), 0u);
-    for (uint k = 0u; k < PROBE_RAYS; k++) {
-        float y = 1.0 - (float(k) + 0.5) * 2.0 / float(PROBE_RAYS);
-        float r = sqrt(max(1.0 - y * y, 0.0));
-        float phi = float(k) * 2.3999632;
-        uvec4 hit;
-        float t;
-        if (blocked(centre, vec3(r * cos(phi), y, r * sin(phi)), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, hit, t)) {
-            backs += hit.w == 0u ? 1u : 0u;
-            fronts += hit.w;
-            if (t < uintBitsToFloat(nearest.z)) {
-                nearest = uvec4(hit.x + 1u, hit.z, floatBitsToUint(t), 0u);
+    for (uint j = 0u; j < PROBE_RAYS; j++) {
+        uvec4 m = met[j];
+        if (m.x != 0u) {
+            backs += 1u - m.w;
+            fronts += m.w;
+            if (uintBitsToFloat(m.z) < uintBitsToFloat(nearest.z)) {
+                nearest = uvec4(m.xyz, 0u);
             }
         }
     }
@@ -167,7 +202,7 @@ uvec2 trace(ivec2 px, ivec2 size) {
     uint bits = 0xffffu;
     // The grid sample this texel is, if the harness asked for records.
     int record = -1;
-    if (tune.z > 0.0) {
+    if ((info.z & RECORDS) != 0u) {
         uvec2 centre = Lights(lights).enclosed.zw;
         if (centre.x == 0u) {
             ivec2 g = px * ivec2(GRID_X, GRID_Y) / size;
@@ -182,7 +217,7 @@ uvec2 trace(ivec2 px, ivec2 size) {
             }
         }
     }
-    if (info.z == 4u) {
+    if (mode() == 4u) {
         return uvec2(bits, 0u);
     }
     // The centre of the texel's block of pixels.
@@ -200,8 +235,26 @@ uvec2 trace(ivec2 px, ivec2 size) {
         }
     }
     near = near < 1.0e29 ? near : 0.0;
+    // The ray ends where it leaves the last sphere of a light in a slot: a
+    // surface beyond, or off every sphere, keeps every light.
+    Lights d = Lights(lights);
+    uvec2 enclosed = d.enclosed.xy;
+    uint count = min(info.w, 64u);
+    float reach = 0.0;
+    for (uint i = 0u; i < count; i++) {
+        vec4 l = d.light[2u * i];
+        vec3 to = l.xyz - eye.xyz;
+        float along = dot(to, dir);
+        float h = l.w * l.w - (dot(to, to) - along * along);
+        if (h > 0.0 && d.slots[i >> 2u][i & 3u] < SLOTS - 1u && (enclosed[i >> 5u] & (1u << (i & 31u))) == 0u) {
+            reach = max(reach, along + sqrt(h));
+        }
+    }
+    if (reach <= near) {
+        return uvec2(bits, 0u);
+    }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near, dir, 1.0e7);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near, dir, reach);
     while (rayQueryProceedEXT(q)) {}
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return uvec2(bits, 0u);
@@ -217,18 +270,22 @@ uvec2 trace(ivec2 px, ivec2 size) {
     }
     vec3 surface = eye.xyz + dir * t;
     vec3 origin = surface + n * (0.02 + 0.002 * t);
-    Lights d = Lights(lights);
+    float depth = t * dot(dir, forward);
     if (record >= 0) {
         d.diag[record] = uvec4(uint(px.x * SCALE + SCALE / 2), uint(px.y * SCALE + SCALE / 2),
             seen + 1u, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)));
         d.diag[record + 1] = floatBitsToUint(vec4(t, n));
     }
+    if ((info.z & EYE_ONLY) != 0u) {
+        return uvec2(bits, floatBitsToUint(depth));
+    }
     // Interleaved gradient noise, which turns the point aimed at on each
-    // light's sphere from texel to texel.
+    // light's sphere from texel to texel and sets where between tune.z and
+    // twice that a light's share starts to be traced.
     float noise = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
-    uvec2 enclosed = d.enclosed.xy;
+    float least = tune.z * (1.0 + noise);
     uint recorded = 0u;
-    for (uint i = 0u; i < min(info.w, 64u); i++) {
+    for (uint i = 0u; i < count; i++) {
         uint slot = d.slots[i >> 2u][i & 3u];
         vec4 l = d.light[2u * i];
         vec4 c = d.light[2u * i + 1u];
@@ -243,7 +300,7 @@ uvec2 trace(ivec2 px, ivec2 size) {
         float share = pow(max(1.0 - distance / l.w, 0.0), c.w) * max(c.x, max(c.y, c.z));
         // Kept: 1 enclosed, 2 in no slot, 4 turned away, 8 too faint.
         uint kept = ((enclosed[i >> 5u] & (1u << (i & 31u))) != 0u ? 1u : 0u) | (slot >= SLOTS - 1u ? 2u : 0u)
-            | (cosine <= eye.w ? 4u : 0u) | (share < LEAST_SHARE ? 8u : 0u);
+            | (cosine <= eye.w ? 4u : 0u) | (share < least ? 8u : 0u);
         uvec4 hit = uvec4(0u);
         float tHit = 0.0;
         bool shadowed = false;
@@ -266,7 +323,8 @@ uvec2 trace(ivec2 px, ivec2 size) {
             // shades the same way, do not shadow it.
             bool turned = cosine <= 0.0;
             shadowed = length_ > (turned ? 2.0 : 1.0) * tune.w
-                && blocked(origin, ray / length_, turned ? tune.w : 0.0, length_ - tune.w, SOLID_INSTANCES | LEAF_INSTANCES, body, turned ? seen : NONE, hit, tHit);
+                && blocked(origin, ray / length_, turned ? tune.w : 0.0, length_ - tune.w, SOLID_INSTANCES | LEAF_INSTANCES, body, turned ? seen : NONE,
+                    (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
             if (shadowed) {
                 bits &= ~(1u << slot);
             }
@@ -281,7 +339,21 @@ uvec2 trace(ivec2 px, ivec2 size) {
     if (record >= 0) {
         d.diag[record].x |= recorded << 16u;
     }
-    return uvec2(bits, floatBitsToUint(t * dot(dir, forward)));
+    return uvec2(bits, floatBitsToUint(depth));
+}
+
+// Whether the filter of the texel at px, at view depth z, takes its
+// neighbour at offset `at`, traced bits and depth `o`: one at the texel's
+// depth.
+bool taken(ivec2 px, ivec2 at, ivec2 size, float z, float tolerance, out uvec2 o) {
+    ivec2 p = px + at;
+    o = uvec2(0u);
+    if (at == ivec2(0) || any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
+        return false;
+    }
+    o = imageLoad(traced, p).xy;
+    float zo = uintBitsToFloat(o.y);
+    return zo > 0.0 && abs(zo - z) <= tolerance;
 }
 
 // The texel's slots, filtered and packed four bits each.
@@ -292,36 +364,40 @@ uvec2 filtered(ivec2 px, ivec2 size) {
     for (int s = 0; s < 15; s++) {
         open[s] = float((self.x >> uint(s)) & 1u);
     }
-    if (z > 0.0 && tune.y > 0.0) {
-        float tolerance = 0.03 * z + 0.05;
-        float weight = 1.0;
+    float weight = 1.0;
+    float deviation = tune.y;
+    float tolerance = 0.03 * z + 0.05;
+    // Where every texel taken holds the texel's own bits, so does the mean.
+    bool same = true;
+    for (int dy = -REACH; dy <= REACH && same && z > 0.0 && deviation > 0.0; dy++) {
+        for (int dx = -REACH; dx <= REACH; dx++) {
+            uvec2 o;
+            same = same && (!taken(px, ivec2(dx, dy), size, z, tolerance, o) || ((o.x ^ self.x) & 0x7fffu) == 0u);
+        }
+    }
+    if (z > 0.0 && deviation > 0.0 && !same) {
         for (int dy = -REACH; dy <= REACH; dy++) {
             for (int dx = -REACH; dx <= REACH; dx++) {
-                ivec2 p = px + ivec2(dx, dy);
-                if ((dx == 0 && dy == 0) || any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
+                uvec2 o;
+                if (!taken(px, ivec2(dx, dy), size, z, tolerance, o)) {
                     continue;
                 }
-                uvec2 o = imageLoad(traced, p).xy;
-                float zo = uintBitsToFloat(o.y);
-                if (zo <= 0.0 || abs(zo - z) > tolerance) {
-                    continue;
-                }
-                float w = exp(-0.5 * float(dx * dx + dy * dy) / (tune.y * tune.y));
+                float w = exp(-0.5 * float(dx * dx + dy * dy) / (deviation * deviation));
                 weight += w;
                 for (int s = 0; s < 15; s++) {
                     open[s] += w * float((o.x >> uint(s)) & 1u);
                 }
             }
         }
-        for (int s = 0; s < 15; s++) {
-            open[s] /= weight;
-        }
+    }
+    for (int s = 0; s < 15; s++) {
+        open[s] /= weight;
     }
     uvec2 words = uvec2(0u);
     for (int s = 0; s < 16; s++) {
         uint q = s == 15 ? 15u : uint(round(open[min(s, 14)] * 15.0));
         // Only the light the trace takes away: what it leaves, and nothing of the lights in no slot.
-        if (info.z == 3u) {
+        if (mode() == 3u) {
             q = 15u - q;
         }
         words[s >> 3] |= q << (4u * uint(s & 7));
