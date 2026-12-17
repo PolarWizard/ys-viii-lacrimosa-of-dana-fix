@@ -17,14 +17,17 @@
 //! is the draw's. `Light_CullSortUpload` (0x1401f3120) packs at most 64
 //! point lights per frame, and `Mesh_BuildDrawConstants` (0x1403040b0)
 //! copies the whole list into every model draw's pixel cb0: the count as a
-//! float at +0x1c, then 32 bytes per light from +0xa0, view position and
-//! radius, colour times intensity and falloff exponent. So bit i of a mask
-//! means light i in every draw of a frame. By a per-draw occlusion-query
-//! census of the main pass's samples, the patched shaders draw 86 to 98
-//! percent in the Dana-era Sanctuary Crypt rooms (23r_p), 83 in Waterfall
-//! Grotto (120r_p, 125r_p), 92 in Castaway Village at night (150_p, 23_p)
-//! and 72 at the Nameless Coast camp at night (23_p, 150_p; the instanced
-//! grass, 00_p with `45_vv`, is most of the rest). Their vertex shaders,
+//! float at +0x1c, then 32 bytes per light from the register the
+//! material's shader reads, +0xa0 (cb0[10]) for 3MAT and +0x70 (cb0[7])
+//! for BASIC, view position and radius, colour times intensity and falloff
+//! exponent. So bit i of a mask means light i in every draw of a frame. By
+//! a per-draw occlusion-query census of the main pass's samples, the 3MAT
+//! shaders, which are drawn as the patched copies, cover 86 to 98 percent
+//! in the Dana-era Sanctuary Crypt rooms (23r_p), 83 in Waterfall Grotto
+//! (120r_p, 125r_p), 92 in Castaway Village at night (150_p, 23_p) and 72
+//! at the Nameless Coast camp at night (23_p, 150_p; the instanced grass
+//! and cut-out leaves of 00_p, which stay the game's, are most of the
+//! rest). Their vertex shaders,
 //! `23_vv`, `04_vv` and their `r` and `u` kin, hold the world, view and
 //! projection matrices at the start of their cb0. The game has no depth
 //! prepass, and the main pass draws before the HBAO+ command, so the
@@ -40,9 +43,8 @@
 //! of a patched shader, by the FNV-1 hash of its bytecode, of a mesh the
 //! traced scene holds whole at the draw's world matrix (no instanced,
 //! see-through or cut-out draw, whose surface the eye's ray does not find),
-//! gets the patched copy
-//! and the mask at t8 and the lights' fields at cb2, and all three are put
-//! back after it, so the game's state caches hold.
+//! gets the patched copy and the mask at t8 and the lights' fields at cb2,
+//! and all three are put back after it, so the game's state caches hold.
 //! Before the first such draw of a frame and camera, a Vulkan submission of
 //! its own, after DXVK's work so far, traces the mask at half the target's
 //! resolution each way: from the eye through each 2 x 2 block's centre

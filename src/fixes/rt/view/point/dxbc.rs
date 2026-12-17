@@ -29,9 +29,10 @@
 //! attenuation, `pow(1 - d/r, e)`, in `rA`, which every term of the
 //! light's diffuse and specular share is then multiplied by (in `00_p`
 //! `rA` is not `rT`). Each declares `SV_Position` with x and y, uses t0 to
-//! t4 at most and only cb0, and uses no input in the patch's place. The
-//! shadow map's filter loop in `00_p` comes first but has `itof` after its
-//! `breakc`, so the pattern skips it.
+//! t4 at most and only cb0, and uses no input in the patch's place. In the
+//! shadow-map variants (`00_p`, `23_p`, `120_p` to `150_p`) the shadow
+//! map's filter loop comes first but has `itof` after its `breakc`, so the
+//! pattern skips it.
 //!
 //! # Why it works
 //!
