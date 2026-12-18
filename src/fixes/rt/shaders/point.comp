@@ -78,14 +78,17 @@
 // the stretch where their depth puts them, that meets a static mesh, a
 // leaf's triangle whole or another character, or one over the stretch just
 // before it that meets a leaf, where the game pushes grass, makes it 1.
-// The sun's ray aims at its centre, and TRACE keeps its blocker's
-// distance (`share`). SPREAD_X, then SPREAD_Y, spreads each blocked
-// texel's occlusion along the target's rows, then its columns, over the
-// texels at its depth, by a gaussian whose deviation on the surface is
-// half the sun's radius over that distance (a disc of radius r spreads as
-// a gaussian of r / 2): a penumbra grows with its caster's height over
-// the surface and stays hard where the caster meets it, and as one
-// unjittered ray per texel is spread over the penumbra's own width, a
+// The sun's ray aims at its centre, and TRACE keeps the distance to the
+// first blocker it finds (`share`), which may be any along the ray and
+// differ between neighbouring texels. SPREAD_X, then SPREAD_Y, averages
+// the texels' occlusion along the target's rows, then its columns, over
+// the texels at its depth, by a gaussian whose deviation on the surface
+// is half the sun's radius over the distance of the blockers whose own
+// such gaussian reaches the texel (a disc of radius r spreads as a
+// gaussian of r / 2): a penumbra grows with its caster's height over the
+// surface and stays hard where the caster meets it, a texel among blocked
+// ones stays in full shadow whatever their distances, and as one
+// unjittered ray per texel is averaged over the penumbra's own width, a
 // caster thinner than it shades the surface faintly instead of in grain.
 // REFINE and FILTER take the lesser of the share bilinear between the
 // texels round a pixel on its surface and its sun visibility: the spread
@@ -1307,13 +1310,16 @@ void loadStrip(int axis, ivec2 size) {
     barrier();
 }
 
-// Traced texel t's sun occlusion spread along `axis`: each texel of the
-// strip at its depth adds its occlusion times a gaussian of its deviation,
-// in texels on t's surface (at most 2/5 of SPREAD), at its offset; the
-// sum, divided by the weights of the texels at its depth by their mean
-// deviation where the image's or the surface's edges cut the strip short
-// (whole, they add up to 1 but for the tails past SPREAD), and
-// that deviation in metres. SPREAD_Y writes the map's share, the
+// Traced texel t's sun occlusion spread along `axis`: the mean occlusion of
+// the strip's texels at its depth, weighted by a gaussian of t's
+// deviation, in texels on t's surface (at most 2/5 of SPREAD). That
+// deviation is the mean of the occluded texels' own, each weighted by its
+// occlusion times its own gaussian at its offset: what of its shadow
+// reaches t. So a texel among occluded ones keeps their occlusion whatever
+// their blockers' distances, a lit one whose occluded neighbours' spread
+// does not reach it, such as beside a contact, stays lit, and an edge
+// spreads both ways by its blockers' deviation. SPREAD_X writes the
+// occlusion and the deviation in metres; SPREAD_Y the map's share, the
 // visibility left, the part the pixels take (0 to 1 as the least deviation
 // over the target's axes goes from half a texel to one) and the depth.
 void spreadSun(ivec2 t, int axis) {
@@ -1332,31 +1338,41 @@ void spreadSun(ivec2 t, int axis) {
     float along = axis == 0 ? per.x : per.y;
     float tolerance = 0.03 * z + 0.05;
     float widest = float(SPREAD) / 2.5;
-    float occluded = 0.0;
+    float reached = 0.0;
     float deviation = 0.0;
-    bool cut = false;
+    float least = 1.0;
+    float most = 0.0;
     for (int k = -SPREAD; k <= SPREAD && z > 0.0; k++) {
         vec3 e = strip[at + k];
         if (!(e.x > 0.0 && abs(e.x - z) <= tolerance)) {
-            cut = true;
             continue;
         }
+        least = min(least, e.y);
+        most = max(most, e.y);
         if (e.y <= 0.0) {
             continue;
         }
         float w = e.y * gauss(float(k), clamp(e.z / along, 0.05, widest));
-        occluded += w;
+        reached += w;
         deviation += w * e.z;
     }
-    if (occluded > 0.0) {
-        deviation /= occluded;
-        float s = clamp(deviation / along, 0.05, widest);
-        float covered = cut ? 0.0 : 1.0;
-        for (int k = -SPREAD; k <= SPREAD && cut; k++) {
-            float zk = strip[at + k].x;
-            covered += zk > 0.0 && abs(zk - z) <= tolerance ? gauss(float(k), s) : 0.0;
+    // t's own tap is at its depth, so the mean's weights never sum to 0;
+    // where every tap holds the same occlusion, the mean is that.
+    float occluded = 0.0;
+    if (reached > 0.0) {
+        deviation /= reached;
+        occluded = least;
+        if (most > least) {
+            float s = clamp(deviation / along, 0.05, widest);
+            vec2 sum = vec2(0.0);
+            for (int k = -SPREAD; k <= SPREAD; k++) {
+                vec3 e = strip[at + k];
+                if (e.x > 0.0 && abs(e.x - z) <= tolerance) {
+                    sum += vec2(e.y, 1.0) * exp(-0.5 * float(k * k) / (s * s));
+                }
+            }
+            occluded = sum.x / sum.y;
         }
-        occluded = min(occluded / max(covered, 1.0e-3), 1.0);
     }
     if (axis == 0) {
         imageStore(spread, t, vec4(occluded, deviation, 0.0, 0.0));

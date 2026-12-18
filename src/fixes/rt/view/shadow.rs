@@ -515,12 +515,10 @@ pub(super) fn settle_reading(slot: usize) -> Res<()> {
 }
 
 /// The sun's angular radius, in degrees, on the point lights' path: the
-/// real sun's. Their rays aim at the disc's centre, and each blocked
-/// texel's shadow spreads by a gaussian of half this radius over its
-/// blocker's distance, so no ray samples the disc: at 0.1 degrees, one ray
-/// per traced texel aimed at points of it drew a leaf card 21.5 m up the
-/// sun ray from the ground of map `mp1116` as a core line with specks on
-/// either side, its penumbra (7.5 cm) wider than its fronds.
+/// real sun's. Their rays aim at the disc's centre, and the traced texels'
+/// occlusion is averaged by a gaussian of half this radius over the
+/// distance of the blockers round them, so no ray samples the disc and a
+/// caster thinner than its penumbra shades faintly instead of in specks.
 #[cfg(feature = "dev-keys")]
 const POINT_SUN_RADIUS: f64 = 0.267;
 

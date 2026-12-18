@@ -183,15 +183,15 @@
 //! not foliage) while the point lights are off, is never probed or too
 //! faint, and a static facet whose cosine to it is under 0.1 keeps it. Its
 //! penumbra comes from the disc's radius (`POINT_SUN_RADIUS` there): each
-//! traced texel whose ray a blocker stops spreads its shadow over the
-//! texels at its depth by a gaussian of half that radius over the
-//! blocker's distance on the surface, along the rows, then the columns, so
-//! an edge is hard where its caster meets the surface and as wide in
-//! metres at any distance from the eye, and a caster thinner than its
-//! penumbra shades faintly instead of in grain; a pixel takes the spread
-//! value where its deviation is a traced texel or more each way, its own
-//! filtered bit below half of one. Each traced texel also takes the sun's
-//! share of the game's
+//! traced texel's occlusion becomes the mean over the texels at its depth,
+//! along the rows, then the columns, by a gaussian of half that radius over
+//! the distance of the blockers whose own such gaussian reaches it, on the
+//! surface, so an edge is hard where its caster meets the surface and as
+//! wide in metres at any distance from the eye, a texel among blocked ones
+//! stays in full shadow, and a caster thinner than its penumbra shades
+//! faintly instead of in grain; a pixel takes the spread value where its
+//! deviation is a traced texel or more each way, its own filtered bit below
+//! half of one. Each traced texel also takes the sun's share of the game's
 //! shadow map, read as the receivers read it, by that receiver's shadow
 //! map, matrix and filter value: the whole answer on such a grazing facet,
 //! elsewhere only for casters the scene lacks and a character's body on
