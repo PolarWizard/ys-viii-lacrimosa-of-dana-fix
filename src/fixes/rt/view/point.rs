@@ -178,11 +178,20 @@
 //! as a light in slot 14 (the point lights then take the 14 nearest):
 //! toward the sun a static receiver's shadow matrix gives (the direction
 //! along which its UV holds, `sun_direction` in the sun's module), a point
-//! (`POINT_SUN_RADIUS` there, 0 degrees), 10 km off. It takes the same eye
-//! rays, trace, refinement and filter, but not the leaves' own (the sun's
-//! receivers are not foliage) while the point lights are off, is never
-//! probed or too faint, and a static facet whose cosine to it is under 0.1
-//! keeps it. Each traced texel also takes the sun's share of the game's
+//! 10 km off at which every ray aims. It takes the same eye rays, trace,
+//! refinement and filter, but not the leaves' own (the sun's receivers are
+//! not foliage) while the point lights are off, is never probed or too
+//! faint, and a static facet whose cosine to it is under 0.1 keeps it. Its
+//! penumbra comes from the disc's radius (`POINT_SUN_RADIUS` there): each
+//! traced texel whose ray a blocker stops spreads its shadow over the
+//! texels at its depth by a gaussian of half that radius over the
+//! blocker's distance on the surface, along the rows, then the columns, so
+//! an edge is hard where its caster meets the surface and as wide in
+//! metres at any distance from the eye, and a caster thinner than its
+//! penumbra shades faintly instead of in grain; a pixel takes the spread
+//! value where its deviation is a traced texel or more each way, its own
+//! filtered bit below half of one. Each traced texel also takes the sun's
+//! share of the game's
 //! shadow map, read as the receivers read it, by that receiver's shadow
 //! map, matrix and filter value: the whole answer on such a grazing facet,
 //! elsewhere only for casters the scene lacks and a character's body on
@@ -212,7 +221,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
@@ -533,8 +542,13 @@ struct Mask {
     fine: Image,
     eyes: Image,
     leafy: Image,
-    /// The sun's share of the shadow map per traced texel.
+    /// Per traced texel, the sun's share of the shadow map and its
+    /// blocker's distance; its occlusion spread along the rows; the share,
+    /// its visibility spread along both axes, the part the pixels take and
+    /// the depth.
     share: Image,
+    spread: Image,
+    penumbra: Image,
     fields: [ID3D11Buffer; 2],
     size: (u32, u32),
 }
@@ -548,9 +562,9 @@ struct Masker {
     /// Per slot, the characters its pass traces, as the frame draws them.
     posed: [Posed; 2],
     layout: vk::PipelineLayout,
-    /// The trace, the probe, the filter, the refinement and the eye's
-    /// samples, by `point.comp`'s `STAGE`.
-    pipelines: [vk::Pipeline; 5],
+    /// The trace, the probe, the filter, the refinement, the eye's samples
+    /// and the sun's spread along x and y, by `point.comp`'s `STAGE`.
+    pipelines: [vk::Pipeline; 7],
     sets: [vk::DescriptorSet; 2],
     cmds: [vk::CommandBuffer; 2],
     fences: [vk::Fence; 2],
@@ -565,12 +579,12 @@ struct Masker {
     mask: Option<Mask>,
     /// `STAMPS` timestamps per slot, their valid bits, ms per tick, and the
     /// GPU time of the characters' build, the probe, the eye's samples, the
-    /// trace, the refinement and the filter and the count of the passes
+    /// trace, the sun's spread, the refinement and the filter and the count of the passes
     /// since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
-    gpu_ms: [f64; 6],
+    gpu_ms: [f64; 7],
     timed: u32,
     /// The enclosed lights' bits the last settled pass's probe found.
     enclosed: u64,
@@ -595,8 +609,12 @@ struct Taken {
     words: Vec<u32>,
 }
 
-/// Timestamps per mask pass: its start and the end of each of its six parts.
-const STAMPS: u32 = 7;
+/// The texels a work group of the sun's spread takes along its axis
+/// (`point.comp`'s `GROUP`).
+const SPREAD_GROUP: u32 = 64;
+
+/// Timestamps per mask pass: its start and the end of each of its seven parts.
+const STAMPS: u32 = 8;
 
 /// `Params` in `point.comp`.
 #[repr(C)]
@@ -649,10 +667,12 @@ impl Masker {
             binding(7, T::STORAGE_IMAGE),
             binding(8, T::STORAGE_IMAGE),
             binding(9, T::COMBINED_IMAGE_SAMPLER),
+            binding(10, T::STORAGE_IMAGE),
+            binding(11, T::STORAGE_IMAGE),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("point descriptor set layout"))?;
-        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 14), (T::COMBINED_IMAGE_SAMPLER, 2)]
+        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 18), (T::COMBINED_IMAGE_SAMPLER, 2)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None) }
             .map_err(err("point descriptor pool"))?;
@@ -661,12 +681,18 @@ impl Masker {
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None) }
             .map_err(err("point pipeline layout"))?;
+        // The sun's spreads run in rows and columns of 64, the rest in 8 x 8.
         let pipeline = |stage: i32| {
-            let entries = [0, 1].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
-            let data = [stage.to_le_bytes(), TRACE_SCALE.to_le_bytes()].concat();
+            let entries = [0, 1, 2, 3].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
+            let group: [u32; 2] = match stage {
+                5 => [SPREAD_GROUP, 1],
+                6 => [1, SPREAD_GROUP],
+                _ => [8, 8],
+            };
+            let data = [stage.to_le_bytes(), TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes()].concat();
             compute_pipeline(d, layout, SHADER, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
-        let pipelines = [pipeline(0)?, pipeline(1)?, pipeline(2)?, pipeline(3)?, pipeline(4)?];
+        let pipelines = [pipeline(0)?, pipeline(1)?, pipeline(2)?, pipeline(3)?, pipeline(4)?, pipeline(5)?, pipeline(6)?];
         let command_pool = unsafe {
             d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
         }
@@ -703,7 +729,7 @@ impl Masker {
             stamps,
             stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(bits)).unwrap_or(0),
             tick_ms,
-            gpu_ms: [0.0; 6],
+            gpu_ms: [0.0; 7],
             timed: 0,
             enclosed: 0,
             records: [false; 2],
@@ -773,6 +799,8 @@ impl Masker {
                 self.device.destroy_image_view(old.soft.view, None);
                 self.device.destroy_image_view(old.leafy.view, None);
                 self.device.destroy_image_view(old.share.view, None);
+                self.device.destroy_image_view(old.spread.view, None);
+                self.device.destroy_image_view(old.penumbra.view, None);
             }
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
@@ -780,7 +808,9 @@ impl Masker {
         let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let leafy = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let share = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT)?;
+        let pair = || Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32_FLOAT, vk::Format::R32G32_SFLOAT);
+        let (share, spread) = (pair()?, pair()?);
+        let penumbra = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_FLOAT, vk::Format::R32G32B32A32_SFLOAT)?;
         let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let view = |texture| {
@@ -803,7 +833,7 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, fields, size });
+        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, spread, penumbra, fields, size });
         Ok(())
     }
 
@@ -882,7 +912,7 @@ impl Masker {
         let info = |view| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
         let (image, traced, fine, eyes, soft) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view), info(mask.soft.view));
         let leafy = info(mask.leafy.view);
-        let share = info(mask.share.view);
+        let (share, spread, penumbra) = (info(mask.share.view), info(mask.spread.view), info(mask.penumbra.view));
         // Without the sun the map is not read: the share stands in.
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map.map_or(mask.share.view, |m| m.0), image_layout: vk::ImageLayout::GENERAL }];
         let writes = [
@@ -896,8 +926,10 @@ impl Masker {
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(5).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&soft),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(8).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&share),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(9).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(10).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&spread),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(11).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra),
         ];
-        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent()];
+        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent(), mask.spread.surface.lent(), mask.penumbra.surface.lent()];
         lent.extend(map.map(|m| m.1));
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
@@ -920,20 +952,27 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
-            let [trace, probe, filter, refine, eye] = self.pipelines;
+            let [trace, probe, filter, refine, eye, spread_x, spread_y] = self.pipelines;
             // The probe: a work group per light.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
             d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
             gpu::barrier(d, cmd, compute, compute);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 2);
             // The eye's samples, one per two traced texels each way; the
-            // trace, the refinement and the filter per traced texel.
+            // trace, the sun's spread along x and y (with the sun), the
+            // refinement and the filter per traced texel.
             let traced = (mask.size.0.div_ceil(TRACE_SCALE), mask.size.1.div_ceil(TRACE_SCALE));
             let sampled = (traced.0.div_ceil(2), traced.1.div_ceil(2));
-            for (stamp, pipeline, (w, h)) in [(3, eye, sampled), (4, trace, traced), (5, refine, traced), (6, filter, traced)] {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
-                gpu::barrier(d, cmd, compute, compute);
+            let groups = |(w, h): (u32, u32)| (w.div_ceil(8), h.div_ceil(8));
+            let spread = [(spread_x, (traced.0.div_ceil(SPREAD_GROUP), traced.1)), (spread_y, (traced.0, traced.1.div_ceil(SPREAD_GROUP)))];
+            let spreads = if sun.is_some() { &spread[..] } else { &[] };
+            let stages = [(3, &[(eye, groups(sampled))][..]), (4, &[(trace, groups(traced))]), (5, spreads), (6, &[(refine, groups(traced))]), (7, &[(filter, groups(traced))])];
+            for (stamp, dispatches) in stages {
+                for &(pipeline, (x, y)) in dispatches {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    d.cmd_dispatch(cmd, x, y, 1);
+                    gpu::barrier(d, cmd, compute, compute);
+                }
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + stamp);
             }
             Interop::relayout(d, cmd, &lent, true);
@@ -987,6 +1026,8 @@ pub(super) unsafe fn release() {
                 masker.device.destroy_image_view(mask.soft.view, None);
                 masker.device.destroy_image_view(mask.leafy.view, None);
                 masker.device.destroy_image_view(mask.share.view, None);
+                masker.device.destroy_image_view(mask.spread.view, None);
+                masker.device.destroy_image_view(mask.penumbra.view, None);
             }
             masker.device.destroy_sampler(masker.sampler, None);
             for (view, _map) in masker.shadow_views.into_iter().flatten() {
@@ -1262,21 +1303,21 @@ unsafe fn ensure_written(
                 })
                 .collect();
             let mode = MODE.load(Relaxed);
-            // The sun: toward it and the tangent of its angular radius, after
-            // the point lights, the last of which it takes the place of when
-            // they fill the list; the scene's space to its shadow map's.
+            // The sun: toward it, after the point lights, the last of which it
+            // takes the place of when they fill the list; the scene's space to
+            // its shadow map's, and the tangent of its angular radius.
             let sun_inputs = w.sun_inputs.as_ref().filter(|_| want_sun);
             let toward = sun_inputs.and_then(|(_, shadow, _)| super::shadow::toward_sun(shadow, &posed_view));
             let to_shadow = sun_inputs.zip(invert(&scene_view)).map(|((map, shadow, filter), from_scene)| {
                 let to_shadow = multiply(&from_scene, &wide(shadow)).map(|x| x as f32);
-                (map, to_shadow, [*filter, super::shadow::CHARACTER_LIFT, 0.0, 0.0])
+                (map, to_shadow, [*filter, super::shadow::CHARACTER_LIFT, toward.map_or(0.0, |t| t.1), 0.0])
             });
             let toward = toward.filter(|_| to_shadow.is_some());
             let (mut slots, fields) = slots(&viewed, mode, toward.is_some());
-            if let Some((dir, tan)) = toward {
+            if let Some((dir, _)) = toward {
                 let at = lights.len().min(MAX_LIGHTS - 1);
                 lights.truncate(at);
-                lights.push([dir[0], dir[1], dir[2], -2.0 * SUN_FAR, tan, 0.0, 0.0, 0.0]);
+                lights.push([dir[0], dir[1], dir[2], -2.0 * SUN_FAR, 0.0, 0.0, 0.0, 0.0]);
                 slots[at] = SUN_SLOT;
             }
             let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
@@ -1354,16 +1395,16 @@ pub fn after_main_pass(renderer: usize) {
             w.logged = Some(Instant::now());
             let (stages, enclosed) = MASKER.with(|m| {
                 let mut m = m.borrow_mut();
-                m.as_mut().map_or(([0.0; 6], 0), |m| {
+                m.as_mut().map_or(([0.0; 7], 0), |m| {
                     let stages = m.gpu_ms.map(|ms| ms / f64::from(m.timed.max(1)));
-                    (m.gpu_ms, m.timed) = ([0.0; 6], 0);
+                    (m.gpu_ms, m.timed) = ([0.0; 7], 0);
                     (stages, m.enclosed)
                 })
             });
             let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
+                "rt: point lights ({}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, sun spread {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
                 w.foliage,
@@ -1377,7 +1418,8 @@ pub fn after_main_pass(renderer: usize) {
                 stages[2],
                 stages[3],
                 stages[4],
-                stages[5]
+                stages[5],
+                stages[6]
             ));
         }
         (w.swapped, w.foliage, w.characters, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, 0, Duration::ZERO);

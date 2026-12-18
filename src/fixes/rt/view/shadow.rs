@@ -514,19 +514,15 @@ pub(super) fn settle_reading(slot: usize) -> Res<()> {
     })
 }
 
-/// The sun's angular radius, in degrees, on the point lights' path: none,
-/// every ray aimed at the disc's centre. Their one ray per texel aims at a
-/// point of the disc that turns from texel to texel, and their filter spans
-/// 8 mm on the surface, so a penumbra wider than a few pixels is drawn as
-/// grain. At 0.1 degrees, on the path of map `mp1116` by its first crystal,
-/// a leaf card 21.5 m up the sun ray from the ground 20 m from the eye
-/// casts its fronds' shadows as penumbrae 7.5 cm wide, wider than the
-/// fronds: a core line with specks on either side, where the game's shadow
-/// map draws clean stripes; at 0 they are clean stripes. A canopy's dapple
-/// 14 to 21 m off and the palm shadows on a cove's sand of map `mp1131`
-/// change by more than 8 levels on 0.6 % of the pixels or less.
+/// The sun's angular radius, in degrees, on the point lights' path: the
+/// real sun's. Their rays aim at the disc's centre, and each blocked
+/// texel's shadow spreads by a gaussian of half this radius over its
+/// blocker's distance, so no ray samples the disc: at 0.1 degrees, one ray
+/// per traced texel aimed at points of it drew a leaf card 21.5 m up the
+/// sun ray from the ground of map `mp1116` as a core line with specks on
+/// either side, its penumbra (7.5 cm) wider than its fronds.
 #[cfg(feature = "dev-keys")]
-const POINT_SUN_RADIUS: f64 = 0.0;
+const POINT_SUN_RADIUS: f64 = 0.267;
 
 /// Toward the sun in the view space of `scene_view`, by a receiver's shadow
 /// matrix `shadow`, and the tangent of its angular radius on the point

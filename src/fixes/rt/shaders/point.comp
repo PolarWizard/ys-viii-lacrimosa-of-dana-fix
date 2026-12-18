@@ -78,15 +78,29 @@
 // the stretch where their depth puts them, that meets a static mesh, a
 // leaf's triangle whole or another character, or one over the stretch just
 // before it that meets a leaf, where the game pushes grass, makes it 1.
-// REFINE and FILTER take the lesser of a pixel's sun visibility and the
-// share bilinear between the texels round it on its surface.
-layout(local_size_x = 8, local_size_y = 8) in;
+// The sun's ray aims at its centre, and TRACE keeps its blocker's
+// distance (`share`). SPREAD_X, then SPREAD_Y, spreads each blocked
+// texel's occlusion along the target's rows, then its columns, over the
+// texels at its depth, by a gaussian whose deviation on the surface is
+// half the sun's radius over that distance (a disc of radius r spreads as
+// a gaussian of r / 2): a penumbra grows with its caster's height over
+// the surface and stays hard where the caster meets it, and as one
+// unjittered ray per texel is spread over the penumbra's own width, a
+// caster thinner than it shades the surface faintly instead of in grain.
+// REFINE and FILTER take the lesser of the share bilinear between the
+// texels round a pixel on its surface and its sun visibility: the spread
+// one where its deviation is a traced texel or more on both axes, the
+// pixel's own below half of one, blended between.
+// 8 x 8 but in SPREAD_X (64 x 1) and SPREAD_Y (1 x 64).
+layout(local_size_x_id = 2, local_size_y_id = 3) in;
 layout(constant_id = 0) const int STAGE = 0;
 const int TRACE = 0;
 const int PROBE = 1;
 const int FILTER = 2;
 const int REFINE = 3;
 const int EYE = 4;
+const int SPREAD_X = 5;
+const int SPREAD_Y = 6;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1, rg32ui) uniform writeonly uimage2D mask;
 layout(binding = 2, rgba32ui) uniform uimage2D traced;
@@ -99,10 +113,17 @@ layout(binding = 6) uniform accelerationStructureEXT characters;
 // Per traced texel, the first solid leaf texel the eye's ray meets before
 // the surface: its slot bits, view depth, slope, and 1 (all 0 for none).
 layout(binding = 7, rgba32ui) uniform uimage2D leafy;
-// Per traced texel, the sun's share of the shadow map; and the map (any
+// Per traced texel, the sun's share of the shadow map and the distance
+// to what blocks the sun's ray (-1 where nothing does); and the map (any
 // sampled image while the sun is not traced, which is then not read).
-layout(binding = 8, r32f) uniform image2D share;
+layout(binding = 8, rg32f) uniform image2D share;
 layout(binding = 9) uniform sampler2D shadowMap;
+// Per traced texel, the sun's occlusion spread along the rows and its mean
+// deviation in metres (SPREAD_X); the map's share, the sun's visibility
+// spread along both axes, the part of it the pixels take and the view
+// depth (SPREAD_Y).
+layout(binding = 10, rg32f) uniform image2D spread;
+layout(binding = 11, rgba32f) uniform image2D penumbra;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -118,8 +139,9 @@ layout(binding = 9) uniform sampler2D shadowMap;
 // character each is part of, 0 where none are traced (the scene's skinned
 // instance, of the frame before, then stands for them); the scene's space
 // to the shadow map's UV and depth (the game's row-vector matrix), and in
-// sunMap the receivers' shadow filter value and how much nearer the sun,
-// in the map's depth before the divide, the game reads it on a character;
+// sunMap the receivers' shadow filter value, how much nearer the sun, in
+// the map's depth before the divide, the game reads it on a character,
+// and the tangent of the sun's angular radius;
 // then, for the test harness, the records of a grid of GRID_X x GRID_Y
 // samples (zeroed before).
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Lights {
@@ -209,9 +231,9 @@ const uint EYE_TEXELS = 1u << 12u;
 const uint NO_LEAVES = 1u << 13u;
 const uint LEAVES_PLAIN = 1u << 14u;
 // The sun is the light in SUN_SLOT: a light whose radius is negative, with
-// the direction toward it in xyz and the tangent of its angular radius in
-// its colour's x. It stands SUN_FAR from every point, its rays reach that
-// far, it is never probed and never too faint, and a static facet whose
+// the direction toward it in xyz. It stands SUN_FAR from every point, its
+// rays reach that far and aim at its centre, it is never probed and never
+// too faint, and a static facet whose
 // cosine to it is under GRAZING keeps it, as the game's own shadow map
 // answers for such a facet.
 const uint SUN = 1u << 15u;
@@ -231,6 +253,7 @@ const float SCENE_SHADOWED = 2.0;
 // that, its occluders' mean offset in its texels, their distance toward
 // the sun and the map coordinate's w.
 float sunShare = 1.0;
+float sunBlocker = -1.0;
 uint mapFlags = 0u;
 vec4 mapSeen = vec4(0.0);
 
@@ -241,6 +264,14 @@ shared uvec4 met[PROBE_RAYS];
 // their bits and depth (0 outside the image).
 const int TILE = 8 + 2 * REACH;
 shared uvec2 tile[TILE * TILE];
+// The spread's reach in traced texels each way, which a gaussian's
+// deviation is capped at 2/5 of; and per work group, a run of GROUP
+// texels along its axis, the strip of texels it spreads: their view depth
+// (0 for none), occlusion and deviation in metres.
+const int SPREAD = 16;
+const int GROUP = 64;
+const int STRIP = GROUP + 2 * SPREAD;
+shared vec3 strip[STRIP];
 
 uint mode() {
     return info.z & 0xffu;
@@ -664,28 +695,31 @@ float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from,
     return lit;
 }
 
-// The sun's share at pixel p, `z` deep: bilinear between the four traced
-// texels round its centre on its surface, leaving out those the scene
-// shadows; 1 without any.
-float shareAt(ivec2 p, float z) {
+// The sun at pixel p, `z` deep, bilinear between the four traced texels
+// round its centre on its surface: the map's share, leaving out those the
+// scene shadows (1 without any); the spread visibility and the part of it
+// the pixel takes (1 and 0 without any).
+vec3 sunAt(ivec2 p, float z) {
     vec2 at = (vec2(p) + 0.5) / float(SCALE) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = at - vec2(base);
-    ivec2 last = imageSize(share) - 1;
+    ivec2 last = imageSize(penumbra) - 1;
     float tolerance = 0.03 * z + 0.05;
     vec2 sum = vec2(0.0);
+    vec3 spreadSum = vec3(0.0);
     for (int k = 0; k < 4; k++) {
         ivec2 o = ivec2(k & 1, k >> 1);
-        ivec2 q = clamp(base + o, ivec2(0), last);
-        float s = imageLoad(share, q).x;
-        float zq = uintBitsToFloat(imageLoad(traced, q).y);
-        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-        if (s > 1.0 || !(zq > 0.0 && abs(zq - z) <= tolerance)) {
-            w = 0.0;
+        vec4 q = imageLoad(penumbra, clamp(base + o, ivec2(0), last));
+        if (!(q.w > 0.0 && abs(q.w - z) <= tolerance)) {
+            continue;
         }
-        sum += vec2(s, 1.0) * w;
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        if (q.x <= 1.0) {
+            sum += vec2(q.x, 1.0) * w;
+        }
+        spreadSum += vec3(q.yz, 1.0) * w;
     }
-    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
+    return vec3(sum.y > 0.0 ? sum.x / sum.y : 1.0, spreadSum.z > 0.0 ? spreadSum.xy / spreadSum.z : vec2(1.0, 0.0));
 }
 
 // The slot bits (bit 15 set) of the surface point `surface`, `t` from the
@@ -732,7 +766,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             vec3 axis = to / distance;
             vec3 side = normalize(cross(axis, abs(axis.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
             float turn = 6.2831853 * fract(noise + 0.618034 * float(slot));
-            float spread = (sun ? c.x * SUN_FAR : tune.x) * sqrt(fract(noise * 7.0 + 0.381966 * float(slot)));
+            float spread = sun ? 0.0 : tune.x * sqrt(fract(noise * 7.0 + 0.381966 * float(slot)));
             vec3 aim = centre + spread * (cos(turn) * side + sin(turn) * cross(axis, side));
             // A character's facet turned from the light is left toward the
             // light instead, into its own body, which never blocks it: off
@@ -778,6 +812,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             vec3 toward = to / distance;
             vec3 from = onCharacter(seen) && cosine <= 0.0 ? surface + toward * (0.02 + 0.002 * t) : origin;
             sunShare = mapShare(surface, t, seen, n, toward, from, (kept & 4u) != 0u, shadowed);
+            sunBlocker = shadowed ? tHit : -1.0;
         }
         if (record >= 0 && recorded < RECORD_LIGHTS) {
             int at = record + 2 + 2 * int(recorded);
@@ -1083,7 +1118,8 @@ void refine(ivec2 t, ivec2 size) {
             ivec2 p = t * SCALE + ivec2(k % SCALE, k / SCALE);
             if (all(lessThan(p, full))) {
                 if (sun) {
-                    open[SUN_SLOT] = min(whole, shareAt(p, z));
+                    vec3 s = sunAt(p, z);
+                    open[SUN_SLOT] = min(mix(whole, s.y, s.z), s.x);
                     m.xy = packed(open);
                 }
                 imageStore(mask, p, m);
@@ -1226,9 +1262,107 @@ void filtered(ivec2 t, ivec2 size) {
             open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : float((self.x >> uint(s)) & 1u);
         }
         if ((info.z & SUN) != 0u && z > 0.0) {
-            open[SUN_SLOT] = min(open[SUN_SLOT], shareAt(p, z));
+            vec3 s = sunAt(p, z);
+            open[SUN_SLOT] = min(mix(open[SUN_SLOT], s.y, s.z), s.x);
         }
         imageStore(mask, p, uvec4(packed(open), 0u, 0u));
+    }
+}
+
+// The sum over the whole numbers of a gaussian of deviation s, and its
+// weight at offset x divided by that sum.
+float gaussSum(float s) {
+    if (s >= 1.0) {
+        return 2.5066283 * s;
+    }
+    float e = exp(-0.5 / (s * s));
+    return 1.0 + 2.0 * (e + pow(e, 4.0) + pow(e, 9.0));
+}
+
+float gauss(float x, float s) {
+    return exp(-0.5 * x * x / (s * s)) / gaussSum(s);
+}
+
+// The strip of texels the work group spreads along `axis` (0 the target's
+// x), by every invocation of the group before any returns: in SPREAD_X a
+// texel the sun's ray finds blocked has occlusion 1 and the deviation half
+// the sun's radius over its blocker's distance; in SPREAD_Y SPREAD_X's.
+void loadStrip(int axis, ivec2 size) {
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * (axis == 0 ? ivec2(GROUP, 1) : ivec2(1, GROUP));
+    float tangent = Lights(lights).sunMap.z;
+    for (int i = int(gl_LocalInvocationIndex); i < STRIP; i += GROUP) {
+        ivec2 q = base + (i - SPREAD) * (axis == 0 ? ivec2(1, 0) : ivec2(0, 1));
+        vec3 e = vec3(0.0);
+        if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size))) {
+            e.x = uintBitsToFloat(imageLoad(traced, q).y);
+            if (axis == 0) {
+                float d = imageLoad(share, q).y;
+                e.yz = d >= 0.0 ? vec2(1.0, 0.5 * d * tangent) : vec2(0.0);
+            } else {
+                e.yz = imageLoad(spread, q).xy;
+            }
+        }
+        strip[i] = e;
+    }
+    barrier();
+}
+
+// Traced texel t's sun occlusion spread along `axis`: each texel of the
+// strip at its depth adds its occlusion times a gaussian of its deviation,
+// in texels on t's surface (at most 2/5 of SPREAD), at its offset; the
+// sum, divided by the weights of the texels at its depth by their mean
+// deviation where the image's or the surface's edges cut the strip short
+// (whole, they add up to 1 but for the tails past SPREAD), and
+// that deviation in metres. SPREAD_Y writes the map's share, the
+// visibility left, the part the pixels take (0 to 1 as the least deviation
+// over the target's axes goes from half a texel to one) and the depth.
+void spreadSun(ivec2 t, int axis) {
+    int at = int(gl_LocalInvocationIndex) + SPREAD;
+    float z = strip[at].x;
+    vec2 per = vec2(1.0);
+    if (z > 0.0) {
+        uvec4 c = imageLoad(traced, t);
+        vec2 middle = vec2(t * SCALE) + 0.5 * float(SCALE);
+        vec3 dir = rayAt(middle);
+        vec3 right;
+        vec3 down;
+        footprint(middle, eye.xyz + dir * (z / max(dot(dir, forwardOf()), 1.0e-3)), unpackNormal(c.w), right, down);
+        per = max(vec2(length(right), length(down)) * float(SCALE), vec2(1.0e-6));
+    }
+    float along = axis == 0 ? per.x : per.y;
+    float tolerance = 0.03 * z + 0.05;
+    float widest = float(SPREAD) / 2.5;
+    float occluded = 0.0;
+    float deviation = 0.0;
+    bool cut = false;
+    for (int k = -SPREAD; k <= SPREAD && z > 0.0; k++) {
+        vec3 e = strip[at + k];
+        if (!(e.x > 0.0 && abs(e.x - z) <= tolerance)) {
+            cut = true;
+            continue;
+        }
+        if (e.y <= 0.0) {
+            continue;
+        }
+        float w = e.y * gauss(float(k), clamp(e.z / along, 0.05, widest));
+        occluded += w;
+        deviation += w * e.z;
+    }
+    if (occluded > 0.0) {
+        deviation /= occluded;
+        float s = clamp(deviation / along, 0.05, widest);
+        float covered = cut ? 0.0 : 1.0;
+        for (int k = -SPREAD; k <= SPREAD && cut; k++) {
+            float zk = strip[at + k].x;
+            covered += zk > 0.0 && abs(zk - z) <= tolerance ? gauss(float(k), s) : 0.0;
+        }
+        occluded = min(occluded / max(covered, 1.0e-3), 1.0);
+    }
+    if (axis == 0) {
+        imageStore(spread, t, vec4(occluded, deviation, 0.0, 0.0));
+    } else {
+        vec2 texels = deviation / per;
+        imageStore(penumbra, t, vec4(imageLoad(share, t).x, 1.0 - occluded, occluded > 0.0 ? smoothstep(0.5, 1.0, min(texels.x, texels.y)) : 0.0, z));
     }
 }
 
@@ -1248,6 +1382,9 @@ void main() {
         }
         barrier();
     }
+    if (STAGE == SPREAD_X || STAGE == SPREAD_Y) {
+        loadStrip(STAGE == SPREAD_X ? 0 : 1, size);
+    }
     if (any(greaterThanEqual(px, size))) {
         return;
     }
@@ -1257,10 +1394,12 @@ void main() {
         int record = recordAt(px, size);
         uvec4 c = trace(px, record);
         imageStore(traced, px, c);
-        imageStore(share, px, vec4(sunShare));
+        imageStore(share, px, vec4(sunShare, sunBlocker, 0.0, 0.0));
         imageStore(leafy, px, leafTexel(px, uintBitsToFloat(c.y), record));
     } else if (STAGE == REFINE) {
         refine(px, size);
+    } else if (STAGE == SPREAD_X || STAGE == SPREAD_Y) {
+        spreadSun(px, STAGE == SPREAD_X ? 0 : 1);
     } else {
         filtered(px, imageSize(mask));
     }
