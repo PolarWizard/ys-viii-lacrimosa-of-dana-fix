@@ -736,8 +736,9 @@ vec2 slotOf(uvec4 q, int s) {
 }
 
 // Pixel p's spread visibility of each slot and the part of it the pixel
-// takes (1 and 0 without any), bilinear between the four traced texels
-// round its centre at its depth `z` on its surface; returns the map's
+// takes, bilinear between the four traced texels round its centre at its
+// depth `z` on its surface (1 and 0 where none of them has a part of the
+// slot, which the pixel then does not take); returns the map's
 // share likewise, leaving out the texels the scene shadows (1 without
 // any).
 float penumbraAt(ivec2 p, float z, out float visible[15], out float part[15]) {
@@ -748,32 +749,37 @@ float penumbraAt(ivec2 p, float z, out float visible[15], out float part[15]) {
     float tolerance = 0.03 * z + 0.05;
     vec2 share_ = vec2(0.0);
     float weight = 0.0;
-    for (int s = 0; s < 15; s++) {
-        visible[s] = 0.0;
-        part[s] = 0.0;
-    }
+    uvec4 texels[4];
+    float weights[4];
+    // The slots with a part in any of the texels: the others' visibility
+    // is never taken.
+    uint parted = 0u;
     for (int k = 0; k < 4; k++) {
         ivec2 o = ivec2(k & 1, k >> 1);
         uvec4 q = imageLoad(penumbra, clamp(base + o, ivec2(0), last));
         float zq = unpackHalf2x16(q.w).x;
-        if (!(zq > 0.0 && abs(zq - z) <= tolerance)) {
-            continue;
-        }
         float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        w = zq > 0.0 && abs(zq - z) <= tolerance ? w : 0.0;
         uint mapped = (q.w >> 16u) & 0xffu;
-        if (mapped < 255u) {
+        if (w > 0.0 && mapped < 255u) {
             share_ += vec2(float(mapped) / 254.0, 1.0) * w;
         }
         weight += w;
-        for (int s = 0; s < 15; s++) {
-            vec2 v = slotOf(q, s);
-            visible[s] += w * v.x;
-            part[s] += w * v.y;
-        }
+        parted |= w > 0.0 ? q.z : 0u;
+        texels[k] = q;
+        weights[k] = w;
     }
     for (int s = 0; s < 15; s++) {
-        visible[s] = weight > 0.0 ? visible[s] / weight : 1.0;
-        part[s] = weight > 0.0 ? part[s] / weight : 0.0;
+        visible[s] = 1.0;
+        part[s] = 0.0;
+        if (((parted >> (2 * s)) & 3u) != 0u) {
+            vec2 sum = vec2(0.0);
+            for (int k = 0; k < 4; k++) {
+                sum += weights[k] * slotOf(texels[k], s);
+            }
+            visible[s] = sum.x / weight;
+            part[s] = sum.y / weight;
+        }
     }
     return share_.y > 0.0 ? share_.x / share_.y : 1.0;
 }
