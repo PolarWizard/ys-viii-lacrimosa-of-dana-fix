@@ -18,6 +18,10 @@
 //! - `pos <x> <y> <z>`: moves Adol within the map.
 //! - `yaw <degrees>`, `pitch <degrees>`: the field camera's goals;
 //!   `pan <degrees per frame>` turns the yaw goal every frame.
+//!   `turn [yaw pitch] [yaw0 pitch0]`: the drawn camera turned about its eye,
+//!   right and up, by `yaw0 pitch0` degrees, and a `shot` burst's frame k by
+//!   k times `yaw pitch` more; the step's camera stays, so it pans with the
+//!   scene `freeze`d. Without values it turns back.
 //! - `warp list`: the fast-travel table, each row marked when this save has
 //!   touched its crystal. `warp <id>`: fast travel to a touched crystal, on
 //!   any map; returns once the party stands there. `warp <id> <map path> x y
@@ -30,7 +34,8 @@
 //! - `shot <name> [frames] [x y w h]`: bitmaps of the back buffer;
 //!   `shadowmap <name> [side]`: the shadow map's 24-bit depth around Adol;
 //!   `dump <name>`: a minidump of every thread. Names are bare file names.
-//! - `state`: the scene state, Adol, the map and the ray tracer's last
+//! - `state`: the scene state, Adol, the map, the camera's eye, look and
+//!   projection scales, and the ray tracer's last
 //!   counts and times. `mem`: GPU heap use and budget, private bytes and
 //!   working set, the fix's Vulkan buffers, the bottom-level pool at the
 //!   last traced frame.
@@ -155,6 +160,8 @@ static PAD: Mutex<Pad> = Mutex::new(Pad { packet: 0, buttons: 0, left_trigger: 0
 static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 /// The field camera's yaw goal turn per frame, in degrees, as `f32` bits.
 static PAN: AtomicU32 = AtomicU32::new(0);
+/// `turn`'s yaw and pitch per burst frame and at the start, in degrees.
+static TURN: Mutex<([f32; 2], [f32; 2])> = Mutex::new(([0.0; 2], [0.0; 2]));
 static CGLOBAL: AtomicUsize = AtomicUsize::new(0);
 /// A game write the command thread hands to the main thread, made with CGlobal.
 type Change = Box<dyn FnOnce(usize) + Send>;
@@ -180,8 +187,10 @@ type Pin = (usize, [f32; 3], [f32; 2], std::time::Instant);
 /// back only while Adol moves. Adol is the actor at CGame+0x2e61f8, placed at
 /// +0x400.
 const SCENE_STATE: usize = 0x251bf0;
-const YAW_GOAL: usize = 0x1e18 + 0xb7c;
-const PITCH_GOAL: usize = 0x1e18 + 0xb80;
+/// GameMain's field camera: projection +0x0, eye +0x180, look +0x190.
+const CAMERA: usize = 0x1e18;
+const YAW_GOAL: usize = CAMERA + 0xb7c;
+const PITCH_GOAL: usize = CAMERA + 0xb80;
 const LEADER: usize = 0x2e61f8;
 /// GameMain's open requests, which the field update (`GameMain_Update`,
 /// 0x140288610) takes like the bound key and then clears: the area map and
@@ -460,6 +469,16 @@ struct Swing {
 }
 
 static SWING: Mutex<Option<Swing>> = Mutex::new(None);
+
+/// The drawn field camera's turn about its eye, yaw right then pitch up in
+/// degrees: `turn`'s start, plus its step for each frame a pending `shot`
+/// burst has copied, so a burst's frame k lies k steps from the start
+/// whenever the burst began.
+pub fn camera_turn() -> [f32; 2] {
+    let (step, start) = *TURN.lock().unwrap();
+    let copied = BURST.lock().unwrap().as_ref().map_or(0, |b| b.staged.len()) as f32;
+    [0, 1].map(|i| start[i] + step[i] * copied)
+}
 
 /// Whether a `swing` is pending, whose shots log the scene's lag.
 pub fn swinging() -> bool {
@@ -965,6 +984,10 @@ fn execute(line: &str, shots: &Path) {
                 }
             }
         }
+        "turn" => {
+            let at = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            *TURN.lock().unwrap() = ([at(0), at(1)], [at(2), at(3)]);
+        }
         "pan" => PAN.store(args.first().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0).to_bits(), Relaxed),
         "pos" => {
             let at = [0, 1, 2].map(|i| args.get(i).and_then(|s| s.parse::<f32>().ok()));
@@ -1057,6 +1080,14 @@ fn execute(line: &str, shots: &Path) {
                     unsafe { read::<f32>(game_main + YAW_GOAL) },
                     unsafe { read::<f32>(game_main + PITCH_GOAL) },
                     unsafe { read::<f32>(area(game_main) + AO_STRENGTH) }
+                );
+                let camera = unsafe { read::<[f32; 16]>(game_main + CAMERA) };
+                line += &format!(
+                    ", eye {:?}, look {:?}, projection x/y scale {} {}",
+                    unsafe { read::<[f32; 3]>(game_main + CAMERA + 0x180) },
+                    unsafe { read::<[f32; 3]>(game_main + CAMERA + 0x190) },
+                    camera[0],
+                    camera[5]
                 );
                 let fishing = cgame + FISHING;
                 line += &format!(

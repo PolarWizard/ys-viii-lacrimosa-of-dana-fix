@@ -268,6 +268,42 @@ fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
     Some(inv)
 }
 
+/// The row-vector product `a` times `b`.
+#[cfg(feature = "autotest")]
+fn multiply(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| (0..4).map(|k| a[i / 4 * 4 + k] * b[k * 4 + i % 4]).sum())
+}
+
+/// For the test harness: `shot` turned about its eye, `yaw` degrees right
+/// then `pitch` up, in its view space (x right, y up, z forward). The view
+/// and view-projection matrices and the look point follow; the eye and the
+/// projection stay, so a point's pixel moves by a homography of the turn
+/// alone, by f x tan(yaw) at the image centre for a focal length of f
+/// pixels.
+#[cfg(feature = "autotest")]
+fn turned(mut shot: Shot, [yaw, pitch]: [f32; 2]) -> Shot {
+    if yaw == 0.0 && pitch == 0.0 {
+        return shot;
+    }
+    let view = shot.view();
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let turn = multiply(
+        &[cy, 0.0, sy, 0.0, 0.0, 1.0, 0.0, 0.0, -sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0],
+        &[1.0, 0.0, 0.0, 0.0, 0.0, cp, sp, 0.0, 0.0, -sp, cp, 0.0, 0.0, 0.0, 0.0, 1.0],
+    );
+    let new_view = multiply(&view, &turn);
+    let (Some(from_view), Some(from_new)) = (invert(&view), invert(&new_view)) else {
+        return shot;
+    };
+    let projection = multiply(&from_view, &std::array::from_fn(|i| shot.matrices[VIEW / 4 + 16 + i]));
+    let look = transform(transform(shot.look(), &view), &from_new);
+    shot.matrices[VIEW / 4..VIEW / 4 + 16].copy_from_slice(&new_view);
+    shot.matrices[VIEW / 4 + 16..].copy_from_slice(&multiply(&new_view, &projection));
+    shot.eye_look[4..7].copy_from_slice(&look);
+    shot
+}
+
 /// Moves the packed lights' view-space positions from the view `from` to
 /// `to`, and returns the positions it replaced.
 ///
@@ -349,6 +385,8 @@ impl Channel for Camera {
         };
         self.prev = Some((gm, prev));
         let shot = prev.blend(&cur, alpha);
+        #[cfg(feature = "autotest")]
+        let shot = turned(shot, crate::fixes::autotest::camera_turn());
         unsafe { shot.write(cglobal, camera) };
         FOV.store(shot.fov.to_bits(), Relaxed);
         FOV_CAMERA.store(camera, Relaxed);
