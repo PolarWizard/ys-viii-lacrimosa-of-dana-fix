@@ -100,9 +100,9 @@
 //! time at 7680 x 2160 (RTX 5090) against an eye ray per block, and about
 //! 550 pixels change by more than 8 levels, fewer than between
 //! two shots of the game's own picture (about 800). From each block's
-//! surface a ray goes toward a point of a 5 cm sphere round each light,
-//! turning from block to block, the light taken from the draw's own cb0 and
-//! moved into the scene's space; the first blocker found ends a ray.
+//! surface a ray goes toward each light's centre, the light taken from the
+//! draw's own cb0 and moved into the scene's space; the first blocker
+//! found ends a ray.
 //! Cut-out leaves and cards block where their texture is solid, as for the
 //! sun: at the Nameless Coast camp a field of two-sided grass cards (00_p,
 //! 716 triangles over 30 x 27 m) shades the boulder from the campfire.
@@ -124,33 +124,34 @@
 //! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
 //! harness's traced-everything mode; a light in no slot reads the 16th, 15
 //! (whole), or 0 in the debug view, which shows only what the trace takes
-//! away. Each slot's bits are averaged round the pixel, only from pixels at
+//! away. Each slot's penumbra comes from the light's 5 cm radius: each
+//! traced texel's occlusion becomes the mean over the texels at its depth,
+//! along the rows, then the columns, by a gaussian whose deviation on the
+//! surface is half that radius times the blocker's distance over the
+//! light's distance past it, from the blockers whose own such gaussian
+//! reaches it, so an edge is hard where its caster meets the surface and
+//! as wide in metres at any distance from the eye, a texel among blocked
+//! ones stays in full shadow, and a caster thinner than its penumbra
+//! shades faintly instead of in grain. A pixel takes the spread value
+//! where its deviation is a traced texel or more each way, and below half
+//! of one its own, its slot's bits averaged round it, only from pixels at
 //! its depth, by a gaussian along each axis of the target whose deviation
 //! is 8 mm on the surface's plane, from where the rays one pixel over meet
 //! it, but at least half a pixel; by up to two taps each way, a pixel or, along an axis
-//! where the gaussian is 1.5 pixels or wider, two apart. A screen-sized
-//! filter covers more ground the farther and the more slanted the surface,
-//! so a far shadow blurs over more of it than a near one. Where a block's
+//! where the gaussian is 1.5 pixels or wider, two apart. Where a block's
 //! neighbours within two blocks at its depth hold its bits, its pixels take
 //! them as they are. Elsewhere, where the filter steps one pixel each way, a
-//! pixel between blocks whose bits differ traces again, from where its own
-//! ray meets its block's plane (or, beside a block at another depth or at a
-//! grazing angle, from its own eye ray), the slots that differ, aiming at
-//! its block's point of each light: the shadow's edge then lies where it
-//! falls at the pixel, not on the blocks' grid. Where the filter steps two
+//! pixel between blocks whose sun bits differ traces the sun again, unless
+//! the spread takes it whole at its block, from where its own ray meets its
+//! block's plane (or, beside a block at another depth or at a grazing
+//! angle, from its own eye ray): the sun's edge then lies where it falls at
+//! the pixel, not on the blocks' grid. Where the filter steps two
 //! pixels a pixel averages only pixels of its own parity, which never meet
 //! the two halves of a block that such tracing split: the Nameless Coast
 //! camp's boulder, shaded through a field of grass cards, then showed a
 //! one-pixel checker (2146 pixels over a threshold in a 400 x 360 window,
 //! against 143 tracing only where the filter steps one, and 172 with a
-//! two-pixel gaussian on half-resolution texels). On the surface, at
-//! Castaway Village at night (rows of the frame about 7.5, 13 and 20 m off)
-//! the 10-90 % width of shadow edges is 7.4, 3.9 and 3.7 pixels, 2.2, 2.0
-//! and 2.9 cm across the view at a focal length of 2494 pixels. Hard edges
-//! measure 1.9 to 2.0 pixels, 0.6, 1.0 and 1.6 cm, and with the sphere
-//! alone 2.3, 2.4 and 2.5: the sphere's penumbra is 0.4 cm on the near
-//! edges and 1.3 cm on the far ones, as it is wider the farther a blocker
-//! stands off the surface. A light that a
+//! two-pixel gaussian on half-resolution texels). A light that a
 //! 64-ray probe finds inside a static mesh, 16 back faces or more
 //! within 4 m, is not traced, nor are lights the pixel lies outside of or
 //! whose facet is turned more than 30 degrees past edge-on from. Nor is a
@@ -182,16 +183,9 @@
 //! refinement and filter, but not the leaves' own (the sun's receivers are
 //! not foliage) while the point lights are off, is never probed or too
 //! faint, and a static facet whose cosine to it is under 0.1 keeps it. Its
-//! penumbra comes from the disc's radius (`POINT_SUN_RADIUS` there): each
-//! traced texel's occlusion becomes the mean over the texels at its depth,
-//! along the rows, then the columns, by a gaussian of half that radius over
-//! the distance of the blockers whose own such gaussian reaches it, on the
-//! surface, so an edge is hard where its caster meets the surface and as
-//! wide in metres at any distance from the eye, a texel among blocked ones
-//! stays in full shadow, and a caster thinner than its penumbra shades
-//! faintly instead of in grain; a pixel takes the spread value where its
-//! deviation is a traced texel or more each way, its own filtered bit below
-//! half of one. Each traced texel also takes the sun's share of the game's
+//! penumbra is spread as the lights' are, from the disc's angular radius
+//! (`POINT_SUN_RADIUS` there): a deviation of half its tangent times the
+//! blocker's distance. Each traced texel also takes the sun's share of the game's
 //! shadow map, read as the receivers read it, by that receiver's shadow
 //! map, matrix and filter value: the whole answer on such a grazing facet,
 //! elsewhere only for casters the scene lacks and a character's body on
@@ -221,7 +215,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
@@ -289,23 +283,23 @@ const SLOTS: usize = 16;
 const SUN_SLOT: u32 = 14;
 const SUN_FLAG: u32 = 1 << 15;
 const SUN_FAR: f32 = 1.0e4;
-/// The radius of the sphere each light's ray aims at a point of; the mask
+/// The lights' radius, from which each slot's penumbra is spread; the mask
 /// filter's gaussian deviation in metres on the surface's plane, its least
 /// deviation in pixels, and the deviation in pixels a hard edge already
 /// shows, taken off in quadrature; and the deviation in pixels, on both axes
-/// of the target, below which a pixel at a shadow's edge is traced again on
-/// its own (and never where the filter steps two pixels).
+/// of the target, below which a pixel at the sun's shadow edge is traced
+/// again on its own (and never where the filter steps two pixels). The
+/// filter serves the edges whose penumbra is under a traced texel, such as
+/// where a caster meets the surface: without it the shadow of the Nameless
+/// Coast camp's grass cards on its boulder shows the texels' two-pixel
+/// blocks (15886 pixels off by more than 8 levels at 7680 x 2160).
 ///
-/// 8 mm gives the shadow edges of Castaway Village at night, about 7.5 m
-/// off, about the width a two-pixel gaussian on half-resolution texels
-/// gives them (7.4 pixels for 10-90 %, against 6.7 to 7.2; 4 mm gives 4.6). Edges traced at
-/// every pixel without filter or sphere measure 1.96 pixels for 10-90 %
-/// there, the width of a gaussian of 0.77 pixels, but taking that off in
-/// quadrature narrows the far filter below what hides the sphere's sampling,
-/// one point per traced texel: the 20 m edges go from 3.7 to 3.4 pixels,
-/// and a wide penumbra on a wall there shows its texels as a two-pixel
-/// dither (the shading's fine noise 80 against 70 thousandths), so none is
-/// taken off.
+/// 8 mm gives the hard shadow edges of Castaway Village at night, about
+/// 7.5 m off, about the width a two-pixel gaussian on half-resolution
+/// texels gives them. Edges traced at every pixel without filter measure
+/// 1.96 pixels for 10-90 % there, the width of a gaussian of 0.77 pixels;
+/// none is taken off, so a hard edge is no narrower than 8 mm on the
+/// surface.
 const LIGHT_SIZE: f32 = 0.05;
 const SOFT: f32 = 0.008;
 const FLOOR: f32 = 0.5;
@@ -542,10 +536,11 @@ struct Mask {
     fine: Image,
     eyes: Image,
     leafy: Image,
-    /// Per traced texel, the sun's share of the shadow map and its
-    /// blocker's distance; its occlusion spread along the rows; the share,
-    /// its visibility spread along both axes, the part the pixels take and
-    /// the depth.
+    /// Per traced texel, the sun's share of the shadow map; each slot's
+    /// occlusion spread along the rows and its deviation, two texels of
+    /// `spread` side by side; and each blocked slot's deviation, then each
+    /// slot's visibility spread along both axes and the part the pixels
+    /// take, with the depth and the share.
     share: Image,
     spread: Image,
     penumbra: Image,
@@ -563,7 +558,7 @@ struct Masker {
     posed: [Posed; 2],
     layout: vk::PipelineLayout,
     /// The trace, the probe, the filter, the refinement, the eye's samples
-    /// and the sun's spread along x and y, by `point.comp`'s `STAGE`.
+    /// and the spread along x and y, by `point.comp`'s `STAGE`.
     pipelines: [vk::Pipeline; 7],
     sets: [vk::DescriptorSet; 2],
     cmds: [vk::CommandBuffer; 2],
@@ -579,7 +574,7 @@ struct Masker {
     mask: Option<Mask>,
     /// `STAMPS` timestamps per slot, their valid bits, ms per tick, and the
     /// GPU time of the characters' build, the probe, the eye's samples, the
-    /// trace, the sun's spread, the refinement and the filter and the count of the passes
+    /// trace, the spread, the refinement and the filter and the count of the passes
     /// since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
@@ -609,7 +604,7 @@ struct Taken {
     words: Vec<u32>,
 }
 
-/// The texels a work group of the sun's spread takes along its axis
+/// The texels a work group of the spread takes along its axis
 /// (`point.comp`'s `GROUP`).
 const SPREAD_GROUP: u32 = 64;
 
@@ -808,9 +803,9 @@ impl Masker {
         let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let leafy = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let pair = || Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32_FLOAT, vk::Format::R32G32_SFLOAT);
-        let (share, spread) = (pair()?, pair()?);
-        let penumbra = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_FLOAT, vk::Format::R32G32B32A32_SFLOAT)?;
+        let share = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT)?;
+        let spread = Image::new(&self.device, device, 2 * w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let penumbra = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let view = |texture| {
@@ -959,14 +954,13 @@ impl Masker {
             gpu::barrier(d, cmd, compute, compute);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 2);
             // The eye's samples, one per two traced texels each way; the
-            // trace, the sun's spread along x and y (with the sun), the
+            // trace, the spread along x and y, the
             // refinement and the filter per traced texel.
             let traced = (mask.size.0.div_ceil(TRACE_SCALE), mask.size.1.div_ceil(TRACE_SCALE));
             let sampled = (traced.0.div_ceil(2), traced.1.div_ceil(2));
             let groups = |(w, h): (u32, u32)| (w.div_ceil(8), h.div_ceil(8));
             let spread = [(spread_x, (traced.0.div_ceil(SPREAD_GROUP), traced.1)), (spread_y, (traced.0, traced.1.div_ceil(SPREAD_GROUP)))];
-            let spreads = if sun.is_some() { &spread[..] } else { &[] };
-            let stages = [(3, &[(eye, groups(sampled))][..]), (4, &[(trace, groups(traced))]), (5, spreads), (6, &[(refine, groups(traced))]), (7, &[(filter, groups(traced))])];
+            let stages = [(3, &[(eye, groups(sampled))][..]), (4, &[(trace, groups(traced))]), (5, &spread), (6, &[(refine, groups(traced))]), (7, &[(filter, groups(traced))])];
             for (stamp, dispatches) in stages {
                 for &(pipeline, (x, y)) in dispatches {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
@@ -1404,7 +1398,7 @@ pub fn after_main_pass(renderer: usize) {
             let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, sun spread {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
+                "rt: point lights ({}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, spread {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
                 w.foliage,

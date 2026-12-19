@@ -61,7 +61,7 @@
 //!   from the point lights' mask (1) or the traced sun shadows' own (0), as
 //!   Numpad 6 switches them. `ptune [size] [soft] [reach]
 //!   [turned] [least] [flags] [off] [ramp] [floor] [refine] [grid] [leaf]`: the
-//!   radius of the sphere a light's rays aim at, the mask filter's deviation
+//!   lights' radius their penumbrae spread by, the mask filter's deviation
 //!   in metres on the surface, how far from the light nothing blocks it, the cosine
 //!   down to which a facet turned from a light is traced, the least share
 //!   traced, flags (1 leaves the foliage the game's, 2 traces no leaf's or
