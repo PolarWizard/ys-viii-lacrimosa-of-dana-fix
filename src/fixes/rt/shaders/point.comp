@@ -154,6 +154,10 @@ layout(binding = 13, r32ui) uniform uimage2D penumbraSun;
 // (low half), the sun's bit (bit 16), its bit of the slots that vary round
 // the texel (bit 17) and UNIFORM.
 layout(binding = 14, r32ui) uniform uimage2D fineSun;
+// With the sun alone, `leafy` in two words: the view depth with the sun's
+// bit in its sign bit (the depth is over 0 where there is a leaf), and the
+// slope.
+layout(binding = 15, rg32ui) uniform uimage2D leafySun;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -823,6 +827,25 @@ void storeFine(ivec2 p, uvec2 f) {
     imageStore(fineSun, p, uvec4(packHalf2x16(vec2(uintBitsToFloat(f.y), 0.0)) | ((f.x >> SUN_SLOT) & 1u) << 16u | ((f.x >> (SUN_SLOT + 16u)) & 1u) << 17u | (f.x & UNIFORM), 0u, 0u, 0u));
 }
 
+// Traced texel q's texel of `leafy`, from `leafySun` with the sun alone (the
+// other slots open); and its store.
+uvec4 leafOf(ivec2 q) {
+    if (!SUN_ALONE) {
+        return imageLoad(leafy, q);
+    }
+    uvec2 v = imageLoad(leafySun, q).xy;
+    uint depth = v.x & 0x7fffffffu;
+    return depth == 0u ? uvec4(0u) : uvec4(0xbfffu | (v.x >> 31u) << SUN_SLOT, depth, v.y, 1u);
+}
+
+void storeLeaf(ivec2 q, uvec4 l) {
+    if (!SUN_ALONE) {
+        imageStore(leafy, q, l);
+        return;
+    }
+    imageStore(leafySun, q, uvec4(l.w == 0u ? 0u : l.y | ((l.x >> SUN_SLOT) & 1u) << 31u, l.w == 0u ? 0u : l.z, 0u, 0u));
+}
+
 // Pixel p's spread visibility of each slot and the part of it the pixel
 // takes, bilinear between the four traced texels round its centre at its
 // depth `z` on its surface (1 and 0 where none of them has a part of the
@@ -1191,7 +1214,7 @@ void softLeaf(ivec2 t, uvec4 l) {
             if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
                 continue;
             }
-            uvec4 o = imageLoad(leafy, q);
+            uvec4 o = leafOf(q);
             if (o.w == 0u || abs(uintBitsToFloat(o.y) - z) > tolerance) {
                 continue;
             }
@@ -1230,7 +1253,7 @@ uint shareBit(uvec4 q) {
 void refine(ivec2 t, ivec2 size) {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
     uvec4 c = imageLoad(traced, t);
-    uvec4 l = imageLoad(leafy, t);
+    uvec4 l = leafOf(t);
     // A texel whose ray passes between the solid texels of a leaf beside
     // it, where the game draws the leaf's edge or texels less solid than
     // LEAF_SOLID, reads that leaf, the one nearest the eye: the
@@ -1239,7 +1262,7 @@ void refine(ivec2 t, ivec2 size) {
     if (l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
         ivec2 last = imageSize(leafy) - 1;
         for (int k = 0; k < 9; k++) {
-            uvec4 o = k == 4 ? uvec4(0u) : imageLoad(leafy, clamp(t + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), last));
+            uvec4 o = k == 4 ? uvec4(0u) : leafOf(clamp(t + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), last));
             if (o.w != 0u && (l.w == 0u || uintBitsToFloat(o.y) < uintBitsToFloat(l.y))) {
                 l = o;
             }
@@ -1659,7 +1682,7 @@ void main() {
         imageStore(traced, px, c);
         imageStore(share, px, vec4(sunShare));
         storePenumbra(px, SUN_ALONE ? uvec4(0u, ((c.x >> SUN_SLOT) & 1u) << 24u, 0u, blockers.w | packHalf2x16(vec2(uintBitsToFloat(c.y), 0.0))) : blockers);
-        imageStore(leafy, px, leafTexel(px, uintBitsToFloat(c.y), record));
+        storeLeaf(px, leafTexel(px, uintBitsToFloat(c.y), record));
     } else if (STAGE == REFINE) {
         refine(px, size);
     } else if (STAGE == SPREAD_X || STAGE == SPREAD_Y) {
