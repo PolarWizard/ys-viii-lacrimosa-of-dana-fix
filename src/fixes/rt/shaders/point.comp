@@ -283,7 +283,8 @@ vec4 mapSeen = vec4(0.0);
 // index, the distance and whether a front face.
 shared uvec4 met[PROBE_RAYS];
 // REFINE's work group's traced texels and those within REACH round them:
-// their bits, depth and the parts of `penumbra` (0 outside the image).
+// their bits, depth and the parts of `penumbra`, with bit 31 set where
+// the map's share there is under 1 (0 outside the image).
 const int TILE = 8 + 2 * REACH;
 shared uvec3 tile[TILE * TILE];
 // The spread's reach in traced texels each way, which a gaussian's
@@ -1138,6 +1139,12 @@ float[15] softened(float open[15], uvec4 pen) {
     return open;
 }
 
+// A texel of `penumbra`'s parts, bit 31 set where its map's share is
+// under 1 (255 is none, 254 is 1).
+uint shareBit(uvec4 q) {
+    return q.z | (((q.w >> 16u) & 0xffu) < 254u ? 1u << 31u : 0u);
+}
+
 // Writes traced texel t's `soft` texel, from its leaf where it has one, and
 // the mask of its pixels where its neighbours hold its bits, or fills `fine`
 // for them.
@@ -1209,8 +1216,9 @@ void refine(ivec2 t, ivec2 size) {
             imageStore(soft, t, uvec4(packed(softened(open, pen)), c.yz));
         }
         // A pixel's penumbra is its own where no texel round it has a part
-        // (and the sun's share is not read).
-        bool spread_ = (info.z & SUN) != 0u;
+        // or a map's share under 1: penumbraAt() would give it visibility 1,
+        // part 0 and share 1.
+        bool spread_ = false;
         for (int k = 0; k < 9; k++) {
             spread_ = spread_ || tile[(local.y + k / 3 - 1) * TILE + local.x + k % 3 - 1].z != 0u;
         }
@@ -1554,7 +1562,7 @@ void main() {
         ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
         for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i += 64) {
             ivec2 q = base + ivec2(i % TILE, i / TILE);
-            tile[i] = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? uvec3(imageLoad(traced, q).xy, imageLoad(penumbra, q).z) : uvec3(0u);
+            tile[i] = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? uvec3(imageLoad(traced, q).xy, shareBit(imageLoad(penumbra, q))) : uvec3(0u);
         }
         barrier();
     }
