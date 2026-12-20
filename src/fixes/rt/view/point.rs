@@ -190,9 +190,13 @@
 //! toward the sun a static receiver's shadow matrix gives (the direction
 //! along which its UV holds, `sun_direction` in the sun's module), a point
 //! 10 km off at which every ray aims. It takes the same eye rays, trace,
-//! refinement and filter, but not the leaves' own (the sun's receivers are
-//! not foliage) while the point lights are off, is never probed or too
-//! faint, and a static facet whose cosine to it is under 0.1 keeps it. Its
+//! refinement and filter, but not the leaves' own while no point light has
+//! a slot outside mode 3, is never probed or too
+//! faint, and a static facet whose cosine to it is under 0.1 keeps it. The
+//! sun's receivers are not foliage, and a foliage draw reads only its own
+//! lights' fields: a light in no slot reads slot 15's 15, which the patch
+//! keeps 1.0 whatever leaf or surface the texel holds (in mode 3 slot 15
+//! holds 0, which the texel's depth moves toward 1). Its
 //! penumbra is spread as the lights' are, from the disc's angular radius
 //! (`POINT_SUN_RADIUS` there): a deviation of half its tangent times the
 //! blocker's distance. Each traced texel also takes the sun's share of the game's
@@ -353,6 +357,10 @@ const RECORDS_FLAG: u32 = 1 << 8;
 /// The harness's flag (bit 17 of the sixth tuning value) that keeps every
 /// slot's pipelines with the sun alone, to set them side by side in one boot.
 const ALL_SLOTS: u32 = 1 << 17;
+/// The harness's flag (bit 18 of the sixth tuning value) that traces the
+/// leaves' own surfaces with no point light in a slot, to set both side by
+/// side in one boot.
+const LEAVES: u32 = 1 << 18;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
@@ -1412,6 +1420,7 @@ unsafe fn ensure_written(
             });
             let toward = toward.filter(|_| to_shadow.is_some());
             let (mut slots, fields) = slots(&viewed, mode, toward.is_some());
+            let slotted = slots[..viewed.len().min(MAX_LIGHTS)].iter().any(|&s| s < (SLOTS - 1) as u32);
             if let Some((dir, _)) = toward {
                 let at = lights.len().min(MAX_LIGHTS - 1);
                 lights.truncate(at);
@@ -1419,13 +1428,15 @@ unsafe fn ensure_written(
                 slots[at] = SUN_SLOT;
             }
             let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
+            // The leaves' own surfaces serve only a point light in a slot, or mode 3's view of slot 15.
+            let leafy = own_surfaces() && mode != OFF && (slotted || mode == 3 || flags as u32 & LEAVES != 0);
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
                 info: [
                     target.0,
                     target.1,
-                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if own_surfaces() && mode != OFF { 0 } else { NO_LEAVES } | if toward.is_some() { SUN_FLAG } else { 0 },
+                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if leafy { 0 } else { NO_LEAVES } | if toward.is_some() { SUN_FLAG } else { 0 },
                     lights.len() as u32,
                 ],
                 lights: [0; 2],
