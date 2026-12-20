@@ -143,6 +143,8 @@ pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: us
     }
     unsafe {
         let size = read::<u32>(ctx.rsp as usize + 0x28);
+        #[cfg(feature = "autotest")]
+        mats::upload(mapped, next, ctx.r9 as u32, size);
         if (size as usize) < size_of::<Matrices>() {
             return;
         }
@@ -503,6 +505,10 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             #[cfg(feature = "autotest")]
             ps: read::<i32>(r + 0x1ed8),
         };
+        #[cfg(feature = "autotest")]
+        if !(skinned || is_water || far || sea) {
+            mats::draw(r, context, &draw);
+        }
         if far {
             return water::push_far(draw, context, colour);
         }
@@ -612,4 +618,130 @@ fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 
         })
         .collect();
     (!worlds.is_empty()).then_some(worlds)
+}
+
+/// For the harness's `mats`: while armed, per static draw the scene takes,
+/// by its vertex and pixel shaders' names, the size of the vertex shader's
+/// cb0 upload, its `uColor[0..1]` (cb0 +0x100 to +0x120, recorded with the
+/// matrices) and the formats bound at pixel shader slots 0 to 3; the
+/// vertex buffers and meshes; and the last draw's projection.
+#[cfg(feature = "autotest")]
+pub(crate) mod mats {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BUFFER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, ID3D11DeviceContext1};
+    use windows::core::Interface;
+
+    use super::{Draw, MeshKey, bound_shader, read_mapped, shader_name};
+    use crate::utils::{log, read};
+
+    pub(crate) static ARMED: AtomicBool = AtomicBool::new(false);
+    /// Per cb0 upload (buffer, first constant): its size and `uColor[0..1]`.
+    type Upload = (u32, Option<[u32; 8]>);
+    static UPLOADS: Mutex<Option<HashMap<(usize, u32), Upload>>> = Mutex::new(None);
+    pub(crate) static MATS: Mutex<Option<Mats>> = Mutex::new(None);
+
+    #[derive(Default)]
+    pub(crate) struct Mats {
+        sizes: HashMap<(String, u32), u32>,
+        colours: HashMap<(String, [u32; 8]), u32>,
+        formats: HashMap<(String, usize, i32), u32>,
+        buffers: HashMap<usize, (u32, u32)>,
+        meshes: HashSet<MeshKey>,
+        projection: [f32; 16],
+    }
+
+    pub(super) unsafe fn upload(mapped: usize, next: usize, first: u32, size: u32) {
+        if !ARMED.load(Relaxed) {
+            return;
+        }
+        unsafe {
+            let base = read::<usize>(mapped);
+            if base == 0 {
+                return;
+            }
+            let colours = (size >= 0x120).then(|| read_mapped::<[u32; 8]>(base + first as usize * 16 + 0x100));
+            super::lock(&UPLOADS).get_or_insert_default().insert((read::<usize>(next), first), (size, colours));
+        }
+    }
+
+    pub(super) unsafe fn draw(r: usize, context: &ID3D11DeviceContext1, draw: &Draw) {
+        if !ARMED.load(Relaxed) {
+            return;
+        }
+        unsafe {
+            let name = |index: i32| {
+                let n = shader_name(r, index as usize);
+                String::from_utf8_lossy(&n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]).into_owned()
+            };
+            let family = format!("{}/{}", name(bound_shader(r)), name(draw.ps));
+            let (mut buffer, mut first) = (None, 0u32);
+            context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
+            let upload = buffer.and_then(|b| super::lock(&UPLOADS).as_ref()?.get(&(b.as_raw() as usize, first)).copied());
+            let mut views = [None, None, None, None];
+            context.PSGetShaderResources(0, Some(&mut views));
+            let mut desc = D3D11_BUFFER_DESC::default();
+            draw.vb.GetDesc(&mut desc);
+            let mut mats = super::lock(&MATS);
+            let m = mats.get_or_insert_default();
+            let (size, colours) = upload.unwrap_or((0, None));
+            *m.sizes.entry((family.clone(), size)).or_default() += 1;
+            if let Some(c) = colours {
+                *m.colours.entry((family.clone(), c)).or_default() += 1;
+            }
+            for (slot, view) in views.iter().enumerate() {
+                let format = view.as_ref().map_or(-1, |v| {
+                    let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+                    v.GetDesc(&mut desc);
+                    desc.Format.0
+                });
+                *m.formats.entry((family.clone(), slot, format)).or_default() += 1;
+            }
+            m.buffers.insert(draw.vb.as_raw() as usize, (desc.ByteWidth, draw.stride));
+            m.meshes.insert(draw.key());
+            m.projection.copy_from_slice(&draw.matrices[32..48]);
+        }
+    }
+
+    /// Logs what `m` holds: per name its draws by upload size, its distinct
+    /// tints with the commonest, its slots' formats; then the vertex bytes
+    /// kept whole per mesh (as the leaves keep theirs), per buffer, and at 28
+    /// bytes a vertex, and the projection's depth terms.
+    pub(crate) fn log_all(m: &Mats) {
+        let mut names: Vec<&String> = m.sizes.keys().map(|k| &k.0).collect();
+        names.sort();
+        names.dedup();
+        let f = |c: &[u32; 8]| c.map(|b| format!("{:.3}", f32::from_bits(b))).join(" ");
+        for name in names {
+            let mut sizes: Vec<_> = m.sizes.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (k.1, *n)).collect();
+            sizes.sort();
+            let mut colours: Vec<_> = m.colours.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, k.1)).collect();
+            colours.sort_by_key(|c| std::cmp::Reverse(c.0));
+            let top: Vec<String> = colours.iter().take(4).map(|(n, c)| format!("{n}x [{}]", f(c))).collect();
+            let mut formats: Vec<_> = m.formats.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (k.1, k.2, *n)).collect();
+            formats.sort();
+            log(&format!("autotest: mats {name}: sizes {sizes:?}; {} tints: {}; slot formats {formats:?}", colours.len(), top.join(", ")));
+        }
+        let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+        let indices: u64 = m.meshes.iter().map(|k| u64::from(k.2) * 4).sum();
+        let per_mesh: u64 = m.meshes.iter().map(|k| m.buffers.get(&k.0).map_or(0, |b| u64::from(b.0).next_multiple_of(4))).sum::<u64>() + indices;
+        let whole: u64 = m.buffers.values().map(|b| u64::from(b.0)).sum();
+        let compact: u64 = m.buffers.values().map(|b| u64::from(b.0) / u64::from(b.1.max(1)) * 28).sum();
+        let p = &m.projection;
+        log(&format!(
+            "autotest: mats {} meshes, {} vertex buffers: kept per mesh {:.1} MiB, per buffer {:.1} MiB + indices {:.1} MiB, at 28 B a vertex {:.1} MiB; projection [10] {} [11] {} [14] {} [15] {}",
+            m.meshes.len(),
+            m.buffers.len(),
+            mib(per_mesh),
+            mib(whole),
+            mib(indices),
+            mib(compact),
+            p[10],
+            p[11],
+            p[14],
+            p[15]
+        ));
+    }
 }

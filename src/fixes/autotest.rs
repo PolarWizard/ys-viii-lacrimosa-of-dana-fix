@@ -939,6 +939,17 @@ fn execute(line: &str, shots: &Path) {
             lights::CENSUS.lock().unwrap().take();
             log_error("autotest: pscensus: no result in 20 s");
         }
+        "mats" => {
+            use super::rt::view::mats;
+            mats::MATS.lock().unwrap().take();
+            mats::ARMED.store(true, Relaxed);
+            sleep(arg(0, 2000));
+            mats::ARMED.store(false, Relaxed);
+            match mats::MATS.lock().unwrap().take() {
+                Some(m) => mats::log_all(&m),
+                None => log_error("autotest: mats: no static draw while armed"),
+            }
+        }
         "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "plight" => super::rt::view::point::MODE.store(arg(0, 0).clamp(0, 4) as u8, Relaxed),
         "ptune" => {

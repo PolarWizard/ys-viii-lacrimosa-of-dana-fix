@@ -27,6 +27,8 @@ use crate::fixes::window::DevSwitch;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read, rip_target};
 
 mod capture;
+#[cfg(feature = "autotest")]
+pub(crate) use capture::mats;
 mod cutout;
 #[cfg(feature = "autotest")]
 pub mod lights;
