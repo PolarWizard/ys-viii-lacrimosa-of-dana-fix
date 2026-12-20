@@ -570,6 +570,8 @@ struct Mask {
     /// traced texel each.
     spread_sun: Image,
     penumbra_sun: Image,
+    /// `fine` with the sun alone: a word per pixel.
+    fine_sun: Image,
     fields: [ID3D11Buffer; 2],
     size: (u32, u32),
 }
@@ -693,10 +695,11 @@ impl Masker {
             binding(11, T::STORAGE_IMAGE),
             binding(12, T::STORAGE_IMAGE),
             binding(13, T::STORAGE_IMAGE),
+            binding(14, T::STORAGE_IMAGE),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("point descriptor set layout"))?;
-        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 22), (T::COMBINED_IMAGE_SAMPLER, 2)]
+        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 24), (T::COMBINED_IMAGE_SAMPLER, 2)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None) }
             .map_err(err("point descriptor pool"))?;
@@ -830,6 +833,7 @@ impl Masker {
                 self.device.destroy_image_view(old.penumbra.view, None);
                 self.device.destroy_image_view(old.spread_sun.view, None);
                 self.device.destroy_image_view(old.penumbra_sun.view, None);
+                self.device.destroy_image_view(old.fine_sun.view, None);
             }
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
@@ -843,6 +847,7 @@ impl Masker {
         let spread_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
         let penumbra_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
         let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
+        let fine_sun = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let view = |texture| {
             let mut srv = None;
@@ -864,7 +869,7 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, spread, penumbra, spread_sun, penumbra_sun, fields, size });
+        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, spread, penumbra, spread_sun, penumbra_sun, fine_sun, fields, size });
         Ok(())
     }
 
@@ -942,7 +947,7 @@ impl Masker {
         let (image, traced, fine, eyes, soft) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view), info(mask.soft.view));
         let leafy = info(mask.leafy.view);
         let (share, spread, penumbra) = (info(mask.share.view), info(mask.spread.view), info(mask.penumbra.view));
-        let (spread_sun, penumbra_sun) = (info(mask.spread_sun.view), info(mask.penumbra_sun.view));
+        let (spread_sun, penumbra_sun, fine_sun) = (info(mask.spread_sun.view), info(mask.penumbra_sun.view), info(mask.fine_sun.view));
         // Without the sun the map is not read: the share stands in.
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map.map_or(mask.share.view, |m| m.0), image_layout: vk::ImageLayout::GENERAL }];
         let writes = [
@@ -960,8 +965,9 @@ impl Masker {
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(11).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(12).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&spread_sun),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(13).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra_sun),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(14).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&fine_sun),
         ];
-        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent(), mask.spread.surface.lent(), mask.penumbra.surface.lent(), mask.spread_sun.surface.lent(), mask.penumbra_sun.surface.lent()];
+        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent(), mask.spread.surface.lent(), mask.penumbra.surface.lent(), mask.spread_sun.surface.lent(), mask.penumbra_sun.surface.lent(), mask.fine_sun.surface.lent()];
         lent.extend(map.map(|m| m.1));
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
@@ -1063,6 +1069,7 @@ pub(super) unsafe fn release() {
                 masker.device.destroy_image_view(mask.penumbra.view, None);
                 masker.device.destroy_image_view(mask.spread_sun.view, None);
                 masker.device.destroy_image_view(mask.penumbra_sun.view, None);
+                masker.device.destroy_image_view(mask.fine_sun.view, None);
             }
             masker.device.destroy_sampler(masker.sampler, None);
             for (view, _map) in masker.shadow_views.into_iter().flatten() {

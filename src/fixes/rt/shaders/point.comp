@@ -150,6 +150,10 @@ layout(binding = 11, rgba32ui) uniform uimage2D penumbra;
 // words, not from `traced`.
 layout(binding = 12, r32ui) uniform uimage2D spreadSun;
 layout(binding = 13, r32ui) uniform uimage2D penumbraSun;
+// With the sun alone, `fine` as a word per pixel: the depth as a half float
+// (low half), the sun's bit (bit 16), its bit of the slots that vary round
+// the texel (bit 17) and UNIFORM.
+layout(binding = 14, r32ui) uniform uimage2D fineSun;
 
 // The lights, in the scene's space: the enclosed ones' bits, which the probe
 // writes (zeroed before), and in zw the pixel the harness's records centre
@@ -801,6 +805,24 @@ void storeSpread(ivec2 t, uvec4 occlusion, uvec4 deviation, float z) {
     imageStore(spreadSun, t, uvec4(((occlusion.w >> 16u) & 0xffu) | ((deviation.w >> 16u) & 0xffu) << 8u | packHalf2x16(vec2(z, 0.0)) << 16u, 0u, 0u, 0u));
 }
 
+// Pixel p's texel of `fine`, from `fineSun` with the sun alone (the other
+// slots open); and its store.
+uvec2 fineOf(ivec2 p) {
+    if (!SUN_ALONE) {
+        return imageLoad(fine, p).xy;
+    }
+    uint v = imageLoad(fineSun, p).x;
+    return uvec2(0xbfffu | ((v >> 16u) & 1u) << SUN_SLOT | ((v >> 17u) & 1u) << (SUN_SLOT + 16u) | (v & UNIFORM), floatBitsToUint(unpackHalf2x16(v).x));
+}
+
+void storeFine(ivec2 p, uvec2 f) {
+    if (!SUN_ALONE) {
+        imageStore(fine, p, uvec4(f, 0u, 0u));
+        return;
+    }
+    imageStore(fineSun, p, uvec4(packHalf2x16(vec2(uintBitsToFloat(f.y), 0.0)) | ((f.x >> SUN_SLOT) & 1u) << 16u | ((f.x >> (SUN_SLOT + 16u)) & 1u) << 17u | (f.x & UNIFORM), 0u, 0u, 0u));
+}
+
 // Pixel p's spread visibility of each slot and the part of it the pixel
 // takes, bilinear between the four traced texels round its centre at its
 // depth `z` on its surface (1 and 0 where none of them has a part of the
@@ -1293,7 +1315,7 @@ void refine(ivec2 t, ivec2 size) {
                 imageStore(mask, p, uvec4(packed(own), 0u, 0u));
             }
         }
-        imageStore(fine, t * SCALE, uvec4(c.x | UNIFORM, c.y, 0u, 0u));
+        storeFine(t * SCALE, uvec2(c.x | UNIFORM, c.y));
         return;
     }
     // The soft texel: the slots that differ, averaged over the texels at its
@@ -1367,20 +1389,20 @@ void refine(ivec2 t, ivec2 size) {
             bits = hit ? (bits & ~want) | (shade(surface, along, seen, normal, noiseAt(t), -1, want, false) & want) : 0xffffu;
             depth = hit ? floatBitsToUint(along * dot(dir, forward)) : 0u;
         }
-        imageStore(fine, p, uvec4(bits | vary << 16u, depth, 0u, 0u));
+        storeFine(p, uvec2(bits | vary << 16u, depth));
     }
 }
 
 // Pixel p's bits and depth: its texel's where that is UNIFORM.
 uvec2 fineAt(ivec2 p) {
-    uvec2 head = imageLoad(fine, (p / SCALE) * SCALE).xy;
-    return (head.x & UNIFORM) != 0u ? head : imageLoad(fine, p).xy;
+    uvec2 head = fineOf((p / SCALE) * SCALE);
+    return (head.x & UNIFORM) != 0u ? head : fineOf(p);
 }
 
 // Writes the slots of traced texel t's pixels, filtered and packed four
 // bits each, unless REFINE wrote them.
 void filtered(ivec2 t, ivec2 size) {
-    if ((imageLoad(fine, t * SCALE).x & UNIFORM) != 0u) {
+    if ((fineOf(t * SCALE).x & UNIFORM) != 0u) {
         return;
     }
     uvec4 c = imageLoad(traced, t);
@@ -1391,7 +1413,7 @@ void filtered(ivec2 t, ivec2 size) {
         if (any(greaterThanEqual(p, size))) {
             continue;
         }
-        uvec2 self = imageLoad(fine, p).xy;
+        uvec2 self = fineOf(p);
         float z = uintBitsToFloat(self.y);
         // The other slots hold the texel's bit all round it; a slot the
         // spread takes whole needs no filter.
