@@ -142,9 +142,12 @@ layout(binding = 10, rgba32ui) uniform uimage2D spread;
 layout(binding = 11, rgba32ui) uniform uimage2D penumbra;
 // With the sun alone (FIRST == SUN_SLOT), `spread` and `penumbra` as a word
 // per traced texel: in `spreadSun` the sun's occlusion (low byte) and
-// deviation (second byte); in `penumbraSun` the low three bytes of
-// penumbra's w (TRACE's deviation is the sun's byte there), then the sun's
-// visibility (bits 24-27) and part (bits 28-29).
+// deviation (second byte) and the view depth as a half float (high half);
+// in `penumbraSun` the low three bytes of penumbra's w, then the sun's
+// visibility (bits 24-27) and part (bits 28-29); from TRACE, the view depth
+// as a half float, the sun's deviation (third byte) and bit (bit 24). So
+// the spreads read their strips' depths and the sun's bits from these
+// words, not from `traced`.
 layout(binding = 12, r32ui) uniform uimage2D spreadSun;
 layout(binding = 13, r32ui) uniform uimage2D penumbraSun;
 
@@ -789,13 +792,13 @@ void spreadOf(ivec2 q, out uvec4 occlusion, out uvec4 deviation) {
     deviation = uvec4(0u, 0u, 0u, ((v >> 8u) & 0xffu) << 16u);
 }
 
-void storeSpread(ivec2 t, uvec4 occlusion, uvec4 deviation) {
+void storeSpread(ivec2 t, uvec4 occlusion, uvec4 deviation, float z) {
     if (!SUN_ALONE) {
         imageStore(spread, ivec2(2 * t.x, t.y), occlusion);
         imageStore(spread, ivec2(2 * t.x + 1, t.y), deviation);
         return;
     }
-    imageStore(spreadSun, t, uvec4(((occlusion.w >> 16u) & 0xffu) | ((deviation.w >> 16u) & 0xffu) << 8u, 0u, 0u, 0u));
+    imageStore(spreadSun, t, uvec4(((occlusion.w >> 16u) & 0xffu) | ((deviation.w >> 16u) & 0xffu) << 8u | packHalf2x16(vec2(z, 0.0)) << 16u, 0u, 0u, 0u));
 }
 
 // Pixel p's spread visibility of each slot and the part of it the pixel
@@ -1474,7 +1477,9 @@ void loadStrip(int axis, ivec2 size) {
         uvec4 deviation = uvec4(0u);
         uint slots = 0u;
         if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size))) {
-            uvec2 c = imageLoad(traced, q).xy;
+            // With the sun alone, its bit (the other slots open) and the depth.
+            uint v = !SUN_ALONE ? 0u : axis == 0 ? imageLoad(penumbraSun, q).x : imageLoad(spreadSun, q).x;
+            uvec2 c = SUN_ALONE ? uvec2(((axis == 0 ? v >> 24u : 0u) & 1u) << SUN_SLOT | 0x3fffu, floatBitsToUint(unpackHalf2x16(axis == 0 ? v : v >> 16u).x)) : imageLoad(traced, q).xy;
             z = uintBitsToFloat(c.y);
             if (axis == 0) {
                 deviation = penumbraOf(q);
@@ -1596,7 +1601,7 @@ void spreadSlots(ivec2 t, int axis) {
         }
     }
     if (axis == 0) {
-        storeSpread(t, occlusions, deviations);
+        storeSpread(t, occlusions, deviations, z);
     } else {
         storePenumbra(t, q);
     }
@@ -1631,7 +1636,7 @@ void main() {
         uvec4 c = trace(px, record);
         imageStore(traced, px, c);
         imageStore(share, px, vec4(sunShare));
-        storePenumbra(px, blockers);
+        storePenumbra(px, SUN_ALONE ? uvec4(0u, ((c.x >> SUN_SLOT) & 1u) << 24u, 0u, blockers.w | packHalf2x16(vec2(uintBitsToFloat(c.y), 0.0))) : blockers);
         imageStore(leafy, px, leafTexel(px, uintBitsToFloat(c.y), record));
     } else if (STAGE == REFINE) {
         refine(px, size);
