@@ -67,7 +67,16 @@
 //! leaf or surface and how far off its plane a unit of view depth in front
 //! of it lies, so the patched shader knows how far a pixel stands off what
 //! it reads; a foliage pixel takes the mask whole within `FOLIAGE_OFF` of
-//! it, and the game's light back over `FOLIAGE_RAMP` beyond. A leaf turned
+//! it, and the game's light back over `FOLIAGE_RAMP` beyond. It reads the
+//! four texels round its centre, each moved toward the game's light by its
+//! own distance so, blended bilinear: read at its own texel, a leaf's
+//! shading showed the texels' two-pixel steps, which moved over it as the
+//! view turned by half a texel. At the Nameless Coast camp at night
+//! (mp1105t2), in a frozen pan of half a pixel a frame, the change at the
+//! edges of the light the trace takes away, between frames a pixel apart,
+//! is 0.90 levels (3.9 % of edge pixels over 4) against 1.01 (4.5 %) read
+//! at the texel and 0.65 (1.8 %) with the foliage the game's; a still view
+//! changes by more than 8 levels at 0.045 % of its pixels. A leaf turned
 //! from a light is traced as one facing it, the game lighting a card
 //! through it, and no leaf within `LEAF_REACH` of it blocks it. Traced as
 //! the surfaces are (a texel beside a leaf's reading the surface behind,
@@ -379,6 +388,9 @@ const PATCH_ALL: u32 = 1 << 19;
 /// The harness's flag (bit 20 of the sixth tuning value) that traces no sun
 /// before the frame's first receiver gives its inputs.
 const TWO_PASSES: u32 = 1 << 20;
+/// The harness's flag (bit 21 of the sixth tuning value) that has the
+/// foliage read its texel of its mask, not bilinear among the four round it.
+const NEAREST: u32 = 1 << 21;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
@@ -1494,16 +1506,26 @@ unsafe fn ensure_written(
             let leaves = params.info[2] & NO_LEAVES == 0;
             masker.ensure_mask(&device, target, [!alone, !alone && leaves, alone, alone && leaves], presents)?;
             if let Some(mask) = &masker.mask {
-                // The foliage's fields hold in cb2[0].yz the scale and offset
-                // that turn its distance off the traced surface into the part
-                // of the light given back, and in cb2[0].w the shift from its
-                // pixel to its mask's texel; the others' give back none and
-                // read a texel per pixel.
+                // The fields hold in cb2[0].w the mask's texels per pixel, and
+                // in cb2[1].yz the offset to the point among them the pixel's
+                // centre falls on and the part of the way to the next texel
+                // it takes: the others' read their texel, a texel per pixel;
+                // the foliage's read bilinear among the four texels round it
+                // (the harness's NEAREST flag: its texel), and hold in
+                // cb2[0].yz the scale and offset that turn its distance off
+                // a texel's surface into the part of the light given back,
+                // which the others' give none.
+                let mut fields = fields;
+                fields[0][3] = 1.0f32.to_bits();
                 let ramp = foliage_ramp.max(1.0e-3);
                 let mut foliage = fields;
                 foliage[0][1] = (1.0 / ramp).to_bits();
                 foliage[0][2] = (-foliage_off / ramp).to_bits();
-                foliage[0][3] = TRACE_SCALE.trailing_zeros();
+                foliage[0][3] = (1.0 / TRACE_SCALE as f32).to_bits();
+                if flags as u32 & NEAREST == 0 {
+                    foliage[1][1] = (-0.5f32).to_bits();
+                    foliage[1][2] = 1.0f32.to_bits();
+                }
                 for (buffer, fields) in mask.fields.iter().zip([fields, foliage]) {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;

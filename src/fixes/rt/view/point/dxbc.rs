@@ -41,25 +41,31 @@
 //! # Why it works
 //!
 //! The patch declares `t<slot>` as a `uint` 2D texture, `cb2` as 64
-//! dynamically indexed registers, two temps more, `rM` and `rN`, and the
+//! dynamically indexed registers, seven temps more, and the
 //! `w` of `SV_Position` (its x, y and w where the shader declares none, at
 //! the signature's register), the pixel's clip w, which DXVK gives as the
 //! reciprocal of Vulkan's `FragCoord.w`: its view depth. Before `loop` it
-//! loads the mask's texel at the pixel's position shifted down by
-//! `cb2[0].w` into `rM` (`ftoi`, `ushr`, `mov`, `ld`): two words of fields,
+//! finds the point `p = position * cb2[0].w + cb2[1].y` among the mask's
+//! texels, the fractions `(p - floor(p)) * cb2[1].z`, and the texels
+//! `floor(p)` and one past it each way, clamped to the mask (`resinfo`),
+//! and loads those four (`ld`): each two words of fields,
 //! and in the foliage's mask the view depth of the leaf or surface traced
 //! there and the metres off its plane per unit of depth in front of it (a
 //! mask of two words reads z 0 and w 1). Their product with the depth
-//! between it and the pixel is how far the pixel stands off it; `rN.x = saturate(|off| * cb2[0].y + cb2[0].z)` is the part of
-//! the light the mask gives back to it. After the radius test it reads
+//! between it and the pixel is how far the pixel stands off it;
+//! `saturate(|off| * cb2[0].y + cb2[0].z)` is the part of the light that
+//! texel gives back to it. After the radius test it reads
 //! light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the shift
-//! (bits 0-4) of its four bits, takes that word (`movc`), shifts and masks
-//! the field down and turns it into fifteenths, saturated, in `rM.w`, then
-//! moves it toward 1 by `rN.x` (`rM.w += (1 - rM.w) * rN.x`); after that
-//! `exp` it multiplies `rA` by `rM.w`. A field of 15 is 1.0 exactly, which
-//! the move keeps, and so is a field with `cb2[0].yz` zero, and a product
-//! by 1.0 is the factor itself, so where every field is 15 the shader
-//! computes what the game's does, bit for bit. Only the
+//! (bits 0-4) of its four bits, and of each texel takes that word (`movc`),
+//! shifts and masks the field down and turns it into fifteenths,
+//! saturated, then moves it toward 1 by that texel's part given back
+//! (`v += (1 - v) * back`); it blends the four along x, then along y
+//! (`a += (b - a) * f`), and after that `exp` multiplies `rA` by the blend.
+//! A field of 15 is 1.0 exactly, which the move and the blends keep, and so
+//! is a field with `cb2[0].yz` zero; with both fractions 0 the blends leave
+//! the first texel's value as it is; and a product by 1.0 is the factor
+//! itself, so where every field is 15 the shader computes what the game's
+//! does, bit for bit. Only the
 //! shader chunk, the container's sizes and offsets and its checksum change.
 //! The checksum is MD5's compression run over the bytes after it, with the
 //! last block padded DXBC's way (the bit count first in it, a final word of
@@ -79,8 +85,11 @@ const UTOF: u32 = 0x56;
 const DCL_CONSTANT_BUFFER: u32 = 0x59;
 const FTOI: u32 = 0x1b;
 const GE: u32 = 0x1d;
+const IADD: u32 = 0x1e;
 const IF: u32 = 0x1f;
 const IGE: u32 = 0x21;
+const IMAX: u32 = 0x24;
+const IMIN: u32 = 0x25;
 const ISHL: u32 = 0x29;
 const LD: u32 = 0x2d;
 const LOOP: u32 = 0x30;
@@ -88,6 +97,10 @@ const MAD: u32 = 0x32;
 const CUSTOMDATA: u32 = 0x35;
 const MOV: u32 = 0x36;
 const MOVC: u32 = 0x37;
+const RESINFO: u32 = 0x3d;
+/// `D3D10_SB_RESINFO_INSTRUCTION_RETURN_UINT`, at bit 11 of `resinfo`.
+const RETURN_UINT: u32 = 2;
+const ROUND_NI: u32 = 0x41;
 const USHR: u32 = 0x55;
 const DCL_RESOURCE: u32 = 0x58;
 const DCL_INPUT_PS: u32 = 0x62;
@@ -127,14 +140,39 @@ fn modified(input: bool, r: u32, c: u32, neg: bool) -> [u32; 3] {
     [0x8010_000a | u32::from(input) << 12 | c << 4, if neg { 0x41 } else { 0x81 }, r]
 }
 
+/// A temp as source, swizzled and negated.
+fn minus(r: u32, swizzle: u32) -> [u32; 3] {
+    [0x8010_0006 | swizzle << 4, 0x41, r]
+}
+
+/// An input register as source, swizzled.
+fn input(r: u32, swizzle: u32) -> [u32; 2] {
+    [0x0010_1006 | swizzle << 4, r]
+}
+
 /// One component `c` of `cb<FIELDS>[0]`.
 fn field(c: u32) -> [u32; 3] {
     [0x0020_800a | c << 4, FIELDS, 0]
 }
 
+/// `cb<FIELDS>[i]`, swizzled.
+fn fields(i: u32, swizzle: u32) -> [u32; 3] {
+    [0x0020_8006 | swizzle << 4, FIELDS, i]
+}
+
+/// Texture `t<slot>`, swizzled.
+fn texture(slot: u32, swizzle: u32) -> [u32; 2] {
+    [0x0010_7006 | swizzle << 4, slot]
+}
+
 /// A 32-bit immediate.
 fn imm(v: u32) -> [u32; 2] {
     [0x0000_4001, v]
+}
+
+/// A 32-bit immediate in all four components.
+fn imm4(v: u32) -> [u32; 5] {
+    [0x0000_4002, v, v, v, v]
 }
 
 /// The temp and component of an operand at `t[0..2]`, if it is one
@@ -159,9 +197,11 @@ fn temp_component(t: &[u32]) -> Option<(u32, u32)> {
 pub(super) const FIELDS: u32 = 2;
 
 /// The shader with its light loop masked by a `uint` 2D texture at
-/// `t<slot>`, read at the pixel's position shifted down by `cb2[0].w`: light
-/// i's attenuation is scaled by the four bits of the texel's two words that
-/// `cb2[i].x` names, word (bit 5) and shift (bits 0-4), as fifteenths. None
+/// `t<slot>`, read round the pixel's position times `cb2[0].w` plus
+/// `cb2[1].y`, toward the next texels by the fractions times `cb2[1].z`:
+/// light i's attenuation is scaled by the four bits of the texels' two
+/// words that `cb2[i].x` names, word (bit 5) and shift (bits 0-4), as
+/// fifteenths, blended bilinear. None
 /// when the bytecode is not a container whose shader has the light loop
 /// above.
 pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
@@ -193,8 +233,11 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let at_op = |n: usize| instructions.get(n).map(|&(code, start, len)| (code, &tokens[start..start + len]));
     let temps = instructions.iter().position(|&(code, ..)| code == DCL_TEMPS)?;
     let (_, temps_tokens) = at_op(temps)?;
+    // Seven temps more: the four texels' words (two a texel), their parts of
+    // the light given back, the fractions (and the mask's last texel), the
+    // texels, a load's address and a scratch.
     let m = temps_tokens[1];
-    let rn = m + 1;
+    let [words, near, back, frac, texel, address, tmp] = std::array::from_fn(|i| m + i as u32);
     let resources = instructions.iter().rposition(|&(code, ..)| code == DCL_RESOURCE).unwrap_or_else(|| temps.saturating_sub(1));
     let declared = instructions.iter().enumerate().find_map(|(n, &(code, start, len))| {
         let t = &tokens[start..start + len];
@@ -229,33 +272,74 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     let declare = op(DCL_RESOURCE | 3 << 11, &[0x0010_7000, slot, 0x4444]);
     // dcl_constantbuffer cb2[64], dynamicIndexed.
     let declare_fields = op(DCL_CONSTANT_BUFFER | 1 << 11, &[0x0020_8e46, FIELDS, 64]);
-    let load = [
-        op(FTOI, &[dst(m, 0x3), [0x0010_1006 | 0x04 << 4, position]].concat()),
-        op(USHR, &[&dst(m, 0x3)[..], &swizzled(m, 0x04)[..], &field(3)[..]].concat()),
-        op(MOV, &[&dst(m, 0xc)[..], &[0x0000_4002, 0, 0, 0, 0]].concat()),
-        op(LD, &[dst(m, 0xf), swizzled(m, 0xe4), [0x0010_7006 | 0xe4 << 4, slot]].concat()),
-        // rN.x = saturate(|(rM.z - v.w) * rM.w| * cb2[0].y + cb2[0].z)
-        op(ADD, &[&dst(rn, 1)[..], &one(m, 2)[..], &modified(true, position, 3, true)[..]].concat()),
-        op(MUL, &[dst(rn, 1), one(rn, 0), one(m, 3)].concat()),
-        op(MAD | 1 << 13, &[&dst(rn, 1)[..], &modified(false, rn, 0, false)[..], &field(1)[..], &field(2)[..]].concat()),
-    ]
-    .concat();
+    // The point p = position * cb2[0].w + cb2[1].y among the mask's texels:
+    // the fractions (p - floor(p)) * cb2[1].z, and the texels floor(p) and
+    // floor(p) + 1 each way, clamped to the mask.
+    let mut load = vec![
+        op(MAD, &[&dst(frac, 3)[..], &input(position, 0x04)[..], &fields(0, 0xff)[..], &fields(1, 0x55)[..]].concat()),
+        op(ROUND_NI, &[dst(texel, 3), swizzled(frac, 0x04)].concat()),
+        op(ADD, &[&dst(frac, 3)[..], &swizzled(frac, 0x04)[..], &minus(texel, 0x04)[..]].concat()),
+        op(MUL, &[&dst(frac, 3)[..], &swizzled(frac, 0x04)[..], &fields(1, 0xaa)[..]].concat()),
+        op(FTOI, &[dst(texel, 3), swizzled(texel, 0x04)].concat()),
+        op(IADD, &[&dst(texel, 0xc)[..], &swizzled(texel, 0x44)[..], &imm4(1)[..]].concat()),
+        op(RESINFO | RETURN_UINT << 11, &[&dst(frac, 0xc)[..], &imm(0)[..], &texture(slot, 0x40)[..]].concat()),
+        op(IADD, &[&dst(frac, 0xc)[..], &swizzled(frac, 0xee)[..], &imm4(u32::MAX)[..]].concat()),
+        op(IMAX, &[&dst(texel, 0xf)[..], &swizzled(texel, 0xe4)[..], &imm4(0)[..]].concat()),
+        op(IMIN, &[dst(texel, 0xf), swizzled(texel, 0xe4), swizzled(frac, 0xee)].concat()),
+        op(MOV, &[&dst(address, 0xc)[..], &imm4(0)[..]].concat()),
+    ];
+    // Each texel, (x0, y0), (x1, y0), (x0, y1), (x1, y1): its two words
+    // into `words` or `near`, and its part given back into `back`:
+    // saturate(|(z - v.w) * w| * cb2[0].y + cb2[0].z).
+    for (k, (mask, swizzle)) in [(0u32, (3, 0x04)), (1, (1, 0x02)), (2, (3, 0x0c)), (3, (1, 0x02))] {
+        let (held, high) = (if k < 2 { words } else { near }, k % 2 == 1);
+        load.extend([
+            op(MOV, &[dst(address, mask), swizzled(texel, swizzle)].concat()),
+            op(LD, &[dst(tmp, 0xf), swizzled(address, 0xe4), texture(slot, 0xe4)].concat()),
+            op(MOV, &[dst(held, if high { 0xc } else { 0x3 }), swizzled(tmp, if high { 0x44 } else { 0x04 })].concat()),
+            op(ADD, &[&dst(tmp, 4)[..], &one(tmp, 2)[..], &modified(true, position, 3, true)[..]].concat()),
+            op(MUL, &[dst(tmp, 4), one(tmp, 2), one(tmp, 3)].concat()),
+            op(MAD | 1 << 13, &[&dst(back, 1 << k)[..], &modified(false, tmp, 2, false)[..], &field(1)[..], &field(2)[..]].concat()),
+        ]);
+    }
+    let load = load.concat();
+    // Light rC's field of texel k, moved toward 1 by its part given back,
+    // into tmp.c: the word (texel.y) and shift (texel.x) cb2[rC].x names.
+    let field_of = |k: u32, c: u32| {
+        let held = if k < 2 { words } else { near };
+        let low = 2 * (k % 2);
+        [
+            op(MOVC, &[dst(tmp, 1 << c), one(texel, 1), one(held, low + 1), one(held, low)].concat()),
+            op(USHR, &[dst(tmp, 1 << c), one(tmp, c), one(texel, 0)].concat()),
+            op(AND, &[dst(tmp, 1 << c), one(tmp, c), imm(15)].concat()),
+            op(UTOF, &[dst(tmp, 1 << c), one(tmp, c)].concat()),
+            // mul_sat by 1/15: 15 fifteenths round to 1.0 exactly once saturated.
+            op(MUL | 1 << 13, &[dst(tmp, 1 << c), one(tmp, c), imm(0x3d88_8889)].concat()),
+            // tmp.c += (1 - tmp.c) * back.k
+            op(ADD, &[&dst(address, 1)[..], &modified(false, tmp, c, true)[..], &imm(0x3f80_0000)[..]].concat()),
+            op(MAD, &[dst(tmp, 1 << c), one(address, 0), one(back, k), one(tmp, c)].concat()),
+        ]
+        .concat()
+    };
+    // tmp.a += (tmp.b - tmp.a) * frac.f
+    let lerp = |a: u32, b: u32, f: u32| {
+        [op(ADD, &[&dst(address, 2)[..], &one(tmp, b)[..], &modified(false, tmp, a, true)[..]].concat()), op(MAD, &[dst(tmp, 1 << a), one(address, 1), one(frac, f), one(tmp, a)].concat())]
+            .concat()
+    };
     let visibility = [
-        // mov rM.z, cb2[rC + 0].x
-        op(MOV, &[&dst(m, 4)[..], &[0x0620_800a, FIELDS, 0], &one(rc, cc)[..]].concat()),
-        op(USHR, &[dst(m, 8), one(m, 2), imm(5)].concat()),
-        op(MOVC, &[dst(m, 8), one(m, 3), one(m, 1), one(m, 0)].concat()),
-        op(USHR, &[dst(m, 8), one(m, 3), one(m, 2)].concat()),
-        op(AND, &[dst(m, 8), one(m, 3), imm(15)].concat()),
-        op(UTOF, &[dst(m, 8), one(m, 3)].concat()),
-        // mul_sat by 1/15: 15 fifteenths round to 1.0 exactly once saturated.
-        op(MUL | 1 << 13, &[dst(m, 8), one(m, 3), imm(0x3d88_8889)].concat()),
-        // rM.w += (1 - rM.w) * rN.x
-        op(ADD, &[&dst(m, 4)[..], &modified(false, m, 3, true)[..], &imm(0x3f80_0000)[..]].concat()),
-        op(MAD, &[dst(m, 8), one(m, 2), one(rn, 0), one(m, 3)].concat()),
+        // mov texel.x, cb2[rC + 0].x
+        op(MOV, &[&dst(texel, 1)[..], &[0x0620_800a, FIELDS, 0], &one(rc, cc)[..]].concat()),
+        op(USHR, &[dst(texel, 2), one(texel, 0), imm(5)].concat()),
+        field_of(0, 0),
+        field_of(1, 1),
+        lerp(0, 1, 0),
+        field_of(2, 1),
+        field_of(3, 2),
+        lerp(1, 2, 0),
+        lerp(0, 1, 1),
     ]
     .concat();
-    let scale = op(MUL, &[dst(rt, 1 << ct), one(rt, ct), one(m, 3)].concat());
+    let scale = op(MUL, &[dst(rt, 1 << ct), one(rt, ct), one(tmp, 0)].concat());
 
     let mut out: Vec<u32> = tokens[..2].to_vec();
     for (n, &(_, s, len)) in instructions.iter().enumerate() {
@@ -263,7 +347,7 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
             out.extend_from_slice(&load);
         }
         if n == temps {
-            out.extend_from_slice(&[tokens[s], m + 2]);
+            out.extend_from_slice(&[tokens[s], m + 7]);
         } else if Some(n) == declared {
             // The position's w too.
             out.extend_from_slice(&[tokens[s], tokens[s + 1] | 0x80, tokens[s + 2], tokens[s + 3]]);
