@@ -20,9 +20,10 @@
 - Keeps characters, enemies and party members drawn when the camera comes near them, and a party member drawn when it stands between the camera and the leader
 
 ### Ray tracing
-- Ray traces ambient occlusion, sun shadows and water reflections through DXVK (included); each can be switched off in the config
+- Ray traces ambient occlusion, sun shadows, water reflections and point-light shadows through DXVK (included); each can be switched off in the config
 - Sun shadows soften the farther their caster is and stay sharp where it touches; grass, bushes and leaves cast them through their cut-outs
 - Characters receive the traced sun shadows too, from the scene and from each other, as they move in that frame
+- Campfires, torches and lamps cast shadows of the map, its foliage and the characters; the game gives them none
 - Water reflects the sea and the sky beyond a zone's own water
 - Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU the game draws its own
 - The traced sun shadows need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
