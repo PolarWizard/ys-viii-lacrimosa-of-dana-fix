@@ -223,7 +223,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
@@ -350,6 +350,9 @@ const LEAST_SHARE: f32 = 3.0 / 255.0;
 /// pixel whose blocks toward it differ traces the sun again), the harness
 /// sets through its sixth tuning value.
 const RECORDS_FLAG: u32 = 1 << 8;
+/// The harness's flag (bit 17 of the sixth tuning value) that keeps every
+/// slot's pipelines with the sun alone, to set them side by side in one boot.
+const ALL_SLOTS: u32 = 1 << 17;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
@@ -563,6 +566,10 @@ struct Mask {
     share: Image,
     spread: Image,
     penumbra: Image,
+    /// `spread` and `penumbra` with the sun alone: its bytes, a word per
+    /// traced texel each.
+    spread_sun: Image,
+    penumbra_sun: Image,
     fields: [ID3D11Buffer; 2],
     size: (u32, u32),
 }
@@ -577,8 +584,9 @@ struct Masker {
     posed: [Posed; 2],
     layout: vk::PipelineLayout,
     /// The trace, the probe, the filter, the refinement, the eye's samples
-    /// and the spread along x and y, by `point.comp`'s `STAGE`.
-    pipelines: [vk::Pipeline; 7],
+    /// and the spread along x and y, by `point.comp`'s `STAGE`: carrying
+    /// every slot, and the sun's alone (`FIRST`).
+    pipelines: [[vk::Pipeline; 7]; 2],
     sets: [vk::DescriptorSet; 2],
     cmds: [vk::CommandBuffer; 2],
     fences: [vk::Fence; 2],
@@ -683,10 +691,12 @@ impl Masker {
             binding(9, T::COMBINED_IMAGE_SAMPLER),
             binding(10, T::STORAGE_IMAGE),
             binding(11, T::STORAGE_IMAGE),
+            binding(12, T::STORAGE_IMAGE),
+            binding(13, T::STORAGE_IMAGE),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("point descriptor set layout"))?;
-        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 18), (T::COMBINED_IMAGE_SAMPLER, 2)]
+        let sizes = [(T::ACCELERATION_STRUCTURE_KHR, 4), (T::STORAGE_IMAGE, 22), (T::COMBINED_IMAGE_SAMPLER, 2)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None) }
             .map_err(err("point descriptor pool"))?;
@@ -696,17 +706,20 @@ impl Masker {
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None) }
             .map_err(err("point pipeline layout"))?;
         // The sun's spreads run in rows and columns of 64, the rest in 8 x 8.
-        let pipeline = |stage: i32| {
-            let entries = [0, 1, 2, 3].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
+        let pipeline = |stage: i32, first: u32| {
+            let entries = [0, 1, 2, 3, 4].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
             let group: [u32; 2] = match stage {
                 5 => [SPREAD_GROUP, 1],
                 6 => [1, SPREAD_GROUP],
                 _ => [8, 8],
             };
-            let data = [stage.to_le_bytes(), TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes()].concat();
+            let data = [stage.to_le_bytes(), TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes(), first.to_le_bytes()].concat();
             compute_pipeline(d, layout, SHADER, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
-        let pipelines = [pipeline(0)?, pipeline(1)?, pipeline(2)?, pipeline(3)?, pipeline(4)?, pipeline(5)?, pipeline(6)?];
+        let pipelines = |first| -> Res<[vk::Pipeline; 7]> {
+            Ok([pipeline(0, first)?, pipeline(1, first)?, pipeline(2, first)?, pipeline(3, first)?, pipeline(4, first)?, pipeline(5, first)?, pipeline(6, first)?])
+        };
+        let pipelines = [pipelines(0)?, pipelines(SUN_SLOT)?];
         let command_pool = unsafe {
             d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
         }
@@ -815,6 +828,8 @@ impl Masker {
                 self.device.destroy_image_view(old.share.view, None);
                 self.device.destroy_image_view(old.spread.view, None);
                 self.device.destroy_image_view(old.penumbra.view, None);
+                self.device.destroy_image_view(old.spread_sun.view, None);
+                self.device.destroy_image_view(old.penumbra_sun.view, None);
             }
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
@@ -825,6 +840,8 @@ impl Masker {
         let share = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT)?;
         let spread = Image::new(&self.device, device, 2 * w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let penumbra = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let spread_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
+        let penumbra_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
         let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let view = |texture| {
@@ -847,7 +864,7 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, spread, penumbra, fields, size });
+        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, spread, penumbra, spread_sun, penumbra_sun, fields, size });
         Ok(())
     }
 
@@ -925,6 +942,7 @@ impl Masker {
         let (image, traced, fine, eyes, soft) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view), info(mask.soft.view));
         let leafy = info(mask.leafy.view);
         let (share, spread, penumbra) = (info(mask.share.view), info(mask.spread.view), info(mask.penumbra.view));
+        let (spread_sun, penumbra_sun) = (info(mask.spread_sun.view), info(mask.penumbra_sun.view));
         // Without the sun the map is not read: the share stands in.
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map.map_or(mask.share.view, |m| m.0), image_layout: vk::ImageLayout::GENERAL }];
         let writes = [
@@ -940,8 +958,10 @@ impl Masker {
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(9).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(10).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&spread),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(11).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(12).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&spread_sun),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(13).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra_sun),
         ];
-        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent(), mask.spread.surface.lent(), mask.penumbra.surface.lent()];
+        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent(), mask.spread.surface.lent(), mask.penumbra.surface.lent(), mask.spread_sun.surface.lent(), mask.penumbra_sun.surface.lent()];
         lent.extend(map.map(|m| m.1));
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
@@ -964,7 +984,9 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
-            let [trace, probe, filter, refine, eye, spread_x, spread_y] = self.pipelines;
+            // The sun's own pipelines where no other light has a slot.
+            let alone = sun.is_some() && slots[..self.count[i]].iter().all(|&s| s >= SUN_SLOT) && params.info[2] & ALL_SLOTS == 0;
+            let [trace, probe, filter, refine, eye, spread_x, spread_y] = self.pipelines[usize::from(alone)];
             // The probe: a work group per light.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
             d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
@@ -1039,6 +1061,8 @@ pub(super) unsafe fn release() {
                 masker.device.destroy_image_view(mask.share.view, None);
                 masker.device.destroy_image_view(mask.spread.view, None);
                 masker.device.destroy_image_view(mask.penumbra.view, None);
+                masker.device.destroy_image_view(mask.spread_sun.view, None);
+                masker.device.destroy_image_view(mask.penumbra_sun.view, None);
             }
             masker.device.destroy_sampler(masker.sampler, None);
             for (view, _map) in masker.shadow_views.into_iter().flatten() {
