@@ -142,7 +142,7 @@
 //! neighbours within two blocks at its depth hold its bits, its pixels take
 //! them as they are. Elsewhere, in a block whose neighbours within two
 //! blocks at its depth differ in the sun's bit, every pixel whose filter's
-//! deviation is under 3 pixels traces the sun again, unless the spread
+//! deviation is under 2.5 pixels traces the sun again, unless the spread
 //! takes it whole at its block, from where its own ray meets its block's
 //! plane (or, beside a block at another depth or at a grazing angle, from
 //! its own eye ray): the sun's edge then lies where it falls at the pixel,
@@ -300,9 +300,11 @@ const SUN_FAR: f32 = 1.0e4;
 /// deviation in pixels, and the deviation in pixels a hard edge already
 /// shows, taken off in quadrature; and the deviation in pixels, on both axes
 /// of the target, below which a pixel of a block among blocks whose sun
-/// bits differ is traced again on its own (3 pixels traces the sun's
-/// grass-blade shadows on that slope per pixel, as 10^9 does, for 0.24 ms
-/// against 0.33). The
+/// bits differ is traced again on its own (2.5 pixels traces the sun's
+/// grass-blade shadows on the sunlit slope of mp1131 per pixel: in a pan of
+/// half a pixel a frame their edges change 4.37 levels against 4.34 at 3
+/// pixels, and at the Nameless Coast camp at night the pass takes 0.05 ms
+/// less). The
 /// filter serves the edges whose penumbra is under a traced texel, such as
 /// where a caster meets the surface: without it the shadow of the Nameless
 /// Coast camp's grass cards on its boulder shows the texels' two-pixel
@@ -318,7 +320,7 @@ const LIGHT_SIZE: f32 = 0.05;
 const SOFT: f32 = 0.008;
 const FLOOR: f32 = 0.5;
 const GRID: f32 = 0.0;
-const REFINE_BELOW: f32 = 3.0;
+const REFINE_BELOW: f32 = 2.5;
 /// How far from a light nothing blocks it, how near its probe must meet a
 /// static mesh for that mesh to be the light's body, which never blocks it,
 /// and how far from a facet turned from the light nothing blocks it. The
