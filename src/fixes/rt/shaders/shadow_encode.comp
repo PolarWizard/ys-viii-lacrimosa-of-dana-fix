@@ -8,12 +8,10 @@
 // filter mode 1 gathers 2x2 texels five times, at the centre and one texel
 // along each diagonal by the mask's width, and counts the 20 taps.
 //
-// The visibility at a texel is the lesser of each sample's blurred trace
-// and shadow map share, upsampled from the samples on the texel's surface:
-// taken per sample, as a sample the traced scene shadows and one the map
-// alone shadows each leave the other channel open. Where the nearest
-// sample holds no surface, the sky or, for the characters' mask, a place
-// with no character near, the texel takes that sample's visibility as it is.
+// The visibility at a point is the sun's slot of the point lights' mask,
+// bilinear between the four pixels round it: slot 14 holds the sun's
+// visibility in fifteenths, the shadow map's share of the casters the scene
+// lacks included. The static receivers and the characters read one mask.
 //
 // With one row, a pixel's centre lies between two texel rows and the
 // diagonal taps the mask's height over its width of a row above and below
@@ -41,19 +39,13 @@
 // flips from one pixel row to the next.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r8) uniform writeonly image2D mask;
-// The blurred visibility, unused, view depth and the shadow map's share.
-layout(binding = 5, rgba16f) uniform readonly image2D down;
-#ifdef SCENE_ELSEWHERE
-// Built with SCENE_ELSEWHERE: the point lights' mask, a texel per pixel of
-// the target, whose slot 14 (bits 24 to 27 of y) is the sun's visibility
-// in fifteenths, the shadow map's share of the casters the scene lacks
-// included, and the visibility; `down` is not read.
+// The point lights' mask, a texel per pixel of the target, whose slot 14
+// is bits 24 to 27 of y.
 layout(binding = 8, rg32ui) uniform readonly uimage2D sun;
-#endif
 
 layout(push_constant) uniform Params {
-    // Unused here, and the width and height of the game's target in pixels.
-    layout(offset = 160) uvec4 info;
+    // The width and height of the game's target in pixels.
+    uvec2 target;
 };
 
 // The one-row dither's thresholds' ranks, by row then column modulo 4:
@@ -70,44 +62,14 @@ const uint SETS[21] = uint[](
     0x00u, 0x00u, 0x10u, 0x20u, 0x11u, 0x21u, 0x22u, 0x92u, 0x99u, 0x93u, 0x33u,
     0x63u, 0x66u, 0xb6u, 0xbbu, 0xb7u, 0x77u, 0xfbu, 0xf7u, 0xffu, 0xffu);
 
-// The visibility at a point of the target, in its pixels. A point in the
-// padding takes the target's edge: the first and last pixel columns each
-// read one column of the padding, a pixel coordinate of -1 and of the
-// width plus 1, as do the first and last pixel rows of a one-row mask
-// whose diagonal taps leave their two rows.
-float visibility(vec2 pixel) {
-    vec2 target = vec2(info.yz);
-    pixel = clamp(pixel, vec2(0.0), target);
-    ivec2 tsize = imageSize(down);
-    vec2 at = pixel / target * vec2(tsize) - 0.5;
-    ivec2 base = ivec2(floor(at));
-    vec2 f = at - vec2(base);
-    vec4 nearest = imageLoad(down, clamp(ivec2(round(at)), ivec2(0), tsize - 1));
-    float zref = nearest.b;
-    if (zref == 0.0) {
-        return min(nearest.r, nearest.a);
-    }
-    vec2 sum = vec2(0.0);
-    for (int y = 0; y < 2; y++) {
-        for (int x = 0; x < 2; x++) {
-            ivec2 q = clamp(base + ivec2(x, y), ivec2(0), tsize - 1);
-            vec4 t = imageLoad(down, q);
-            float w = (x == 1 ? f.x : 1.0 - f.x) * (y == 1 ? f.y : 1.0 - f.y);
-            if (abs(t.b - zref) > 0.02 * zref + 0.05) {
-                w = 0.0;
-            }
-            sum += vec2(min(t.r, t.a), 1.0) * w;
-        }
-    }
-    return sum.x / sum.y;
-}
-
-#ifdef SCENE_ELSEWHERE
-// The sun's visibility in the point lights' mask at a point of the target,
-// in its pixels, bilinear between the four pixels round it.
+// The sun's visibility at a point of the target, in its pixels. A point in
+// the padding takes the target's edge: the first and last pixel columns
+// each read one column of the padding, a pixel coordinate of -1 and of the
+// width plus 1, as do the first and last pixel rows of a one-row mask whose
+// diagonal taps leave their two rows.
 float sunAt(vec2 pixel) {
     ivec2 size = imageSize(sun);
-    vec2 at = clamp(pixel, vec2(0.0), vec2(info.yz)) - 0.5;
+    vec2 at = clamp(pixel, vec2(0.0), vec2(target)) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = at - vec2(base);
     float sum = 0.0;
@@ -119,25 +81,20 @@ float sunAt(vec2 pixel) {
     }
     return sum;
 }
-#endif
 
 // One column of one pixel row's band of texel rows per invocation.
 void main() {
     ivec2 size = imageSize(mask);
-    int rows = size.y > 2 * int(info.z) ? 4 : 1;
+    int rows = size.y > 2 * int(target.y) ? 4 : 1;
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (at.x >= size.x || at.y >= size.y / rows) {
         return;
     }
-    ivec2 pad = (ivec2(size.x, size.y / rows) - ivec2(info.yz)) / 2;
+    ivec2 pad = (ivec2(size.x, size.y / rows) - ivec2(target)) / 2;
     // The column's centre in the target's pixels, whose centres are at
     // k + 0.5; down, the boundary between the two pixel rows that read a
     // one-row texel, or the centre of the pixel row that reads a band.
-#ifdef SCENE_ELSEWHERE
     float v = sunAt(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0));
-#else
-    float v = visibility(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0));
-#endif
     uint lit;
     if (rows == 1) {
         lit = v > (RANKS[(at.y & 1) * 4 + (at.x & 3)] + 0.5) / 8.0 ? 1u : 0u;

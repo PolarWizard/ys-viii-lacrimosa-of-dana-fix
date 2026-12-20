@@ -108,8 +108,9 @@ pub(super) unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer,
     got.is_ok().then_some((handle, offset))
 }
 
-/// Waits for the shadow mask's and the water's passes, which trace the top
-/// level built last and so the bottom levels it holds.
+/// Waits for the water's and the point lights' passes, which trace the top
+/// level built last and so the bottom levels it holds, and the shadow
+/// mask's, which read the point lights' mask.
 pub(super) fn settle_tracing(d: &ash::Device) -> Res<()> {
     water::settle(d)?;
     super::point::settle_all()?;
@@ -561,7 +562,7 @@ impl Tracer {
         let memory = unsafe { instance.get_physical_device_memory_properties(vk_.physical_device) };
         // The largest block of the passes that trace this scene.
         let limit = unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.max_push_constants_size;
-        if (limit as usize) < size_of::<Params>().max(size_of::<shadow::Params>()).max(size_of::<water::Params>()) {
+        if (limit as usize) < size_of::<Params>().max(size_of::<water::Params>()) {
             return Err(format!("the GPU takes only {limit} bytes of push constants"));
         }
         let d = &device;

@@ -62,9 +62,7 @@
 //!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
 //!   traced with the fills untraced, only the light the trace takes away,
-//!   every light whole (`rt::view::point`). `psun 0|1`: the sun's shadows
-//!   from the point lights' mask (1) or the traced sun shadows' own (0), as
-//!   Numpad 6 switches them. `ptune [size] [soft] [reach]
+//!   every light whole (`rt::view::point`). `ptune [size] [soft] [reach]
 //!   [turned] [least] [flags] [off] [ramp] [floor] [refine] [grid] [leaf]`: the
 //!   lights' radius their penumbrae spread by, the mask filter's deviation
 //!   in metres on the surface, how far from the light nothing blocks it, the cosine
@@ -87,11 +85,9 @@
 //!   samples' lights and blockers, over the target or every 12 pixels around
 //!   (x, y), and what each light's probe met.
 //! - `shsoft <degrees>`: the sun's radius for the traced shadows' penumbrae.
-//!   `shscale <scale> <radius>`: their trace scale and sun radius in
-//!   degrees; 0 keeps the built-in ones. `shrows 1|4`: 1 forces one shadow
-//!   mask texel row per pixel row, 4 keeps the default. `shleaves 0|1|2`:
-//!   whether the sun's rays test the leaves; 2 also leaves the group
-//!   objects' draws out of the scene.
+//!   `shrows 1|4`: 1 forces one shadow mask texel row per pixel row, 4
+//!   keeps the default. `shleaves 1|2`: 2 leaves the group objects' draws
+//!   out of the scene.
 //! - `waterleaves 0|1`: whether the reflections' rays test the leaves.
 //! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
 //!   out of the traced scene. `late`: logs the next frame's static draws
@@ -863,12 +859,6 @@ fn execute(line: &str, shots: &Path) {
                 }
             }),
         },
-        "shscale" => {
-            use super::rt::view::shadow as s;
-            let f = |i: usize| args.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0).to_bits();
-            s::TEST_SCALE.store(f(0), Relaxed);
-            s::TEST_RADIUS.store(f(1), Relaxed);
-        }
         "shsoft" => match args.first().and_then(|x| x.parse::<f32>().ok()) {
             Some(radius) => super::rt::view::shadow::TEST_SOFT.store(radius.to_bits(), Relaxed),
             None => log_error("autotest: shsoft <sun radius in degrees>"),
@@ -905,10 +895,7 @@ fn execute(line: &str, shots: &Path) {
         }
         "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
         "freeze" => super::fixed_step::FROZEN.store(arg(0, 1) == 1, Relaxed),
-        "shleaves" => {
-            super::rt::view::shadow::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed);
-            super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed);
-        }
+        "shleaves" => super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed),
         "nokept" => super::rt::view::TEST_NO_KEPT.store(arg(0, 1) == 1, Relaxed),
         "late" => super::rt::view::TEST_LOG_LATE.store(true, Relaxed),
         "waterleaves" => super::rt::view::water::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
@@ -954,7 +941,6 @@ fn execute(line: &str, shots: &Path) {
         }
         "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "plight" => super::rt::view::point::MODE.store(arg(0, 0).clamp(0, 4) as u8, Relaxed),
-        "psun" => super::rt::view::point::SUN.store(arg(0, 1) != 0, Relaxed),
         "ptune" => {
             for (i, test) in super::rt::view::point::TEST_TUNE.iter().enumerate() {
                 test.store(args.get(i).and_then(|s| s.parse::<f32>().ok()).map_or(u32::MAX, f32::to_bits), Relaxed);

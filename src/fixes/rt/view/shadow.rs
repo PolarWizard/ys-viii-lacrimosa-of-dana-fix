@@ -1,10 +1,10 @@
 //! Sun shadows on the traced scene's surfaces through the game's own pixel
 //! shaders: for each static receiver the game draws, and each character the
 //! shadow pass drew that the game draws with its usual lift, its shadow
-//! input is swapped for a screen-space mask that Vulkan traces, softens by
-//! the blockers' distance and encodes before the draw; the characters read a
-//! mask of their own. On from the config; in builds with developer keys
-//! Numpad 2 switches it.
+//! input is swapped for a screen-space mask that Vulkan encodes before the
+//! draw from the sun's slot of the point lights' mask ([`super::point`]),
+//! which traces the sun and softens it by the blockers' distance. On from
+//! the config; in builds with developer keys Numpad 2 switches it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,39 +23,25 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device,
     ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
 use windows::core::Interface;
 
-use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, wait};
 use super::super::{INTEROP, Interop};
 use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
-use super::math::{invert, multiply};
+use super::math::multiply;
 use super::skin::{self, Skins};
-use super::tracer::{Image, Surface};
+use super::tracer::Image;
 use super::TRACER;
 use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
 
-const TRACE_SHADER: &[u8] = include_bytes!("../shaders/shadow.spv");
-const BLUR_SHADER: &[u8] = include_bytes!("../shaders/shadow_blur.spv");
+/// The encode: it takes the visibility from the sun's slot of the point
+/// lights' mask, which holds the shadow map's share of the casters the
+/// scene lacks.
 const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
-/// The encode built with `SCENE_ELSEWHERE`, for the sun on the point
-/// lights' path: it takes the visibility from their mask's sun slot, which
-/// holds the shadow map's share of the casters the scene lacks, alone.
-const SUN_ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode_sun.spv");
 
-/// Timestamps per mask pass: its start and the end of each of its five parts.
-const STAMPS: u32 = 6;
-
-/// Trace samples per pixel of the game's target, along each axis: the
-/// blur's least width, a sample, is then 2.2 pixels, well under the game's
-/// own filtered shadow edges.
-const TRACE_SCALE: f64 = 0.45;
-
-/// The sun's angular radius, in degrees: penumbrae widen with the blocker's
-/// distance, sharp where a caster meets the ground, and the mask carries
-/// them in 19 levels, 0 to 20 twentieths of the light without 1 and 19. A
-/// width chosen by eye, about twice the real sun's 0.27.
-const SOFT_RADIUS: f64 = 0.5;
+/// Timestamps per mask pass: its start and the encode's end.
+const STAMPS: u32 = 2;
 
 /// The renderer's Present count.
 const PRESENTS: usize = 0x644fc;
@@ -134,14 +120,8 @@ pub static LAST_SHADOW_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
 /// microseconds.
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_GPU_US: AtomicU32 = AtomicU32::new(0);
-/// For the test harness, the trace scale and the sun's radius in degrees
-/// (f32 bits) used in place of `TRACE_SCALE` and `SOFT_RADIUS`; 0 keeps those.
-#[cfg(feature = "autotest")]
-pub static TEST_SCALE: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "autotest")]
-pub static TEST_RADIUS: AtomicU32 = AtomicU32::new(0);
-/// For the test harness, `SOFT_RADIUS`'s stand-in (f32 bits), 0 included;
-/// NaN keeps `SOFT_RADIUS`.
+/// For the test harness, the sun's angular radius in degrees (f32 bits)
+/// used in place of `POINT_SUN_RADIUS`, 0 included; NaN keeps it.
 #[cfg(feature = "autotest")]
 pub static TEST_SOFT: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -149,11 +129,6 @@ pub static TEST_SOFT: AtomicU32 = AtomicU32::new(u32::MAX);
 /// at any size.
 #[cfg(feature = "autotest")]
 pub static TEST_ONE_ROW: AtomicBool = AtomicBool::new(false);
-
-/// For the test harness, whether the sun's rays leave the leaves out, so
-/// their shadows are the shadow map's.
-#[cfg(feature = "autotest")]
-pub static TEST_NO_LEAVES: AtomicBool = AtomicBool::new(false);
 
 /// For the test harness, whether the characters keep the game's shadow map
 /// and no samples are traced for them.
@@ -190,38 +165,17 @@ fn characters() -> bool {
     true
 }
 
-/// Whether the sun's rays test the leaves.
-fn leaves() -> bool {
-    #[cfg(feature = "autotest")]
-    return !TEST_NO_LEAVES.load(Relaxed);
-    #[cfg(not(feature = "autotest"))]
-    true
-}
-
-/// The harness's value in `test`, if it set one.
-#[cfg(feature = "autotest")]
-fn tested(test: &AtomicU32) -> Option<f64> {
-    Some(f64::from(f32::from_bits(test.load(Relaxed)))).filter(|&v| v > 0.0)
-}
-
-fn trace_scale() -> f64 {
-    #[cfg(feature = "autotest")]
-    if let Some(scale) = tested(&TEST_SCALE) {
-        return scale;
-    }
-    TRACE_SCALE
-}
-
+/// The sun's angular radius in degrees: `POINT_SUN_RADIUS`, or the
+/// harness's.
 fn sun_radius() -> f64 {
     #[cfg(feature = "autotest")]
-    if let Some(radius) = tested(&TEST_RADIUS).or(Some(f64::from(f32::from_bits(TEST_SOFT.load(Relaxed)))).filter(|r| !r.is_nan())) {
+    if let Some(radius) = Some(f64::from(f32::from_bits(TEST_SOFT.load(Relaxed)))).filter(|r| !r.is_nan()) {
         return radius;
     }
-    SOFT_RADIUS
+    POINT_SUN_RADIUS
 }
 
-/// Waits for every mask pass in flight: they trace the top level the HBAO+
-/// command built last, and so the bottom levels it holds.
+/// Waits for every mask pass in flight.
 pub(super) fn settle_all() -> Res<()> {
     MASKER.with(|slot| {
         let mut slot = slot.try_borrow_mut().map_err(|_| "shadow masker in use".to_string())?;
@@ -462,12 +416,6 @@ fn mask_fits(width: u32, height: u32) -> bool {
     width.max(height) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
 }
 
-/// The trace's size for a target of `width` x `height`.
-fn trace_size(width: u32, height: u32) -> (u32, u32) {
-    let size = |n: u32| (f64::from(n) * trace_scale()).ceil() as u32;
-    (size(width), size(height))
-}
-
 /// The direction toward the sun of a shadow matrix, which takes a world
 /// position (row vector) to the shadow map's UV and depth: the direction along
 /// which both UV coordinates hold, turned against the one the depth grows
@@ -484,39 +432,20 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
     Some(d.map(|x| -x * deeper.signum() / length))
 }
 
-/// Waits for the passes in flight that bind the characters of the point
-/// lights' slot `slot`, before that slot lays them out again.
-pub(super) fn settle_reading(slot: usize) -> Res<()> {
-    MASKER.with(|m| {
-        let mut m = m.try_borrow_mut().map_err(|_| "shadow masker in use".to_string())?;
-        let Some(masker) = m.as_mut() else { return Ok(()) };
-        for i in 0..masker.slots.len() {
-            if masker.slots[i].reads_point == Some(slot) {
-                masker.settle(i)?;
-                masker.slots[i].reads_point = None;
-            }
-        }
-        Ok(())
-    })
-}
-
-/// The sun's angular radius, in degrees, on the point lights' path: the
-/// real sun's. Their rays aim at the disc's centre, and the traced texels'
+/// The sun's angular radius, in degrees: the real sun's. Their rays aim at the disc's centre, and the traced texels'
 /// occlusion is averaged by a gaussian of half this radius over the
 /// distance of the blockers round them, so no ray samples the disc and a
 /// caster thinner than its penumbra shades faintly instead of in specks.
 const POINT_SUN_RADIUS: f64 = 0.267;
 
 /// Toward the sun in the view space of `scene_view`, by a receiver's shadow
-/// matrix `shadow`, and the tangent of its angular radius on the point
-/// lights' path (the harness's `shsoft` radius, if it set another).
+/// matrix `shadow`, and the tangent of its angular radius.
 pub(super) fn toward_sun(shadow: &[f32; 16], scene_view: &[f32; 16]) -> Option<([f32; 3], f32)> {
     let sun = sun_direction(&wide(shadow))?;
     let scene_view = wide(scene_view);
     let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
     let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let radius = if sun_radius() == SOFT_RADIUS { POINT_SUN_RADIUS } else { sun_radius() };
-    (length > 0.0).then(|| (light.map(|x| (x / length) as f32), radius.to_radians().tan() as f32))
+    (length > 0.0).then(|| (light.map(|x| (x / length) as f32), sun_radius().to_radians().tan() as f32))
 }
 
 /// Whether renderer `r`'s draw is a static receiver's, not instanced.
@@ -541,34 +470,6 @@ pub(super) fn sun_inputs(context: &ID3D11DeviceContext1, vs: &[u8], ps: &[u8]) -
     unsafe { context.PSGetShaderResources(1, Some(&mut views)) };
     let map: ID3D11Texture2D = unsafe { views.into_iter().flatten().find(is_shadow_map)?.GetResource() }.ok()?.cast().ok()?;
     Some((map, std::array::from_fn(|i| float(vs, SHADOW_MATRIX + 4 * i)), filter))
-}
-
-/// The traced mask's push constants for a draw's `view`, `projection` and
-/// `shadow` matrices, its shadow `filter` value and a target of `target`
-/// pixels, with the scene built in `scene_view`'s view space. Worked out in
-/// f64, as the world's points are far from its origin.
-fn trace_params(view: &[f32], projection: &[f32], shadow: &[f32], filter: f32, scene_view: &[f32; 16], target: (u32, u32)) -> Option<Params> {
-    let (view, shadow, scene_view) = (wide(view), wide(shadow), wide(scene_view));
-    let unproject = multiply(&invert(&multiply(&view, &wide(projection)))?, &scene_view);
-    let to_shadow = multiply(&invert(&scene_view)?, &shadow);
-    let camera = invert(&view)?;
-    let eye: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| camera[12 + i] * scene_view[i * 4 + j]).sum::<f64>() + scene_view[12 + j]);
-    let sun = sun_direction(&shadow)?;
-    let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
-    let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
-    // A length across the view at unit depth spans projection[0] times half
-    // the trace's width in samples; a disc of radius r spreads light as a
-    // gaussian of width r / 2.
-    let spread = sun_radius().to_radians().tan() * f64::from(projection[0]) * f64::from(trace_size(target.0, target.1).0) / 4.0;
-    Some(Params {
-        unproject: unproject.map(|x| x as f32),
-        to_shadow: to_shadow.map(|x| x as f32),
-        light: [light[0] / length, light[1] / length, light[2] / length, spread].map(|x| x as f32),
-        eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, CHARACTER_LIFT],
-        info: [0, target.0, target.1, filter.to_bits()],
-        records: [0; 2],
-        groups: [0; 2],
-    })
 }
 
 /// Whether a pixel shader resource is the shadow map: a square depth texture.
@@ -605,9 +506,8 @@ struct Tally {
 /// the last, which opens the window; the Present count, view and projection
 /// the mask was last written for, and the receivers' shadow matrix for them,
 /// once a swap has worked it out; the shadow matrix of the draw the mask was
-/// written for, whether the characters' mask was written with it, and the
-/// slot of the pass that wrote it; the main pass's colour target and its
-/// size; and the tallies.
+/// written for, and whether the characters read it; the main pass's colour
+/// target and its size; and the tallies.
 #[derive(Default)]
 struct Window {
     opened: Option<u32>,
@@ -615,7 +515,6 @@ struct Window {
     matrix: Option<[f32; 16]>,
     shadow: [f32; 16],
     characters: bool,
-    slot: usize,
     target: Option<(usize, (u32, u32))>,
     tally: Tally,
     /// When the periodic log line was last written; `None` until the
@@ -631,105 +530,59 @@ struct Swapped {
 }
 
 /// The mask, a D3D11 texture the game's shaders read, written through its
-/// Vulkan image, and the images it is worked out in.
+/// Vulkan image.
 struct Mask {
     mask: Image,
     srv: ID3D11ShaderResourceView,
-    /// The characters' mask, their samples as traced, and blurred and
-    /// spread.
-    character_mask: Image,
-    character_srv: ID3D11ShaderResourceView,
-    character_traced: Image,
-    character_down: Image,
-    /// The trace: visibility, penumbra width, view depth, the share the
-    /// shadow map leaves lit by casters the scene does not hold.
-    traced: Image,
-    /// The visibility blurred across, with the width chosen, then down.
-    across: Image,
-    down: Image,
     width: u32,
     height: u32,
-    /// The game's target the mask covers, and the trace's size.
+    /// The game's target the mask covers.
     target: (u32, u32),
-    trace: (u32, u32),
 }
 
 impl Mask {
-    fn images(&self) -> [&Image; 7] {
-        [&self.mask, &self.traced, &self.across, &self.down, &self.character_mask, &self.character_traced, &self.character_down]
-    }
-
     /// Whether the mask is the one a target of `target` pixels takes.
     fn covers(&self, target: (u32, u32)) -> bool {
-        self.target == target && (self.width, self.height) == mask_size(target.0, target.1) && self.trace == trace_size(target.0, target.1)
+        self.target == target && (self.width, self.height) == mask_size(target.0, target.1)
     }
 }
 
 /// What the mask pass and the swaps need, made once.
 struct Masker {
     device: ash::Device,
-    accel: ash::khr::acceleration_structure::Device,
-    memory: vk::PhysicalDeviceMemoryProperties,
     /// The dynamic constant buffers bound in place of the game's cb0s.
     vs: ID3D11Buffer,
     ps: ID3D11Buffer,
     mask: Option<Mask>,
-    sampler: vk::Sampler,
     layout: vk::PipelineLayout,
-    /// The trace, the blur across and down, the encode, and the blur across
-    /// and down that also spreads the characters' samples.
-    pipelines: [vk::Pipeline; 6],
-    /// The `SCENE_ELSEWHERE` encode, swapped with the one in `pipelines`
-    /// while `swapped`; the point lights' mask and its surface for the next
-    /// pass, if it takes the sun from there, which then only encodes it.
-    sun_encode: vk::Pipeline,
-    swapped: bool,
-    sun: Option<(vk::ImageView, super::super::Lent)>,
-    /// With the sun on the point lights' path, the characters their pass of
-    /// the frame traced: their groups' device address, top level and slot,
-    /// which the next pass binds in place of its own, skinning none, and
-    /// whose draws its mask serves.
-    shared: Option<(vk::DeviceAddress, vk::AccelerationStructureKHR, usize)>,
+    encode: vk::Pipeline,
     /// Two submissions' worth, used in turn, so the second pass between two
     /// HBAO+ commands does not wait for the first.
     slots: [Slot; 2],
     next: usize,
-    /// Each slot's timestamps (start, after the characters' build, the
-    /// trace, the blurs, the encode and the characters' mask), their valid
-    /// bits, the milliseconds per tick, and the GPU time of each part and
-    /// count of the passes since the last log line.
+    /// Each slot's timestamps (start and the encode's end), their valid
+    /// bits, the milliseconds per tick, and the GPU time and count of the
+    /// passes since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
-    gpu_ms: [f64; 5],
+    gpu_ms: f64,
     timed: u32,
     since: Instant,
 }
 
 /// One mask submission's objects.
 struct Slot {
-    /// The static receivers' mask's bindings, and the characters'.
-    sets: [vk::DescriptorSet; 2],
+    set: vk::DescriptorSet,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
-    /// The shadow map's view for the pass in flight, freed once it is done,
-    /// and the shadow map, held until then: DXVK frees its image once the
-    /// game has released it and DXVK's own work with it is done, and does
-    /// not see the pass.
-    shadow_view: Option<(vk::ImageView, ID3D11Texture2D)>,
-    posed: Posed,
-    /// The point lights' slot whose characters the pass in flight binds in
-    /// place of `posed`: the mask it encodes was traced with them.
-    reads_point: Option<usize>,
 }
 
 /// The characters as a slot's pass traces them: the shadow pass's skinned
 /// draws, skinned into a bottom level of their own, and a top level holding
-/// it, built from the instance in `instance`. They are rebuilt once every
-/// pass that binds them is done: the slot's own, and, for the point
-/// lights' slots with the sun on their path, the traced sun shadows' passes
-/// that bind them in place of their own, which `settle_reading` waits for.
+/// it, built from the instance in `instance`. They are rebuilt once the
+/// slot's pass that binds them is done.
 pub(super) struct Posed {
     pub(super) skins: Skins,
     pub(super) tlas: TopLevel,
@@ -794,27 +647,9 @@ pub(super) fn casters(presents: u32) -> Vec<Draw> {
 }
 
 /// While nothing is traced or the traced shadows are off, lets go of the
-/// shadow pass's draws, which hold the game's buffers, once the mask passes
-/// that skin them are done.
+/// shadow pass's draws, which hold the game's buffers.
 pub(super) fn release_characters() {
     CASTERS.with(|c| c.borrow_mut().1.clear());
-    MASKER.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else { return };
-        let Some(masker) = slot.as_mut() else { return };
-        for i in 0..masker.slots.len() {
-            if masker.settle(i).is_ok() {
-                masker.slots[i].posed.skins.release();
-            }
-        }
-    });
-}
-
-/// For the test harness: whether the characters the last mask pass traced
-/// hold a draw of `mesh` with the world matrix `world`.
-#[cfg(feature = "autotest")]
-pub(super) fn holds(mesh: MeshKey, world: &[f32]) -> bool {
-    let slot = WINDOW.with(|w| w.borrow().slot);
-    MASKER.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().map(|m| m.slots[slot].posed.skins.holds(mesh, world)))).unwrap_or(false)
 }
 
 // The swap state belongs to the main thread, which replays the commands. It
@@ -827,7 +662,7 @@ thread_local! {
 
 impl Masker {
     // shortcut: objects made before a failing step are not freed, a one-off leak when the shadows cannot start.
-    fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: vk::PhysicalDeviceMemoryProperties, vk_: &Interop, device: &ID3D11Device) -> Res<Self> {
+    fn new(d: &ash::Device, vk_: &Interop, device: &ID3D11Device) -> Res<Self> {
         let cb = || -> Res<ID3D11Buffer> {
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: CB_SIZE as u32,
@@ -843,53 +678,23 @@ impl Masker {
         let (vs, ps) = (cb()?, cb()?);
         let instance = vk_.load_instance();
         let stage = vk::ShaderStageFlags::COMPUTE;
-        // Binding 0 the scene, 1 the mask, 2 the shadow map, 3 the trace, 4
-        // and 5 the blurs, 6 the characters' trace, 7 the characters as the
-        // shadow pass drew them.
+        // Binding 1 the mask, 8 the point lights' mask.
         use vk::DescriptorType as T;
-        let binding = |binding, ty| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stage);
-        let bindings = [
-            binding(0, T::ACCELERATION_STRUCTURE_KHR),
-            binding(1, T::STORAGE_IMAGE),
-            binding(2, T::COMBINED_IMAGE_SAMPLER),
-            binding(3, T::STORAGE_IMAGE),
-            binding(4, T::STORAGE_IMAGE),
-            binding(5, T::STORAGE_IMAGE),
-            binding(6, T::STORAGE_IMAGE),
-            binding(7, T::ACCELERATION_STRUCTURE_KHR),
-        ];
-        // Binding 8 the point lights' mask, for the sun on their path.
-        let bindings = [bindings.as_slice(), &[binding(8, T::STORAGE_IMAGE)]].concat();
+        let binding = |binding| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(T::STORAGE_IMAGE).descriptor_count(1).stage_flags(stage);
+        let bindings = [binding(1), binding(8)];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
-        let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 8), (T::STORAGE_IMAGE, 20), (T::COMBINED_IMAGE_SAMPLER, 4)]
-            .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
-        let pool_sizes = pool_sizes.map(|size| vk::DescriptorPoolSize { descriptor_count: size.descriptor_count + if size.ty == T::STORAGE_IMAGE { 4 } else { 0 }, ..size });
-        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&pool_sizes), None) }
+        let pool_sizes = [vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 4 }];
+        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
-        let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 4])) }
+        let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout; 2])) }
             .map_err(err("shadow descriptor set"))?;
-        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<[u32; 2]>() as u32 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("shadow pipeline layout"))?;
-        // The blur's axis is its specialisation constant 0, and whether it
-        // spreads the samples its constant 1.
-        let pipeline = |spv: &[u8], axis: i32, spread: i32| -> Res<vk::Pipeline> {
-            let entries = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }, vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 }];
-            let data = [axis.to_le_bytes(), spread.to_le_bytes()].concat();
-            compute_pipeline(d, layout, spv, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "shadow pipeline")
-        };
-        let pipelines = [
-            pipeline(TRACE_SHADER, 0, 0)?,
-            pipeline(BLUR_SHADER, 0, 0)?,
-            pipeline(BLUR_SHADER, 1, 0)?,
-            pipeline(ENCODE_SHADER, 0, 0)?,
-            pipeline(BLUR_SHADER, 0, 1)?,
-            pipeline(BLUR_SHADER, 1, 1)?,
-        ];
-        let sun_encode = pipeline(SUN_ENCODE_SHADER, 0, 0)?;
+        let encode = compute_pipeline(d, layout, ENCODE_SHADER, None, "shadow pipeline")?;
         let command_pool = unsafe {
             d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
@@ -901,20 +706,9 @@ impl Masker {
             .map_err(err("shadow command buffer"))?;
         let slot = |i: usize| -> Res<Slot> {
             let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("shadow fence"))?;
-            Ok(Slot {
-                sets: [sets[2 * i], sets[2 * i + 1]],
-                cmd: cmds[i],
-                fence,
-                in_flight: false,
-                shadow_view: None,
-                posed: Posed::new(d, accel, &memory)?,
-                reads_point: None,
-            })
+            Ok(Slot { set: sets[i], cmd: cmds[i], fence, in_flight: false })
         };
         let slots = [slot(0)?, slot(1)?];
-        let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
-        let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default().address_mode_u(clamp).address_mode_v(clamp), None) }
-            .map_err(err("shadow sampler"))?;
         let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * STAMPS), None) }
             .map_err(err("shadow timestamps"))?;
         let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
@@ -922,45 +716,33 @@ impl Masker {
         let stamp_bits = families.get(vk_.queue_family as usize).map_or(0, |f| f.timestamp_valid_bits);
         Ok(Masker {
             device: d.clone(),
-            accel: accel.clone(),
-            memory,
             vs,
             ps,
             mask: None,
-            sampler,
             layout,
-            pipelines,
-            sun_encode,
-            swapped: false,
-            sun: None,
-            shared: None,
+            encode,
             slots,
             next: 0,
             stamps,
             stamp_mask: u64::MAX.checked_shr(64u32.saturating_sub(stamp_bits)).unwrap_or(0),
             tick_ms,
-            gpu_ms: [0.0; 5],
+            gpu_ms: 0.0,
             timed: 0,
             since: Instant::now(),
         })
     }
 
-    /// Frees the views of the mask and of the slots' shadow maps and the
-    /// slots' characters, and lets go of the mask's textures and the
-    /// constant buffers; the GPU must be done with every mask pass.
-    // shortcut: the pipelines (the slots' skinning ones too), pools, layouts, sampler and fences are not freed, a one-off leak after an error.
-    unsafe fn release(mut self) {
-        let views = self.slots.iter_mut().filter_map(|slot| Some(slot.shadow_view.take()?.0)).chain(self.mask.iter().flat_map(Mask::images).map(|image| image.view));
-        for view in views {
-            unsafe { self.device.destroy_image_view(view, None) };
-        }
-        for slot in self.slots {
-            unsafe { slot.posed.destroy(&self.device, &self.accel) };
+    /// Frees the mask's view and lets go of its texture and the constant
+    /// buffers; the GPU must be done with every mask pass.
+    // shortcut: the pipeline, pool, layout and fences are not freed, a one-off leak after an error.
+    unsafe fn release(self) {
+        if let Some(mask) = &self.mask {
+            unsafe { self.device.destroy_image_view(mask.mask.view, None) };
         }
     }
 
-    /// Waits for slot `i`'s submission, if any, adds up its GPU time, logged
-    /// once a summary period, and frees its shadow map view.
+    /// Waits for slot `i`'s submission, if any, and adds up its GPU time,
+    /// logged once a summary period.
     fn settle(&mut self, i: usize) -> Res<()> {
         let (d, slot) = (&self.device, &mut self.slots[i]);
         if slot.in_flight {
@@ -969,26 +751,17 @@ impl Masker {
             slot.in_flight = false;
             let mut ticks = [0u64; STAMPS as usize];
             if unsafe { d.get_query_pool_results(self.stamps, STAMPS * i as u32, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
-                for (part, ms) in self.gpu_ms.iter_mut().enumerate() {
-                    // Only the valid bits count, so a wrap of the counter between two stamps does not show.
-                    *ms += (ticks[part + 1].wrapping_sub(ticks[part]) & self.stamp_mask) as f64 * self.tick_ms;
-                }
+                // Only the valid bits count, so a wrap of the counter between the stamps does not show.
+                self.gpu_ms += (ticks[1].wrapping_sub(ticks[0]) & self.stamp_mask) as f64 * self.tick_ms;
                 self.timed += 1;
             }
             if self.timed > 0 && self.since.elapsed() >= SUMMARY_PERIOD {
-                let [posed, trace, blur, encode, characters] = self.gpu_ms.map(|ms| ms / f64::from(self.timed));
-                let total = posed + trace + blur + encode + characters;
-                log(&format!(
-                    "rt shadow gpu: characters' build {posed:.3}, trace {trace:.3}, blur {blur:.3}, encode {encode:.3}, characters {characters:.3}, total {total:.3} ms per mask pass ({} passes)",
-                    self.timed
-                ));
+                let total = self.gpu_ms / f64::from(self.timed);
+                log(&format!("rt shadow gpu: encode {total:.3} ms per mask pass ({} passes)", self.timed));
                 #[cfg(feature = "autotest")]
                 LAST_SHADOW_GPU_US.store((total * 1000.0) as u32, Relaxed);
-                (self.gpu_ms, self.timed, self.since) = ([0.0; 5], 0, Instant::now());
+                (self.gpu_ms, self.timed, self.since) = (0.0, 0, Instant::now());
             }
-        }
-        if let Some((view, _shadow_map)) = slot.shadow_view.take() {
-            unsafe { d.destroy_image_view(view, None) };
         }
         Ok(())
     }
@@ -1004,111 +777,38 @@ impl Masker {
         self.settle(0)?;
         self.settle(1)?;
         if let Some(old) = self.mask.take() {
-            for image in old.images() {
-                unsafe { self.device.destroy_image_view(image.view, None) };
-            }
+            unsafe { self.device.destroy_image_view(old.mask.view, None) };
         }
         let d = &self.device;
         let (width, height) = mask_size(target.0, target.1);
-        let read = || -> Res<(Image, ID3D11ShaderResourceView)> {
-            let mask = Image::new(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
-            let mut srv = None;
-            unsafe { device.CreateShaderResourceView(&mask.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
-            Ok((mask, srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?))
-        };
-        let ((mask, srv), (character_mask, character_srv)) = (read()?, read()?);
-        let (tw, th) = trace_size(target.0, target.1);
-        let half = || Image::new(d, device, tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
-        let (traced, across, down, character_traced, character_down) = (half()?, half()?, half()?, half()?, half()?);
-        log(&format!("rt: shadow masks {width}x{height}, traced at {tw}x{th}, for a {}x{} target", target.0, target.1));
-        Ok(self.mask.insert(Mask {
-            mask,
-            srv,
-            character_mask,
-            character_srv,
-            character_traced,
-            character_down,
-            traced,
-            across,
-            down,
-            width,
-            height,
-            target,
-            trace: (tw, th),
-        }))
+        let mask = Image::new(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
+        let mut srv = None;
+        unsafe { device.CreateShaderResourceView(&mask.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
+        let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
+        log(&format!("rt: shadow mask {width}x{height} for a {}x{} target", target.0, target.1));
+        Ok(self.mask.insert(Mask { mask, srv, width, height, target }))
     }
 
-    /// Writes the mask by `params` in a submission of its own, after DXVK's
-    /// work so far and before the draws after it, tracing `scene`, which is
-    /// in `view`'s view space, and the shadow pass's skinned draws `casters`
-    /// skinned into that space, and reading `shadow_map`; where `params`
-    /// asks for the characters' samples, their mask too, if there are any.
-    /// Returns the CPU time of the wait for the slot, the flush and the
-    /// submit, and whether it wrote the characters' mask.
-    fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, view: &[f32; 16], shadow_map: &ID3D11Texture2D, casters: Vec<Draw>) -> Res<(Duration, bool)> {
+    /// Encodes the mask from the point lights' mask `sun`, its view and
+    /// surface, in a submission of its own, after DXVK's work so far and
+    /// before the draws after it. Returns the CPU time of the wait for the
+    /// slot, the flush and the submit.
+    fn pass(&mut self, vk_: &Interop, sun: (vk::ImageView, super::super::Lent)) -> Res<Duration> {
         let started = Instant::now();
-        if self.sun.is_some() != self.swapped {
-            std::mem::swap(&mut self.pipelines[3], &mut self.sun_encode);
-            self.swapped = !self.swapped;
-        }
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
-        let casters = if self.shared.is_some() { Vec::new() } else { casters };
-        let own = self.slots[i].posed.prepare(&self.device, &self.accel, &self.memory, casters, view)?;
-        let groups = self.shared.map_or(own, |(groups, _, _)| groups);
-        {
-            self.slots[i].reads_point = self.shared.map(|(_, _, slot)| slot);
-        }
-        let characters = params.info[0] != 0 && groups != 0;
-        let params = Params { info: [u32::from(characters), params.info[1], params.info[2], params.info[3]], groups: [groups as u32, (groups >> 32) as u32], ..*params };
         let d = &self.device;
-        let (sets, cmd, fence) = (self.slots[i].sets, self.slots[i].cmd, self.slots[i].fence);
-        let shadow = unsafe { Surface::of(shadow_map) }?;
-        if !shadow.usage.contains(vk::ImageUsageFlags::SAMPLED) {
-            return Err("the shadow map's image cannot be sampled".into());
-        }
-        // The depth aspect alone, as the game's shaders read it.
-        let aspect = shadow.aspects() & !vk::ImageAspectFlags::STENCIL;
-        let shadow_view = image_view(d, shadow.image, shadow.format, aspect, 0, "shadow map view")?;
-        self.slots[i].shadow_view = Some((shadow_view, shadow_map.clone()));
+        let (set, cmd, fence) = (self.slots[i].set, self.slots[i].cmd, self.slots[i].fence);
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
-        let general = vk::ImageLayout::GENERAL;
-        let posed = &self.slots[i].posed;
-        // Without characters the scene stands in, as the shader reads none.
-        let tlases = [scene, if own != 0 { posed.tlas.structure } else { scene }];
-        let tlases = [scene, self.shared.filter(|s| s.0 != 0).map_or(tlases[1], |s| s.1)];
-        let (scene, characters_scene) = (&tlases[..1], &tlases[1..]);
-        let storage = |image: &Image| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: image.view, image_layout: general }];
-        let images = mask.images().map(storage);
-        let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: shadow_view, image_layout: general }];
+        let storage = |view| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+        let (written, read) = (storage(mask.mask.view), storage(sun.0));
         use vk::DescriptorType as T;
-        // Per set, the image at bindings 1 and 3 to 6, by its place in
-        // `Mask::images`: the characters' set has their mask, trace and
-        // blurred samples where the other has the static surfaces', and the
-        // blur across is shared.
-        let structures = |tlases| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(tlases);
-        let mut scenes = [[structures(scene), structures(characters_scene)], [structures(scene), structures(characters_scene)]];
-        let sun = self.sun.map(|(view, _)| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }]);
-        let mut writes = Vec::new();
-        for ((set, [scene, characters_scene]), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5], [4, 5, 2, 6, 5]]) {
-            let write = |binding| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding);
-            writes.push(write(0).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(scene));
-            writes.push(write(7).descriptor_type(T::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(characters_scene));
-            writes.push(write(2).descriptor_type(T::COMBINED_IMAGE_SAMPLER).image_info(&sampled));
-            for (binding, image) in [1, 3, 4, 5, 6].into_iter().zip(bound) {
-                writes.push(write(binding).descriptor_type(T::STORAGE_IMAGE).image_info(&images[image]));
-            }
-            if let Some(sun) = &sun {
-                writes.push(write(8).descriptor_type(T::STORAGE_IMAGE).image_info(sun));
-            }
-        }
-        let params = bytes_of(&params);
+        let write = |binding, info| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(T::STORAGE_IMAGE).image_info(info);
+        let writes = [write(1, &written), write(8, &read)];
         let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
-        let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
-        lent.push(shadow.lent());
-        lent.extend(self.sun.map(|(_, surface)| surface));
+        let lent = [mask.mask.surface.lent(), sun.1];
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
@@ -1120,37 +820,12 @@ impl Masker {
             barrier(all, compute);
             Interop::relayout(d, cmd, &lent, false);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
-            // The characters, skinned and built before the trace meets them.
-            if own != 0 {
-                posed.skins.record(d, &self.accel, cmd, &barrier);
-                posed.tlas.build(&self.accel, cmd, posed.instance.address, 1);
-                barrier(vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, compute);
-            }
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
+            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&[mask.target.0, mask.target.1]));
+            // One column of a pixel row's texel rows per invocation.
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.encode);
+            d.cmd_dispatch(cmd, mask.width.div_ceil(8), padded(mask.target.1).div_ceil(8), 1);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[sets[0]], &[]);
-            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
-            let (tw, th) = mask.trace;
-            // The trace, the blurs and the encode, one column of a pixel row's
-            // texel rows per invocation, then the characters' blurs and
-            // encode with their set, each part timed.
-            let encode = (3, mask.width, padded(mask.target.1));
-            let parts: [&[(usize, u32, u32)]; 4] = [&[(0, tw, th)], &[(1, tw, th), (2, tw, th)], &[encode], &[(4, tw, th), (5, tw, th), encode]];
-            for (part, passes) in parts.into_iter().enumerate() {
-                if part == 3 {
-                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[sets[1]], &[]);
-                }
-                for &(pipeline, width, height) in passes.iter().filter(|_| characters || part < 3) {
-                    // The sun from the point lights' mask: the encode alone,
-                    // whose mask the characters read too.
-                    if self.sun.is_some() && part != 2 {
-                        continue;
-                    }
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]);
-                    d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
-                    barrier(compute, compute);
-                }
-                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 2 + part as u32);
-            }
             Interop::relayout(d, cmd, &lent, true);
             barrier(compute, all);
             d.end_command_buffer(cmd).map_err(err("end"))?;
@@ -1158,45 +833,9 @@ impl Masker {
         let (submitted, _) = vk_.submit_after_dxvk(d, cmd, fence, &lent);
         submitted.map_err(err("shadow submit"))?;
         self.slots[i].in_flight = true;
-        Ok((started.elapsed(), characters))
+        Ok(started.elapsed())
     }
 }
-
-/// The mask shader's push constants.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(super) struct Params {
-    /// NDC and depth of the drawing camera to the scene's space.
-    unproject: [f32; 16],
-    /// The scene's space to the shadow map's UV and depth.
-    to_shadow: [f32; 16],
-    /// Toward the sun, with the penumbra's width in trace samples per unit of
-    /// blocker distance at unit view depth, and the eye, in the scene's space.
-    light: [f32; 4],
-    eye: [f32; 4],
-    /// 1 where the characters' samples are traced, else 0; the target's width
-    /// and height in pixels, and the receivers' shadow filter value (f32
-    /// bits).
-    info: [u32; 4],
-    /// The device address of the scene's leaf records; 0 keeps the leaves
-    /// out of the rays.
-    records: [u32; 2],
-    /// The device address of the groups of the characters' geometries; 0
-    /// where there are no characters to trace.
-    groups: [u32; 2],
-}
-
-// The shaders' block: shadow.comp declares it whole, shadow_encode.comp only
-// `info`, at its offset.
-const _: () = {
-    use std::mem::offset_of;
-    assert!(offset_of!(Params, to_shadow) == 64 && offset_of!(Params, light) == 128 && offset_of!(Params, eye) == 144);
-    assert!(offset_of!(Params, info) == 160, "shadow_encode.comp reads `info` at layout(offset = 160)");
-    assert!(offset_of!(Params, records) == 176 && offset_of!(Params, groups) == 184 && size_of::<Params>() == 192);
-};
-
-// SAFETY: 48 four-byte values in its 192 bytes, as asserted above.
-unsafe impl gpu::Plain for Params {}
 
 /// Writes `bytes` into the dynamic constant buffer `buffer`, then lets
 /// `patch` change the copy.
@@ -1269,9 +908,11 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         context.PSGetShaderResources(1, Some(&mut views));
         let [t1, t2] = views;
         let views = [(1, t1), (2, t2)].map(|(slot, v)| v.filter(is_shadow_map).map(|v| (slot, v)));
-        let Some((_, shadow_map)) = views.iter().flatten().next() else { return vanilla() };
+        if views.iter().flatten().next().is_none() {
+            return vanilla();
+        }
 
-        let written = ensure_written(colour, &m, key, filter, read::<u32>(r + PRESENTS), shadow_map, skinned);
+        let written = ensure_written(colour, &m, key, read::<u32>(r + PRESENTS), skinned);
         #[cfg(feature = "autotest")]
         if skinned && let Ok(read_mask) = written {
             test_match(key, &m, read_mask);
@@ -1303,11 +944,11 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
 /// [`TEST_LOG_MATCH`] asks.
 #[cfg(feature = "autotest")]
 fn test_match(key: MeshKey, m: &[f32; 64], read_mask: bool) {
-    let (characters, writer, slot) = WINDOW.with(|w| {
+    let (characters, writer) = WINDOW.with(|w| {
         let w = w.borrow();
-        (w.characters, w.shadow, w.slot)
+        (w.characters, w.shadow)
     });
-    let nearest = MASKER.with(|k| k.try_borrow().ok().and_then(|k| k.as_ref().and_then(|k| k.slots[slot].posed.skins.nearest(key, &m[..16]))));
+    let nearest = super::point::nearest(key, &m[..16]);
     let near = nearest.as_ref().filter(|n| n.0 < 0.1);
     let kind = match (near, read_mask) {
         (_, true) => 1,
@@ -1350,22 +991,20 @@ fn lifted(writer: &[f32], own: &[f32]) -> bool {
 }
 
 /// Whether a mask holds the shadows for the camera of a receiver's draw to
-/// `colour`, by the draw's vertex cb0 `m`, mesh `key` and shadow `filter`
-/// value at a Present count of `presents`. A static receiver's draw writes
-/// the masks first, reading `shadow_map`, when they were not written for its
-/// frame and camera: the late passes of one frame and the main pass of the
-/// next share the camera while it stands still, but not the characters'
-/// poses. A `skinned` one's never does, and the characters' mask holds its
-/// shadows only if it was written, the characters it traced hold the draw's
-/// mesh with its world matrix, and the draw's shadow matrix is the writer's,
-/// lifted as the mask's samples read the map.
+/// `colour`, by the draw's vertex cb0 `m` and mesh `key` at a Present count
+/// of `presents`. A static receiver's draw encodes the mask first, from the
+/// point lights' mask of its frame and camera, when it was not encoded for
+/// them: the late passes of one frame and the main pass of the next share
+/// the camera while it stands still, but not the characters' poses. A
+/// `skinned` one's never does, and the mask holds its shadows only if the
+/// characters the point lights' pass traced hold the draw's mesh with its
+/// world matrix, and the draw's shadow matrix is the writer's, lifted as
+/// that pass's samples read the map.
 unsafe fn ensure_written(
     colour: &ID3D11RenderTargetView,
     m: &[f32; 64],
     key: MeshKey,
-    filter: f32,
     presents: u32,
-    shadow_map: &ID3D11ShaderResourceView,
     skinned: bool,
 ) -> Res<bool> {
     let camera: [u32; 32] = std::array::from_fn(|i| m[16 + i].to_bits());
@@ -1391,10 +1030,7 @@ unsafe fn ensure_written(
                 && let Some(masker) = slot.as_ref()
                 && masker.mask.as_ref().is_some_and(|mask| mask.covers(target))
             {
-                if masker.slots[w.slot].reads_point.is_some() {
-                    return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && super::point::holds(key, &m[..16]));
-                }
-                return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && masker.slots[w.slot].posed.skins.holds(key, &m[..16]));
+                return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && super::point::holds(key, &m[..16]));
             }
             if skinned {
                 return Ok(false);
@@ -1411,48 +1047,22 @@ unsafe fn ensure_written(
             if w.tally.passes >= 2 {
                 return Ok(false);
             }
-            // The sun on the point lights' path: their mask of this frame
-            // must hold it, as their pass traces it first.
-            let sun = match super::point::sun() {
-                true => match super::point::sun_mask(presents, &camera, target) {
-                    Some(sun) => Some(sun),
-                    None => return Ok(false),
-                },
-                false => None,
-            };
-            // The scene the HBAO+ command built last, and the view space it is in.
-            let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
-                t.try_borrow().ok().and_then(|t| {
-                    t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address))
-                })
-            }) else {
+            // The point lights' mask of this frame holds the sun, as their
+            // pass traces it first.
+            let Some(sun) = super::point::sun_mask(presents, &camera, target) else { return Ok(false) };
+            let Some(made) = TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| slot.is_none().then(|| t.device.clone())))) else {
                 return Ok(false);
             };
-            let Some(scene_view) = scene_view else { return Ok(false) };
             let vk_ = INTEROP.get().ok_or_else(|| "no DXVK interop".to_string())?;
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
-            if let Some((d, accel, memory)) = made {
-                *slot = Some(Masker::new(&d, &accel, memory, vk_, &device)?);
+            if let Some(d) = made {
+                *slot = Some(Masker::new(&d, vk_, &device)?);
             }
             let masker = slot.as_mut().unwrap();
-            let Some(params) = trace_params(&m[16..32], &m[32..48], &m[48..64], filter, &scene_view, target) else {
-                return Ok(false);
-            };
-            let records = if leaves() { records } else { 0 };
-            let params = Params { records: [records as u32, (records >> 32) as u32], info: [u32::from(characters()), params.info[1], params.info[2], params.info[3]], ..params };
-            #[cfg(feature = "autotest")]
-            if skin::TEST_LOG_GROUPS.load(Relaxed) > 0 {
-                log(&format!("rt: toward the sun {:?}, shadow depth translation {}", sun_direction(&wide(&m[48..64])), m[62]));
-            }
-            let shadow_map: ID3D11Texture2D = shadow_map.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
             masker.ensure_mask(&device, target)?;
-            {
-                masker.shared = sun.and_then(|_| super::point::posed());
-                masker.sun = sun;
-            }
-            w.slot = masker.next;
-            let (submit, characters) = masker.pass(vk_, &params, tlas, &scene_view, &shadow_map, casters(presents))?;
-            w.characters = characters;
+            let submit = masker.pass(vk_, sun)?;
+            // The characters read it where the point lights' pass traced them.
+            w.characters = characters() && super::point::posed().is_some_and(|(groups, _, _)| groups != 0);
             w.tally.submit += submit;
             w.tally.passes += 1;
             (w.camera, w.matrix) = (Some((presents, camera)), None);
@@ -1465,8 +1075,8 @@ unsafe fn ensure_written(
 /// Binds a mask in place of a receiver's shadow input, which is `game`:
 /// copies of its cb0s, `vs_copy` (read as `m`) with the mask's screen mapping
 /// as the shadow matrix and `ps_copy` with filter mode 1, and the mask at the
-/// shadow map's slots; a `skinned` draw, a character's, binds the
-/// characters' mask.
+/// shadow map's slots; `skinned` tells a character's draw, which reads the
+/// same mask.
 unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps_copy: &[u8], game: Swapped, skinned: bool) -> Res<()> {
     MASKER.with(|slot| unsafe {
         let slot = slot.borrow();
@@ -1482,11 +1092,8 @@ unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps
         upload(context, &masker.ps, ps_copy, |cb| cb[FILTER_MODE..FILTER_MODE + 4].copy_from_slice(&1.0f32.to_le_bytes()))?;
         context.VSSetConstantBuffers(0, Some(&[Some(masker.vs.clone())]));
         context.PSSetConstantBuffers(0, Some(&[Some(masker.ps.clone())]));
-        let srv = if skinned { &mask.character_srv } else { &mask.srv };
-        // With the sun from the point lights' mask there is one mask.
-        let srv = if masker.sun.is_some() { &mask.srv } else { srv };
         for (slot, _) in game.views.iter().flatten() {
-            context.PSSetShaderResources(*slot, Some(&[Some(srv.clone())]));
+            context.PSSetShaderResources(*slot, Some(&[Some(mask.srv.clone())]));
         }
         WINDOW.with(|w| {
             let tally = &mut w.borrow_mut().tally;
@@ -1671,64 +1278,13 @@ pub fn after_main_pass(renderer: usize) {
 /// first after a menu or a loading screen, would trace a scene of an older
 /// frame or reuse its mask, so its receivers keep the game's shadow map.
 ///
-/// Traced, each sample of a grid at 0.45 of the target's resolution casts a
-/// ray from the eye through its screen point into the scene the last HBAO+
-/// command built, which lies in that frame's view space, and from the surface
-/// it hits a ray toward the sun, which finds the nearest blocker. The eye's
-/// ray passes back faces, as the game's rasterizer culls them; the scene
-/// holds no two-sided static draw. Where the orbit camera sits inside a
-/// cliff's shell (Nameless Coast river bank, Adol at 100, -1370), the shell's
-/// inside lies 0.13 to 0.28 m from the eye and its own sun ray hits the
-/// shell, while the game shows the lit ground beyond it. A facet within
-/// about 6 degrees of edge-on to the sun, or turned from it, casts no
-/// sun ray: the scene's meshes are low-poly and smooth-shaded, and the game
-/// lights them by their vertex normals, which near the shadow's terminator
-/// still face the sun where the facet does not, so a facet test there would
-/// cut straight-edged dark wedges into sunlit rock; the game's own N.L term
-/// darkens those points by the smooth normal. Such a facet keeps the shadow
-/// map's answer alone and takes no part in the blur, so its open visibility
-/// does not lighten the traced shadows of the facets around it. The
-/// visibility is then blurred across and down by a gaussian whose width is
-/// half the radius of the sun's disc seen from the receiver over the
-/// blocker's distance, as a disc's own spread is, on screen at the point's
-/// depth, capped at three samples, and only among samples on the same
-/// surface, so the farther a caster, the more of its shadow's small features
-/// are smoothed away, as a real sun's penumbrae do: each sample takes the
-/// widest width of the samples within two of their own widths, so both
-/// sides of an edge blur alike and its profile rises evenly. Each sample
-/// also filters the game's shadow map as the receivers' shaders do, by the
-/// filter value their cb0 holds but with the spiral's value capped at 4, and
-/// keeps that share only for casters the scene does not hold, such as
-/// see-through surfaces and cut-outs that are not leaves: where the sun ray
-/// hits, the share is 1, as the map's own soft edge of the same caster would
-/// only widen the traced one; where it misses and the map's occluding taps
-/// lie off to one side of the point, a second ray toward the sun from under
-/// their mean offset, over the stretch of the ray where their mean map depth
-/// lies, finds whether they are the spill of a scene caster's map edge
-/// (share 1) or a caster the scene lacks (share kept). Occluders centred on
-/// the point are a caster the sun ray would have hit had the scene held it.
-/// The scene's leaves, cut-out cards whose instances have their own mask
-/// bit, block the sun ray only where their alpha is solid: at each leaf
-/// triangle the ray crosses, the shader reads the triangle's three indices
-/// and its vertices' texture coordinates and colour alpha from the leaf's
-/// record, and the texture's alpha at the hit from the alpha table, at the
-/// nearest stored texel with the texture repeating; the triangle blocks
-/// where their product is 0.9 or more, which puts the traced outline just
-/// inside the drawn leaf (at a half it lies one to two texels outside, and
-/// a canopy's gaps close). The map still holds the leaves' shadows, so its
-/// share must not count for them. A leaf triangle the sun ray passes
-/// through where the alpha is clear marks the map's occluders as the
-/// leaf's when the crossing lies within the margin of their distance, or
-/// up to 0.2 m nearer the sun, where the game's shadow pass pushes grass.
-/// The ray from beside the point takes the leaves as whole triangles, as
-/// the map's filter spreads a leaf's shadow over its gaps; where it finds
-/// nothing, a third ray tests the leaves alone over the 0.2 m before its
-/// stretch, for the pushed grass. The traced leaves keep their rest pose,
-/// while the grass shaders, the shadow pass's included, sway the vertices
-/// with the wind: where a swayed leaf's map shadow falls outside the traced
-/// one, the map's share stays. A leaf's own surface keeps the game's shadow
-/// map: the eye's ray passes it, so the mask at its pixels is of the
-/// surface behind.
+/// The mask's visibility is the sun's slot of the point lights' mask of
+/// the same frame and camera ([`super::point`]): that pass traces the sun as
+/// a light 10 km off, with the scene's leaves by their alpha and the
+/// frame's characters, spreads its penumbra by the blockers' distance, and
+/// takes the shadow map's share of the casters the scene lacks. Where that
+/// mask is not of the receiver's frame and camera, the receiver keeps the
+/// game's shadow map.
 ///
 /// A leaf the game draws with its back faces culled blocks the sun ray only
 /// where the ray meets its back, the face turned from the sun being its
@@ -1750,8 +1306,7 @@ pub fn after_main_pass(renderer: usize) {
 /// shader which leaves are one-sided, and the leaves' instances carry the
 /// facing flip the solid ones do, so the front the ray query reports is the
 /// one the game's rasterizer draws. Every other leaf there, grass, bushes
-/// and canopies, is drawn two-sided and blocks through both faces. The
-/// trace's time does not change (1.07 ms a mask pass with and without).
+/// and canopies, is drawn two-sided and blocks through both faces.
 /// The mask has a texel per pixel across and, where it then fits in D3D11's
 /// largest texture, four texel rows per pixel row, padded so every pixel's
 /// centre falls on a texel corner within the band the shaders' edge fade
@@ -1760,19 +1315,10 @@ pub fn after_main_pass(renderer: usize) {
 /// on a mask about as tall as wide the diagonal gathers land a texel row or
 /// less above and below the centre: a pixel's 20 taps cover 4x4 texels, all
 /// in its own four rows, weighted 1 1 1 1 in the outer two rows and 1 2 2 1
-/// in the middle two. The encode pass takes each sample's lesser of the
-/// blurred visibility and the shadow map's share, upsamples it from the
-/// samples on the texel's surface, and writes each pixel row's four rows on
-/// their own. The sun is `SOFT_RADIUS` wide, so penumbrae widen with their
-/// blocker's distance up to three samples, below the receivers' own
-/// filtering of the map at the game's soft setting, and stay sharp where a
-/// caster meets its receiver. The map's share is read on a spiral the noise
-/// does not turn, so it is smooth from sample to sample, and joins the
-/// traced visibility before the blur with a width set the same way by its
-/// occluders' distance, from the depth their texels hold: leaf and grass
-/// shadows soften as far as their casters are, and the map's edge fade
-/// becomes a ramp instead of a straight cut. The encode then writes the
-/// blurred visibility as a level, the lit taps out of 20, by a pair of
+/// in the middle two. The encode pass reads the sun's visibility from the
+/// point lights' mask, bilinear between the four pixels round each texel
+/// column, and writes each pixel row's four rows on their own: the
+/// visibility as a level, the lit taps out of 20, by a pair of
 /// lit-row sets for the two column parities whose taps add up to it. A pixel
 /// reads an outer and an inner column of each parity, so where the level
 /// holds across its four columns it reads exactly that level, and where the
@@ -1802,42 +1348,22 @@ pub fn after_main_pass(renderer: usize) {
 /// of the columns for u and v before the divide is that direction for this
 /// projective matrix as well. Everything else keeps the real shadow map.
 ///
-/// A character's draw, one of a skinned vertex shader, reads a second mask
-/// the same pass writes, and never starts the pass itself. The skinned
+/// A character's draw, one of a skinned vertex shader, reads the same mask,
+/// and never starts the pass itself. The skinned
 /// families (`00`, `15`, `17`, `35`, `110` with `b`, `ub` or `v`) hold the
 /// shadow matrix where the static ones do, with its depth translation
 /// lowered by `CHARACTER_LIFT` where the game lifts it. A draw whose matrix
 /// is not the pass's lowered by that much keeps the game's map: one whose
 /// character an event gave a shadow offset of its own, or one the game
-/// draws without the lift, as at the Baja Tower moat. The characters are
-/// traced as the frame draws them: the shadow pass's skinned draws of the
-/// frame, kept by the Present count they saw, are skinned with their
-/// palettes into a bottom level of the mask pass's own, in the scene's view
-/// space, and a one-instance top level holds it; the scene's skinned
-/// instance, posed as the last HBAO+ command saw the characters, a frame
-/// before, is left out of every sun ray. A mask is read only by draws of the
-/// frame it was traced for: while the camera stands still, the late passes
-/// of one frame and the main pass of the next draw with the same one, and
-/// the main pass traces anew rather than read the late passes' poses. Each
-/// of the two pass slots skins into its own levels, rebuilt once its last
-/// pass is done. A draw reads the characters' mask only where those levels
-/// hold its mesh with its world matrix, bit for bit, and keeps the game's
-/// map otherwise. The static receivers' sun rays meet the characters there
-/// too, so their shadows on the ground are of the frame's pose. The trace
-/// casts a second eye ray at the characters alone, up to the static hit,
-/// and from a character's surface a sun ray that the static meshes and the
-/// leaves block as anywhere else, and the other characters' meshes too:
-/// every skinned draw carries the number of its character, the draws that
-/// share one world matrix (a body, its hair, its weapon), and a ray leaving
-/// a character passes that character's own triangles. So no hair card or
-/// limb of the same body shadows it; its shadow on itself is the map's
-/// share, read `CHARACTER_LIFT` nearer the sun as the game reads it. The
-/// samples lie on a grid coarser than the target, so the blur spreads each
-/// character sample up to 16 samples outward over the empty ones, and where
-/// a texel still has none, away from any character, the encode writes the
-/// static surface's visibility behind with the characters taken out of its
-/// sun ray (on a facet at a grazing angle to the sun the map's answer,
-/// which holds them).
+/// draws without the lift, as at the Baja Tower moat. The point lights'
+/// pass traces the characters as the frame draws them, from the shadow
+/// pass's skinned draws of the frame, kept by the Present count they saw. A
+/// mask is read only by draws of the frame it was traced for: while the
+/// camera stands still, the late passes of one frame and the main pass of
+/// the next draw with the same one, and the main pass traces anew rather
+/// than read the late passes' poses. A character's draw reads the mask only
+/// where the characters that pass traced hold its mesh with its world
+/// matrix, bit for bit, and keeps the game's map otherwise.
 pub(super) fn install(module: &ModuleInfo) {
     const BEFORE_SIG: &str = "48 83 BB F0 48 06 00 00    74 ??    83 BB F8 48 06 00 00    76 ??    44 8B 83 FC 48 06 00    45 85 C0    7E ??";
     const AFTER_SIG: &str = "33 D2    48 8D 8B 98 1E 00 00    E8 ?? ?? ?? ??    48 8B 6C 24 70";

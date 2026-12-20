@@ -685,7 +685,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
                 let skinned = own().filter(|draw| draw.bones.is_some());
                 let moved = own().filter(|draw| draw.bones.is_none() && draw.group.is_none() && !draw.foliage);
                 let moved = moved.filter(|draw| !t.kept.contains_key(&draw.instance()) && t.kept.keys().any(|(key, _)| *key == draw.key()));
-                let lag = [skinned.clone().count(), skinned.filter(|draw| !shadow::holds(draw.key(), &draw.matrices[..16])).count(), moved.count()];
+                let lag = [skinned.clone().count(), skinned.filter(|draw| !point::holds(draw.key(), &draw.matrices[..16])).count(), moved.count()];
                 for (last, n) in LAST_LAG.iter().zip(lag) {
                     last.store(n as u32, Relaxed);
                 }

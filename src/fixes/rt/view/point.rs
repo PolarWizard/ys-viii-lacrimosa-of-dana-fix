@@ -185,8 +185,8 @@
 //! static scene's skinned instance of the frame before stands in, and the
 //! characters stay the game's.
 //!
-//! Numpad 6, while the traced sun shadows are on, traces the sun here too,
-//! as a light in slot 14 (the point lights then take the 14 nearest):
+//! With the traced sun shadows on, the sun is traced here too, as a light
+//! in slot 14 (the point lights then take the 14 nearest):
 //! toward the sun a static receiver's shadow matrix gives (the direction
 //! along which its UV holds, `sun_direction` in the sun's module), a point
 //! 10 km off at which every ray aims. It takes the same eye rays, trace,
@@ -203,10 +203,8 @@
 //! frame's first static sun receiver traces the mask, with the lights the
 //! mask held for its camera; a patched draw whose lights differ traces it
 //! again with that draw's lights alone, and the sun until the sun's shadows
-//! have taken it. The sun's own pass then only encodes slot 14 into its
-//! mask, which the characters read too; it skins no characters of its own
-//! but binds this pass's, which the mask was traced with, so they are
-//! skinned once a frame.
+//! have taken it. The sun's shadows then only encode slot 14 into the mask
+//! their receivers and the characters read.
 
 mod dxbc;
 
@@ -215,8 +213,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 #[cfg(feature = "autotest")]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -445,15 +443,10 @@ pub fn on() -> bool {
     (MODE.load(Relaxed) != OFF || sun()) && super::shadow::installed()
 }
 
-/// The sun on this path, switched with Numpad 6 and by the harness: its
-/// shadows are traced in [`SUN_SLOT`] of the mask, and the traced sun
-/// shadows' encode takes them from there.
-pub static SUN: AtomicBool = AtomicBool::new(false);
-
 /// Whether the sun is traced here: [`SUN`], with the traced sun shadows on,
 /// whose receivers read it.
 pub(super) fn sun() -> bool {
-    SUN.load(Relaxed) && super::shadow::on()
+    super::shadow::on()
 }
 
 /// The characters the last mask pass traced: their groups' device address
@@ -473,6 +466,13 @@ pub(super) fn holds(mesh: MeshKey, world: &[f32]) -> bool {
     MASKER.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().map(|m| m.posed[m.next ^ 1].skins.holds(mesh, world)))).unwrap_or(false)
 }
 
+/// For the test harness: the draw of `mesh` among the characters the last
+/// mask pass traced whose world matrix is nearest `world`.
+#[cfg(feature = "autotest")]
+pub(super) fn nearest(mesh: MeshKey, world: &[f32]) -> Option<(f32, [f32; 3])> {
+    MASKER.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().and_then(|m| m.posed[m.next ^ 1].skins.nearest(mesh, world))))
+}
+
 /// The mask's image and its DXVK surface, if this frame's mask for
 /// `camera`, at Present count `presents`, holds the sun and covers a target
 /// of `target` pixels; the mask may then trace again without the sun.
@@ -489,11 +489,11 @@ pub(super) fn sun_mask(presents: u32, camera: &[u32; 32], target: (u32, u32)) ->
 /// value.
 pub(super) type SunInputs = (ID3D11Texture2D, [f32; 16], f32);
 
-/// Switches the mode and the sun off, after an error: with either on,
-/// [`on`] holds and every draw would run the failed pass again.
+/// Switches the mode and the sun shadows off, after an error: with either
+/// on, [`on`] holds and every draw would run the failed pass again.
 pub(super) fn off() {
     MODE.store(OFF, Relaxed);
-    SUN.store(false, Relaxed);
+    super::shadow::off();
 }
 
 /// Whether the vertex shader at `index` of renderer `r`'s table is one the
@@ -875,8 +875,6 @@ impl Masker {
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
-        // The sun's pass may trace this slot's characters too.
-        super::shadow::settle_reading(i)?;
         let groups = self.posed[i].prepare(&self.device, &self.accel, &self.memory, casters, view)?;
         self.groups[i] = groups;
         let buffer = &self.lights[i];
@@ -1379,20 +1377,14 @@ unsafe fn ensure_written(
     })
 }
 
-/// In builds with developer keys, Numpad 3 steps through the keyed modes
-/// and Numpad 6 switches the sun onto this path.
+/// In builds with developer keys, Numpad 3 steps through the keyed modes.
 #[cfg(feature = "dev-keys")]
 fn poll_keys() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD3, VK_NUMPAD6};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD3;
 
     use crate::fixes::window::DevKey;
 
     static KEY: DevKey = DevKey::new(VK_NUMPAD3);
-    static SUN_KEY: DevKey = DevKey::new(VK_NUMPAD6);
-    if SUN_KEY.pressed() {
-        let on = !SUN.fetch_xor(true, Relaxed);
-        log(&format!("rt: sun shadows (Numpad 6): {}", if on { "traced with the point lights' mask" } else { "the traced sun shadows' own" }));
-    }
     if KEY.pressed() {
         let next = KEYED.iter().position(|&m| m == MODE.load(Relaxed)).map_or(0, |i| (i + 1) % KEYED.len());
         let mode = KEYED.get(next).copied().unwrap_or(OFF);
