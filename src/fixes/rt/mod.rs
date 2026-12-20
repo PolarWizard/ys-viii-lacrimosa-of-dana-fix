@@ -207,16 +207,17 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Called from main with the config's `[ray_tracing]` switches, before the
 /// device-creation hook goes in. Enables ray tracing on DXVK's device and
 /// turns on each requested effect (occlusion, sun shadows, water
-/// reflections) from the first frame it can run.
-pub fn enable(occlusion: bool, shadows: bool, reflections: bool) {
+/// reflections, point-light shadows) from the first frame it can run.
+pub fn enable(occlusion: bool, shadows: bool, reflections: bool, points: bool) {
     ENABLED.store(true, Relaxed);
-    view::switch_on(occlusion, shadows, reflections);
+    view::switch_on(occlusion, shadows, reflections, points);
     let on = |b: bool| if b { "on" } else { "off" };
     log(&format!(
-        "rt: occlusion {}, sun shadows {}, water reflections {} ([ray_tracing] in the config)",
+        "rt: occlusion {}, sun shadows {}, water reflections {}, point-light shadows {} ([ray_tracing] in the config)",
         on(occlusion),
         on(shadows),
-        on(reflections)
+        on(reflections),
+        on(points)
     ));
 }
 

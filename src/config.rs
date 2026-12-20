@@ -121,11 +121,14 @@ pub struct RayTracingConfig {
     pub sun_shadows: bool,
     /// Traced reflections of the scene on water.
     pub water_reflections: bool,
+    /// Traced shadows for the game's point lights, which cast none in the
+    /// game, on the map's lit surfaces, foliage and characters.
+    pub point_light_shadows: bool,
 }
 
 impl Default for RayTracingConfig {
     fn default() -> Self {
-        Self { ambient_occlusion: true, sun_shadows: true, water_reflections: true }
+        Self { ambient_occlusion: true, sun_shadows: true, water_reflections: true, point_light_shadows: true }
     }
 }
 

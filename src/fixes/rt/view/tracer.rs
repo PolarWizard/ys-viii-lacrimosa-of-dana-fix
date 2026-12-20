@@ -112,7 +112,6 @@ pub(super) unsafe fn vulkan_buffer(buffer: &ID3D11Buffer) -> Option<(vk::Buffer,
 /// level built last and so the bottom levels it holds.
 pub(super) fn settle_tracing(d: &ash::Device) -> Res<()> {
     water::settle(d)?;
-    #[cfg(feature = "dev-keys")]
     super::point::settle_all()?;
     shadow::settle_all()
 }
@@ -716,7 +715,6 @@ impl Tracer {
         unsafe {
             water::release(&d, &self.accel);
             shadow::release();
-            #[cfg(feature = "dev-keys")]
             super::point::release();
             for view in self.views.drain(..).chain(self.output.iter().flat_map(Output::images).map(|image| image.view)) {
                 d.destroy_image_view(view, None);
@@ -782,7 +780,6 @@ impl Tracer {
         // a slot is otherwise settled only by its next pass.
         water::settle_done(&self.device, self.timing.as_mut());
         shadow::settle_done();
-        #[cfg(feature = "dev-keys")]
         super::point::settle_done();
         Ok(())
     }

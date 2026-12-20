@@ -297,13 +297,11 @@ unsafe fn shader_kind(r: usize) -> u8 {
 }
 
 /// Whether the bound vertex shader is one of the grass shaders.
-#[cfg(feature = "dev-keys")]
 pub(super) unsafe fn foliage(r: usize) -> bool {
     matches!(unsafe { shader_kind(r) }, FOLIAGE | FOLIAGE_UNLIT)
 }
 
 /// Whether the bound vertex shader is a skinned model's.
-#[cfg(feature = "dev-keys")]
 pub(super) unsafe fn skinned(r: usize) -> bool {
     unsafe { shader_kind(r) == SKINNED }
 }
@@ -385,7 +383,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         }
         let kind = shader_kind(r);
         if kind == CASTER {
-            if shadow::on() || super::points() {
+            if shadow::on() || super::point::on() {
                 caster(r, vb, ib, indices, stride);
             }
             return;

@@ -31,7 +31,6 @@ mod cutout;
 #[cfg(feature = "autotest")]
 pub mod lights;
 mod math;
-#[cfg(feature = "dev-keys")]
 pub mod point;
 pub mod shadow;
 pub mod skin;
@@ -200,10 +199,11 @@ fn poll_keys() {
 }
 
 /// Turns on each requested effect; each runs once its hooks are in.
-pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool) {
+pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool, points: bool) {
     AO.store(occlusion, Relaxed);
     shadow::TRACED.store(shadows, Relaxed);
     water::REFLECT.store(reflections, Relaxed);
+    point::switch_on(points);
 }
 
 /// The game's Ambient Occlusion option (PC settings +0x4c: 0 off, 1 SSAO,
@@ -222,22 +222,14 @@ static AO_STAND_INS: [[u32; 20]; 3] = {
 
 /// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    VIEW.on() || AO.load(Relaxed) || shadow::on() || water::reflecting() || points()
-}
-
-/// Whether the point lights' experiment traces, in builds with developer keys.
-fn points() -> bool {
-    #[cfg(feature = "dev-keys")]
-    return point::on();
-    #[cfg(not(feature = "dev-keys"))]
-    false
+    VIEW.on() || AO.load(Relaxed) || shadow::on() || water::reflecting() || point::on()
 }
 
 /// Whether a pass whose rays test the leaves is on: the sun's, the water's
 /// reflected ones and the debug view's. The occlusion's rays pass the
 /// leaves, so with it alone no leaf is captured, copied or built.
 fn leaves_traced() -> bool {
-    VIEW.on() || shadow::on() || water::reflecting() || points()
+    VIEW.on() || shadow::on() || water::reflecting() || point::on()
 }
 
 /// Whether the hook that puts the fog into the normals target is in.
@@ -668,14 +660,13 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     #[cfg(feature = "dev-keys")]
     poll_keys();
     shadow::after_main_pass(renderer);
-    #[cfg(feature = "dev-keys")]
     point::after_main_pass(renderer);
     let scene = SCENE.with(|s| s.borrow_mut().take());
     let work = if VIEW.on() {
         scene.map(|target| (target, Pass::View))
     } else if AO.load(Relaxed) && occluded {
         unsafe { occlusion(payload) }
-    } else if shadow::on() || water::reflecting() || points() {
+    } else if shadow::on() || water::reflecting() || point::on() {
         scene.map(|target| (target, Pass::Scene))
     } else {
         None
@@ -798,7 +789,6 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             VIEW.set(false);
             AO.store(false, Relaxed);
             shadow::off();
-            #[cfg(feature = "dev-keys")]
             point::off();
             water::REFLECT.store(false, Relaxed);
             if let (Some(tracer), Some(interop)) = (slot.take(), INTEROP.get()) {
@@ -950,7 +940,7 @@ pub fn capture_scene(module: &ModuleInfo) {
     if !hooked {
         // The constant hook may be in without the draw hook: with every
         // effect off it copies nothing.
-        switch_on(false, false, false);
+        switch_on(false, false, false, false);
         return not_applied();
     }
     // Without both, the grass shaders' draws stay out of the scene.

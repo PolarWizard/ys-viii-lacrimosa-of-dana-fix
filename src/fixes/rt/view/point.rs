@@ -1,12 +1,12 @@
 //! Traced shadows for the game's point lights on the map's 3MAT and BASIC
-//! surfaces, its foliage and the characters, an experiment in builds with
-//! developer keys: the pixel shaders `23_p`, `120_p` to `150_p`, `00_p` and
+//! surfaces, its foliage and the characters (`point_light_shadows` in the
+//! config's `[ray_tracing]`): the pixel shaders `23_p`, `120_p` to `150_p`, `00_p` and
 //! the toon `15_p` and `17_p`, with the sun's shadow map and without it
 //! (`r`), are drawn as copies patched to scale
 //! each light by its visibility in a per-pixel mask, and the mask is traced
-//! before the first such draw of each frame. Numpad 3 steps through off,
-//! traced with the fill lights untraced, and a view of only the light the
-//! trace takes away.
+//! before the first such draw of each frame, the fill lights left untraced.
+//! In builds with developer keys, Numpad 3 steps through off, traced, and a
+//! view of only the light the trace takes away.
 //!
 //! # How it was found
 //!
@@ -429,8 +429,14 @@ const OFF: u8 = 0;
 const KEYED: [u8; 3] = [OFF, 2, 3];
 const NAMES: [&str; 5] = ["off", "traced", "traced, fills untraced", "only the light the trace takes away", "every light whole"];
 
-/// The mode, switched with Numpad 3 and by the harness.
+/// The mode, the config's, switched with Numpad 3 and by the harness.
 pub static MODE: AtomicU8 = AtomicU8::new(OFF);
+
+/// Sets the mode from the config's switch: traced with the fills left out,
+/// or off.
+pub(super) fn switch_on(points: bool) {
+    MODE.store(if points { KEYED[1] } else { OFF }, Relaxed);
+}
 
 /// Whether the point lights are traced, so the draws are captured and the
 /// constants copied: never without the draw hooks that put the game's
@@ -1373,10 +1379,10 @@ unsafe fn ensure_written(
     })
 }
 
-/// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
-/// polls Numpad 3, logs the tallies once a summary period and lets the next
-/// frame trace its mask.
-pub fn after_main_pass(renderer: usize) {
+/// In builds with developer keys, Numpad 3 steps through the keyed modes
+/// and Numpad 6 switches the sun onto this path.
+#[cfg(feature = "dev-keys")]
+fn poll_keys() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD3, VK_NUMPAD6};
 
     use crate::fixes::window::DevKey;
@@ -1393,6 +1399,14 @@ pub fn after_main_pass(renderer: usize) {
         MODE.store(mode, Relaxed);
         log(&format!("rt: point light shadows (Numpad 3): {}", name(mode)));
     }
+}
+
+/// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
+/// polls the developer keys, logs the tallies once a summary period and
+/// lets the next frame trace its mask.
+pub fn after_main_pass(renderer: usize) {
+    #[cfg(feature = "dev-keys")]
+    poll_keys();
     if let Some(taken) = MASKER.with(|m| m.borrow_mut().as_mut().and_then(|m| m.taken.take())) {
         log_taken(renderer, &taken);
     }

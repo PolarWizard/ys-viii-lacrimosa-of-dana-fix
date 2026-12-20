@@ -41,7 +41,6 @@ const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
 /// The encode built with `SCENE_ELSEWHERE`, for the sun on the point
 /// lights' path: it takes the visibility from their mask's sun slot, which
 /// holds the shadow map's share of the casters the scene lacks, alone.
-#[cfg(feature = "dev-keys")]
 const SUN_ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode_sun.spv");
 
 /// Timestamps per mask pass: its start and the end of each of its five parts.
@@ -261,7 +260,6 @@ pub fn on() -> bool {
 }
 
 /// Whether the draw hooks are in.
-#[cfg(feature = "dev-keys")]
 pub(super) fn installed() -> bool {
     INSTALLED.load(Relaxed)
 }
@@ -346,7 +344,7 @@ unsafe fn receiver(r: usize, index: i32) -> Option<bool> {
 /// arguments are in `ctx`.
 pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
-    if !(on() || point_on()) || slot != 0 || (stage != VS && stage != PS) {
+    if !(on() || super::point::on()) || slot != 0 || (stage != VS && stage != PS) {
         return;
     }
     unsafe {
@@ -379,19 +377,9 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     }
 }
 
-/// Whether the point lights' experiment is on, whose draws read the
-/// copies too.
-fn point_on() -> bool {
-    #[cfg(feature = "dev-keys")]
-    return super::point::on();
-    #[cfg(not(feature = "dev-keys"))]
-    false
-}
-
 /// Whether the vertex cb0 of the shader at `index` is copied: a receiver's,
 /// or one the point lights' patched draws are drawn with.
 unsafe fn copies_vertex(r: usize, index: i32) -> bool {
-    #[cfg(feature = "dev-keys")]
     if super::point::on() && unsafe { super::point::copies_vertex(r, index) } {
         return true;
     }
@@ -399,7 +387,6 @@ unsafe fn copies_vertex(r: usize, index: i32) -> bool {
 }
 
 /// The copies of the vertex and pixel shader cb0s bound on `context`.
-#[cfg(feature = "dev-keys")]
 fn bound_copies(context: &ID3D11DeviceContext1) -> Option<(Vec<u8>, Vec<u8>)> {
     let (mut vs, mut vs_first, mut vs_num) = (None, 0u32, 0u32);
     unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut vs), Some(&mut vs_first), Some(&mut vs_num)) };
@@ -499,7 +486,6 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
 
 /// Waits for the passes in flight that bind the characters of the point
 /// lights' slot `slot`, before that slot lays them out again.
-#[cfg(feature = "dev-keys")]
 pub(super) fn settle_reading(slot: usize) -> Res<()> {
     MASKER.with(|m| {
         let mut m = m.try_borrow_mut().map_err(|_| "shadow masker in use".to_string())?;
@@ -519,13 +505,11 @@ pub(super) fn settle_reading(slot: usize) -> Res<()> {
 /// occlusion is averaged by a gaussian of half this radius over the
 /// distance of the blockers round them, so no ray samples the disc and a
 /// caster thinner than its penumbra shades faintly instead of in specks.
-#[cfg(feature = "dev-keys")]
 const POINT_SUN_RADIUS: f64 = 0.267;
 
 /// Toward the sun in the view space of `scene_view`, by a receiver's shadow
 /// matrix `shadow`, and the tangent of its angular radius on the point
 /// lights' path (the harness's `shsoft` radius, if it set another).
-#[cfg(feature = "dev-keys")]
 pub(super) fn toward_sun(shadow: &[f32; 16], scene_view: &[f32; 16]) -> Option<([f32; 3], f32)> {
     let sun = sun_direction(&wide(shadow))?;
     let scene_view = wide(scene_view);
@@ -536,7 +520,6 @@ pub(super) fn toward_sun(shadow: &[f32; 16], scene_view: &[f32; 16]) -> Option<(
 }
 
 /// Whether renderer `r`'s draw is a static receiver's, not instanced.
-#[cfg(feature = "dev-keys")]
 pub(super) fn receives_sun(r: usize) -> bool {
     unsafe { receiver(r, bound_shader(r)) == Some(false) && instance_stream(r).is_none() }
 }
@@ -545,7 +528,6 @@ pub(super) fn receives_sun(r: usize) -> bool {
 /// copies `vs` and `ps`, as its swap reads them: the shadow map bound at t1
 /// or t2, the shadow matrix and the shadow filter value; none with the
 /// casters off.
-#[cfg(feature = "dev-keys")]
 pub(super) fn sun_inputs(context: &ID3D11DeviceContext1, vs: &[u8], ps: &[u8]) -> Option<super::point::SunInputs> {
     let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     if vs.len() < SHADOW_MATRIX + 64 || ps.len() < PS_LEAST {
@@ -700,17 +682,13 @@ struct Masker {
     /// The `SCENE_ELSEWHERE` encode, swapped with the one in `pipelines`
     /// while `swapped`; the point lights' mask and its surface for the next
     /// pass, if it takes the sun from there, which then only encodes it.
-    #[cfg(feature = "dev-keys")]
     sun_encode: vk::Pipeline,
-    #[cfg(feature = "dev-keys")]
     swapped: bool,
-    #[cfg(feature = "dev-keys")]
     sun: Option<(vk::ImageView, super::super::Lent)>,
     /// With the sun on the point lights' path, the characters their pass of
     /// the frame traced: their groups' device address, top level and slot,
     /// which the next pass binds in place of its own, skinning none, and
     /// whose draws its mask serves.
-    #[cfg(feature = "dev-keys")]
     shared: Option<(vk::DeviceAddress, vk::AccelerationStructureKHR, usize)>,
     /// Two submissions' worth, used in turn, so the second pass between two
     /// HBAO+ commands does not wait for the first.
@@ -743,7 +721,6 @@ struct Slot {
     posed: Posed,
     /// The point lights' slot whose characters the pass in flight binds in
     /// place of `posed`: the mask it encodes was traced with them.
-    #[cfg(feature = "dev-keys")]
     reads_point: Option<usize>,
 }
 
@@ -882,13 +859,11 @@ impl Masker {
             binding(7, T::ACCELERATION_STRUCTURE_KHR),
         ];
         // Binding 8 the point lights' mask, for the sun on their path.
-        #[cfg(feature = "dev-keys")]
         let bindings = [bindings.as_slice(), &[binding(8, T::STORAGE_IMAGE)]].concat();
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("shadow descriptor set layout"))?;
         let pool_sizes = [(T::ACCELERATION_STRUCTURE_KHR, 8), (T::STORAGE_IMAGE, 20), (T::COMBINED_IMAGE_SAMPLER, 4)]
             .map(|(ty, descriptor_count)| vk::DescriptorPoolSize { ty, descriptor_count });
-        #[cfg(feature = "dev-keys")]
         let pool_sizes = pool_sizes.map(|size| vk::DescriptorPoolSize { descriptor_count: size.descriptor_count + if size.ty == T::STORAGE_IMAGE { 4 } else { 0 }, ..size });
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&pool_sizes), None) }
             .map_err(err("shadow descriptor pool"))?;
@@ -914,7 +889,6 @@ impl Masker {
             pipeline(BLUR_SHADER, 0, 1)?,
             pipeline(BLUR_SHADER, 1, 1)?,
         ];
-        #[cfg(feature = "dev-keys")]
         let sun_encode = pipeline(SUN_ENCODE_SHADER, 0, 0)?;
         let command_pool = unsafe {
             d.create_command_pool(
@@ -934,7 +908,6 @@ impl Masker {
                 in_flight: false,
                 shadow_view: None,
                 posed: Posed::new(d, accel, &memory)?,
-                #[cfg(feature = "dev-keys")]
                 reads_point: None,
             })
         };
@@ -957,13 +930,9 @@ impl Masker {
             sampler,
             layout,
             pipelines,
-            #[cfg(feature = "dev-keys")]
             sun_encode,
-            #[cfg(feature = "dev-keys")]
             swapped: false,
-            #[cfg(feature = "dev-keys")]
             sun: None,
-            #[cfg(feature = "dev-keys")]
             shared: None,
             slots,
             next: 0,
@@ -1078,7 +1047,6 @@ impl Masker {
     /// submit, and whether it wrote the characters' mask.
     fn pass(&mut self, vk_: &Interop, params: &Params, scene: vk::AccelerationStructureKHR, view: &[f32; 16], shadow_map: &ID3D11Texture2D, casters: Vec<Draw>) -> Res<(Duration, bool)> {
         let started = Instant::now();
-        #[cfg(feature = "dev-keys")]
         if self.sun.is_some() != self.swapped {
             std::mem::swap(&mut self.pipelines[3], &mut self.sun_encode);
             self.swapped = !self.swapped;
@@ -1086,17 +1054,12 @@ impl Masker {
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
-        #[cfg(feature = "dev-keys")]
         let casters = if self.shared.is_some() { Vec::new() } else { casters };
         let own = self.slots[i].posed.prepare(&self.device, &self.accel, &self.memory, casters, view)?;
-        #[cfg(feature = "dev-keys")]
         let groups = self.shared.map_or(own, |(groups, _, _)| groups);
-        #[cfg(feature = "dev-keys")]
         {
             self.slots[i].reads_point = self.shared.map(|(_, _, slot)| slot);
         }
-        #[cfg(not(feature = "dev-keys"))]
-        let groups = own;
         let characters = params.info[0] != 0 && groups != 0;
         let params = Params { info: [u32::from(characters), params.info[1], params.info[2], params.info[3]], groups: [groups as u32, (groups >> 32) as u32], ..*params };
         let d = &self.device;
@@ -1114,7 +1077,6 @@ impl Masker {
         let posed = &self.slots[i].posed;
         // Without characters the scene stands in, as the shader reads none.
         let tlases = [scene, if own != 0 { posed.tlas.structure } else { scene }];
-        #[cfg(feature = "dev-keys")]
         let tlases = [scene, self.shared.filter(|s| s.0 != 0).map_or(tlases[1], |s| s.1)];
         let (scene, characters_scene) = (&tlases[..1], &tlases[1..]);
         let storage = |image: &Image| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: image.view, image_layout: general }];
@@ -1127,7 +1089,6 @@ impl Masker {
         // blur across is shared.
         let structures = |tlases| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(tlases);
         let mut scenes = [[structures(scene), structures(characters_scene)], [structures(scene), structures(characters_scene)]];
-        #[cfg(feature = "dev-keys")]
         let sun = self.sun.map(|(view, _)| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }]);
         let mut writes = Vec::new();
         for ((set, [scene, characters_scene]), bound) in sets.into_iter().zip(&mut scenes).zip([[0, 1, 2, 3, 5], [4, 5, 2, 6, 5]]) {
@@ -1138,7 +1099,6 @@ impl Masker {
             for (binding, image) in [1, 3, 4, 5, 6].into_iter().zip(bound) {
                 writes.push(write(binding).descriptor_type(T::STORAGE_IMAGE).image_info(&images[image]));
             }
-            #[cfg(feature = "dev-keys")]
             if let Some(sun) = &sun {
                 writes.push(write(8).descriptor_type(T::STORAGE_IMAGE).image_info(sun));
             }
@@ -1148,7 +1108,6 @@ impl Masker {
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         let mut lent: Vec<_> = mask.images().iter().map(|i| i.surface.lent()).collect();
         lent.push(shadow.lent());
-        #[cfg(feature = "dev-keys")]
         lent.extend(self.sun.map(|(_, surface)| surface));
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
@@ -1183,7 +1142,6 @@ impl Masker {
                 for &(pipeline, width, height) in passes.iter().filter(|_| characters || part < 3) {
                     // The sun from the point lights' mask: the encode alone,
                     // whose mask the characters read too.
-                    #[cfg(feature = "dev-keys")]
                     if self.sun.is_some() && part != 2 {
                         continue;
                     }
@@ -1433,7 +1391,6 @@ unsafe fn ensure_written(
                 && let Some(masker) = slot.as_ref()
                 && masker.mask.as_ref().is_some_and(|mask| mask.covers(target))
             {
-                #[cfg(feature = "dev-keys")]
                 if masker.slots[w.slot].reads_point.is_some() {
                     return Ok(!skinned || w.characters && lifted(&w.shadow, &m[48..64]) && super::point::holds(key, &m[..16]));
                 }
@@ -1456,7 +1413,6 @@ unsafe fn ensure_written(
             }
             // The sun on the point lights' path: their mask of this frame
             // must hold it, as their pass traces it first.
-            #[cfg(feature = "dev-keys")]
             let sun = match super::point::sun() {
                 true => match super::point::sun_mask(presents, &camera, target) {
                     Some(sun) => Some(sun),
@@ -1490,7 +1446,6 @@ unsafe fn ensure_written(
             }
             let shadow_map: ID3D11Texture2D = shadow_map.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
             masker.ensure_mask(&device, target)?;
-            #[cfg(feature = "dev-keys")]
             {
                 masker.shared = sun.and_then(|_| super::point::posed());
                 masker.sun = sun;
@@ -1529,7 +1484,6 @@ unsafe fn swap(context: &ID3D11DeviceContext1, m: &[f32; 64], vs_copy: &[u8], ps
         context.PSSetConstantBuffers(0, Some(&[Some(masker.ps.clone())]));
         let srv = if skinned { &mask.character_srv } else { &mask.srv };
         // With the sun from the point lights' mask there is one mask.
-        #[cfg(feature = "dev-keys")]
         let srv = if masker.sun.is_some() { &mask.srv } else { srv };
         for (slot, _) in game.views.iter().flatten() {
             context.PSSetShaderResources(*slot, Some(&[Some(srv.clone())]));
@@ -1893,11 +1847,10 @@ pub(super) fn install(module: &ModuleInfo) {
         return;
     };
     let swap = hook_at(module, "rt (shadow swap)", before, |ctx| {
-        if on() || point_on() {
+        if on() || super::point::on() {
             REPLAYED.store(true, Relaxed);
         }
         // First, while the game's cb0s are bound: the swap below binds copies.
-        #[cfg(feature = "dev-keys")]
         if super::point::on()
             && let Err(e) = unsafe { super::point::before_draw(ctx.rbx as usize, ctx.rsi as usize, bound_copies) }
         {
@@ -1910,7 +1863,6 @@ pub(super) fn install(module: &ModuleInfo) {
     });
     let restore = hook_at(module, "rt (shadow restore)", after, |ctx| unsafe {
         after_draw(ctx.rbx as usize);
-        #[cfg(feature = "dev-keys")]
         super::point::after_draw(ctx.rbx as usize);
     });
     INSTALLED.store(swap && restore, Relaxed);
