@@ -51,7 +51,10 @@
 //! after it so the game's state caches hold, if the traced scene holds its
 //! mesh whole at the draw's world matrix, if it is foliage (family 45's, or
 //! a cut-out leaf the scene holds), or if it is a character's (a skinned
-//! family's vertex shader) that the mask pass traced. The eye's ray passes
+//! family's vertex shader) that the mask pass traced. A draw none of whose
+//! lights takes a slot, but in mode 3, is left the game's: the mask would
+//! give each of its lights slot 15's 1.0, so it traces only the sun, as a
+//! receiver of the sun's shadows. The eye's ray passes
 //! see-through and cut-out surfaces, so the mask there is of what lies
 //! behind. The foliage reads a mask of its own, a texel per 2 x 2 pixels:
 //! where the eye's ray through the texel meets a solid leaf texel (by the
@@ -363,6 +366,9 @@ const ALL_SLOTS: u32 = 1 << 17;
 /// leaves' own surfaces with no point light in a slot, to set both side by
 /// side in one boot.
 const LEAVES: u32 = 1 << 18;
+/// The harness's flag (bit 19 of the sixth tuning value) that patches a draw
+/// none of whose lights takes a slot, to set both side by side in one boot.
+const PATCH_ALL: u32 = 1 << 19;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
@@ -1232,6 +1238,14 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             return Ok(());
         };
         let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
+        // Each light of a draw takes a slot as `slots()` gives them: in mode 1, or under FILL_RADIUS.
+        let mode = MODE.load(Relaxed);
+        if mode != 3 && tune()[5] as u32 & PATCH_ALL == 0 && !list.as_chunks::<32>().0.iter().any(|l| mode == 1 || f32::from_le_bytes(l[12..16].try_into().unwrap()) < FILL_RADIUS) {
+            if let Some(inputs) = inputs {
+                ensure_written(context, colour, &m, presents, None, true, Some(inputs))?;
+            }
+            return Ok(());
+        }
         // Only draws the scene holds whole, by mesh and world matrix; the
         // foliage, family 45's and the cut-out leaves the scene holds, whose
         // patched shader takes the mask of the first solid leaf texel the
