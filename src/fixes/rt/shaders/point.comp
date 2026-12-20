@@ -828,8 +828,12 @@ void storeFine(ivec2 p, uvec2 f) {
 }
 
 // Traced texel q's texel of `leafy`, from `leafySun` with the sun alone (the
-// other slots open); and its store.
+// other slots open), none where no leaf's own surface is traced (neither
+// image is then whole); and its store.
 uvec4 leafOf(ivec2 q) {
+    if ((info.z & NO_LEAVES) != 0u) {
+        return uvec4(0u);
+    }
     if (!SUN_ALONE) {
         return imageLoad(leafy, q);
     }
@@ -839,6 +843,9 @@ uvec4 leafOf(ivec2 q) {
 }
 
 void storeLeaf(ivec2 q, uvec4 l) {
+    if ((info.z & NO_LEAVES) != 0u) {
+        return;
+    }
     if (!SUN_ALONE) {
         imageStore(leafy, q, l);
         return;
@@ -856,7 +863,7 @@ float penumbraAt(ivec2 p, float z, out float visible[15], out float part[15]) {
     vec2 at = (vec2(p) + 0.5) / float(SCALE) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = at - vec2(base);
-    ivec2 last = imageSize(penumbra) - 1;
+    ivec2 last = imageSize(traced) - 1;
     float tolerance = 0.03 * z + 0.05;
     vec2 share_ = vec2(0.0);
     float weight = 0.0;
@@ -1202,7 +1209,7 @@ void softLeaf(ivec2 t, uvec4 l) {
     float z = uintBitsToFloat(l.y);
     bool plain = (info.z & LEAVES_PLAIN) != 0u;
     float tolerance = plain ? 0.03 * z + 0.05 : LEAF_DEPTH * z + 0.25;
-    ivec2 size = imageSize(leafy);
+    ivec2 size = imageSize(traced);
     float open[15];
     for (int s = FIRST; s < 15; s++) {
         open[s] = 0.0;
@@ -1260,7 +1267,7 @@ void refine(ivec2 t, ivec2 size) {
     // surface behind it, metres back, would give it the light of the ground
     // or its own share back, in specks among the leaf's texels.
     if (l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
-        ivec2 last = imageSize(leafy) - 1;
+        ivec2 last = imageSize(traced) - 1;
         for (int k = 0; k < 9; k++) {
             uvec4 o = k == 4 ? uvec4(0u) : leafOf(clamp(t + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), last));
             if (o.w != 0u && (l.w == 0u || uintBitsToFloat(o.y) < uintBitsToFloat(l.y))) {
@@ -1273,7 +1280,7 @@ void refine(ivec2 t, ivec2 size) {
     }
     float z = uintBitsToFloat(c.y);
     uint own = c.x & 0x7fffu;
-    ivec2 full = imageSize(fine);
+    ivec2 full = imageSize(mask);
     float tolerance = 0.03 * z + 0.05;
     // The slots in which the texels round it at its depth differ from its
     // own, the bits of the eight beside it (its own where at another depth),

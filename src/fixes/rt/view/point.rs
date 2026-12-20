@@ -223,7 +223,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
 
 use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
@@ -555,27 +555,77 @@ struct Mask {
     soft: Image,
     srvs: [ID3D11ShaderResourceView; 2],
     traced: Image,
-    fine: Image,
     eyes: Image,
-    leafy: Image,
-    /// Per traced texel, the sun's share of the shadow map; each slot's
-    /// occlusion spread along the rows and its deviation, two texels of
-    /// `spread` side by side; and each blocked slot's deviation, then each
-    /// slot's visibility spread along both axes and the part the pixels
-    /// take, with the depth and the share.
+    /// Per traced texel, the sun's share of the shadow map.
     share: Image,
-    spread: Image,
-    penumbra: Image,
-    /// `spread` and `penumbra` with the sun alone: its bytes, a word per
-    /// traced texel each.
-    spread_sun: Image,
-    penumbra_sun: Image,
-    /// `fine` with the sun alone: a word per pixel.
-    fine_sun: Image,
-    /// `leafy` with the sun alone: two words per traced texel.
-    leafy_sun: Image,
+    /// The images one path alone reads, as [`PARTS`] lists them: whole
+    /// while their group is, else a texel each, which the shader never
+    /// reads; per group, whether it is whole and the Present count of the
+    /// last pass that took it.
+    parts: [Image; 8],
+    whole: [bool; 4],
+    taken: [u32; 4],
     fields: [ID3D11Buffer; 2],
     size: (u32, u32),
+}
+
+/// The images one path of the pass alone reads: per image its group (0
+/// every slot's path, 1 its leaves', 2 the sun's alone, 3 its leaves'), its
+/// binding in `point.comp`, its size (0 a texel per traced texel, 1 two
+/// side by side, 2 a texel per pixel) and its formats. Every slot's: each
+/// slot's occlusion spread along the rows and its deviation (`spread`),
+/// each blocked slot's deviation, then each slot's visibility spread along
+/// both axes and the part the pixels take, with the depth and the share
+/// (`penumbra`), the per-pixel bits and depths the filter reads (`fine`),
+/// and the foliage's own surfaces' bits, depths and slopes (`leafy`). The
+/// sun's alone: the same as its bytes, a word per texel each, and `leafy`
+/// as two words.
+const PARTS: [(usize, u32, u8, DXGI_FORMAT, vk::Format); 8] = [
+    (0, 10, 1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),
+    (0, 11, 0, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),
+    (0, 3, 2, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT),
+    (1, 7, 0, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),
+    (2, 12, 0, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT),
+    (2, 13, 0, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT),
+    (2, 14, 2, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT),
+    (3, 15, 0, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT),
+];
+
+/// How many frames a group of [`PARTS`] stays whole after the last pass
+/// that took it: one frame's passes can take either path, and a light
+/// crossing the edge of its reach switches between them, so freeing them at
+/// once would make them again frame after frame, each time waiting for the
+/// passes in flight.
+const KEEP: u32 = 120;
+
+/// Part `k` of [`PARTS`] for a target of `size`, whole or a texel.
+fn part(d: &ash::Device, device: &ID3D11Device, k: usize, whole: bool, size: (u32, u32)) -> Res<Image> {
+    let (_, _, shape, format, vk_format) = PARTS[k];
+    let traced = (size.0.div_ceil(TRACE_SCALE), size.1.div_ceil(TRACE_SCALE));
+    let (w, h) = match (whole, shape) {
+        (false, _) => (1, 1),
+        (true, 0) => traced,
+        (true, 1) => (2 * traced.0, traced.1),
+        _ => size,
+    };
+    Image::new(d, device, w, h, format, vk_format)
+}
+
+/// For the harness: the mask's images' size and which groups of [`PARTS`]
+/// are whole.
+#[cfg(feature = "autotest")]
+fn log_mask(mask: &Mask) {
+    let bytes = [&mask.image, &mask.traced, &mask.eyes, &mask.soft, &mask.share].into_iter().chain(&mask.parts).map(|i| {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { i.texture.GetDesc(&mut desc) };
+        let texel = match desc.Format {
+            DXGI_FORMAT_R32G32B32A32_UINT => 16,
+            DXGI_FORMAT_R32G32_UINT => 8,
+            _ => 4,
+        };
+        u64::from(desc.Width) * u64::from(desc.Height) * texel
+    });
+    log(&format!("rt: point mask images {:.1} MiB, whole {:?}", bytes.sum::<u64>() as f64 / f64::from(1 << 20), mask.whole));
 }
 
 /// The mask pass's objects, made once; two submissions' worth, used in
@@ -810,12 +860,39 @@ impl Masker {
 
     /// The masks for a target of `target`'s size, a texel per pixel and the
     /// foliage's a texel per `TRACE_SCALE` x `TRACE_SCALE` pixels, the image
-    /// traced into, as the foliage's, the per-pixel bits and the eye's
-    /// samples, one per two traced texels each way, made again when it
-    /// changes; the fields' constant buffers.
-    fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32)) -> Res<()> {
+    /// traced into, as the foliage's, and the eye's samples, one per two
+    /// traced texels each way, made again when it changes; the fields'
+    /// constant buffers; and the groups of [`PARTS`] the pass at Present
+    /// count `presents` takes (`want`) made whole, and those no pass took for
+    /// [`KEEP`] frames made a texel.
+    fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32), want: [bool; 4], presents: u32) -> Res<()> {
         let size = target;
-        if self.mask.as_ref().is_some_and(|m| m.size == size) {
+        if let Some(mask) = self.mask.as_mut().filter(|m| m.size == size) {
+            for g in 0..4 {
+                if want[g] {
+                    mask.taken[g] = presents;
+                }
+            }
+            let change: [bool; 4] = std::array::from_fn(|g| if mask.whole[g] { presents.wrapping_sub(mask.taken[g]) > KEEP } else { want[g] });
+            if !change.contains(&true) {
+                return Ok(());
+            }
+            // DXVK does not see the passes, so they must be done before an image goes.
+            self.settle(0)?;
+            self.settle(1)?;
+            let mask = self.mask.as_mut().unwrap();
+            for k in 0..PARTS.len() {
+                let g = PARTS[k].0;
+                if change[g] {
+                    let old = std::mem::replace(&mut mask.parts[k], part(&self.device, device, k, !mask.whole[g], size)?);
+                    unsafe { self.device.destroy_image_view(old.view, None) };
+                }
+            }
+            for g in 0..4 {
+                mask.whole[g] ^= change[g];
+            }
+            #[cfg(feature = "autotest")]
+            log_mask(mask);
             return Ok(());
         }
         // DXVK does not see the passes, so they must be done before the mask goes:
@@ -825,35 +902,22 @@ impl Masker {
         super::shadow::settle_all()?;
         if let Some(old) = self.mask.take() {
             unsafe {
-                self.device.destroy_image_view(old.image.view, None);
-                self.device.destroy_image_view(old.traced.view, None);
-                self.device.destroy_image_view(old.fine.view, None);
-                self.device.destroy_image_view(old.eyes.view, None);
-                self.device.destroy_image_view(old.soft.view, None);
-                self.device.destroy_image_view(old.leafy.view, None);
-                self.device.destroy_image_view(old.share.view, None);
-                self.device.destroy_image_view(old.spread.view, None);
-                self.device.destroy_image_view(old.penumbra.view, None);
-                self.device.destroy_image_view(old.spread_sun.view, None);
-                self.device.destroy_image_view(old.penumbra_sun.view, None);
-                self.device.destroy_image_view(old.fine_sun.view, None);
-                self.device.destroy_image_view(old.leafy_sun.view, None);
+                for image in [&old.image, &old.traced, &old.eyes, &old.soft, &old.share].into_iter().chain(&old.parts) {
+                    self.device.destroy_image_view(image.view, None);
+                }
             }
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
         let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let leafy = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let share = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT)?;
-        let spread = Image::new(&self.device, device, 2 * w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let penumbra = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let leafy_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
-        let spread_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
-        let penumbra_sun = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
-        let fine = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
-        let fine_sun = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32_UINT, vk::Format::R32_UINT)?;
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
+        let mut parts = Vec::with_capacity(PARTS.len());
+        for k in 0..PARTS.len() {
+            parts.push(part(&self.device, device, k, want[PARTS[k].0], size)?);
+        }
+        let parts: [Image; 8] = parts.try_into().map_err(|_| "point mask parts".to_string())?;
         let view = |texture| {
             let mut srv = None;
             unsafe { device.CreateShaderResourceView(texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
@@ -874,7 +938,10 @@ impl Masker {
         };
         let fields = [buffer()?, buffer()?];
         log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        self.mask = Some(Mask { image, soft, srvs, traced, fine, eyes, leafy, share, spread, penumbra, spread_sun, penumbra_sun, fine_sun, leafy_sun, fields, size });
+        let mask = Mask { image, soft, srvs, traced, eyes, share, parts, whole: want, taken: [presents; 4], fields, size };
+        #[cfg(feature = "autotest")]
+        log_mask(&mask);
+        self.mask = Some(mask);
         Ok(())
     }
 
@@ -885,7 +952,8 @@ impl Masker {
     /// view space of `view`, in a submission of its own, after DXVK's work so
     /// far; with the sun, reading its shadow map `sun.0` by the scene's space
     /// to the map's (`sun.1`) and the map's filter value and character lift
-    /// (`sun.2`). Returns the CPU time of the flush and the submit.
+    /// (`sun.2`); by the sun's own pipelines if `alone`, where no other light
+    /// has a slot. Returns the CPU time of the flush and the submit.
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
@@ -898,6 +966,7 @@ impl Masker {
         view: &[f32; 16],
         casters: Vec<Draw>,
         sun: Option<(&ID3D11Texture2D, [f32; 16], [f32; 4])>,
+        alone: bool,
     ) -> Res<Duration> {
         let i = self.next;
         self.next ^= 1;
@@ -949,32 +1018,23 @@ impl Masker {
         let mut structures = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlas);
         let mut posed_structures = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&characters);
         let info = |view| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
-        let (image, traced, fine, eyes, soft) = (info(mask.image.view), info(mask.traced.view), info(mask.fine.view), info(mask.eyes.view), info(mask.soft.view));
-        let leafy = info(mask.leafy.view);
-        let (share, spread, penumbra) = (info(mask.share.view), info(mask.spread.view), info(mask.penumbra.view));
-        let (spread_sun, penumbra_sun, fine_sun) = (info(mask.spread_sun.view), info(mask.penumbra_sun.view), info(mask.fine_sun.view));
-        let leafy_sun = info(mask.leafy_sun.view);
+        let (image, traced, eyes, soft, share) = (info(mask.image.view), info(mask.traced.view), info(mask.eyes.view), info(mask.soft.view), info(mask.share.view));
+        let parts = mask.parts.each_ref().map(|p| info(p.view));
         // Without the sun the map is not read: the share stands in.
         let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map.map_or(mask.share.view, |m| m.0), image_layout: vk::ImageLayout::GENERAL }];
-        let writes = [
+        let storage = |binding, image_info| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(image_info);
+        let mut writes = vec![
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut structures),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(6).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut posed_structures),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(7).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&leafy),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&traced),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&fine),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&eyes),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(5).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&soft),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(8).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&share),
+            storage(1, &image),
+            storage(2, &traced),
+            storage(4, &eyes),
+            storage(5, &soft),
+            storage(8, &share),
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(9).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(10).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&spread),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(11).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(12).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&spread_sun),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(13).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&penumbra_sun),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(14).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&fine_sun),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(15).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&leafy_sun),
         ];
-        let mut lent = vec![mask.image.surface.lent(), mask.traced.surface.lent(), mask.fine.surface.lent(), mask.eyes.surface.lent(), mask.soft.surface.lent(), mask.leafy.surface.lent(), mask.share.surface.lent(), mask.spread.surface.lent(), mask.penumbra.surface.lent(), mask.spread_sun.surface.lent(), mask.penumbra_sun.surface.lent(), mask.fine_sun.surface.lent(), mask.leafy_sun.surface.lent()];
+        writes.extend(PARTS.iter().zip(&parts).map(|(p, image_info)| storage(p.1, image_info)));
+        let mut lent: Vec<_> = [&mask.image, &mask.traced, &mask.eyes, &mask.soft, &mask.share].into_iter().chain(&mask.parts).map(|i| i.surface.lent()).collect();
         lent.extend(map.map(|m| m.1));
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
@@ -997,8 +1057,6 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
-            // The sun's own pipelines where no other light has a slot.
-            let alone = sun.is_some() && slots[..self.count[i]].iter().all(|&s| s >= SUN_SLOT) && params.info[2] & ALL_SLOTS == 0;
             let [trace, probe, filter, refine, eye, spread_x, spread_y] = self.pipelines[usize::from(alone)];
             // The probe: a work group per light.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
@@ -1065,19 +1123,9 @@ pub(super) unsafe fn release() {
     if let Some(masker) = masker {
         unsafe {
             if let Some(mask) = masker.mask {
-                masker.device.destroy_image_view(mask.image.view, None);
-                masker.device.destroy_image_view(mask.traced.view, None);
-                masker.device.destroy_image_view(mask.fine.view, None);
-                masker.device.destroy_image_view(mask.eyes.view, None);
-                masker.device.destroy_image_view(mask.soft.view, None);
-                masker.device.destroy_image_view(mask.leafy.view, None);
-                masker.device.destroy_image_view(mask.share.view, None);
-                masker.device.destroy_image_view(mask.spread.view, None);
-                masker.device.destroy_image_view(mask.penumbra.view, None);
-                masker.device.destroy_image_view(mask.spread_sun.view, None);
-                masker.device.destroy_image_view(mask.penumbra_sun.view, None);
-                masker.device.destroy_image_view(mask.fine_sun.view, None);
-                masker.device.destroy_image_view(mask.leafy_sun.view, None);
+                for image in [&mask.image, &mask.traced, &mask.eyes, &mask.soft, &mask.share].into_iter().chain(&mask.parts) {
+                    masker.device.destroy_image_view(image.view, None);
+                }
             }
             masker.device.destroy_sampler(masker.sampler, None);
             for (view, _map) in masker.shadow_views.into_iter().flatten() {
@@ -1385,7 +1433,10 @@ unsafe fn ensure_written(
                 tune: [size, soft, least, reach],
             };
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
-            masker.ensure_mask(&device, target)?;
+            let sun = to_shadow.filter(|_| toward.is_some());
+            let alone = sun.is_some() && slots[..lights.len().min(MAX_LIGHTS)].iter().all(|&s| s >= SUN_SLOT) && params.info[2] & ALL_SLOTS == 0;
+            let leaves = params.info[2] & NO_LEAVES == 0;
+            masker.ensure_mask(&device, target, [!alone, !alone && leaves, alone, alone && leaves], presents)?;
             if let Some(mask) = &masker.mask {
                 // The foliage's fields hold in cb2[0].yz the scale and offset
                 // that turn its distance off the traced surface into the part
@@ -1405,8 +1456,7 @@ unsafe fn ensure_written(
                 }
             }
             let casters = if own_surfaces() { super::shadow::casters(presents) } else { Vec::new() };
-            let sun = to_shadow.filter(|_| toward.is_some());
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, alone)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;
