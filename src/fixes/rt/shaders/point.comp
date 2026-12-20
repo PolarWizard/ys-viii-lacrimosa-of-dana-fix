@@ -57,12 +57,15 @@
 // it or a texel beside it holds a leaf, else its bits averaged with those
 // of the texels round it at its depth. Where those hold its bits,
 // it writes its pixels' mask and flags its first pixel of `fine` UNIFORM.
-// Else each pixel takes the texel's bits and depth into `fine`, but a pixel
-// between texels at its depth whose sun bits differ, where its filter steps
-// one pixel each way and is narrower than pixels.y pixels, traces the sun
-// again: its surface is where its own ray meets the texel's plane,
-// or, beside a texel at another depth, at a grazing angle or with the
-// EYE_RAYS flag, where the eye's ray meets the scene.
+// Else each pixel takes the texel's bits and depth into `fine`, but where
+// the sun's bit differs among those texels, each of its pixels whose
+// filter is narrower than pixels.y pixels traces the sun again: its
+// surface is where its own ray meets the texel's plane, or, beside a texel
+// at another depth, at a grazing angle or with the EYE_RAYS flag, where
+// the eye's ray meets the scene. One ray per texel meets a blocker thinner
+// than a texel, such as a grass blade, by where the texel grid falls on
+// the scene, so as the view turns such shadows come and go texel by
+// texel; a pixel's own ray meets it where the pixel shows it.
 // FILTER, per pixel of a texel not UNIFORM: each slot's visibility is the
 // mean of the bits round the pixel, at the pixel's depth, weighted by a
 // gaussian along each axis of the target of deviation(), rounded to
@@ -196,9 +199,11 @@ const float PROBE_LENGTH = 4.0;
 const uint ENCLOSED = 16u;
 // The filter's reach each way, in steps of one or two pixels, and the
 // deviation in pixels from which it steps two along that axis. Two-pixel
-// steps take only pixels of the pixel's own parity, so they average two
-// pixels of one texel apart only if those hold the same bits: REFINE traces
-// no pixel there.
+// steps take only pixels of the pixel's own parity, so a texel whose pixels
+// toward one side held their own rays' answer and the others its bits
+// would show a one-pixel checker: REFINE traces the sun again at all of a
+// texel's pixels whose filter is narrow enough, not only at those toward a
+// texel that differs.
 const int REACH = 2;
 const float WIDE = 1.5;
 // The gaussian of one texel of `soft`, by offset in texels along an axis;
@@ -253,6 +258,9 @@ const uint SUN = 1u << 15u;
 const uint SUN_SLOT = 14u;
 const float SUN_FAR = 1.0e4;
 const float GRAZING = 0.1;
+// For the harness: REFINE traces the sun again only at a pixel whose
+// texels toward it differ from its own.
+const uint EDGE_PIXELS = 1u << 16u;
 // The instance a surface on a character is given: this bit and its group;
 // and the bit a leaf's surface is given with its instance id.
 const uint CHARACTER = 0x8000u;
@@ -1268,7 +1276,8 @@ void refine(ivec2 t, ivec2 size) {
         // at Castaway Village at night and 2275 at the Nameless Coast camp,
         // none of them seen at 4x, for 0.1 to 0.2 ms at 7680 x 2160.
         uint retraced = (info.z & SUN) != 0u ? 1u << SUN_SLOT : 0u;
-        uint want = ((beside[4 + side.x] ^ own) | (beside[4 + 3 * side.y] ^ own) | (beside[4 + side.x + 3 * side.y] ^ own)) & retraced & ~spreadWhole;
+        uint edge = (beside[4 + side.x] ^ own) | (beside[4 + 3 * side.y] ^ own) | (beside[4 + side.x + 3 * side.y] ^ own);
+        uint want = ((info.z & EDGE_PIXELS) != 0u ? edge : vary) & retraced & ~spreadWhole;
         vec2 at = vec2(p) + 0.5;
         vec3 dir = rayAt(at);
         float facing = dot(dir, n);
@@ -1280,7 +1289,7 @@ void refine(ivec2 t, ivec2 size) {
             footprint(at, surface, n, right, down);
         }
         vec2 width = want != 0u ? deviation(right, down) : vec2(0.0);
-        if (want != 0u && max(width.x, width.y) < min(d.pixels.y, WIDE) && (info.z & EYE_ONLY) == 0u) {
+        if (want != 0u && max(width.x, width.y) < d.pixels.y && (info.z & EYE_ONLY) == 0u) {
             uint seen = (c.x >> 16u) - 1u;
             vec3 normal = n;
             bool hit = true;

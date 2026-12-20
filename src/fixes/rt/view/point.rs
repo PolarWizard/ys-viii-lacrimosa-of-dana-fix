@@ -140,18 +140,28 @@
 //! it, but at least half a pixel; by up to two taps each way, a pixel or, along an axis
 //! where the gaussian is 1.5 pixels or wider, two apart. Where a block's
 //! neighbours within two blocks at its depth hold its bits, its pixels take
-//! them as they are. Elsewhere, where the filter steps one pixel each way, a
-//! pixel between blocks whose sun bits differ traces the sun again, unless
-//! the spread takes it whole at its block, from where its own ray meets its
-//! block's plane (or, beside a block at another depth or at a grazing
-//! angle, from its own eye ray): the sun's edge then lies where it falls at
-//! the pixel, not on the blocks' grid. Where the filter steps two
-//! pixels a pixel averages only pixels of its own parity, which never meet
-//! the two halves of a block that such tracing split: the Nameless Coast
-//! camp's boulder, shaded through a field of grass cards, then showed a
-//! one-pixel checker (2146 pixels over a threshold in a 400 x 360 window,
-//! against 143 tracing only where the filter steps one, and 172 with a
-//! two-pixel gaussian on half-resolution texels). A light that a
+//! them as they are. Elsewhere, in a block whose neighbours within two
+//! blocks at its depth differ in the sun's bit, every pixel whose filter's
+//! deviation is under 3 pixels traces the sun again, unless the spread
+//! takes it whole at its block, from where its own ray meets its block's
+//! plane (or, beside a block at another depth or at a grazing angle, from
+//! its own eye ray): the sun's edge then lies where it falls at the pixel,
+//! not on the blocks' grid, and a blocker thinner than a block, such as a
+//! grass blade, shades the pixels whose rays meet it whichever way the
+//! block grid falls on it, where one ray per block meets it or not as the
+//! view turns. On a sunlit grass slope under trees (mp1131), in a frozen
+//! pan of half a pixel a frame, the shadow's change at its edges between
+//! frames a pixel apart is 4.4 levels (36 % of edge pixels over 4) against
+//! 6.5 (42 %) tracing only the pixels toward a differing block where the
+//! filter is under 1.5 pixels, 5.0 for the pipeline that traces the sun
+//! alone and 3.4 for the game's shadow map; a still view changes by more
+//! than 8 levels at 0.42 % of its pixels, for 0.24 to 0.29 ms more at
+//! 7680 x 2160. A block's pixels are traced all or none: where the filter
+//! steps two pixels a pixel averages only pixels of its own parity, so a
+//! block split in halves by which pixels traced again shows as a one-pixel
+//! checker (the Nameless Coast camp's boulder, shaded through a field of
+//! grass cards: 2146 pixels over a threshold in a 400 x 360 window, against
+//! 172 with a two-pixel gaussian on half-resolution texels). A light that a
 //! 64-ray probe finds inside a static mesh, 16 back faces or more
 //! within 4 m, is not traced, nor are lights the pixel lies outside of or
 //! whose facet is turned more than 30 degrees past edge-on from. Nor is a
@@ -287,8 +297,10 @@ const SUN_FAR: f32 = 1.0e4;
 /// filter's gaussian deviation in metres on the surface's plane, its least
 /// deviation in pixels, and the deviation in pixels a hard edge already
 /// shows, taken off in quadrature; and the deviation in pixels, on both axes
-/// of the target, below which a pixel at the sun's shadow edge is traced
-/// again on its own (and never where the filter steps two pixels). The
+/// of the target, below which a pixel of a block among blocks whose sun
+/// bits differ is traced again on its own (3 pixels traces the sun's
+/// grass-blade shadows on that slope per pixel, as 10^9 does, for 0.24 ms
+/// against 0.33). The
 /// filter serves the edges whose penumbra is under a traced texel, such as
 /// where a caster meets the surface: without it the shadow of the Nameless
 /// Coast camp's grass cards on its boulder shows the texels' two-pixel
@@ -304,7 +316,7 @@ const LIGHT_SIZE: f32 = 0.05;
 const SOFT: f32 = 0.008;
 const FLOOR: f32 = 0.5;
 const GRID: f32 = 0.0;
-const REFINE_BELOW: f32 = 1.0e9;
+const REFINE_BELOW: f32 = 3.0;
 /// How far from a light nothing blocks it, how near its probe must meet a
 /// static mesh for that mesh to be the light's body, which never blocks it,
 /// and how far from a facet turned from the light nothing blocks it. The
@@ -336,8 +348,9 @@ const LEAST_SHARE: f32 = 3.0 / 255.0;
 /// `point.comp`'s flag for the grid's records to be written. Its others,
 /// bit 9 (only the eye's rays are traced), bit 10 (every ray finds its
 /// nearest blocker), bit 11 (each pixel refined casts its own eye ray) and
-/// bit 12 (each 2 x 2 block casts its own eye ray), the harness sets
-/// through its sixth tuning value.
+/// bit 12 (each 2 x 2 block casts its own eye ray) and bit 16 (only a
+/// pixel whose blocks toward it differ traces the sun again), the harness
+/// sets through its sixth tuning value.
 const RECORDS_FLAG: u32 = 1 << 8;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
@@ -376,8 +389,8 @@ const LIGHTS_BYTES: usize = SHADOW + 80;
 /// light size, the filter's deviation, the light reach, the turned facets'
 /// cosine, the least share, flags (a number: bit 0 leaves the foliage the
 /// game's, bit 1 traces no leaf's or character's own surface and leaves the
-/// characters and the cut-out leaves the game's, bits 9 to 12 and 14 are
-/// `point.comp`'s, the rest are ignored), the
+/// characters and the cut-out leaves the game's, bits 9 to 12, 14 and 16
+/// are `point.comp`'s, the rest are ignored), the
 /// foliage's offset and ramp, the filter's least deviation, the deviation
 /// below which edges are traced per pixel, a hard edge's deviation and how
 /// far from a leaf no leaf blocks it, in place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`,
