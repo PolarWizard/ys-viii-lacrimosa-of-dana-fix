@@ -210,8 +210,15 @@
 //! frame's first static sun receiver traces the mask, with the lights the
 //! mask held for its camera; a patched draw whose lights differ traces it
 //! again with that draw's lights alone, and the sun until the sun's shadows
-//! have taken it. The sun's shadows then only encode slot 14 into the mask
-//! their receivers and the characters read.
+//! have taken it. A patched draw before the frame's first receiver, such as
+//! a character's where the characters draw first, traces the sun too, by the
+//! shadow matrix of the first static receiver the game recorded for the
+//! frame (it records a whole frame's cb0s before replaying it) and the map
+//! and filter value the last frame's first receiver gave; where the frame's
+//! first receiver then gives other inputs, it traces the mask again with its
+//! own, so a frame traces the mask once where they hold. The sun's shadows
+//! then only encode slot 14 into the mask their receivers and the
+//! characters read.
 
 mod dxbc;
 
@@ -369,6 +376,9 @@ const LEAVES: u32 = 1 << 18;
 /// The harness's flag (bit 19 of the sixth tuning value) that patches a draw
 /// none of whose lights takes a slot, to set both side by side in one boot.
 const PATCH_ALL: u32 = 1 << 19;
+/// The harness's flag (bit 20 of the sixth tuning value) that traces no sun
+/// before the frame's first receiver gives its inputs.
+const TWO_PASSES: u32 = 1 << 20;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
@@ -545,6 +555,12 @@ struct Window {
     sun: bool,
     sun_used: bool,
     sun_inputs: Option<SunInputs>,
+    /// The inputs taken for the camera before any receiver gave its own,
+    /// whether its first receiver has given them, and the last such
+    /// receiver's inputs.
+    guessed: Option<SunInputs>,
+    checked: bool,
+    last: Option<SunInputs>,
     target: Option<(usize, (u32, u32))>,
     swapped: u32,
     vanilla: u32,
@@ -1379,10 +1395,23 @@ unsafe fn ensure_written(
             };
             let same = w.camera == Some((presents, camera)) && slot.as_ref().is_some_and(|s| s.mask.as_ref().is_some_and(|mask| mask.size == target));
             if !same {
-                (w.sun_used, w.sun_inputs) = (false, None);
+                w.guessed = w.last.as_ref().filter(|_| tune()[5] as u32 & TWO_PASSES == 0).zip(super::shadow::frame_shadow()).map(|((map, _, filter), shadow)| (map.clone(), shadow, *filter));
+                (w.sun_used, w.sun_inputs, w.checked) = (false, w.guessed.clone(), false);
             }
-            if inputs.is_some() {
-                w.sun_inputs = inputs;
+            if let Some(i) = inputs {
+                if !w.checked {
+                    w.checked = true;
+                    if let Some(g) = &w.guessed {
+                        let differ = [g.0.as_raw() != i.0.as_raw(), g.1.map(f32::to_bits) != i.1.map(f32::to_bits), g.2.to_bits() != i.2.to_bits()];
+                        if differ.contains(&true) {
+                            w.sun = false;
+                            #[cfg(feature = "autotest")]
+                            log(&format!("rt: point lights: the first receiver's sun inputs differ from those taken (map, matrix, filter): {differ:?}"));
+                        }
+                    }
+                    w.last = Some(i.clone());
+                }
+                w.sun_inputs = Some(i);
             }
             let want_sun = sun() && !w.sun_used && w.sun_inputs.is_some();
             let key = lights.map(|(count, list)| [count, list].concat());

@@ -230,6 +230,8 @@ pub fn off() {
 struct Copies {
     bytes: Vec<u8>,
     at: HashMap<(u32, usize, u32), (usize, usize)>,
+    /// The shadow matrix of the first static receiver recorded.
+    shadow: Option<[f32; 16]>,
 }
 
 impl Copies {
@@ -311,7 +313,8 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
         // then that slot's shader index.
         let r = ctx.rcx as usize;
         let program = read::<i32>(r + 0x1ee8);
-        if stage == VS && (program < 0 || !copies_vertex(r, read::<i32>(r + 0x1f58 + program as usize * 0x20))) {
+        let vertex = if program < 0 { -1 } else { read::<i32>(r + 0x1f58 + program as usize * 0x20) };
+        if stage == VS && (program < 0 || !copies_vertex(r, vertex)) {
             return;
         }
         let base = read::<usize>(mapped);
@@ -323,11 +326,16 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
         if REPLAYED.swap(false, Relaxed) {
             copies.bytes.clear();
             copies.at.clear();
+            copies.shadow = None;
         }
         let at = copies.bytes.len();
         copies.bytes.resize(at + size, 0);
         copy_mapped(base + first as usize * 16, &mut copies.bytes[at..]);
         copies.at.insert((stage, read::<usize>(next), first), (at, size));
+        if stage == VS && copies.shadow.is_none() && receiver(r, vertex) == Some(false) {
+            let bytes = &copies.bytes[at + SHADOW_MATRIX..at + SHADOW_MATRIX + 64];
+            copies.shadow = Some(std::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())));
+        }
     }
 }
 
@@ -446,6 +454,13 @@ pub(super) fn toward_sun(shadow: &[f32; 16], scene_view: &[f32; 16]) -> Option<(
     let light: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| sun[i] * scene_view[i * 4 + j]).sum());
     let length = light.iter().map(|x| x * x).sum::<f64>().sqrt();
     (length > 0.0).then(|| (light.map(|x| (x / length) as f32), sun_radius().to_radians().tan() as f32))
+}
+
+/// The shadow matrix of the first static receiver the game recorded for
+/// the frame being replayed: the record hook copies a whole frame's cb0s
+/// before its replay starts.
+pub(super) fn frame_shadow() -> Option<[f32; 16]> {
+    lock(&COPIES).shadow
 }
 
 /// Whether renderer `r`'s draw is a static receiver's, not instanced.
