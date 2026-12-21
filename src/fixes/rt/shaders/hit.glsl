@@ -49,13 +49,14 @@ vec3 fogged(Shading f, vec3 c, float viewZ, float worldZ, out float kept) {
     return c * kept + (1.0 - kept) * mix(f.fog[4].rgb, f.fog[5].rgb, h);
 }
 
-// Whether the sun reaches p along `toward`. The first blocker ends the
-// ray; a leaf blocks where its alpha is solid, and a one-sided leaf whose
-// front the ray meets does not, as the game's shadow pass culls it. The
-// shader that includes this declares `scene`.
-bool sunOpen(uvec2 records, vec3 p, vec3 toward) {
+// Whether a light `far` from p along `toward` reaches it past the scene's
+// `instances`. The first blocker
+// ends the ray; a leaf blocks where its alpha is solid, and a one-sided
+// leaf whose front the ray meets does not, as the game's shadow pass culls
+// it. The shader that includes this declares `scene`.
+bool reaches(uvec2 records, uint instances, vec3 p, vec3 toward, float far) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, (SOLID_INSTANCES | LEAF_INSTANCES) << SUN_SHIFT, p, 0.0, toward, 1.0e4);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, instances, p, 0.0, toward, far);
     while (rayQueryProceedEXT(q)) {
         int i = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
         if (Leaves(records).l[i].oneSided != 0u && rayQueryGetIntersectionFrontFaceEXT(q, false)) {
@@ -66,6 +67,41 @@ bool sunOpen(uvec2 records, vec3 p, vec3 toward) {
         }
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// A point light's share at a point, its falloff times its cosine times
+// its strongest colour, from which a ray is cast to it: a fainter light's
+// shadow does not show.
+const float LIGHT_LEAST = 3.0 / 255.0;
+// The radius from which a light is one that fills a place with light, to
+// which no ray is cast.
+const float FILL_RADIUS = 50.0;
+// How far from a light nothing blocks it: the game sets a light a little
+// off the mesh that glows with it.
+const float LIGHT_REACH = 1.0;
+
+// The light the game's point lights give a surface at p with normal n:
+// each within its radius adds its colour by the cosine to it and by one
+// less the distance's share of the radius, to the light's exponent, as the
+// game's pixel shaders sum them, where a ray from `from`, just off the
+// side `met` of the surface, reaches the light. No ray is cast to a light
+// that `met` is turned from, which only the smoothed normal lights.
+vec3 pointLight(Shading f, uvec2 records, vec3 p, vec3 n, vec3 from, vec3 met) {
+    vec3 sum = vec3(0.0);
+    for (uint i = 0u; i < min(f.lightCount, 64u); i++) {
+        vec4 l = f.lights[2u * i], c = f.lights[2u * i + 1u];
+        vec3 to = l.xyz - p;
+        float d = length(to);
+        if (d >= l.w) {
+            continue;
+        }
+        float share = max(dot(n, to), 0.0) / max(d, 1.0e-6) * pow(1.0 - d / l.w, c.w);
+        bool traced = share * max(c.r, max(c.g, c.b)) >= LIGHT_LEAST && l.w < FILL_RADIUS && d > LIGHT_REACH && dot(met, to) > 0.0;
+        if (!traced || reaches(records, SOLID_INSTANCES | LEAF_INSTANCES, from, to / d, d - LIGHT_REACH)) {
+            sum += c.rgb * share;
+        }
+    }
+    return sum;
 }
 
 // What shadeHit gives back: bits 0 to 7 of `flags` are byte 3 of the
@@ -91,10 +127,12 @@ struct Shaded {
 // second layer's by its alpha and the vertices' mask, times the vertices'
 // colour and the draw's tint and light; darkened to the colour its shadows
 // keep by how far the surface turns from the light, or wholly where a ray
-// to the sun is blocked, on surfaces the game's shadow map darkens; plus
-// the vertices' second colour; then the fog. The normal is the vertices',
+// to the sun is blocked, on surfaces the game's shadow map darkens; with
+// the point lights' light on the texture's colour screened over the lit
+// colour and the shade lessened by their brightness; plus the vertices'
+// second colour; then the fog. The normal is the vertices',
 // placed by the matrix's own rows as the game places it, on the winding's
-// front side. No point lights, highlights, rim light or normal maps.
+// front side. No highlights, rim light or normal maps.
 // HIT_SHADED stays clear for the characters, a record with no material, no
 // kept vertices or no colour in the table, a family the water leaves out
 // (with `gated`), and the back of a one-sided surface: the game culls it,
@@ -146,11 +184,18 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     // the ray met grazes the sun or has its back to it, which keeps the sun
     // as the game's shadow map does there.
     vec3 met = front ? face : -face;
+    vec3 from = p + met * (0.02 + 0.002 * length(p));
     if ((rec.shade & UNSHADOWED) == 0u && f.sun.w > 0.0 && shade < 0.999 && dot(met, f.sun.xyz) >= 0.1
-            && !sunOpen(records, p + met * (0.02 + 0.002 * length(p)), f.sun.xyz)) {
+            && !reaches(records, (SOLID_INSTANCES | LEAF_INSTANCES) << SUN_SHIFT, from, f.sun.xyz, 1.0e4)) {
         shade = 1.0;
         s.flags |= HIT_SUN_BLOCKED;
     }
+    // The point lights' share is screened over the light's and takes the
+    // shade off by its brightness.
+    vec3 points = pointLight(f, records, p, n, from, met);
+    shade *= clamp(1.0 - 0.75 * dot(points, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+    points *= tex;
+    lit += points - lit * points;
     vec3 colour = min(mix(lit, lit * unpackUnorm4x8(rec.shade).rgb, shade) + c1.rgb, 1.0);
     s.colour = fogged(f, colour, p.z, dot(f.height.xyz, p) + f.height.w, s.fog);
     s.flags |= HIT_SHADED;

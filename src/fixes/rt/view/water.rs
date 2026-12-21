@@ -532,8 +532,14 @@ fn after_flush(ctx: &Context, first: bool) {
 /// ray toward the sun stands in for the shadow map, on the surfaces whose
 /// shader reads one. The fog is the vertex shader's two height fogs
 /// (`04_vv` instructions 30-57) at the eye's depth to the hit, as the screen's
-/// colour of the same surface carries it. Point lights, highlights, rim
-/// light, normal maps and the fog's volumes are left out. The mirrored ray
+/// colour of the same surface carries it. The point lights of the pixel
+/// cb0's `lightinfo`, each within its radius `max(N.L, 0)` times one less
+/// the distance's share of the radius to the light's exponent, times its
+/// colour, are summed, screened over the lit colour on the texture's own
+/// and take `0.75` of their brightness off the shade (`00_p` 173-217, `23_p`
+/// 212-260); a ray to each stands in for the shadows this mod's point
+/// light mask gives them on screen. Highlights, rim light, normal maps and
+/// the fog's volumes are left out. The mirrored ray
 /// then also goes on through the back of a one-sided surface, a second ray
 /// from that hit with back faces culled: the game's rasterizer culls that
 /// face, so a true mirror image shows what lies behind it. Such a ray
