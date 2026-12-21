@@ -120,12 +120,77 @@ pub(super) struct Leaf {
 /// no alpha.
 const SOLID_LEAF: Leaf = Leaf { entry: NO_ENTRY, generation: 0, size: [0; 2] };
 
-/// An alpha table entry: the generation of the texture it holds, 0 for
-/// none yet, and the last frame a leaf used it.
+/// A table's entry: the generation of the texture it holds, 0 for none yet,
+/// and the last frame a draw used it.
 #[derive(Clone, Copy, Default)]
 struct Entry {
     generation: u32,
     last_used: u32,
+}
+
+/// A table of textures' copies in device memory, `entry_bytes` an entry. The
+/// buffer is made when the first texture takes an entry, so a session that
+/// reads none never holds its memory.
+struct Table {
+    /// What the log calls it, and what it says a texture without an entry loses.
+    name: &'static str,
+    lost: &'static str,
+    entry_bytes: u64,
+    buffer: Option<Buffer>,
+    /// The frame the GPU last refused the buffer, as it is asked once a frame.
+    refused: u32,
+    entries: Vec<Entry>,
+    /// Whether the refusal, and the table found full, were logged.
+    logged: [bool; 2],
+}
+
+impl Table {
+    fn new(name: &'static str, lost: &'static str, entries: usize, entry_bytes: u64) -> Self {
+        Table { name, lost, entry_bytes, buffer: None, refused: 0, entries: vec![Entry::default(); entries], logged: [false; 2] }
+    }
+
+    /// Whether `entry` still holds the texture it took at `generation`, which
+    /// then used it at `frame`.
+    fn hold(&mut self, entry: u16, generation: u32, frame: u32) -> bool {
+        let held = self.entries.get_mut(entry as usize).filter(|e| e.generation == generation);
+        held.map(|e| e.last_used = frame).is_some()
+    }
+
+    /// The entry for a new texture at `frame`: the one unused for longest,
+    /// the last frame's scene and this one's apart. None without the buffer
+    /// or with every entry in use.
+    fn free(&mut self, d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, frame: u32) -> Option<usize> {
+        if self.buffer.is_none() && self.refused != frame {
+            match Buffer::new(d, memory, self.entries.len() as u64 * self.entry_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, false) {
+                Ok(buffer) => self.buffer = Some(buffer),
+                Err(e) => {
+                    self.refused = frame;
+                    if !std::mem::replace(&mut self.logged[0], true) {
+                        log_warn(&format!("rt: no memory for the {} table ({e}); {} until there is", self.name, self.lost));
+                    }
+                }
+            }
+        }
+        self.buffer.as_ref()?;
+        let free = (0..self.entries.len()).filter(|&i| self.entries[i].last_used + 1 < frame).min_by_key(|&i| self.entries[i].last_used);
+        if free.is_none() && !std::mem::replace(&mut self.logged[1], true) {
+            log_warn(&format!("rt: the {} table's {} entries are all in use; further {}", self.name, self.entries.len(), self.lost));
+        }
+        free
+    }
+
+    /// Gives `entry` to a new texture, which uses it at `frame`: its new
+    /// generation, which tells the texture that held it that it is gone.
+    fn give(&mut self, entry: usize, frame: u32) -> u32 {
+        let generation = GENERATION.fetch_add(1, Relaxed) + 1;
+        self.entries[entry] = Entry { generation, last_used: frame };
+        generation
+    }
+
+    /// The device address of `entry`; None before the buffer is made.
+    fn address(&self, entry: u16) -> Option<vk::DeviceAddress> {
+        Some(self.buffer.as_ref()?.address + u64::from(entry) * self.entry_bytes)
+    }
 }
 
 /// The generations given so far, by every table this process has made: each
@@ -163,14 +228,10 @@ pub(super) struct Cutouts {
     queued: Vec<(ID3D11Texture2D, f32)>,
     /// Textures in the frame on the GPU, whose counts are read once it is done.
     measuring: Vec<Measuring>,
-    /// The alpha table, in device memory, made when the first texture takes
-    /// an entry, so a session that traces no leaf never holds its 64 MB; the
-    /// GPU's memory types, to make it with; the frame the GPU last refused
-    /// it, as it is asked once a frame; and the table's entries.
-    alphas: Option<Buffer>,
+    /// The alpha table, 64 MB once a leaf is traced, and the GPU's memory
+    /// types, to make it with.
+    alphas: Table,
     memory: vk::PhysicalDeviceMemoryProperties,
-    refused: u32,
-    entries: [Entry; ENTRIES],
     /// The frames classified so far, from 1, so every entry starts unused for
     /// two frames.
     frame: u32,
@@ -265,10 +326,8 @@ impl Cutouts {
             counts,
             queued: Vec::new(),
             measuring: Vec::new(),
-            alphas: None,
+            alphas: Table::new("alpha", "cut-out textures' draws are left out", ENTRIES, ENTRY_BYTES),
             memory: *memory,
-            refused: 0,
-            entries: [Entry::default(); ENTRIES],
             frame: 1,
             copying: Vec::new(),
             copied: Vec::new(),
@@ -351,31 +410,10 @@ impl Cutouts {
         unsafe { texture.GetDesc(&mut desc) };
         let level = fitting_level(desc.Width, desc.Height, desc.MipLevels, ALPHA_SIZE);
         let size = [desc.Width, desc.Height].map(|n| grid(n, level, ALPHA_SIZE) as u16);
-        let held = self.entries.get(old.entry as usize).is_some_and(|e| e.generation == old.generation);
-        let (entry, generation) = if held {
+        let (entry, generation) = if self.alphas.hold(old.entry, old.generation, self.frame) {
             (old.entry, old.generation)
         } else {
-            if self.alphas.is_none() && self.refused != self.frame {
-                match Buffer::new(d, &self.memory, ENTRIES as u64 * ENTRY_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, false) {
-                    Ok(alphas) => self.alphas = Some(alphas),
-                    Err(e) => {
-                        self.refused = self.frame;
-                        static LOGGED: AtomicBool = AtomicBool::new(false);
-                        if !LOGGED.swap(true, Relaxed) {
-                            log_warn(&format!("rt: no memory for the alpha table ({e}); cut-out textures' draws are left out until there is"));
-                        }
-                    }
-                }
-            }
-            self.alphas.as_ref()?;
-            let free = (0..ENTRIES).filter(|&i| self.entries[i].last_used + 1 < self.frame).min_by_key(|&i| self.entries[i].last_used);
-            let Some(free) = free else {
-                static LOGGED: AtomicBool = AtomicBool::new(false);
-                if !LOGGED.swap(true, Relaxed) {
-                    log_warn(&format!("rt: the alpha table's {ENTRIES} entries are all in use; further cut-out textures' draws are left out"));
-                }
-                return None;
-            };
+            let free = self.alphas.free(d, &self.memory, self.frame)?;
             let (view, layout) = match level_view(d, texture, ALPHA_SIZE) {
                 Ok((view, layout, ..)) => (view, layout),
                 Err(e) => {
@@ -384,8 +422,7 @@ impl Cutouts {
                     return None;
                 }
             };
-            let generation = GENERATION.fetch_add(1, Relaxed) + 1;
-            self.entries[free].generation = generation;
+            let generation = self.alphas.give(free, self.frame);
             let entry = free as u16;
             set_mark(texture, Mark { entry, generation, ..old });
             self.copying.push(Copying { texture: texture.clone(), view, layout, entry, size });
@@ -396,7 +433,6 @@ impl Cutouts {
             ));
             (entry, generation)
         };
-        self.entries[entry as usize].last_used = self.frame;
         Some(Leaf { entry, generation, size })
     }
 
@@ -408,12 +444,7 @@ impl Cutouts {
         if leaf.entry == NO_ENTRY {
             return Some(0);
         }
-        let entry = &mut self.entries[leaf.entry as usize];
-        if entry.generation != leaf.generation {
-            return None;
-        }
-        entry.last_used = self.frame;
-        Some(self.alphas.as_ref()?.address + u64::from(leaf.entry) * ENTRY_BYTES)
+        self.alphas.hold(leaf.entry, leaf.generation, self.frame).then(|| self.alphas.address(leaf.entry))?
     }
 
     /// Records into `cmd` a count of each queued texture's see-through
@@ -463,7 +494,7 @@ impl Cutouts {
             self.measuring.push(Measuring { texture, texels: width * height, view });
         }
         // An entry is given, and its copy queued, only once the table is made.
-        if let (false, Some(table)) = (self.copying.is_empty(), self.alphas.as_ref().map(|alphas| alphas.address)) {
+        if let (false, Some(table)) = (self.copying.is_empty(), self.alphas.address(0)) {
             // After the passes that trace the last scene, which read the table.
             let after = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
@@ -500,7 +531,7 @@ impl Cutouts {
         }
         unsafe {
             self.counts.destroy(d);
-            if let Some(alphas) = self.alphas {
+            if let Some(alphas) = self.alphas.buffer {
                 alphas.destroy(d);
             }
         }
