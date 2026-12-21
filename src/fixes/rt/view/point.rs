@@ -1608,14 +1608,16 @@ unsafe fn ensure_written(
                 }
                 w.sun_inputs = Some(i);
             }
-            let want_sun = sun() && !w.sun_used && w.sun_inputs.is_some();
+            // Where the sun's encoded mask would not fit, its receivers keep the game's map.
+            let want_sun = sun() && super::shadow::mask_fits(target.0, target.1) && !w.sun_used && w.sun_inputs.is_some();
             let held = lights.is_none_or(|(count, list)| w.lights.len() == count.len() + list.len() && w.lights.starts_with(count) && w.lights.ends_with(list));
             if same && held && (w.sun || !want_sun) {
                 return Ok(true);
             }
             // Three passes: the late passes', and the main pass's once for
-            // its lights and once for the sun.
-            if !trace || w.passes >= 3 {
+            // its lights and once for the sun. A call without lights, a sun
+            // receiver's, has nothing to trace while the sun is not wanted.
+            if !trace || w.passes >= 3 || (lights.is_none() && !want_sun) {
                 return Ok(same && held);
             }
             let key = lights.map_or_else(|| if same { w.lights.clone() } else { vec![0; 4] }, |(count, list)| [count, list].concat());

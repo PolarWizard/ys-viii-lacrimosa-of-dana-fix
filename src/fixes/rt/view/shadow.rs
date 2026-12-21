@@ -420,7 +420,7 @@ fn mask_size(width: u32, height: u32) -> (u32, u32) {
 
 /// Whether the mask for a target of `width` x `height` is within D3D11's
 /// largest 2D texture; the game's highest render scales give larger targets.
-fn mask_fits(width: u32, height: u32) -> bool {
+pub(super) fn mask_fits(width: u32, height: u32) -> bool {
     let (width, height) = mask_size(width, height);
     width.max(height) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
 }
