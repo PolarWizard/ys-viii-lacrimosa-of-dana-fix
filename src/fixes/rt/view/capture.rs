@@ -578,6 +578,10 @@ pub(super) struct Material {
     pub(super) light: [f32; 3],
     /// The exponent of the falloff from the lit side to the shaded one.
     pub(super) k: f32,
+    /// `rimcolor` of a three-material pixel shader's cb0: the colour of the
+    /// light a surface catches where it turns from the eye, and the
+    /// exponent of how far it turns. No colour for the plain shader.
+    pub(super) rim: [f32; 4],
     /// The pixel shader's family as [`ps_family`] numbers it, in bits 0 to
     /// 3, and [`UNSHADOWED`], [`SCROLLS`], [`R_PS`] and [`WATER_SHADES`].
     pub(super) family: u8,
@@ -645,7 +649,10 @@ fn floats<const N: usize>(bytes: &[u8], at: usize) -> Option<[f32; N]> {
 /// (`00_p`), and the `r` variants sample no shadow map. The three-material
 /// ones have `lightvec` at +0x70, in view space, with the falloff's
 /// exponent in its w (`23_p`: `sat(1 - N.L) ^ cb0[7].w`); the plain one
-/// squares. The light count is the float at +0x1c and the lights follow from
+/// squares. They have `rimcolor` at +0x60 and add `(lightColor + P -
+/// lightColor * P) * rimcolor.rgb * sat(1 - N.V) ^ rimcolor.w`, P the
+/// point lights' sum and V the direction to the eye, to the shaded colour
+/// (`23_p` instructions 89-94 and 261-266). The light count is the float at +0x1c and the lights follow from
 /// +0xa0 in the three-material shaders and +0x70 in the plain one, 32 bytes
 /// each. `Mesh_BuildDrawConstants` (0x1403040b0) writes all of them per
 /// draw, `shadowcolor` and `lightColor` from the draw's material: one map
@@ -654,10 +661,10 @@ fn floats<const N: usize>(bytes: &[u8], at: usize) -> Option<[f32; N]> {
 /// # Why it works
 ///
 /// With the surface's colour, these are all the constants of the game's
-/// formula for a lit map surface short of its normal map, specular and rim
+/// formula for a lit map surface short of its normal map and specular
 /// terms: `C = lerp(A, A * shadowcolor, d)` with `A = texture * COLOR0 *
 /// uColor[0] * lightColor` and `d` the larger of the falloff and the
-/// shadow. The fog and the light's direction are the same on every draw of
+/// shadow, plus the rim's light. The fog and the light's direction are the same on every draw of
 /// a frame, so one draw gives them: the first of the newest view, as the
 /// draws captured before the main pass's are the late passes of the frame
 /// before.
@@ -676,6 +683,7 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
             shade: [shade[0], shade[1], shade[2]],
             light: [light[0], light[1], light[2]],
             k: lightvec.map_or(2.0, |l| l[3]),
+            rim: if basic { [0.0, 0.0, 0.0, 1.0] } else { floats::<4>(ps, 0x60)? },
             family: pixel | (vertex & SCROLLS) | if shade[3] < 0.0 { UNSHADOWED } else { 0 },
         };
         let lights = if renew {

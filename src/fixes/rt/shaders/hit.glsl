@@ -131,13 +131,14 @@ struct Shaded {
 // keep by how far the surface turns from the light, or wholly where a ray
 // to the sun is blocked, on surfaces the game's shadow map darkens; with
 // the point lights' light on the texture's colour screened over the lit
-// colour and the shade lessened by their brightness; plus the vertices'
-// second colour; then the fog. Its alpha is the first texture's times the
+// colour and the shade lessened by their brightness; plus the rim light
+// of the three-material shaders and the vertices' second colour; then the
+// fog. Its alpha is the first texture's times the
 // vertices' and the tint's, which the game blends the surface over what is
 // behind it by; a leaf's is 1: the game draws a leaf whole where its alpha
 // passes the test, and the ray met it only where it is solid. The normal is
 // the vertices', placed by the matrix's own rows as the game places it, on
-// the winding's front side. No highlights, rim light or normal maps.
+// the winding's front side. No highlights or normal maps.
 // HIT_SHADED stays clear for the characters, a record with no material, no
 // kept vertices or no colour in the table, a family the water leaves out
 // (with `gated`), and the back of a one-sided surface: the game culls it,
@@ -201,9 +202,15 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     // shade off by its brightness.
     vec3 points = pointLight(f, records, p, n, from, met);
     shade *= clamp(1.0 - 0.75 * dot(points, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
-    points *= tex;
-    lit += points - lit * points;
-    vec3 colour = min(mix(lit, lit * unpackUnorm4x8(rec.shade).rgb, shade) + c1.rgb, 1.0);
+    vec3 by = tex * points;
+    lit += by - lit * by;
+    // The rim light of the three-material shaders, by how far the surface
+    // turns from the ray, in the light's colour screened with the point
+    // lights'; no shade darkens it. The tint stands for the light's colour.
+    // The base stays over 0: 0 to the power 0 is undefined.
+    vec3 rim = family == FAMILY_BASIC ? vec3(0.0)
+        : (tint + points - tint * points) * unpackUnorm4x8(rec.rim).rgb * pow(max(clamp(1.0 + dot(n, dir), 0.0, 1.0), 1.0e-6), rec.rimPower);
+    vec3 colour = min(mix(lit, lit * unpackUnorm4x8(rec.shade).rgb, shade) + rim + c1.rgb, 1.0);
     s.colour = fogged(f, colour, p.z, dot(f.height.xyz, p) + f.height.w, s.fog);
     s.flags |= HIT_SHADED;
     return s;

@@ -167,15 +167,19 @@ pub(super) struct Record {
     /// What the draw adds to the vertices' second colour or to their
     /// texture coordinates.
     add: [f32; 4],
+    /// Bytes 0 to 2: the colour of the light the surface's rim catches, 0
+    /// to 1 each. Then the exponent of how far it reaches in from the rim.
+    rim: u32,
+    rim_power: f32,
 }
 
-// SAFETY: the fields fill its 64 bytes.
+// SAFETY: the fields fill its 72 bytes.
 unsafe impl Plain for Record {}
 
 impl Record {
     /// The record of a static mesh with its kept `vertices` and `indices`,
     /// 0 for none: no textures, a tint of 1 and a white shadow colour,
-    /// nothing that shades it, the exponent 2, nothing added.
+    /// nothing that shades it, the exponent 2, nothing added, no rim light.
     fn solid(vertices: vk::DeviceAddress, indices: vk::DeviceAddress, one_sided: bool) -> Self {
         Self {
             vertices,
@@ -188,6 +192,8 @@ impl Record {
             shade: 0x00ff_ffff,
             bits: 0x200,
             add: [0.0; 4],
+            rim: 0,
+            rim_power: 1.0,
         }
     }
 
@@ -203,11 +209,13 @@ impl Record {
     fn shade_by(&mut self, m: &Material) {
         let part = |x: f32, most: f32, one: f32| (x.clamp(0.0, most) * one).round() as u32;
         let tint = |i: usize| part(m.tint[i] * m.light[i], 255.0 / TINT_ONE as f32, TINT_ONE as f32) << (8 * i);
-        let shade = |i: usize| part(m.shade[i], 1.0, 255.0) << (8 * i);
+        let shade_of = |c: &[f32]| (0..3).map(|i| part(c[i], 1.0, 255.0) << (8 * i)).sum::<u32>();
         self.tint = part(m.tint[3], 1.0, 255.0) << 24 | tint(0) | tint(1) | tint(2);
-        self.shade = u32::from(m.family) << 24 | shade(0) | shade(1) | shade(2);
+        self.shade = u32::from(m.family) << 24 | shade_of(&m.shade);
         self.bits = self.bits & !0xffff | part(m.k, 255.0, 256.0);
         self.add = m.add;
+        self.rim = shade_of(&m.rim);
+        self.rim_power = m.rim[3];
     }
 }
 
@@ -253,9 +261,9 @@ pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
 // view's push constants; and the 64-byte instances the instance buffers are
 // sized by. They hold the instance masks and the skinned index bit under their own names.
 const _: () = {
-    assert!(size_of::<Record>() == 64 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
+    assert!(size_of::<Record>() == 72 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
     assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
-    assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48);
+    assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48 && offset_of!(Record, rim) == 64 && offset_of!(Record, rim_power) == 68);
     assert!(offset_of!(Params, records) == 64 && offset_of!(Params, shading) == 72 && offset_of!(Params, show) == 80 && size_of::<Params>() == 84);
     assert!(offset_of!(Shading, fog) == 48 && offset_of!(Shading, height) == 144 && offset_of!(Shading, colours) == 160);
     assert!(offset_of!(Shading, light_count) == 168 && offset_of!(Shading, lights) == 176 && size_of::<Shading>() == 2224);

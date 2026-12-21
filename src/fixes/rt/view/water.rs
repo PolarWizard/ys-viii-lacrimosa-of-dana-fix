@@ -538,9 +538,12 @@ fn after_flush(ctx: &Context, first: bool) {
 /// colour, are summed, screened over the lit colour on the texture's own
 /// and take `0.75` of their brightness off the shade (`00_p` 173-217, `23_p`
 /// 212-260); a ray to each stands in for the shadows this mod's point
-/// light mask gives them on screen. Highlights, rim light, normal maps and
-/// the fog's volumes are left out. The mirrored ray
-/// then also goes on through the back of a one-sided surface, a second ray
+/// light mask gives them on screen. The `23_p` family's rim light,
+/// `rimcolor.rgb` times the light's colour screened with the point lights'
+/// sum, times `saturate(1 - N.V)` to the power `rimcolor.w` (`23_p` 89-94,
+/// 261-266), is added unshaded, with the ray's origin for the eye.
+/// Highlights, normal maps and the fog's volumes are left out. The mirrored
+/// ray then also goes on through the back of a one-sided surface, a second ray
 /// from that hit with back faces culled: the game's rasterizer culls that
 /// face, so a true mirror image shows what lies behind it. Such a ray
 /// counts only where the eye sees its start, as a miss does, since a start

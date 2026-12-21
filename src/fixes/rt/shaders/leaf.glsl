@@ -39,6 +39,10 @@ struct Leaf {
     // What the draw adds to the vertices' second colour, or to their
     // texture coordinates where SCROLLS is set.
     vec2 add[2];
+    // The colour of the light its rim catches, three bytes of 0 to 1, and
+    // the exponent of how far it reaches in from the rim.
+    uint rim;
+    float rimPower;
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
 
