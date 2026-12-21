@@ -547,13 +547,16 @@ fn after_flush(ctx: &Context, first: bool) {
 /// table holds each texture at one size, where the game's sampler takes a
 /// smaller level of a distant surface's, so the hit reads its textures over
 /// its ray's footprint, the mean of 4 x 4 places across it. The footprint is
-/// the ray's length from the eye times the angle between the rays of two
-/// pixels side by side: a pixel's own, plus twice what the ripples' tilt
-/// changes by from one pixel to the next, so rippled water, which scatters
-/// its rays, reads wider. Read at a point, a texture's detail finer than the
-/// rays lie apart flickers as the camera turns: looking down at the river
-/// of mp1131, a slow turn changes the shaded reflections by 2.45 levels a
-/// frame read at a point and by 2.12 read over the footprint. The mirrored
+/// how far the rays of two pixels side by side lie apart at the hit: a
+/// pixel's own angle times the ray's whole length from the eye, plus twice
+/// what the ripples' tilt changes by from one pixel to the next times the
+/// length from the water on, since the tilt parts the rays only at the
+/// mirror. Rippled water, which scatters its rays, so reads wider the
+/// farther behind it the surface lies, and the foot of a post or a bank in
+/// far water reads as fine as a pixel there. Read at a point, a texture's
+/// detail finer than the rays lie apart flickers as the camera turns:
+/// looking down at the river of mp1131, a turn of half a degree a frame
+/// changes the shaded reflections by 2.46 levels a frame. The mirrored
 /// ray then also goes on through the back of a one-sided surface, a second ray
 /// from that hit with back faces culled: the game's rasterizer culls that
 /// face, so a true mirror image shows what lies behind it. Such a ray
@@ -566,16 +569,17 @@ fn after_flush(ctx: &Context, first: bool) {
 /// the mirror by up to about a degree before the ray is cast, so the
 /// reflection breaks up as on rippled water, across silhouettes too; a flat
 /// mirror copies upright trunks and posts into sharp stripes over the moving
-/// water. That slope, between the pixels a 540th of the height either side,
-/// differs from each pixel to the next by what moves the ray 5 pixels at
+/// water. Under that turn of half a degree a frame the slope, between the
+/// pixels a 540th of the height either side, differs from one frame to the
+/// next at the same place in the scene by what moves the ray 5 pixels at
 /// 7680x2160, on a tilt that moves it 27. The screen's colour of a hit is as
 /// coarse as the screen and bears that; a shaded hit's is as fine as its
 /// texture and its leaves' outlines, and shimmers under a turning camera.
 /// While [`SHADE_HITS`] is on, the slope is read between ends twice as far
 /// apart as the mean of three rows: two thirds of the tilt, changing half as
-/// much. Looking down at the river of mp1131, a slow turn then changes the
-/// shaded reflections by 1.57 levels a frame, where the water without them
-/// changes by 1.51.
+/// much. With that and the footprint, the same turn changes the shaded
+/// reflections by 1.63 levels a frame, where the same water changes by 1.52
+/// with its hits unshaded.
 ///
 /// A ray that hits nothing takes the sky where its direction projects on
 /// screen. The far scenery (the hills, a lone tree out at sea) is not in the

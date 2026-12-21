@@ -316,20 +316,21 @@ void main() {
                     bool shades = SHADES && shading != uvec2(0u) && records != uvec2(0u);
                     vec2 slope;
                     // How far apart, in radians, the rays of two pixels side
-                    // by side leave the mirror, for a shaded hit's footprint:
-                    // a pixel's own angle, plus twice the tilt's change from
-                    // one pixel to the next, which is the slope's, read as
-                    // how far the colour at the pixel lies off the mean of
-                    // the slope's two ends. Rippled water so reads a hit's
+                    // by side lie, for a shaded hit's footprint: `pixel`
+                    // from the eye, a pixel's own angle, and `scatter` more
+                    // from the mirror on, twice the tilt's change from one
+                    // pixel to the next, which is the slope's, read as how
+                    // far the colour at the pixel lies off the mean of the
+                    // slope's two ends. Rippled water so reads a hit's
                     // textures over what its pixels' rays scatter across.
-                    float spread = 0.0;
+                    float pixel = 0.0, scatter = 0.0;
                     if (shades) {
                         // A hit's own colour is as fine as its texture and
                         // its leaves' outlines, where the screen's is as
-                        // coarse as the screen. The slope between two pixels
-                        // changes from each pixel to the next by what throws
-                        // the ray many pixels aside, and such a reflection
-                        // shimmers under a moving camera. Read between ends
+                        // coarse as the screen. Under a turning camera the
+                        // slope between two pixels changes from one frame
+                        // to the next by what throws the ray pixels aside,
+                        // and such a reflection shimmers. Read between ends
                         // twice as far apart, as the mean of three rows, the
                         // slope keeps the ripples' shape and changes less.
                         slope = vec2(0.0);
@@ -342,7 +343,8 @@ void main() {
                                 ends = high + low;
                             }
                         }
-                        spread = 2.0 / (proj[1][1] * float(size.y)) + 0.1 * length(ends - 2.0 * dot(c.rgb, vec3(0.299, 0.587, 0.114))) / float(reach);
+                        pixel = 2.0 / (proj[1][1] * float(size.y));
+                        scatter = 0.1 * length(ends - 2.0 * dot(c.rgb, vec3(0.299, 0.587, 0.114))) / float(reach);
                     } else {
                         slope = vec2(luma(px + ivec2(reach, 0), size) - luma(px - ivec2(reach, 0), size),
                                      luma(px + ivec2(0, reach), size) - luma(px - ivec2(0, reach), size));
@@ -451,7 +453,7 @@ void main() {
                             Shaded surface = shadeHit(records, shading, rayQueryGetIntersectionInstanceCustomIndexEXT(s, true),
                                 rayQueryGetIntersectionPrimitiveIndexEXT(s, true), rayQueryGetIntersectionBarycentricsEXT(s, true),
                                 rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true,
-                                (t + rayQueryGetIntersectionTEXT(s, true)) * spread);
+                                t * pixel + rayQueryGetIntersectionTEXT(s, true) * (pixel + scatter));
                             if ((surface.flags & HIT_SHADED) != 0u) {
                                 if (COUNT && onScreen < 0.999) atomicAdd(counts[4], 1u);
                                 // A surface the game blends over what is
