@@ -26,7 +26,7 @@
 - Campfires, torches and lamps cast shadows of the map, its foliage and the characters; the game gives them none
 - Water reflects the sea and the sky beyond a zone's own water
 - Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU the game draws its own
-- The traced sun shadows need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
+- The traced sun shadows, and the point-light shadows on characters, need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
 
 ### Frame rate and performance
 - Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS

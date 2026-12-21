@@ -47,7 +47,8 @@ enable = false
 # map's terrain and buildings cast them even with UseMapShadow=false there
 # water_reflections - traced reflections of the scene on water
 # point_light_shadows - traced shadows from fires, torches and lamps, which
-# cast none in the game
+# cast none in the game. Characters receive them only with the game's shadow
+# casters on
 # Ray tracing needs DXVK (d3d11.dll and dxgi.dll, included) and a GPU whose
 # Vulkan driver offers ray queries. Without them the game draws its own
 # effects.
