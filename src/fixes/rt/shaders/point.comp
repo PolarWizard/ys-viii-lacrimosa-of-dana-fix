@@ -1182,7 +1182,10 @@ uvec4 leafTexel(ivec2 px, float depth, int record) {
     if (record >= 0) {
         header(record, px, seen | LEAF, 0u, t, n);
     }
-    uint bits = shade(eye.xyz + dir * t, t, seen | LEAF, n, noiseAt(px), record, 0xffffu, false);
+    // Not the sun: no draw reads a leaf's bit of its slot, the foliage's
+    // draws only their point lights' slots, which are never the sun's.
+    uint want = (info.z & SUN) != 0u ? 0xffffu & ~(1u << SUN_SLOT) : 0xffffu;
+    uint bits = shade(eye.xyz + dir * t, t, seen | LEAF, n, noiseAt(px), record, want, false);
     return uvec4(bits, floatBitsToUint(t * ahead), floatBitsToUint(abs(dot(dir, n)) / ahead), 1u);
 }
 
