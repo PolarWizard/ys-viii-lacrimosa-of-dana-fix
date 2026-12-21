@@ -1347,7 +1347,7 @@ pub(super) fn settle_done() {
 }
 
 /// Frees the mask's view and the lights' buffers, after an error of the
-/// tracer's; the GPU must be done with every pass.
+/// tracer's or the pass's; the GPU must be done with every pass.
 // shortcut: the pipelines, pool, layouts, fences and query pool are not freed, a one-off leak after an error.
 pub(super) unsafe fn release() {
     let masker = MASKER.with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.take()));
@@ -2013,9 +2013,18 @@ fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
     blockers
 }
 
-/// Logs an error of the mask pass and switches the point lights, and the sun
-/// on their path, off.
+/// Logs an error of the mask pass, switches the point lights, and the sun
+/// on their path, off and frees both masks once their passes are done.
+/// Called between draws, with neither masker borrowed and nothing of theirs
+/// bound; a later switch back on makes them again.
 pub(super) fn fail(e: &str) {
     log_error(&format!("rt: point-light and sun shadows off: {e}"));
     off();
+    // A pass that cannot be waited for may still use them, so they stay.
+    if settle_all().is_ok() && super::shadow::settle_all().is_ok() {
+        unsafe {
+            release();
+            super::shadow::release();
+        }
+    }
 }
