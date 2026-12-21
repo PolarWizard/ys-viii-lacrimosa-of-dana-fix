@@ -348,7 +348,7 @@ unsafe fn copies_vertex(r: usize, index: i32) -> bool {
 }
 
 /// The copies of the vertex and pixel shader cb0s bound on `context`.
-fn bound_copies(context: &ID3D11DeviceContext1) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(super) fn bound_copies(context: &ID3D11DeviceContext1) -> Option<(Vec<u8>, Vec<u8>)> {
     let (mut vs, mut vs_first, mut vs_num) = (None, 0u32, 0u32);
     unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut vs), Some(&mut vs_first), Some(&mut vs_num)) };
     let (mut ps, mut ps_first, mut ps_num) = (None, 0u32, 0u32);
@@ -1330,7 +1330,7 @@ pub(super) fn install(module: &ModuleInfo) {
         }
         // First, while the game's cb0s are bound: the swap below binds copies.
         if super::point::on()
-            && let Err(e) = unsafe { super::point::before_draw(ctx.rbx as usize, ctx.rsi as usize, bound_copies) }
+            && let Err(e) = unsafe { super::point::before_draw(ctx.rbx as usize, ctx.rsi as usize) }
         {
             super::point::fail(&e);
         }

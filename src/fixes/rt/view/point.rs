@@ -1359,7 +1359,7 @@ unsafe fn patched_shader(r: usize, index: i32, context: &ID3D11DeviceContext1) -
 /// Before a replayed draw of renderer `r`: binds the patched copy of a
 /// patched shader and the mask, tracing the mask first where the frame's
 /// camera has none.
-pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&ID3D11DeviceContext1) -> Option<(Vec<u8>, Vec<u8>)>) -> Res<()> {
+pub(super) unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
     unsafe {
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return Ok(()) };
@@ -1386,7 +1386,7 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
         let sun_inputs = |vs: &[u8], ps: &[u8]| if receiver { super::shadow::sun_inputs(context, vs, ps) } else { None };
         // A sun receiver the point lights do not patch traces the sun.
         let Some((patched, at)) = patched else {
-            if let Some((vs, ps)) = copies(context).filter(|(vs, _)| vs.len() >= 192)
+            if let Some((vs, ps)) = super::shadow::bound_copies(context).filter(|(vs, _)| vs.len() >= 192)
                 && let Some(inputs) = sun_inputs(&vs, &ps)
             {
                 let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
@@ -1395,7 +1395,7 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             return Ok(());
         };
         let vanilla = || WINDOW.with(|w| w.borrow_mut().vanilla += 1);
-        let Some((vs, ps)) = copies(context).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= at) else {
+        let Some((vs, ps)) = super::shadow::bound_copies(context).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= at) else {
             vanilla();
             return Ok(());
         };
