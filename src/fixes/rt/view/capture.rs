@@ -68,12 +68,10 @@ pub(super) const WATER_SHADES: u8 = 0x80;
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
 type Matrices = [f32; 48];
-/// The 96 bytes after them, cb0 +0xc0 to +0x120, which hold `uColor[0..1]`:
-/// at their start in the `r` vertex shaders, whose cb0 has three matrices,
-/// and at +0x100 in the others, whose cb0 has four.
-type Tail = [f32; 24];
-/// What is copied of a cb0: the tail only while rays' hits are shaded, and
-/// where the recorded constants reach its end.
+/// `uColor[0..1]` of a model vertex shader's cb0 ([`tint_at`]).
+type Tail = [f32; 8];
+/// What is copied of a cb0: the tail only while rays' hits are shaded, for
+/// the vertex shaders of [`TINTED`].
 type Constants = (Matrices, Option<Tail>);
 
 /// A mesh, by its vertex and index buffers and index count.
@@ -230,8 +228,8 @@ pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: us
         check_mapped_read(&matrices, base + first as usize * 16);
         #[cfg(feature = "autotest")]
         let started = std::time::Instant::now();
-        let tail = (hits_shaded() && size as usize >= size_of::<Matrices>() + size_of::<Tail>())
-            .then(|| read_mapped::<Tail>(base + first as usize * 16 + size_of::<Matrices>()));
+        let tail = if hits_shaded() { tint_at(ctx.rcx as usize) } else { None };
+        let tail = tail.filter(|at| size as usize >= at + size_of::<Tail>()).map(|at| read_mapped::<Tail>(base + first as usize * 16 + at));
         #[cfg(feature = "autotest")]
         mats::tail(tail.is_some(), started);
         let mut constants = lock(&CONSTANTS);
@@ -398,6 +396,29 @@ pub(super) unsafe fn bound_shader(r: usize) -> i32 {
 /// The file name of the vertex shader at `index` of the game's shader table.
 pub(super) unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
     unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index * 0x48) }
+}
+
+/// Where the cb0 of the vertex shader the draw being recorded binds holds
+/// `uColor[0..1]`, in bytes: after the three matrices of an `r` variant's
+/// cb0, or the four of another's. None for a shader of no family in
+/// [`TINTED`]. The draw's program slot is at `R+0x1ee8`, and each slot's
+/// vertex shader index at `R+0x1f58`, 0x20 bytes a slot.
+unsafe fn tint_at(r: usize) -> Option<usize> {
+    /// Per entry of the shader table: 0 not seen yet, 1 none, else the
+    /// offset in matrices.
+    static AT: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
+    let program = usize::try_from(unsafe { read::<i32>(r + 0x1ee8) }).ok()?;
+    let index = usize::try_from(unsafe { read::<i32>(r + 0x1f58 + program * 0x20) }).ok()?;
+    let seen = AT.get(index)?;
+    let mut at = seen.load(Relaxed);
+    if at == 0 {
+        let name = unsafe { shader_name(r, index) };
+        let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
+        let variant = &name[digits.len()..name.iter().position(|&c| c == b'_').unwrap_or(digits.len())];
+        at = if !TINTED.contains(&digits) { 1 } else if variant.contains(&b'r') { 3 } else { 4 };
+        seen.store(at, Relaxed);
+    }
+    (at != 1).then_some(at as usize * 64)
 }
 
 /// The instance stream the replayed draw reads, as its vertex buffer and
@@ -626,7 +647,6 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
     let (family, r_ps) = unsafe { ps_family(r) }.ok_or(Unshaded::Pixel)?;
     let tail = tail.ok_or(Unshaded::Tail)?;
     let (plain, basic) = (!letters.contains(&b'r'), family == 1);
-    let colours = if plain { 16 } else { 0 };
     let shaded = HIT_SHADED.iter().any(|n| n.strip_suffix(b"r").map_or((*n, false), |d| (d, true)) == (PS_FAMILIES[family as usize - 1], r_ps));
     let mut flags = if r_ps { UNSHADOWED | R_PS } else { 0 };
     flags |= if letters.contains(&b'u') { SCROLLS } else { 0 } | if shaded { WATER_SHADES } else { 0 };
@@ -635,8 +655,8 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
         let [shade, light] = [floats::<4>(ps, 0x20)?, floats::<4>(ps, 0x40)?];
         let lightvec = if basic { None } else { Some(floats::<4>(ps, 0x70)?) };
         let material = Material {
-            tint: tail[colours..colours + 4].try_into().unwrap(),
-            add: tail[colours + 4..colours + 8].try_into().unwrap(),
+            tint: tail[..4].try_into().unwrap(),
+            add: tail[4..].try_into().unwrap(),
             shade: [shade[0], shade[1], shade[2]],
             light: [light[0], light[1], light[2]],
             k: lightvec.map_or(2.0, |l| l[3]),
@@ -1021,7 +1041,7 @@ pub(crate) mod mats {
         /// Tint, add, shade, light and exponent, as bits, and the family byte.
         materials: HashMap<(String, [u32; 15], u8), u32>,
         /// Components of tint times light the record clips, of the tint
-        /// outside 0 to 1, and exponents outside 0 to 64.
+        /// outside 0 to 1 by over a thousandth, and exponents outside 0 to 64.
         clipped: [u32; 3],
         fogs: HashSet<[u32; 24]>,
     }
@@ -1106,7 +1126,7 @@ pub(crate) mod mats {
                     let values: Vec<u32> = k.tint.iter().chain(&k.add).chain(&k.shade).chain(&k.light).chain([&k.k]).map(|x| x.to_bits()).collect();
                     *m.materials.entry((family.clone(), values.try_into().unwrap(), k.family)).or_default() += 1;
                     m.clipped[0] += (0..3).filter(|&i| !(0.0..=255.0 / 128.0).contains(&(k.tint[i] * k.light[i]))).count() as u32;
-                    m.clipped[1] += k.tint.iter().filter(|x| !(0.0..=1.0).contains(*x)).count() as u32;
+                    m.clipped[1] += k.tint.iter().filter(|x| !(-0.001..=1.001).contains(*x)).count() as u32;
                     m.clipped[2] += u32::from(!(k.k > 0.0 && k.k <= 64.0));
                 }
                 Some(Err(why)) => shaded[1 + why as usize] += 1,
