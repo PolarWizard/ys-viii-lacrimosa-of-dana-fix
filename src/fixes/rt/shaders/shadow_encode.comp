@@ -28,15 +28,24 @@
 // texels, all in its own four rows, weighted 1 1 1 1 in the first and last
 // row and 1 2 2 1 in the middle two. No other pixel row reads them, so each
 // pixel row's band is written on its own. Across, a pixel reads four
-// columns: an outer and an inner one of each parity. The encode turns
-// the visibility into a level, the lit taps out of 20, and writes it as a
-// pair of lit-row sets, one per column parity, whose taps as an outer plus
-// an inner column add up to the level. Where the level is the same across
-// a pixel's four columns, the pixel reads exactly it, with no pattern;
-// where it changes, the error alternates from pixel to pixel. No pair adds
-// up to 1 or 19, which go to the level next to them, so the mask carries 19
-// levels: 0 to 20 twentieths without 1 and 19. The parity
-// flips from one pixel row to the next.
+// columns: an outer and an inner one of each parity, and a column's share
+// of a pixel's 20 taps is 4 times its visibility as an outer one and 6
+// times as an inner one. The encode turns the visibility into a level, the
+// lit taps out of 20. A column whose level is also that of the column on
+// each side of it writes its level's pair of lit-row sets, one per column
+// parity, whose taps as an outer plus an inner column add up to the level:
+// where the level is the same across a pixel's four columns, the pixel
+// reads exactly it, with no pattern. No pair adds up to 1 or 19, which go
+// to the level next to them, so the mask carries 19 levels there: 0 to 20
+// twentieths without 1 and 19. The parity flips from one pixel row to the
+// next. Each set of a pair misses its column's own shares, by up to 0.6 of
+// a tap and the two in opposite senses, so among columns of differing
+// levels a pixel would read an error whose sign goes with the parity of
+// its column and row: at every edge of a shadow, and turned over wherever
+// the view moves the edge by one pixel. So any other column writes one
+// set whatever its parity, the set whose taps as an outer and as an inner
+// column lie nearest its shares: what error a pixel then reads stays with
+// the edge as it moves.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, r8) uniform writeonly image2D mask;
 // The point lights' mask, a texel per pixel of the target, whose slot 14
@@ -61,6 +70,27 @@ const float RANKS[8] = float[](0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0);
 const uint SETS[21] = uint[](
     0x00u, 0x00u, 0x10u, 0x20u, 0x11u, 0x21u, 0x22u, 0x92u, 0x99u, 0x93u, 0x33u,
     0x63u, 0x66u, 0xb6u, 0xbbu, 0xb7u, 0x77u, 0xfbu, 0xf7u, 0xffu, 0xffu);
+
+// The level of a column whose two pixels' visibilities add up to the index,
+// in fifteenths: two thirds of it, rounded, 1 and 19 going to the level
+// next to them on its side.
+const uint LEVELS[31] = uint[](
+    0u, 0u, 2u, 2u, 3u, 3u, 4u, 5u, 5u, 6u, 7u, 7u, 8u, 9u, 9u, 10u,
+    11u, 11u, 12u, 13u, 13u, 14u, 15u, 15u, 16u, 17u, 17u, 18u, 18u, 20u, 20u);
+
+// By the same index, the one set of lit rows whose taps as an outer column
+// (a tap for each row) and as an inner one (two for rows 1 and 2) are
+// nearest 4 and 6 times the column's visibility, by the squares of both
+// (of two as near, no row or every row).
+const uint NEAREST[31] = uint[](
+    0x0u, 0x0u, 0x0u, 0x0u, 0x1u, 0x1u, 0x1u, 0x1u, 0x2u, 0x2u, 0x2u, 0x2u, 0x9u, 0x3u, 0x3u, 0x3u,
+    0x3u, 0x3u, 0x6u, 0xbu, 0xbu, 0xbu, 0xbu, 0x7u, 0x7u, 0x7u, 0x7u, 0xfu, 0xfu, 0xfu, 0xfu);
+
+// The sun's slot of pixel p of the target, in fifteenths, a pixel off the
+// target taking the target's edge.
+uint slotAt(ivec2 p) {
+    return (imageLoad(sun, clamp(p, ivec2(0), ivec2(target) - 1)).y >> 24u) & 15u;
+}
 
 // The sun's visibility at a point of the target, in its pixels. A point in
 // the padding takes the target's edge: the first and last pixel columns
@@ -101,19 +131,24 @@ void main() {
         return;
     }
     // The column's centre in the target's pixels, whose centres are at
-    // k + 0.5; down, the boundary between the two pixel rows that read a
-    // one-row texel, or the centre of the pixel row that reads a band.
-    float v = sunAt(vec2(at - pad) + vec2(0.0, rows == 4 ? 0.5 : 0.0));
+    // k + 0.5: the boundary between two pixels across; down, the boundary
+    // between the two pixel rows that read a one-row texel, or the centre
+    // of the pixel row that reads a band.
     uint lit;
     if (rows == 1) {
-        lit = v > (RANKS[(at.y & 1) * 4 + (at.x & 3)] + 0.5) / 8.0 ? 1u : 0u;
+        lit = sunAt(vec2(at - pad)) > (RANKS[(at.y & 1) * 4 + (at.x & 3)] + 0.5) / 8.0 ? 1u : 0u;
     } else {
-        float taps = 20.0 * v;
-        int level = int(round(taps));
-        if (level == 1 || level == 19) {
-            level += taps < float(level) ? -1 : 1;
+        // The band's pixel row, from two pixels before the column to the
+        // one after it: each pair of neighbours is a column's two pixels,
+        // the middle pair this column's.
+        uint q[4];
+        for (int k = 0; k < 4; k++) {
+            q[k] = slotAt(at - pad + ivec2(k - 2, 0));
         }
-        lit = SETS[level] >> (((at.x + at.y) & 1) * 4);
+        uint own = q[1] + q[2];
+        uint level = LEVELS[own];
+        bool even = LEVELS[q[0] + q[1]] == level && LEVELS[q[2] + q[3]] == level;
+        lit = even ? SETS[level] >> (((at.x + at.y) & 1) * 4) : NEAREST[own];
     }
     for (int k = 0; k < rows; k++) {
         imageStore(mask, ivec2(at.x, at.y * rows + k), vec4(float((lit >> k) & 1u)));

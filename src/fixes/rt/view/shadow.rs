@@ -1301,13 +1301,29 @@ pub fn after_main_pass(renderer: usize) {
 /// in the middle two. The encode pass reads the sun's visibility from the
 /// point lights' mask, bilinear between the four pixels round each texel
 /// column, and writes each pixel row's four rows on their own: the
-/// visibility as a level, the lit taps out of 20, by a pair of
-/// lit-row sets for the two column parities whose taps add up to it. A pixel
-/// reads an outer and an inner column of each parity, so where the level
-/// holds across its four columns it reads exactly that level, and where the
-/// level changes the error alternates from pixel to pixel. No pair adds up
-/// to 1 or 19, which go to the level next to them: penumbrae are ramps of 19
-/// levels with no pattern at the scale of a few pixels. With one row per
+/// visibility as a level, the lit taps out of 20. A column whose level is
+/// also that of the column on each side of it writes its level's pair of
+/// lit-row sets, one for each column parity, whose taps add up to the level.
+/// A pixel reads an outer and an inner column of each parity, so where the
+/// level holds across its four columns it reads exactly that level. No pair
+/// adds up to 1 or 19, which go to the level next to them: penumbrae are
+/// ramps of 19 levels with no pattern at the scale of a few pixels. Each set
+/// of a pair misses its column's own share of the taps, the two in opposite
+/// senses, so among columns of differing levels a pixel would read an error
+/// whose sign goes with the parity of its column and row, at every edge of
+/// a shadow, and one pixel of camera motion would turn it over at every
+/// point of the scene. So a column whose neighbour's level differs writes
+/// one set whatever its parity, the set whose taps as an outer and as an
+/// inner column are nearest its shares, and the error a pixel reads there
+/// stays with the edge. On a sunlit grass slope under trees (mp1131), in a
+/// frozen pan of half a pixel a frame, the shadow's change at its edges
+/// between frames a pixel apart is 3.2 levels (25 % of edge pixels over 4)
+/// against 4.5 (37 %) with the pairs in every column, and 3.0 against 2.9 in
+/// a pan of two pixels a frame, which keeps every point's parity; a still
+/// view changes by more than 8 levels at 0.08 % of its pixels. Without the
+/// pairs anywhere it is 2.9, but a penumbra tens of pixels wide (under a
+/// sun of 1 degree's radius) then shows as bands of the nine levels one set
+/// gives. With one row per
 /// pixel row, for a target over six times as wide as tall or over 3686
 /// pixels tall, a pixel's centre lies between two texel rows and the
 /// diagonal gathers the mask's height over its width of a row above and

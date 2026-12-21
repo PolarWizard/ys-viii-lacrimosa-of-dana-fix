@@ -185,8 +185,8 @@
 //! whichever way the block grid falls on it, where one ray per block meets
 //! it or not as the view turns. On a sunlit grass slope under trees
 //! (mp1131), in a frozen pan of half a pixel a frame, the shadow's change
-//! at its edges between frames a pixel apart is 4.4 levels (36 % of edge
-//! pixels over 4) against 6.5 (42 %) tracing only the pixels toward a
+//! at its edges between frames a pixel apart is 3.2 levels (25 % of edge
+//! pixels over 4) against 6.3 (40 %) tracing only the pixels toward a
 //! differing block where the filter is under 1.5 pixels, and 3.4 for the
 //! game's shadow map; a still view changes by more than 8 levels at 0.42 %
 //! of its pixels, for 0.24 to 0.29 ms more at 7680 x 2160. A block's pixels
