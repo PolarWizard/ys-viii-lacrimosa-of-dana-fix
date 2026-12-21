@@ -1156,7 +1156,8 @@ fn poll_key() -> bool {
 
 /// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
 /// polls the developer key, publishes the tallies and lets the next frame
-/// write its mask; with the traced shadows off, lets go of the characters.
+/// write its mask; with the sun shadows and the point lights both off, lets
+/// go of the characters, which the point lights' late passes trace too.
 pub fn after_main_pass(renderer: usize) {
     #[cfg(feature = "dev-keys")]
     let switched = poll_key();
@@ -1193,7 +1194,7 @@ pub fn after_main_pass(renderer: usize) {
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         (w.camera, w.matrix, w.target) = (None, None, None);
     });
-    if !on() {
+    if !on() && !super::point::on() {
         release_characters();
     }
 }
