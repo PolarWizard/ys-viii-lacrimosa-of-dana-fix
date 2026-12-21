@@ -945,12 +945,22 @@ impl Masker {
             self.settle(0)?;
             self.settle(1)?;
             let mask = self.mask.as_mut().unwrap();
-            for k in 0..PARTS.len() {
-                let g = PARTS[k].0;
-                if change[g] {
-                    let old = std::mem::replace(&mut mask.parts[k], part(&self.device, device, k, !mask.whole[g], size)?);
-                    unsafe { self.device.destroy_image_view(old.view, None) };
+            // All made before any goes, so an error leaves the images and `whole` in step.
+            let mut made = Vec::new();
+            for k in (0..PARTS.len()).filter(|&k| change[PARTS[k].0]) {
+                match part(&self.device, device, k, !mask.whole[PARTS[k].0], size) {
+                    Ok(new) => made.push((k, new)),
+                    Err(e) => {
+                        for (_, new) in made {
+                            unsafe { self.device.destroy_image_view(new.view, None) };
+                        }
+                        return Err(e);
+                    }
                 }
+            }
+            for (k, new) in made {
+                let old = std::mem::replace(&mut mask.parts[k], new);
+                unsafe { self.device.destroy_image_view(old.view, None) };
             }
             for g in 0..4 {
                 mask.whole[g] ^= change[g];
