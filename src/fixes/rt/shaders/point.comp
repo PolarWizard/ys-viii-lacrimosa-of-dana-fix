@@ -257,8 +257,10 @@ const uint NONE = 0xffffffffu;
 const uint PASSES = 4u;
 // The flags: the grid's records are written; for the harness, only the
 // eye's rays are traced, every ray finds its nearest blocker, and REFINE
-// casts the eye's ray for every pixel it traces, and TRACE for every texel
-// (set through the harness's sixth tuning value).
+// casts the eye's ray for every pixel it traces (set through the harness's
+// sixth tuning value); TRACE casts it for every texel (set for the lower
+// targets, where an object can be narrower than the samples' spacing, and
+// through that value).
 const uint RECORDS = 1u << 8u;
 const uint EYE_ONLY = 1u << 9u;
 const uint NEAREST = 1u << 10u;

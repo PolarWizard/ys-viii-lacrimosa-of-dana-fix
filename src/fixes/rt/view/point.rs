@@ -110,7 +110,8 @@
 //! that plane, or a character its ray meets before the plane (a blade or a
 //! far limb is narrower than the samples' spacing, and a character's draw
 //! reads its texel whatever surface the texel holds); elsewhere, at creases
-//! and silhouettes, its own eye ray finds it. Without the character ray, at Castaway Village at night this saves 0.73 ms of the mask's GPU
+//! and silhouettes, and everywhere in a target of 1440 lines or fewer,
+//! its own eye ray finds it. Without the character ray, at Castaway Village at night this saves 0.73 ms of the mask's GPU
 //! time at 7680 x 2160 (RTX 5090) against an eye ray per block, and about
 //! 550 pixels change by more than 8 levels, fewer than between
 //! two shots of the game's own picture (about 800). From each block's
@@ -396,6 +397,16 @@ const TWO_PASSES: u32 = 1 << 20;
 /// The harness's flag (bit 21 of the sixth tuning value) that has the
 /// foliage read its texel of its mask, not bilinear among the four round it.
 const NEAREST: u32 = 1 << 21;
+/// `point.comp`'s flag for TRACE to cast the eye's ray for every texel.
+const EYE_TEXELS: u32 = 1 << 12;
+/// The tallest target that sets `EYE_TEXELS`. The four samples a texel's
+/// plane is taken from stand 4 pixels apart, so a static object 2 or 3
+/// pixels wide (a rail, a pole, a rope) can lie between two columns of
+/// them, and its texels then hold the surface behind it; a texel's own ray
+/// meets whatever covers its centre. That width is a far smaller object at
+/// 2160 lines than at 1080, and the rays the planes save grow with the
+/// target's area, so the lower targets give them up.
+const EYE_TEXELS_BELOW: u32 = 1440;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
@@ -1559,7 +1570,7 @@ unsafe fn ensure_written(
                 info: [
                     target.0,
                     target.1,
-                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if leafy { 0 } else { NO_LEAVES } | if toward.is_some() { SUN_FLAG } else { 0 },
+                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
                     lights.len() as u32,
                 ],
                 lights: [0; 2],
