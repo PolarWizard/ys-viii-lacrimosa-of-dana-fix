@@ -795,6 +795,12 @@ const _: () = assert!(1 << glsl_uint(POINT_COMP, "EYE_TEXELS = 1u << ") == EYE_T
 #[cfg(feature = "autotest")]
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "RECORDS = 1u << ") == RECORDS_FLAG);
 const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
+// The sun's distance, and the `Lights` members after `slots`, whose sizes
+// `POSED`, `SHADOW` and `LIGHTS_BYTES` add: `glsl_uint` stops the build
+// where a key is missing.
+const _: () = assert!(glsl_uint(POINT_COMP, "SUN_FAR = 1.0e") == 4 && SUN_FAR == 1.0e4);
+const _: (u32, u32, u32, u32) =
+    (glsl_uint(POINT_COMP, "vec4 pixels;"), glsl_uint(POINT_COMP, "uvec4 posed;"), glsl_uint(POINT_COMP, "mat4 toShadow;"), glsl_uint(POINT_COMP, "vec4 sunMap;"));
 
 /// A pixel shader table entry's bytecode address and, if it is one of
 /// [`PATCHED`], its patched copy and where its cb0's lights start.
