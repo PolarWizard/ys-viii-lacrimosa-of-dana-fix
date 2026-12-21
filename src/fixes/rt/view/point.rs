@@ -1755,8 +1755,9 @@ fn poll_keys() {
 }
 
 /// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
-/// polls the developer keys, logs the tallies once a summary period and
-/// lets the next frame trace its mask.
+/// polls the developer keys, logs the tallies once a summary period, lets
+/// the next frame trace its mask and, after a frame that traced none, makes
+/// the groups of [`PARTS`] no pass took for [`KEEP`] frames a texel.
 pub fn after_main_pass(renderer: usize) {
     #[cfg(feature = "dev-keys")]
     poll_keys();
@@ -1764,7 +1765,7 @@ pub fn after_main_pass(renderer: usize) {
     if let Some(taken) = MASKER.with(|m| m.borrow_mut().as_mut().and_then(|m| m.taken.take())) {
         log_taken(renderer, &taken);
     }
-    WINDOW.with(|w| {
+    let passes = WINDOW.with(|w| {
         let w = &mut *w.borrow_mut();
         if on() && w.logged.is_none_or(|t| t.elapsed() >= SUMMARY_PERIOD) {
             // A summary period in, with shaders drawn and none of them one
@@ -1805,6 +1806,7 @@ pub fn after_main_pass(renderer: usize) {
                 stages[6]
             ));
         }
+        let passes = w.passes;
         (w.swapped, w.foliage, w.characters, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, 0, Duration::ZERO);
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
         // A main pass none of whose receivers gave sun inputs (the shadow
@@ -1814,6 +1816,7 @@ pub fn after_main_pass(renderer: usize) {
         }
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
+        passes
     });
     // Off, the shadow pass's draws and the characters the last passes traced
     // would hold the game's buffers: let go of the draws now and of the
@@ -1832,6 +1835,20 @@ pub fn after_main_pass(renderer: usize) {
                 unsafe { mask.destroy(&masker.device) };
             }
         });
+    } else if passes == 0 {
+        // Only a pass makes a group a texel again, and a frame whose light
+        // lists hold no light that takes a slot, without sun inputs, runs none.
+        let shrunk = MASKER.with(|m| {
+            let Ok(mut m) = m.try_borrow_mut() else { return Ok(()) };
+            let Some(masker) = m.as_mut() else { return Ok(()) };
+            let Some(mask) = &masker.mask else { return Ok(()) };
+            let size = mask.size;
+            let device = unsafe { mask.image.texture.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
+            masker.ensure_mask(&device, size, [false; 4], unsafe { read::<u32>(renderer + PRESENTS) })
+        });
+        if let Err(e) = shrunk {
+            fail(&e);
+        }
     }
 }
 
