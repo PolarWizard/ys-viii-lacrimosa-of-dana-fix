@@ -860,7 +860,7 @@ fn execute(line: &str, shots: &Path) {
             }),
         },
         "shsoft" => match args.first().and_then(|x| x.parse::<f32>().ok()) {
-            Some(radius) => super::rt::view::shadow::TEST_SOFT.store(radius.to_bits(), Relaxed),
+            Some(radius) => super::rt::view::shadow::TEST_SUN_RADIUS.store(radius.to_bits(), Relaxed),
             None => log_error("autotest: shsoft <sun radius in degrees>"),
         },
         "shrows" => super::rt::view::shadow::TEST_ONE_ROW.store(arg(0, 4) == 1, Relaxed),

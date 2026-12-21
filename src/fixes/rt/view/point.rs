@@ -213,7 +213,7 @@
 //! keeps 1.0 whatever leaf or surface the texel holds (in mode 3 slot 15
 //! holds 0, which the texel's depth moves toward 1). Its
 //! penumbra is spread as the lights' are, from the disc's angular radius
-//! (`POINT_SUN_RADIUS` there): a deviation of half its tangent times the
+//! (`SUN_RADIUS` there): a deviation of half its tangent times the
 //! blocker's distance. Each traced texel also takes the sun's share of the game's
 //! shadow map, read as the receivers read it, by that receiver's shadow
 //! map, matrix and filter value: the whole answer on such a grazing facet,

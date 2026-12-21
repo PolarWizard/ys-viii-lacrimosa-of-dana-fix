@@ -120,9 +120,9 @@ pub static LAST_SHADOW_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_SHADOW_GPU_US: AtomicU32 = AtomicU32::new(0);
 /// For the test harness, the sun's angular radius in degrees (f32 bits)
-/// used in place of `POINT_SUN_RADIUS`, 0 included; NaN keeps it.
+/// used in place of `SUN_RADIUS`, 0 included; NaN keeps it.
 #[cfg(feature = "autotest")]
-pub static TEST_SOFT: AtomicU32 = AtomicU32::new(u32::MAX);
+pub static TEST_SUN_RADIUS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// For the test harness, whether the mask keeps one texel row per pixel row
 /// at any size.
@@ -164,14 +164,13 @@ fn characters() -> bool {
     true
 }
 
-/// The sun's angular radius in degrees: `POINT_SUN_RADIUS`, or the
-/// harness's.
+/// The sun's angular radius in degrees: `SUN_RADIUS`, or the harness's.
 fn sun_radius() -> f64 {
     #[cfg(feature = "autotest")]
-    if let Some(radius) = Some(f64::from(f32::from_bits(TEST_SOFT.load(Relaxed)))).filter(|r| !r.is_nan()) {
+    if let Some(radius) = Some(f64::from(f32::from_bits(TEST_SUN_RADIUS.load(Relaxed)))).filter(|r| !r.is_nan()) {
         return radius;
     }
-    POINT_SUN_RADIUS
+    SUN_RADIUS
 }
 
 /// Waits for every mask pass in flight.
@@ -439,11 +438,12 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
     Some(d.map(|x| -x * deeper.signum() / length))
 }
 
-/// The sun's angular radius, in degrees: the real sun's. Their rays aim at the disc's centre, and the traced texels'
-/// occlusion is averaged by a gaussian of half this radius over the
-/// distance of the blockers round them, so no ray samples the disc and a
-/// caster thinner than its penumbra shades faintly instead of in specks.
-const POINT_SUN_RADIUS: f64 = 0.267;
+/// The sun's angular radius in degrees, the real sun's. The sun's rays aim
+/// at the disc's centre, and the traced texels' occlusion is averaged by a
+/// gaussian of half this radius over the distance of the blockers round
+/// them, so no ray samples the disc and a caster thinner than its penumbra
+/// shades faintly instead of in specks.
+const SUN_RADIUS: f64 = 0.267;
 
 /// Toward the sun in the view space of `scene_view`, by a receiver's shadow
 /// matrix `shadow`, and the tangent of its angular radius.
