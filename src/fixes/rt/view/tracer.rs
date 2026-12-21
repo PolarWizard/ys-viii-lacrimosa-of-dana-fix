@@ -527,6 +527,9 @@ pub(super) struct Tracer {
     /// first asked for.
     #[cfg(feature = "autotest")]
     lights: Option<super::lights::Lights>,
+    /// For the test harness: the hit shading's check, made when first asked for.
+    #[cfg(feature = "autotest")]
+    hitcheck: Option<super::hitcheck::HitCheck>,
 }
 
 /// The debug view's push constants, `Params` in `view.comp`.
@@ -663,9 +666,10 @@ pub(super) struct Camera {
 struct Targets {
     /// The scene colour.
     dest: Surface,
-    /// For the light census, the depth.
+    /// For the light census, the depth; for the hit shading's check, the
+    /// depth and the normals.
     #[cfg(feature = "autotest")]
-    depth: Option<Surface>,
+    inputs: Vec<Surface>,
     /// The scene colour's size in pixels.
     width: u32,
     height: u32,
@@ -705,8 +709,17 @@ impl Tracer {
         let tlas = TopLevel::new(d, &accel, &memory, MAX_INSTANCES, "create top level")?;
 
         // The debug view's pipeline: binding 0 the scene, 1 the image written;
-        // for the light census, 2 the depth.
+        // for the light census and the hit shading's check, 2 the depth, and
+        // for the check 3 the normals target.
         let stage = vk::ShaderStageFlags::COMPUTE;
+        #[cfg(feature = "autotest")]
+        let sampled = |binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(stage)
+        };
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -719,11 +732,9 @@ impl Tracer {
                 .descriptor_count(1)
                 .stage_flags(stage),
             #[cfg(feature = "autotest")]
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(stage),
+            sampled(2),
+            #[cfg(feature = "autotest")]
+            sampled(3),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("descriptor set layout"))?;
@@ -731,7 +742,7 @@ impl Tracer {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
             #[cfg(feature = "autotest")]
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
@@ -739,7 +750,7 @@ impl Tracer {
             .map_err(err("descriptor set"))?[0];
         let push_size = size_of::<Params>();
         #[cfg(feature = "autotest")]
-        let push_size = push_size.max(size_of::<super::lights::Params>());
+        let push_size = push_size.max(size_of::<super::lights::Params>()).max(size_of::<super::hitcheck::Params>());
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: push_size as u32 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
@@ -812,6 +823,8 @@ impl Tracer {
             skins,
             #[cfg(feature = "autotest")]
             lights: None,
+            #[cfg(feature = "autotest")]
+            hitcheck: None,
         })
     }
 
@@ -866,6 +879,10 @@ impl Tracer {
             #[cfg(feature = "autotest")]
             if let Some(lights) = &mut self.lights {
                 lights.collect(&self.device);
+            }
+            #[cfg(feature = "autotest")]
+            if let Some(hitcheck) = &mut self.hitcheck {
+                hitcheck.collect(&self.device);
             }
             if let Some(timing) = &mut self.timing {
                 timing.read(&self.device);
@@ -1153,19 +1170,21 @@ impl Tracer {
         #[cfg(not(feature = "autotest"))]
         let _ = work;
         #[cfg(feature = "autotest")]
-        let depth = match work {
-            Pass::Lights { depth } => {
-                self.held.push(depth.clone());
-                Some(unsafe { Surface::of(depth) }?)
-            }
-            Pass::View | Pass::Scene => None,
+        let inputs = {
+            let read = match work {
+                Pass::Lights { depth } => vec![depth],
+                Pass::HitCheck { depth, normals } => vec![depth, normals],
+                Pass::View | Pass::Scene => Vec::new(),
+            };
+            self.held.extend(read.iter().map(|&texture| texture.clone()));
+            read.into_iter().map(|texture| unsafe { Surface::of(texture) }).collect::<Res<Vec<_>>>()?
         };
         #[cfg(feature = "autotest")]
-        lent.extend(depth.iter().map(Surface::lent));
+        lent.extend(inputs.iter().map(Surface::lent));
         Ok(Targets {
             dest,
             #[cfg(feature = "autotest")]
-            depth,
+            inputs,
             width,
             height,
             view,
@@ -1650,6 +1669,12 @@ impl Tracer {
         let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
+        #[cfg(feature = "autotest")]
+        let copy_scene = || {
+            barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
+            unsafe { d.cmd_blit_image(cmd, dest.image, general, targets.out_image, general, &[blit], vk::Filter::NEAREST) };
+            barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER);
+        };
         match work {
             Pass::View => {
                 let halves = |address: u64| [address as u32, (address >> 32) as u32];
@@ -1675,11 +1700,31 @@ impl Tracer {
                         Err(e) => log_error(&format!("rt: lights pass: {e}")),
                     }
                 }
-                barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
-                unsafe { d.cmd_blit_image(cmd, dest.image, general, targets.out_image, general, &[blit], vk::Filter::NEAREST) };
-                barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER);
-                if let (Some(lights), Some(depth)) = (&mut self.lights, &targets.depth) {
+                copy_scene();
+                if let (Some(lights), [depth]) = (&mut self.lights, &targets.inputs[..]) {
                     lights.record(&d, cmd, (self.layout, self.set), (self.sampler, depth), unproject, self.records.address, (width, height))?;
+                    barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER | Stage::HOST);
+                }
+            }
+            #[cfg(feature = "autotest")]
+            Pass::HitCheck { .. } => {
+                if self.hitcheck.is_none() {
+                    match super::hitcheck::HitCheck::new(&d, &self.memory, self.layout) {
+                        Ok(hitcheck) => self.hitcheck = Some(hitcheck),
+                        Err(e) => log_error(&format!("rt: hit check pass: {e}")),
+                    }
+                }
+                let frame = super::hitcheck::Frame {
+                    unproject,
+                    records: self.records.address,
+                    shading: self.shading(),
+                    number: camera.frame,
+                    sun: self.shaded.map_or([0.0; 4], |s| s.sun),
+                    fog: super::AO_OPTION.load(Relaxed) != 2,
+                };
+                copy_scene();
+                if let (Some(hitcheck), [depth, normals]) = (&mut self.hitcheck, &targets.inputs[..]) {
+                    hitcheck.record(&d, cmd, (self.layout, self.set), (self.sampler, [depth, normals]), &frame, (width, height))?;
                     barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER | Stage::HOST);
                 }
             }

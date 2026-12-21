@@ -29,6 +29,8 @@ mod capture;
 pub(crate) use capture::mats;
 mod cutout;
 #[cfg(feature = "autotest")]
+pub mod hitcheck;
+#[cfg(feature = "autotest")]
 pub mod lights;
 mod math;
 pub mod point;
@@ -359,6 +361,11 @@ enum Pass {
     /// over a copy of the scene colour, with the points of `depth`.
     #[cfg(feature = "autotest")]
     Lights { depth: ID3D11Texture2D },
+    /// For the test harness: the scene, then the hit shading's check
+    /// ([`hitcheck`]) over a copy of the scene colour, with the points of
+    /// `depth` and the fog's share of `normals`.
+    #[cfg(feature = "autotest")]
+    HitCheck { depth: ID3D11Texture2D, normals: ID3D11Texture2D },
 }
 
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
@@ -444,6 +451,10 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
         #[cfg(feature = "autotest")]
         if let Some(depth) = unsafe { lights::wanted_depth(payload) } {
             return Some((target, Pass::Lights { depth }));
+        }
+        #[cfg(feature = "autotest")]
+        if let Some([depth, normals]) = unsafe { hitcheck::wanted_inputs(payload) } {
+            return Some((target, Pass::HitCheck { depth, normals }));
         }
         Some((target, Pass::Scene))
     });

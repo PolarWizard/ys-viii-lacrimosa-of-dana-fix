@@ -65,6 +65,15 @@
 //!   without the light rays but count nothing, for timing; with a name, the
 //!   next traced frame's counts and the projection's inverse go to that
 //!   file (`rt::view::lights`).
+//! - `hitcheck <show> [name]`: the colour the hit shading gives the surface
+//!   each pixel shows against the game's, while anything traces and
+//!   `hitshade` is on; `aoopt 0` or `1` first, as HBAO+ darkens the game's
+//!   colour and leaves no fog's share to compare: `show` 0 paints nothing, 1 the game's colour, 2
+//!   the hit's colour where the eye's ray met the pixel's surface and
+//!   shaded it, 3 how far the two are apart there, 4 what each ray met
+//!   (green shaded, yellow not, red another depth, blue a character); with
+//!   a name, the next traced frame's samples go to that file
+//!   (`rt::view::hitcheck`).
 //!   `pscensus <name>`: the samples each pixel shader draws in the next
 //!   main pass, per draw, into that file.
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
@@ -948,6 +957,21 @@ fn execute(line: &str, shots: &Path) {
             }
             lights::DUMP.lock().unwrap().take();
             log_error("autotest: lights: no traced frame took the dump");
+        }
+        "hitcheck" => {
+            use super::rt::view::hitcheck;
+            hitcheck::SHOW.store(arg(0, 0) as u32, Relaxed);
+            let Some(name) = args.get(1) else { return };
+            let Some(path) = in_shots(shots, name) else { return };
+            *hitcheck::DUMP.lock().unwrap() = Some(path);
+            for _ in 0..500 {
+                sleep(20);
+                if hitcheck::DUMP.lock().unwrap().is_none() {
+                    return;
+                }
+            }
+            hitcheck::DUMP.lock().unwrap().take();
+            log_error("autotest: hitcheck: no traced frame took the dump");
         }
         "pscensus" => {
             use super::rt::view::lights;

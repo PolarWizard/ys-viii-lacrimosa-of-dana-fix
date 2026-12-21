@@ -1,0 +1,150 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "leaf.glsl"
+#include "colour.glsl"
+
+// For the test harness: the colour shadeHit gives a hit against the colour
+// the game drew, at full resolution over a copy of the scene colour. Each
+// pixel's point is rebuilt from the depth buffer and a ray from the eye
+// goes to it, past the back faces the game culls and the leaves' clear
+// parts. Where its first hit lies at the point, the hit's surface is the
+// one the pixel shows, and shadeHit's colour for it should be the pixel's.
+// Every `step`th pixel each way writes a sample the host reads; `show`
+// paints the comparison over the scene, for the harness's shots.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+#include "hit.glsl"
+// The scene's colour, painted over.
+layout(binding = 1, rgba8) uniform image2D result;
+layout(binding = 2) uniform sampler2D depth;
+// The main pass's normals target, whose blue holds the share of the lit
+// colour the game's fog leaves while its option is not HBAO+.
+layout(binding = 3) uniform sampler2D normals;
+
+layout(push_constant) uniform Params {
+    mat4 unproject;
+    // The device addresses of `Samples`, of the scene's records and of the
+    // frame's shading block.
+    uvec2 data;
+    uvec2 records;
+    uvec2 shading;
+    // 0 the scene as it is; 1 the game's colour; 2 the hit's colour
+    // where the ray met the pixel's surface and shaded it, else the game's;
+    // 3 there, how far the two colours' brightness is apart, 32 levels to
+    // the scale's end, else the game's in grey; 4 green where met and
+    // shaded, yellow met and not shaded, red a hit not at the pixel's
+    // depth, blue a character, grey no hit, black sky.
+    uint show;
+    // A sample is taken at every pixel whose x and y are multiples of this.
+    uint step;
+};
+
+// A sample's flags, the top byte of its first word.
+const uint F_SKY = 0x01u, F_HIT = 0x02u, F_SKINNED = 0x04u, F_MATCHED = 0x08u, F_RECORD = 0x10u, F_SHADED = 0x20u, F_SUN_BLOCKED = 0x40u,
+    F_LEAF = 0x80u;
+
+// Per sample: the game's colour and the flags; the hit's colour and its
+// fog's share; the record's shading byte, and the game's fog share in bits
+// 16 to 23; the point's distance and how much farther the hit is, as two
+// half floats.
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Samples {
+    uvec4 header[4];
+    uvec4 s[];
+};
+
+vec3 heat(float x) {
+    x = clamp(x, 0.0, 1.0);
+    return clamp(vec3(1.5 - abs(4.0 * x - 3.0), 1.5 - abs(4.0 * x - 2.0), 1.5 - abs(4.0 * x - 1.0)), 0.0, 1.0);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    ivec2 size = imageSize(result);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, size))) {
+        return;
+    }
+    bool sampled = all(equal(px % int(step), ivec2(0)));
+    if (!sampled && show == 0u) {
+        return;
+    }
+    ivec2 dsize = textureSize(depth, 0);
+    ivec2 dp = min(px * dsize / size, dsize - 1);
+    vec3 shown = imageLoad(result, px).rgb;
+    float z = texelFetch(depth, dp, 0).r;
+    uint flags = 0u;
+    Shaded h = Shaded(vec3(0.0), 1.0, 0u);
+    float distance = 0.0, beyond = 0.0;
+    if (isSky(z)) {
+        flags = F_SKY;
+    } else {
+        vec4 v = unproject * vec4(ndcOf(dp, dsize), z, 1.0);
+        vec3 point = v.xyz / v.w;
+        distance = length(point);
+        vec3 dir = point / distance;
+        float tolerance = 0.003 * distance + 0.01;
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsCullBackFacingTrianglesEXT, SOLID_INSTANCES | LEAF_INSTANCES, vec3(0.0), 0.0, dir,
+            distance + 2.0 * tolerance);
+        while (rayQueryProceedEXT(q)) {
+            // Only leaves come as candidates; the back of a one-sided one is
+            // culled as the game culls it.
+            int leaf = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            if (Leaves(records).l[leaf].oneSided != 0u && !rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+                continue;
+            }
+            if (leafAlpha(records, leaf, rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false))
+                    >= LEAF_SOLID) {
+                rayQueryConfirmIntersectionEXT(q);
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            flags |= F_HIT;
+            float t = rayQueryGetIntersectionTEXT(q, true);
+            beyond = t - distance;
+            int instance = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+            if ((uint(instance) & SKINNED_INDEX) != 0u) {
+                flags |= F_SKINNED;
+            } else {
+                if (abs(beyond) < tolerance) {
+                    flags |= F_MATCHED;
+                }
+                h = shadeHit(records, shading, instance, rayQueryGetIntersectionPrimitiveIndexEXT(q, true),
+                    rayQueryGetIntersectionBarycentricsEXT(q, true), rayQueryGetIntersectionFrontFaceEXT(q, true),
+                    rayQueryGetIntersectionObjectToWorldEXT(q, true), dir * t, dir, false);
+                flags |= F_RECORD | ((h.flags & HIT_SHADED) != 0u ? F_SHADED : 0u) | ((h.flags & HIT_SUN_BLOCKED) != 0u ? F_SUN_BLOCKED : 0u)
+                    | ((h.flags & HIT_LEAF) != 0u ? F_LEAF : 0u);
+            }
+        }
+    }
+    if (sampled) {
+        uint across = (uint(size.x) + step - 1u) / step;
+        Samples(data).s[uint(px.y) / step * across + uint(px.x) / step] = uvec4(
+            packUnorm4x8(vec4(shown, 0.0)) | flags << 24u,
+            packUnorm4x8(vec4(h.colour, h.fog)),
+            (h.flags & 0xffu) | uint(texelFetch(normals, px * textureSize(normals, 0) / size, 0).b * 255.0 + 0.5) << 16u,
+            packHalf2x16(vec2(distance, beyond)));
+    }
+    if (show != 0u) {
+        bool both = (flags & (F_MATCHED | F_SHADED)) == (F_MATCHED | F_SHADED);
+        vec3 painted = shown;
+        if (show == 2u && both) {
+            painted = h.colour;
+        } else if (show == 3u) {
+            painted = both ? heat(abs(luma(h.colour) - luma(shown)) * 255.0 / 32.0) : vec3(luma(shown) * 0.4);
+        } else if (show == 4u) {
+            painted = (flags & F_SKY) != 0u ? vec3(0.0)
+                : (flags & F_SKINNED) != 0u ? vec3(0.0, 0.0, 1.0)
+                : (flags & F_HIT) == 0u ? vec3(0.5)
+                : (flags & F_MATCHED) == 0u ? vec3(1.0, 0.0, 0.0)
+                : both ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 1.0, 0.0);
+        }
+        imageStore(result, px, vec4(painted, 1.0));
+    }
+}

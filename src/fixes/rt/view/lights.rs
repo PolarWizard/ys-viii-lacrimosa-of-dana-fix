@@ -190,9 +190,14 @@ pub(super) unsafe fn wanted_depth(payload: usize) -> Option<ID3D11Texture2D> {
     if SHOW.load(Relaxed) == 0 && DUMP.lock().unwrap().is_none() {
         return None;
     }
-    let depth = unsafe { read::<usize>(payload) } as *mut c_void;
-    let depth = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&depth) }?;
-    unsafe { depth.GetResource() }.ok()?.cast().ok()
+    unsafe { viewed(payload) }
+}
+
+/// The texture of the shader resource view held at address `at`.
+pub(super) unsafe fn viewed(at: usize) -> Option<ID3D11Texture2D> {
+    let view = unsafe { read::<usize>(at) } as *mut c_void;
+    let view = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&view) }?;
+    unsafe { view.GetResource() }.ok()?.cast().ok()
 }
 
 impl Lights {
