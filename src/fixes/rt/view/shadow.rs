@@ -478,13 +478,20 @@ pub(super) fn sun_inputs(context: &ID3D11DeviceContext1, vs: &[u8], ps: &[u8]) -
         return None;
     }
     let filter = float(ps, FILTER_MODE);
-    if ![0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter) {
+    if !known_filter(filter) {
         return None;
     }
     let mut views = [None, None];
     unsafe { context.PSGetShaderResources(1, Some(&mut views)) };
     let map: ID3D11Texture2D = unsafe { views.into_iter().flatten().find(is_shadow_map)?.GetResource() }.ok()?.cast().ok()?;
     Some((map, std::array::from_fn(|i| float(vs, SHADOW_MATRIX + 4 * i)), filter))
+}
+
+/// Whether a receiver's shadow filter value is one the swap reads:
+/// `PcSettings_GetShadowFilterParam`'s, its 10.0 case as the sharp grass
+/// shadows set it; below zero the casters are off.
+fn known_filter(filter: f32) -> bool {
+    [0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter)
 }
 
 /// Whether a pixel shader resource is the shadow map: a square depth texture.
@@ -821,10 +828,8 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             return vanilla();
         };
         let m: [f32; 64] = std::array::from_fn(|i| f32::from_le_bytes(vs_copy[i * 4..i * 4 + 4].try_into().unwrap()));
-        // PcSettings_GetShadowFilterParam's values, its 10.0 case as the sharp
-        // grass shadows set it; below zero the casters are off.
         let filter = f32::from_le_bytes(ps_copy[FILTER_MODE..FILTER_MODE + 4].try_into().unwrap());
-        if ![0.0, 1.0, 10.0, crate::fixes::grass_shadows::filter()].contains(&filter) {
+        if !known_filter(filter) {
             if filter == -1.0 && !CASTERS_OFF.swap(true, Relaxed) {
                 log("rt: the game's shadow casters are off, so no sun shadows are traced");
             }
