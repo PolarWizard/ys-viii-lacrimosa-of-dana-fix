@@ -408,8 +408,11 @@ void main() {
                                 rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true);
                             if ((surface.flags & HIT_SHADED) != 0u) {
                                 if (COUNT && weight < 0.999) atomicAdd(counts[4], 1u);
-                                mirrored = (show & 2u) != 0u ? surface.colour : mix(surface.colour, mirrored, weight);
-                                weight = 1.0;
+                                // A surface the game blends over what is
+                                // behind it fills by its alpha.
+                                float fill = (show & 2u) != 0u ? 1.0 : (1.0 - weight) * surface.alpha;
+                                mirrored = (show & 2u) != 0u ? surface.colour : (mirrored * weight + surface.colour * fill) / max(weight + fill, 1.0e-4);
+                                weight = min(weight + fill, 1.0);
                                 own = surface.colour;
                             } else {
                                 if (COUNT && weight < 0.999 && shades) atomicAdd(counts[5], 1u);

@@ -118,6 +118,8 @@ struct Shaded {
     // The share of it the fog keeps.
     float fog;
     uint flags;
+    // How much of what lies behind it the game's blend covers with it.
+    float alpha;
 };
 
 // The colour the game gives the surface a ray met at p, coming along
@@ -130,15 +132,18 @@ struct Shaded {
 // to the sun is blocked, on surfaces the game's shadow map darkens; with
 // the point lights' light on the texture's colour screened over the lit
 // colour and the shade lessened by their brightness; plus the vertices'
-// second colour; then the fog. The normal is the vertices',
-// placed by the matrix's own rows as the game places it, on the winding's
-// front side. No highlights, rim light or normal maps.
+// second colour; then the fog. Its alpha is the first texture's times the
+// vertices' and the tint's, which the game blends the surface over what is
+// behind it by; a leaf's is 1: the game draws a leaf whole where its alpha
+// passes the test, and the ray met it only where it is solid. The normal is
+// the vertices', placed by the matrix's own rows as the game places it, on
+// the winding's front side. No highlights, rim light or normal maps.
 // HIT_SHADED stays clear for the characters, a record with no material, no
 // kept vertices or no colour in the table, a family the water leaves out
 // (with `gated`), and the back of a one-sided surface: the game culls it,
 // so what it shows there lies behind.
 Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b, bool front, mat4x3 place, vec3 p, vec3 dir, bool gated) {
-    Shaded s = Shaded(vec3(0.0), 1.0, 0u);
+    Shaded s = Shaded(vec3(0.0), 1.0, 0u, 1.0);
     Leaf rec;
     if (records == uvec2(0u) || shading == uvec2(0u) || !recordOf(records, instance, rec)) {
         return s;
@@ -157,7 +162,9 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     bool scrolls = (rec.shade & SCROLLS) != 0u;
 
     vec4 c1 = scrolls ? c.colour1 : min(c.colour1 + add, 1.0);
-    vec3 tex = colourAt(f.colours, first, modes, c.uv0 + (scrolls ? add.xy : vec2(0.0))).rgb;
+    vec4 texel = colourAt(f.colours, first, modes, c.uv0 + (scrolls ? add.xy : vec2(0.0)));
+    vec3 tex = texel.rgb;
+    s.alpha = rec.alpha != uvec2(0u) ? 1.0 : texel.a * c.colour0.a * float(rec.tint >> 24u) / 255.0;
     if (second != NO_COLOUR) {
         vec4 layer = colourAt(f.colours, second, modes >> 4u, c.uv1 + (scrolls ? add.zw : vec2(0.0)));
         tex = mix(tex, layer.rgb, layer.a * c1.w);

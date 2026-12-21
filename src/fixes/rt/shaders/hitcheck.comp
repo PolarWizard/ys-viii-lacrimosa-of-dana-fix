@@ -47,9 +47,9 @@ const uint F_SKY = 0x01u, F_HIT = 0x02u, F_SKINNED = 0x04u, F_MATCHED = 0x08u, F
     F_LEAF = 0x80u;
 
 // Per sample: the game's colour and the flags; the hit's colour and its
-// fog's share; the record's shading byte, and the game's fog share in bits
-// 16 to 23; the point's distance and how much farther the hit is, as two
-// half floats.
+// fog's share; the record's shading byte, the hit's alpha in bits 8 to 15
+// and the game's fog share in bits 16 to 23; the point's distance and how
+// much farther the hit is, as two half floats.
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Samples {
     uvec4 header[4];
     uvec4 s[];
@@ -79,7 +79,7 @@ void main() {
     vec3 shown = imageLoad(result, px).rgb;
     float z = texelFetch(depth, dp, 0).r;
     uint flags = 0u;
-    Shaded h = Shaded(vec3(0.0), 1.0, 0u);
+    Shaded h = Shaded(vec3(0.0), 1.0, 0u, 1.0);
     float distance = 0.0, beyond = 0.0;
     if (isSky(z)) {
         flags = F_SKY;
@@ -128,7 +128,7 @@ void main() {
         Samples(data).s[uint(px.y) / step * across + uint(px.x) / step] = uvec4(
             packUnorm4x8(vec4(shown, 0.0)) | flags << 24u,
             packUnorm4x8(vec4(h.colour, h.fog)),
-            (h.flags & 0xffu) | uint(texelFetch(normals, px * textureSize(normals, 0) / size, 0).b * 255.0 + 0.5) << 16u,
+            (h.flags & 0xffu) | uint(h.alpha * 255.0 + 0.5) << 8u | uint(texelFetch(normals, px * textureSize(normals, 0) / size, 0).b * 255.0 + 0.5) << 16u,
             packHalf2x16(vec2(distance, beyond)));
     }
     if (show != 0u) {

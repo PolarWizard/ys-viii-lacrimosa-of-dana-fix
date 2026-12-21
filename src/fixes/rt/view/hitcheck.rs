@@ -150,7 +150,7 @@ impl HitCheck {
         }
         let (across, down) = (width.div_ceil(step), height.div_ceil(step));
         let mut header = [0u32; HEADER / 4];
-        header[..9].copy_from_slice(&[u32::from_le_bytes(*b"HITC"), 1, width, height, step, across, down, frame.number, u32::from(frame.fog)]);
+        header[..9].copy_from_slice(&[u32::from_le_bytes(*b"HITC"), 2, width, height, step, across, down, frame.number, u32::from(frame.fog)]);
         for (word, x) in header[9..13].iter_mut().zip(frame.sun) {
             *word = x.to_bits();
         }
