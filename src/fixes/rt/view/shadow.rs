@@ -760,8 +760,9 @@ impl Masker {
         let (width, height) = mask_size(target.0, target.1);
         let mask = Image::new(d, device, width, height, DXGI_FORMAT_R8_UNORM, vk::Format::R8_UNORM)?;
         let mut srv = None;
-        unsafe { device.CreateShaderResourceView(&mask.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
-        let srv = srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())?;
+        let made = unsafe { device.CreateShaderResourceView(&mask.texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"));
+        // An `Image` does not free its Vulkan view when dropped.
+        let srv = made.and_then(|()| srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())).inspect_err(|_| unsafe { d.destroy_image_view(mask.view, None) })?;
         log(&format!("rt: shadow mask {width}x{height} for a {}x{} target", target.0, target.1));
         Ok(self.mask.insert(Mask { mask, srv, width, height, target }))
     }
