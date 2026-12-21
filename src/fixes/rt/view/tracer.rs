@@ -467,7 +467,8 @@ pub(super) struct Tracer {
     pub(super) cutouts: cutout::Cutouts,
     pub(super) timing: Option<Timing>,
     pub(super) skins: skin::Skins,
-    /// For the test harness: the point lights' pass, made when first asked for.
+    /// For the test harness: the light census pass (`lights.comp`), made when
+    /// first asked for.
     #[cfg(feature = "autotest")]
     lights: Option<super::lights::Lights>,
 }
