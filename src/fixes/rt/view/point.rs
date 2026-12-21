@@ -1578,6 +1578,14 @@ pub fn after_main_pass(renderer: usize) {
     WINDOW.with(|w| {
         let w = &mut *w.borrow_mut();
         if on() && w.logged.is_none_or(|t| t.elapsed() >= SUMMARY_PERIOD) {
+            // A summary period in, with shaders drawn and none of them one
+            // of `PATCHED` (another build of the game, or replaced shaders):
+            // said once, as nothing else in the log tells it.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let unknown = SHADERS.with(|s| if s.borrow().values().all(|(_, patched)| patched.is_none()) { s.borrow().len() } else { 0 });
+            if w.logged.is_some() && MODE.load(Relaxed) != OFF && unknown != 0 && !SAID.swap(true, Relaxed) {
+                log_error(&format!("rt: point lights: none of the {unknown} pixel shaders drawn so far is one this build patches, so no point light is shadowed"));
+            }
             w.logged = Some(Instant::now());
             let (stages, enclosed) = MASKER.with(|m| {
                 let mut m = m.borrow_mut();
