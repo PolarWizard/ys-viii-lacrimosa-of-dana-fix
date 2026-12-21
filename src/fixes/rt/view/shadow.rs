@@ -433,11 +433,11 @@ fn sun_direction(shadow: &[f64; 16]) -> Option<[f64; 3]> {
     Some(d.map(|x| -x * deeper.signum() / length))
 }
 
-/// The sun's angular radius in degrees, the real sun's. The sun's rays aim
-/// at the disc's centre, and the traced texels' occlusion is averaged by a
-/// gaussian of half this radius over the distance of the blockers round
-/// them, so no ray samples the disc and a caster thinner than its penumbra
-/// shades faintly instead of in specks.
+/// The sun's angular radius in degrees, the real sun's. The point pass aims
+/// every sun ray at the disc's centre and averages the traced texels'
+/// occlusion by a gaussian whose deviation is half this radius's tangent
+/// times the blocker's distance, so no ray samples the disc and a caster
+/// thinner than its penumbra shades faintly instead of in specks.
 const SUN_RADIUS: f64 = 0.267;
 
 /// Toward the sun in the view space of `scene_view`, by a receiver's shadow
