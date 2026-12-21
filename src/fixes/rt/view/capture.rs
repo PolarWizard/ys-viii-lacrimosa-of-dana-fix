@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(feature = "autotest")]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use grapnel::Context;
@@ -64,6 +64,11 @@ pub(super) const UNSHADOWED: u8 = 0x10;
 pub(super) const SCROLLS: u8 = 0x20;
 pub(super) const R_PS: u8 = 0x40;
 pub(super) const WATER_SHADES: u8 = 0x80;
+/// What [`traits`] gives for a vertex shader besides [`SCROLLS`]: it is an
+/// `r` variant, of family 04, of the grass's family.
+const R_VS: u8 = 1;
+const LIGHT_VS: u8 = 2;
+const GRASS_VS: u8 = 4;
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
@@ -398,27 +403,46 @@ pub(super) unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
     unsafe { read::<[u8; 0x20]>(read::<usize>(read::<usize>(r + 0x4098)) + index * 0x48) }
 }
 
+/// What the file name of the shader at `index` of the shader table says of
+/// how a hit on its draws is shaded, read once per shader. For a pixel
+/// shader, `_p` after its family's digits and its variant's letters, the
+/// family byte of [`Material::family`], None for a family not in
+/// [`PS_FAMILIES`]. For a vertex shader, [`R_VS`], [`LIGHT_VS`],
+/// [`GRASS_VS`] and [`SCROLLS`], None for a family not in [`TINTED`].
+unsafe fn traits(r: usize, index: i32) -> Option<u8> {
+    /// 0 not seen yet, 0x100 None, else 0x200 and the traits.
+    static SEEN: [AtomicU16; 0x240] = [const { AtomicU16::new(0) }; 0x240];
+    let seen = usize::try_from(index).ok().and_then(|i| SEEN.get(i))?;
+    let mut traits = seen.load(Relaxed);
+    if traits == 0 {
+        let name = unsafe { shader_name(r, index as usize) };
+        let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
+        let end = name.iter().position(|&c| c == b'_').unwrap_or(digits.len());
+        let variant = |letter: u8| name[digits.len()..end].contains(&letter);
+        let found = if name[end..].starts_with(b"_p") {
+            PS_FAMILIES.iter().position(|f| *f == digits).map(|family| {
+                let shaded = HIT_SHADED.iter().any(|n| n.strip_suffix(b"r").map_or((*n, false), |d| (d, true)) == (digits, variant(b'r')));
+                (family as u8 + 1) | if variant(b'r') { UNSHADOWED | R_PS } else { 0 } | if shaded { WATER_SHADES } else { 0 }
+            })
+        } else {
+            let bit = |set: bool, bit: u8| if set { bit } else { 0 };
+            TINTED.contains(&digits).then(|| bit(variant(b'r'), R_VS) | bit(variant(b'u'), SCROLLS) | bit(digits == b"04", LIGHT_VS) | bit(digits == FOLIAGE_FAMILY, GRASS_VS))
+        };
+        traits = found.map_or(0x100, |found| 0x200 | u16::from(found));
+        seen.store(traits, Relaxed);
+    }
+    (traits & 0x200 != 0).then_some(traits as u8)
+}
+
 /// Where the cb0 of the vertex shader the draw being recorded binds holds
 /// `uColor[0..1]`, in bytes: after the three matrices of an `r` variant's
 /// cb0, or the four of another's. None for a shader of no family in
 /// [`TINTED`]. The draw's program slot is at `R+0x1ee8`, and each slot's
 /// vertex shader index at `R+0x1f58`, 0x20 bytes a slot.
 unsafe fn tint_at(r: usize) -> Option<usize> {
-    /// Per entry of the shader table: 0 not seen yet, 1 none, else the
-    /// offset in matrices.
-    static AT: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
     let program = usize::try_from(unsafe { read::<i32>(r + 0x1ee8) }).ok()?;
-    let index = usize::try_from(unsafe { read::<i32>(r + 0x1f58 + program * 0x20) }).ok()?;
-    let seen = AT.get(index)?;
-    let mut at = seen.load(Relaxed);
-    if at == 0 {
-        let name = unsafe { shader_name(r, index) };
-        let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
-        let variant = &name[digits.len()..name.iter().position(|&c| c == b'_').unwrap_or(digits.len())];
-        at = if !TINTED.contains(&digits) { 1 } else if variant.contains(&b'r') { 3 } else { 4 };
-        seen.store(at, Relaxed);
-    }
-    (at != 1).then_some(at as usize * 64)
+    let vs = unsafe { traits(r, read::<i32>(r + 0x1f58 + program * 0x20)) }?;
+    Some(if vs & R_VS != 0 { 0xc0 } else { 0x100 })
 }
 
 /// The instance stream the replayed draw reads, as its vertex buffer and
@@ -638,18 +662,10 @@ fn floats<const N: usize>(bytes: &[u8], at: usize) -> Option<[f32; N]> {
 /// draws captured before the main pass's are the late passes of the frame
 /// before.
 unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>, view: &[f32]) -> Result<Material, Unshaded> {
-    let name = unsafe { shader_name(r, bound_shader(r) as usize) };
-    let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
-    let letters = &name[digits.len()..name.iter().position(|&c| c == b'_').unwrap_or(digits.len())];
-    if !TINTED.contains(&digits) {
-        return Err(Unshaded::Vertex);
-    }
-    let (family, r_ps) = unsafe { ps_family(r) }.ok_or(Unshaded::Pixel)?;
+    let vertex = unsafe { traits(r, bound_shader(r)) }.ok_or(Unshaded::Vertex)?;
+    let pixel = unsafe { traits(r, read::<i32>(r + 0x1ed8)) }.ok_or(Unshaded::Pixel)?;
     let tail = tail.ok_or(Unshaded::Tail)?;
-    let (plain, basic) = (!letters.contains(&b'r'), family == 1);
-    let shaded = HIT_SHADED.iter().any(|n| n.strip_suffix(b"r").map_or((*n, false), |d| (d, true)) == (PS_FAMILIES[family as usize - 1], r_ps));
-    let mut flags = if r_ps { UNSHADOWED | R_PS } else { 0 };
-    flags |= if letters.contains(&b'u') { SCROLLS } else { 0 } | if shaded { WATER_SHADES } else { 0 };
+    let (plain, basic) = (vertex & R_VS == 0, pixel & 15 == 1);
     let renew = FRAME.with(|f| f.borrow().as_ref().is_none_or(|s| s.view[..] != *view));
     let (material, lightvec, lights) = shadow::bound_copy(context, true, |ps| {
         let [shade, light] = [floats::<4>(ps, 0x20)?, floats::<4>(ps, 0x40)?];
@@ -660,7 +676,7 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
             shade: [shade[0], shade[1], shade[2]],
             light: [light[0], light[1], light[2]],
             k: lightvec.map_or(2.0, |l| l[3]),
-            family: family | flags | if shade[3] < 0.0 { UNSHADOWED } else { 0 },
+            family: pixel | (vertex & SCROLLS) | if shade[3] < 0.0 { UNSHADOWED } else { 0 },
         };
         let lights = if renew {
             let count = (floats::<1>(ps, 0x1c)?[0] as usize).min(64);
@@ -679,8 +695,8 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
         }
         let Some(source) = f.as_mut() else { return };
         source.lightvec[0] = source.lightvec[0].or(lightvec);
-        let world = digits == b"04" && source.lightvec[1].is_none();
-        if plain && digits != FOLIAGE_FAMILY && (source.fog.is_none() || world) {
+        let world = vertex & LIGHT_VS != 0 && source.lightvec[1].is_none();
+        if plain && vertex & GRASS_VS == 0 && (source.fog.is_none() || world) {
             shadow::bound_copy(context, false, |vs| {
                 source.fog = source.fog.or(floats(vs, 0x130));
                 if world {
