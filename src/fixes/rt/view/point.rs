@@ -874,9 +874,19 @@ fn casters(presents: u32) -> Vec<Draw> {
 }
 
 /// While nothing is traced or the pass is off, lets go of the shadow pass's
-/// draws, which hold the game's buffers.
+/// draws, and of the characters each slot's last pass traced once that pass
+/// is done: both hold the game's buffers.
 pub(super) fn release_characters() {
     CASTERS.with(|c| c.borrow_mut().1.clear());
+    MASKER.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else { return };
+        let Some(masker) = m.as_mut() else { return };
+        for i in 0..masker.posed.len() {
+            if masker.settle(i).is_ok() {
+                masker.posed[i].skins.release();
+            }
+        }
+    });
 }
 
 /// The characters as a slot's pass traces them: the shadow pass's skinned
@@ -1812,16 +1822,8 @@ pub fn after_main_pass(renderer: usize) {
         MASKER.with(|m| {
             let Ok(mut m) = m.try_borrow_mut() else { return };
             let Some(masker) = m.as_mut() else { return };
-            let mut done = true;
-            for i in 0..masker.posed.len() {
-                if masker.settle(i).is_ok() {
-                    masker.posed[i].skins.release();
-                } else {
-                    done = false;
-                }
-            }
-            if done
-                && masker.mask.is_some()
+            if masker.mask.is_some()
+                && masker.settle(0).and_then(|()| masker.settle(1)).is_ok()
                 && super::shadow::settle_all().is_ok()
                 && let Some(mask) = masker.mask.take()
             {
