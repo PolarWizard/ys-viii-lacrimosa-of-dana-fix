@@ -767,9 +767,11 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&[mask.target.0, mask.target.1]));
-            // One column of a pixel row's texel rows per invocation.
+            // One column of a pixel row's texel rows per invocation, over
+            // the target's columns and two on each side of it, one more
+            // than the receivers' taps reach.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.encode);
-            d.cmd_dispatch(cmd, mask.width.div_ceil(8), padded(mask.target.1).div_ceil(8), 1);
+            d.cmd_dispatch(cmd, (mask.target.0 + 5).div_ceil(8), padded(mask.target.1).div_ceil(8), 1);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             Interop::relayout(d, cmd, &lent, true);
             barrier(compute, all);
