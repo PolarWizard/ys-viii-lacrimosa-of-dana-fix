@@ -616,8 +616,7 @@ impl Posed {
     /// Lays out `casters`, seen with `view`, for the slot's next pass: the
     /// device address of their groups, 0 without any.
     pub(super) fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
-        // Every pass that traces them is done: the slot's last, and those of
-        // the traced sun shadows that read a point lights' slot.
+        // Only the slot's own pass traces them, and the caller waited for it.
         let Some(address) = self.skins.prepare(d, accel, memory, casters, view, &|| Ok(()))? else { return Ok(0) };
         unsafe { (self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR).write(skin::instance(address)) };
         Ok(self.skins.groups())
@@ -1078,7 +1077,7 @@ unsafe fn ensure_written(
             masker.ensure_mask(&device, target)?;
             let submit = masker.pass(vk_, sun)?;
             // The characters read it where the point lights' pass traced them.
-            w.characters = characters() && super::point::posed().is_some_and(|(groups, _, _)| groups != 0);
+            w.characters = characters() && super::point::posed();
             w.tally.submit += submit;
             w.tally.passes += 1;
             (w.camera, w.matrix) = (Some((presents, camera)), None);

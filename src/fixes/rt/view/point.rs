@@ -493,15 +493,9 @@ pub(super) fn sun() -> bool {
     super::shadow::on()
 }
 
-/// The characters the last mask pass traced: their groups' device address
-/// (0 for none), their top level and the slot.
-pub(super) fn posed() -> Option<(vk::DeviceAddress, vk::AccelerationStructureKHR, usize)> {
-    MASKER.with(|m| {
-        let m = m.try_borrow().ok()?;
-        let m = m.as_ref()?;
-        let i = m.next ^ 1;
-        Some((m.groups[i], m.posed[i].tlas.structure, i))
-    })
+/// Whether the last mask pass traced characters.
+pub(super) fn posed() -> bool {
+    MASKER.with(|m| m.try_borrow().ok().is_some_and(|m| m.as_ref().is_some_and(|m| m.groups[m.next ^ 1] != 0)))
 }
 
 /// Whether the characters the last mask pass traced hold a draw of `mesh`
