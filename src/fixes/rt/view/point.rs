@@ -374,6 +374,7 @@ const LEAST_SHARE: f32 = 3.0 / 255.0;
 /// bit 12 (each 2 x 2 block casts its own eye ray) and bit 16 (only a
 /// pixel whose blocks toward it differ traces the sun again), the harness
 /// sets through its sixth tuning value.
+#[cfg(feature = "autotest")]
 const RECORDS_FLAG: u32 = 1 << 8;
 /// The harness's flag (bit 17 of the sixth tuning value) that keeps every
 /// slot's pipelines with the sun alone, to set them side by side in one boot.
@@ -719,20 +720,23 @@ struct Masker {
     timed: u32,
     /// The enclosed lights' bits the last settled pass's probe found.
     enclosed: u64,
-    /// Per slot, whether its pass wrote the harness's records, and its
-    /// lights' count.
+    /// Per slot, whether its pass wrote the harness's records.
+    #[cfg(feature = "autotest")]
     records: [bool; 2],
+    /// Per slot, its pass's lights' count.
     count: [usize; 2],
     /// Per slot, the device address of its characters' groups, 0 for none.
     groups: [vk::DeviceAddress; 2],
     /// The last records pass's lights, what their probes met, their slots
     /// and its records, logged at the next HBAO+ command, where the scene
     /// can name the meshes.
+    #[cfg(feature = "autotest")]
     taken: Option<Taken>,
 }
 
 /// A records pass's lights (eight floats each, in the scene's space), what
 /// their probes met, their slots and the records' words.
+#[cfg(feature = "autotest")]
 struct Taken {
     lights: Vec<[f32; 8]>,
     probed: Vec<[u32; 4]>,
@@ -870,9 +874,11 @@ impl Masker {
             gpu_ms: [0.0; 7],
             timed: 0,
             enclosed: 0,
+            #[cfg(feature = "autotest")]
             records: [false; 2],
             count: [0; 2],
             groups: [0; 2],
+            #[cfg(feature = "autotest")]
             taken: None,
         })
     }
@@ -898,6 +904,7 @@ impl Masker {
             self.timed += 1;
         }
         self.enclosed = unsafe { read::<u64>(self.lights[i].mapped) };
+        #[cfg(feature = "autotest")]
         if std::mem::take(&mut self.records[i]) {
             let (at, n) = (self.lights[i].mapped, self.count[i]);
             // SAFETY: the buffer holds the lights, what each light's probe met, their slots and the records, and the pass is done.
@@ -1057,7 +1064,10 @@ impl Masker {
             }
             params.info[2] |= RECORDS_FLAG;
         }
-        self.records[i] = params.info[2] & RECORDS_FLAG != 0;
+        #[cfg(feature = "autotest")]
+        {
+            self.records[i] = params.info[2] & RECORDS_FLAG != 0;
+        }
         self.count[i] = lights.len().min(MAX_LIGHTS);
         params.lights = [buffer.address as u32, (buffer.address >> 32) as u32];
         let d = &self.device;
@@ -1572,6 +1582,7 @@ fn poll_keys() {
 pub fn after_main_pass(renderer: usize) {
     #[cfg(feature = "dev-keys")]
     poll_keys();
+    #[cfg(feature = "autotest")]
     if let Some(taken) = MASKER.with(|m| m.borrow_mut().as_mut().and_then(|m| m.taken.take())) {
         log_taken(renderer, &taken);
     }
@@ -1669,6 +1680,7 @@ fn name(mode: u8) -> &'static str {
 /// radius, colour times intensity, exponent and slot, what its probe met
 /// and whether that is its body, then the records, then the meshes that
 /// block the lights in them.
+#[cfg(feature = "autotest")]
 fn log_taken(r: usize, taken: &Taken) {
     let reach = tune()[2];
     // The scene's space is the view space of its frame.
@@ -1750,11 +1762,6 @@ fn describe(r: usize, custom: u32, leaf: bool) -> (String, Option<f32>) {
     })
 }
 
-#[cfg(not(feature = "autotest"))]
-fn describe(_: usize, _: u32, _: bool) -> (String, Option<f32>) {
-    (String::new(), None)
-}
-
 /// Logs the harness's records of a mask pass, `words` as `point.comp`
 /// writes them: per grid sample its pixel, the eye's hit (instance id + 1,
 /// bit 16 set on a leaf, bit 15 on a character, whose group is below it;
@@ -1764,6 +1771,7 @@ fn describe(_: usize, _: u32, _: bool) -> (String, Option<f32>) {
 /// in place of the instance) and the light's distance, radius, cosine to
 /// the facet and the blocker's distance. Returns the static and leaf
 /// blockers' custom indices and whether each is a leaf.
+#[cfg(feature = "autotest")]
 fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
     let mut blockers = Vec::new();
     let f = |w: u32| f32::from_bits(w);
