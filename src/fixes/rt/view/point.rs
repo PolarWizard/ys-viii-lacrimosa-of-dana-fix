@@ -314,7 +314,7 @@ const TRACE_SCALE: u32 = 2;
 /// The mask's slots of four bits; the last, read by the lights traced in
 /// none, holds 15 (all the light), or 0 in the debug mode (3).
 const SLOTS: usize = 16;
-/// The slot the sun is traced in while [`SUN`] is on, the flag that tells
+/// The slot the sun is traced in while [`sun`] holds, the flag that tells
 /// the shader so, and how far away it stands (`SUN_FAR` in `point.comp`).
 const SUN_SLOT: u32 = 14;
 const SUN_FLAG: u32 = 1 << 15;
@@ -503,8 +503,8 @@ pub fn on() -> bool {
     (MODE.load(Relaxed) != OFF || sun()) && super::shadow::installed()
 }
 
-/// Whether the sun is traced here: [`SUN`], with the traced sun shadows on,
-/// whose receivers read it.
+/// Whether the sun is traced here: with the traced sun shadows on, whose
+/// receivers read it.
 pub(super) fn sun() -> bool {
     super::shadow::on()
 }
@@ -1657,11 +1657,11 @@ unsafe fn ensure_written(
 /// Writes the lights' `fields` into `mask`'s constant buffers through
 /// `context`, the foliage's with its offset `foliage_off` and ramp
 /// `foliage_ramp`, read at its own texel if `nearest`. The fields hold in
-/// cb2[0].w the mask's texels per pixel, and in cb2[1].yz the offset to the
+/// `cb2[0].w` the mask's texels per pixel, and in `cb2[1].yz` the offset to the
 /// point among them the pixel's centre falls on and the part of the way to
 /// the next texel it takes: the others' read their texel, a texel per pixel;
 /// the foliage's read bilinear among the four texels round it (the
-/// harness's NEAREST flag: its texel), and hold in cb2[0].yz the scale and
+/// harness's NEAREST flag: its texel), and hold in `cb2[0].yz` the scale and
 /// offset that turn its distance off a texel's surface into the part of the
 /// light given back, which the others' give none.
 unsafe fn write_fields(context: &ID3D11DeviceContext1, mask: &Mask, mut fields: [[u32; 4]; MAX_LIGHTS], foliage_off: f32, foliage_ramp: f32, nearest: bool) -> Res<()> {
