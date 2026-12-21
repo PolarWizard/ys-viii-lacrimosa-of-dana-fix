@@ -626,11 +626,16 @@ struct Mask {
 }
 
 impl Mask {
+    /// Every image of the mask, the parts last.
+    fn images(&self) -> impl Iterator<Item = &Image> {
+        [&self.image, &self.traced, &self.eyes, &self.soft, &self.share].into_iter().chain(&self.parts)
+    }
+
     /// Frees the images' views and lets go of their textures, the views of
     /// those and the constant buffers; the GPU must be done with every pass
     /// that reads or writes them.
     unsafe fn destroy(self, d: &ash::Device) {
-        for image in [&self.image, &self.traced, &self.eyes, &self.soft, &self.share].into_iter().chain(&self.parts) {
+        for image in self.images() {
             unsafe { d.destroy_image_view(image.view, None) };
         }
     }
@@ -682,7 +687,7 @@ fn part(d: &ash::Device, device: &ID3D11Device, k: usize, whole: bool, size: (u3
 /// are whole.
 #[cfg(feature = "autotest")]
 fn log_mask(mask: &Mask) {
-    let bytes = [&mask.image, &mask.traced, &mask.eyes, &mask.soft, &mask.share].into_iter().chain(&mask.parts).map(|i| {
+    let bytes = mask.images().map(|i| {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { i.texture.GetDesc(&mut desc) };
         let texel = match desc.Format {
@@ -1213,7 +1218,7 @@ impl Masker {
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(9).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&sampled),
         ];
         writes.extend(PARTS.iter().zip(&parts).map(|(p, image_info)| storage(p.1, image_info)));
-        let mut lent: Vec<_> = [&mask.image, &mask.traced, &mask.eyes, &mask.soft, &mask.share].into_iter().chain(&mask.parts).map(|i| i.surface.lent()).collect();
+        let mut lent: Vec<_> = mask.images().map(|i| i.surface.lent()).collect();
         lent.extend(map.map(|m| m.1));
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
