@@ -31,7 +31,8 @@
 // TRACE, one texel per SCALE x SCALE pixels: where the four samples round
 // the block's centre all lie on the plane of the nearest, within a
 // centimetre and a five-hundredth of its distance, with normals alike, the
-// surface is where the block's ray meets that plane; else the eye's ray
+// surface is where the block's ray meets that plane, or a character its
+// ray meets before it (one narrower than the samples' spacing); else the eye's ray
 // finds it as EYE does; then the first solid leaf texel before it, from
 // which the lights are traced again into `leafy`. From it, one ray toward
 // the centre of each light in a slot that is in range finds whether the
@@ -514,6 +515,28 @@ float reachOf(vec3 dir) {
     return reach;
 }
 
+// Whether the ray `dir` from the eye meets a character between `near` and
+// `far`, through either face, as some of their meshes show both: then its
+// distance, CHARACTER and the group, triangle and facet normal, unturned.
+bool characterHit(vec3 dir, float near, float far, inout float t, inout uint seen, inout uint triangle, inout vec3 n) {
+    if (groups() == uvec2(0u) || far <= near) {
+        return false;
+    }
+    rayQueryEXT c;
+    rayQueryInitializeEXT(c, characters, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, eye.xyz, near, dir, far);
+    while (rayQueryProceedEXT(c)) {}
+    if (rayQueryGetIntersectionTypeEXT(c, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return false;
+    }
+    vec3 corner[3];
+    t = rayQueryGetIntersectionTEXT(c, true);
+    seen = CHARACTER | Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(c, true)];
+    triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(c, true));
+    rayQueryGetIntersectionTriangleVertexPositionsEXT(c, true, corner);
+    n = facet(rayQueryGetIntersectionObjectToWorldEXT(c, true), corner);
+    return true;
+}
+
 // The surface the eye's ray through point `at` of the target meets, from
 // the near plane up to where it leaves the last sphere of a light in a
 // slot: a static one, past the back faces the game culls, or a character
@@ -544,18 +567,8 @@ bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, ou
         rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, corner);
         n = facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), corner);
     }
-    if (groups() != uvec2(0u)) {
-        rayQueryEXT c;
-        rayQueryInitializeEXT(c, characters, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, eye.xyz, near, dir, hit ? t : reach);
-        while (rayQueryProceedEXT(c)) {}
-        if (rayQueryGetIntersectionTypeEXT(c, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
-            hit = true;
-            t = rayQueryGetIntersectionTEXT(c, true);
-            seen = CHARACTER | Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(c, true)];
-            triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(c, true));
-            rayQueryGetIntersectionTriangleVertexPositionsEXT(c, true, corner);
-            n = facet(rayQueryGetIntersectionObjectToWorldEXT(c, true), corner);
-        }
+    if (characterHit(dir, near, hit ? t : reach, t, seen, triangle, n)) {
+        hit = true;
     }
     if (!hit) {
         return false;
@@ -1123,7 +1136,14 @@ uvec4 trace(ivec2 px, int record) {
     uint triangle = 0u;
     vec3 n;
     bool planed = record < 0 && (info.z & EYE_TEXELS) == 0u && onSamples(at, dir, t, seen, n);
-    if (!planed && !eyeHit(at, dir, t, seen, triangle, n)) {
+    if (planed) {
+        // The samples lie further apart than a blade or a far limb is wide:
+        // a character between them and the eye is the surface instead.
+        if (characterHit(dir, nearAt(at), t, t, seen, triangle, n)) {
+            n = dot(n, n) > 0.0 ? normalize(n) : -dir;
+            n = dot(n, dir) > 0.0 ? -n : n;
+        }
+    } else if (!eyeHit(at, dir, t, seen, triangle, n)) {
         return uvec4(bits, 0u, 0u, 0u);
     }
     vec3 forward = forwardOf();

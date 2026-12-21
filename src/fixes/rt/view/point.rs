@@ -107,8 +107,10 @@
 //! the last light's sphere. Per 2 x 2 block, where the four such samples round its centre
 //! lie on the plane of the nearest (within 1 cm and a five-hundredth of its
 //! distance, normals alike), the block's surface is where its own ray meets
-//! that plane; elsewhere, at creases and silhouettes, its own eye ray finds
-//! it. At Castaway Village at night this saves 0.73 ms of the mask's GPU
+//! that plane, or a character its ray meets before the plane (a blade or a
+//! far limb is narrower than the samples' spacing, and a character's draw
+//! reads its texel whatever surface the texel holds); elsewhere, at creases
+//! and silhouettes, its own eye ray finds it. Without the character ray, at Castaway Village at night this saves 0.73 ms of the mask's GPU
 //! time at 7680 x 2160 (RTX 5090) against an eye ray per block, and about
 //! 550 pixels change by more than 8 levels, fewer than between
 //! two shots of the game's own picture (about 800). From each block's
