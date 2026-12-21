@@ -341,9 +341,9 @@ pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
 }
 
 /// Whether the vertex cb0 of the shader at `index` is copied: a receiver's,
-/// or one the point lights' patched draws are drawn with.
+/// or, with the point lights on, one their patched draws are drawn with.
 unsafe fn copies_vertex(r: usize, index: i32) -> bool {
-    if super::point::on() && unsafe { super::point::copies_vertex(r, index) } {
+    if super::point::MODE.load(Relaxed) != super::point::OFF && unsafe { super::point::copies_vertex(r, index) } {
         return true;
     }
     unsafe { receiver(r, index) }.is_some()

@@ -485,7 +485,7 @@ fn tune() -> [f32; 12] {
 /// a ray finds blocked; every light whole (the patched shaders, drawing as the
 /// game's). Numpad 3 steps through off, fills left out and the blocked
 /// light; the others are the harness's.
-const OFF: u8 = 0;
+pub(super) const OFF: u8 = 0;
 const TRACED: u8 = 1;
 const FILLS_UNTRACED: u8 = 2;
 const BLOCKED_VIEW: u8 = 3;
@@ -556,16 +556,27 @@ pub(super) fn off() {
     super::shadow::off();
 }
 
+/// Per entry of the game's shader table: 0 not seen yet, 1 a vertex shader
+/// [`copies_vertex`] holds, 2 one it does not.
+static COPIED: [AtomicU8; 0x240] = [const { AtomicU8::new(0) }; 0x240];
+
 /// Whether the vertex shader at `index` of renderer `r`'s table is one the
 /// patched pixel shaders are drawn with, whose cb0 the record hook copies
 /// (the sun's receivers, `23_vv` and `04_vv`, are copied anyway): the
 /// grass's `45_vv` and `45r_vv` among them, and the skinned families'.
 pub(super) unsafe fn copies_vertex(r: usize, index: i32) -> bool {
-    let Ok(index) = usize::try_from(index) else { return false };
-    let name = unsafe { shader_name(r, index) };
+    let Some(seen) = usize::try_from(index).ok().and_then(|i| COPIED.get(i)) else { return false };
+    match seen.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let name = unsafe { shader_name(r, index as usize) };
     let digits = name.iter().take_while(|c| c.is_ascii_digit()).count();
-    SKINNED_FAMILIES.contains(&&name[..digits])
-        || [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0", b"45_vv.shd\0", b"45r_vv.shd\0"].iter().any(|n| name.starts_with(n))
+    let copied = SKINNED_FAMILIES.contains(&&name[..digits])
+        || [&b"23r_vv.shd\0"[..], b"23ur_vv.shd\0", b"04r_vv.shd\0", b"04ur_vv.shd\0", b"45_vv.shd\0", b"45r_vv.shd\0"].iter().any(|n| name.starts_with(n));
+    seen.store(if copied { 1 } else { 2 }, Relaxed);
+    copied
 }
 
 /// FNV-1, 64-bit, from 0, as the shader hashes above are taken.
