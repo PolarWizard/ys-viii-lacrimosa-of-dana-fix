@@ -776,6 +776,24 @@ struct Params {
 unsafe impl gpu::Plain for Params {}
 const _: () = assert!(size_of::<Params>() == 128);
 
+// `point.comp` holds these under its own names: the sun's slot, which
+// `shadow_encode.comp` reads as bits 24 to 27 of the mask's y; the slots;
+// the spread's group; the records' grid and lights; the `Lights` arrays
+// the offsets above are laid from; the flags set here; and the bits a
+// character's and a leaf's surface take above every instance id.
+const _: () = {
+    use super::tracer::{MAX_INSTANCES, glsl_uint};
+    let p = include_str!("../shaders/point.comp");
+    assert!(glsl_uint(p, "SUN_SLOT = ") == SUN_SLOT && glsl_uint(include_str!("../shaders/shadow_encode.comp"), ".y >> ") == 4 * (SUN_SLOT - 8));
+    assert!(glsl_uint(p, "SLOTS = ") as usize == SLOTS && glsl_uint(p, "GROUP = ") == SPREAD_GROUP);
+    assert!(glsl_uint(p, "GRID_X = ") * glsl_uint(p, "GRID_Y = ") == RECORDS as u32 && 2 + 2 * glsl_uint(p, "RECORD_LIGHTS = ") == RECORD_WORDS as u32);
+    assert!(glsl_uint(p, "vec4 light[") as usize == 2 * MAX_LIGHTS && glsl_uint(p, "uvec4 probed[") as usize == MAX_LIGHTS && 4 * glsl_uint(p, "uvec4 slots[") as usize == MAX_LIGHTS);
+    assert!(1 << glsl_uint(p, "EYE_TEXELS = 1u << ") == EYE_TEXELS && 1 << glsl_uint(p, "NO_LEAVES = 1u << ") == NO_LEAVES && 1 << glsl_uint(p, "SUN = 1u << ") == SUN_FLAG);
+    #[cfg(feature = "autotest")]
+    assert!(1 << glsl_uint(p, "RECORDS = 1u << ") == RECORDS_FLAG);
+    assert!(MAX_INSTANCES <= glsl_uint(p, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(p, "LEAF = "));
+};
+
 /// A pixel shader table entry's bytecode address and, if it is one of
 /// [`PATCHED`], its patched copy and where its cb0's lights start.
 type Seen = (usize, Option<(ID3D11PixelShader, usize)>);
