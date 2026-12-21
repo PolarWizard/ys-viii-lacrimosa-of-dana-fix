@@ -43,7 +43,7 @@ const ENCODE_SHADER: &[u8] = include_bytes!("../shaders/shadow_encode.spv");
 const STAMPS: u32 = 2;
 
 /// The renderer's Present count.
-const PRESENTS: usize = 0x644fc;
+pub(super) const PRESENTS: usize = 0x644fc;
 
 /// `Gfx_RecordSetCB`'s stage numbers for the vertex and pixel shaders.
 const VS: u32 = 5;
@@ -955,20 +955,7 @@ unsafe fn ensure_written(
         let mut slot = slot.borrow_mut();
         WINDOW.with(|w| unsafe {
             let w = &mut *w.borrow_mut();
-            // Past the frame after the HBAO+ command, a frame drew without
-            // one: the scene and the mask are of an older frame.
-            if !w.opened.is_some_and(|at| presents.wrapping_sub(at) <= 1) {
-                return Ok(false);
-            }
-            let target = match w.target {
-                Some((view, size)) if view == colour.as_raw() as usize => size,
-                _ => {
-                    let texture: ID3D11Texture2D = colour.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    texture.GetDesc(&mut desc);
-                    w.target.insert((colour.as_raw() as usize, (desc.Width, desc.Height))).1
-                }
-            };
+            let Some(target) = open_target(w.opened, presents, &mut w.target, colour)? else { return Ok(false) };
             if w.camera == Some((presents, camera))
                 && let Some(masker) = slot.as_ref()
                 && masker.mask.as_ref().is_some_and(|mask| mask.covers(target))
@@ -1013,6 +1000,25 @@ unsafe fn ensure_written(
             Ok(true)
         })
     })
+}
+
+/// The size of the main pass's colour target `colour`, cached in `cache` by
+/// the view, while the Present count `presents` is that of the last HBAO+
+/// command, `opened`, or of the frame after: past that a frame drew without
+/// one, and the scene and the masks are of an older frame.
+pub(super) fn open_target(opened: Option<u32>, presents: u32, cache: &mut Option<(usize, (u32, u32))>, colour: &ID3D11RenderTargetView) -> Res<Option<(u32, u32)>> {
+    if !opened.is_some_and(|at| presents.wrapping_sub(at) <= 1) {
+        return Ok(None);
+    }
+    if let Some((view, size)) = *cache
+        && view == colour.as_raw() as usize
+    {
+        return Ok(Some(size));
+    }
+    let texture: ID3D11Texture2D = unsafe { colour.GetResource() }.map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    Ok(Some(cache.insert((colour.as_raw() as usize, (desc.Width, desc.Height))).1))
 }
 
 /// Binds a mask in place of a receiver's shadow input, which is `game`:

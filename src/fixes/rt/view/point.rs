@@ -247,9 +247,8 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DYNAMIC, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
-    ID3D11Texture2D,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DYNAMIC,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
@@ -259,6 +258,7 @@ use super::super::{INTEROP, Interop};
 use super::TRACER;
 use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
 use super::math::{invert, multiply};
+use super::shadow::PRESENTS;
 use super::skin::{self, Skins};
 use super::tracer::{Image, MAX_INSTANCES, Surface, glsl_uint};
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
@@ -475,9 +475,6 @@ fn tune() -> [f32; 12] {
     built
 }
 
-/// The renderer's Present count.
-const PRESENTS: usize = 0x644fc;
-
 /// The modes: off; traced; traced with the fills left out; only the light
 /// a ray finds blocked; every light whole (the patched shaders, drawing as the
 /// game's). Numpad 3 steps through off, fills left out and the blocked
@@ -687,6 +684,8 @@ fn part(d: &ash::Device, device: &ID3D11Device, k: usize, whole: bool, size: (u3
 /// are whole.
 #[cfg(feature = "autotest")]
 fn log_mask(mask: &Mask) {
+    use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+
     let bytes = mask.images().map(|i| {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { i.texture.GetDesc(&mut desc) };
@@ -1533,19 +1532,7 @@ unsafe fn ensure_written(
         let mut slot = slot.borrow_mut();
         WINDOW.with(|w| unsafe {
             let w = &mut *w.borrow_mut();
-            // Past the frame after the HBAO+ command, the scene is of an older frame.
-            if !w.opened.is_some_and(|at| presents.wrapping_sub(at) <= 1) {
-                return Ok(false);
-            }
-            let target = match w.target {
-                Some((view, size)) if view == colour.as_raw() as usize => size,
-                _ => {
-                    let texture: ID3D11Texture2D = colour.GetResource().map_err(|e| format!("GetResource: {e}"))?.cast().map_err(|e| format!("cast: {e}"))?;
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    texture.GetDesc(&mut desc);
-                    w.target.insert((colour.as_raw() as usize, (desc.Width, desc.Height))).1
-                }
-            };
+            let Some(target) = super::shadow::open_target(w.opened, presents, &mut w.target, colour)? else { return Ok(false) };
             let same = w.camera == Some((presents, camera)) && slot.as_ref().is_some_and(|s| s.mask.as_ref().is_some_and(|mask| mask.size == target));
             if !same {
                 w.guessed = w.last.as_ref().filter(|_| tune()[5] as u32 & TWO_PASSES == 0).zip(super::shadow::frame_shadow()).map(|((map, _, filter), shadow)| (map.clone(), shadow, *filter));
