@@ -1154,7 +1154,8 @@ pub fn after_main_pass(renderer: usize) {
             ));
         }
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
-        (w.camera, w.matrix, w.target) = (None, None, None);
+        // The camera stays: the late passes read the mask the main pass encoded for their frame.
+        w.target = None;
     });
     if !on() && !super::point::on() {
         release_characters();
