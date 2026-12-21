@@ -223,9 +223,10 @@ layout(push_constant) uniform Params {
 
 // Pixels per traced texel, each way.
 layout(constant_id = 1) const int SCALE = 2;
-// The first slot the passes carry: 0, or SUN_SLOT where the sun is the only
-// light traced, the other slots then open, which the driver folds away with
-// their loops and the bytes of the 16-byte texels that hold them.
+// The first slot the passes carry: 0; one near the last where no light has
+// a slot under it; or SUN_SLOT where the sun is the only light traced. The
+// slots under it are then open, which the driver folds away with their
+// loops and the bytes of the 16-byte texels that hold them.
 layout(constant_id = 4) const int FIRST = 0;
 const uint SLOTS = 16u;
 const uint PROBE_RAYS = 64u;

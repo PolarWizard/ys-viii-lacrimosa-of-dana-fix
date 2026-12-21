@@ -139,7 +139,11 @@
 //! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
 //! harness's traced-everything mode; a light in no slot reads the 16th, 15
 //! (whole), or 0 in the debug view, which shows only what the trace takes
-//! away. Lights at one place with one radius share a slot, traced once, as
+//! away. The slots are given from the top down, and a pass none of whose
+//! lights has a slot under the last three runs its filter on a pipeline
+//! compiled for those alone: the stage loops over the slots it carries,
+//! and with the sun, a fire and a warp crystal at the Nameless Coast camp
+//! it takes 0.24 ms against 0.46 so at 7680 x 2160. Lights at one place with one radius share a slot, traced once, as
 //! the stronger of them: a warp crystal holds two, one a fortieth of the
 //! other's colour at the Nameless Coast camp, whose own rays, cast where
 //! its share alone reached 3 steps, cost the frame 0.44 ms there at 7680 x
@@ -344,6 +348,12 @@ const SLOTS: usize = 16;
 const SUN_SLOT: u32 = 14;
 const SUN_FLAG: u32 = 1 << 15;
 const SUN_FAR: f32 = 1.0e4;
+/// The lowest slot of the filter's pipeline that carries only the last
+/// three, the sun's and the two below it (three lights' without the sun):
+/// the slots are given from the top down, so it serves a pass with no more
+/// lights in slots, such as a camp's fire and warp crystal. The filter
+/// loops over the slots it carries, a count the driver compiles it for.
+const FEW: u32 = 12;
 /// The lights' radius, from which each slot's penumbra is spread; the mask
 /// filter's gaussian deviation in metres on the surface's plane, its least
 /// deviation in pixels, and the deviation in pixels a hard edge already
@@ -408,7 +418,8 @@ const LEAST_SHARE: f32 = 3.0 / 255.0;
 #[cfg(feature = "autotest")]
 const RECORDS_FLAG: u32 = 1 << 8;
 /// The harness's flag (bit 17 of the sixth tuning value) that keeps every
-/// slot's pipelines with the sun alone, to set them side by side in one boot.
+/// slot's pipelines with the sun alone or with only the last slots in use,
+/// to set them side by side in one boot.
 const ALL_SLOTS: u32 = 1 << 17;
 /// The harness's flag (bit 18 of the sixth tuning value) that traces the
 /// leaves' own surfaces with no point light in a slot, to set both side by
@@ -755,8 +766,9 @@ struct Masker {
     layout: vk::PipelineLayout,
     /// The trace, the probe, the filter, the refinement, the eye's samples
     /// and the spread along x and y, by `point.comp`'s `STAGE`: carrying
-    /// every slot, and the sun's alone (`FIRST`).
-    pipelines: [[vk::Pipeline; 7]; 2],
+    /// every slot, the sun's alone, and every slot but for the filter's,
+    /// which carries those from [`FEW`] up (`FIRST`).
+    pipelines: [[vk::Pipeline; 7]; 3],
     sets: [vk::DescriptorSet; 2],
     cmds: [vk::CommandBuffer; 2],
     fences: [vk::Fence; 2],
@@ -1014,13 +1026,20 @@ impl Masker {
         let started = Instant::now();
         // A thread each: the game waits for the slowest instead of their sum.
         let pipeline = &pipeline;
-        let made = std::thread::scope(|s| {
-            [0, SUN_SLOT].map(|first| std::array::from_fn::<_, 7, _>(|stage| s.spawn(move || pipeline(stage, first)))).map(|threads| threads.map(|t| t.join().unwrap()))
+        let (made, few) = std::thread::scope(|s| {
+            let sets = [0, SUN_SLOT].map(|first| std::array::from_fn::<_, 7, _>(|stage| s.spawn(move || pipeline(stage, first))));
+            let few = s.spawn(move || pipeline(2, FEW));
+            (sets.map(|threads| threads.map(|t| t.join().unwrap())), few.join().unwrap())
         });
-        let mut pipelines = [[vk::Pipeline::null(); 7]; 2];
+        let mut pipelines = [[vk::Pipeline::null(); 7]; 3];
         for (pipeline, made) in pipelines.as_flattened_mut().iter_mut().zip(made.into_iter().flatten()) {
             *pipeline = made?;
         }
+        // Of the stages the filter gains most from carrying few slots, and
+        // with the spreads and the refinement compiled so too the driver
+        // holds 32 MiB more of the GPU's memory in most runs.
+        pipelines[2] = pipelines[0];
+        pipelines[2][2] = few?;
         log(&format!("rt: point pipelines made in {} ms", started.elapsed().as_millis()));
         let command_pool = unsafe {
             d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
@@ -1217,7 +1236,9 @@ impl Masker {
     /// submission of its own, after DXVK's work so far; with the sun,
     /// reading its shadow map `sun.0` by the scene's space to the map's
     /// (`sun.1`) and the map's filter value and character lift (`sun.2`); by
-    /// the sun's own pipelines if `alone`, where no other light has a slot.
+    /// the pipelines of `family`: 0 every slot's, 1 the sun's alone, where
+    /// no other light has a slot, 2 every slot's but for the filter of those
+    /// from [`FEW`] up.
     /// Returns the CPU time of the flush and the submit.
     #[expect(clippy::too_many_arguments)]
     fn pass(
@@ -1231,7 +1252,7 @@ impl Masker {
         view: &[f32; 16],
         casters: Vec<Draw>,
         sun: Option<(&ID3D11Texture2D, [f32; 16], [f32; 4])>,
-        alone: bool,
+        family: usize,
     ) -> Res<Duration> {
         let i = self.next;
         self.next ^= 1;
@@ -1335,7 +1356,7 @@ impl Masker {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
-            let [trace, probe, filter, refine, eye, spread_x, spread_y] = self.pipelines[usize::from(alone)];
+            let [trace, probe, filter, refine, eye, spread_x, spread_y] = self.pipelines[family];
             // The probe: a work group per light.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, probe);
             d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
@@ -1593,8 +1614,8 @@ fn takes_slot(mode: u8, radius: f32) -> bool {
 /// shaders read it from cb2: the word (bit 5) and the shift (bits 0-4) of
 /// its four bits. The lights that may be traced, in every mode but traced
 /// (1) those under `FILL_RADIUS`, take the slots nearest the eye first, the
-/// nearest point of their reach, all but [`SUN_SLOT`] with the `sun`; the
-/// rest share the last slot. Of the lights at one place with one radius,
+/// nearest point of their reach, from the slot below the last down, all
+/// but [`SUN_SLOT`] with the `sun`; the rest share the last slot. Of the lights at one place with one radius,
 /// within a centimetre, such as the two of a warp crystal, only the one
 /// traced farthest out by the least share `least` takes a slot and is
 /// traced, and the others read its slot: their rays would be its rays.
@@ -1612,10 +1633,11 @@ fn slots(list: &[[f32; 8]], mode: u8, sun: bool, least: f32) -> ([u32; MAX_LIGHT
         .map(|(i, l)| (((l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt() - l[3]).max(0.0), i))
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let top = SLOTS - 2 - usize::from(sun);
     let mut slots = [(SLOTS - 1) as u32; MAX_LIGHTS];
-    for (slot, &(_, i)) in order.iter().take(SLOTS - 1 - usize::from(sun)).enumerate() {
+    for (rank, &(_, i)) in order.iter().take(top + 1).enumerate() {
         if let Some(s) = slots.get_mut(i) {
-            *s = slot as u32;
+            *s = (top - rank) as u32;
         }
     }
     let fields = std::array::from_fn(|i| {
@@ -1753,11 +1775,13 @@ unsafe fn ensure_written(
             }
             let leaves = params.info[2] & NO_LEAVES == 0;
             masker.ensure_mask(&device, target, [!alone, !alone && leaves, alone, alone && leaves], presents)?;
+            let few = slots[..lights.len().min(MAX_LIGHTS)].iter().all(|&s| s >= FEW);
+            let family = if alone { 1 } else if few && params.info[2] & ALL_SLOTS == 0 { 2 } else { 0 };
             if let Some(mask) = &masker.mask {
                 write_fields(context, mask, fields, foliage_off, foliage_ramp, flags as u32 & NEAREST != 0)?;
             }
             let casters = if own_surfaces() { casters(presents) } else { Vec::new() };
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, alone)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, family)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;

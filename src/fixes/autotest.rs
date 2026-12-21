@@ -92,7 +92,7 @@
 //!   beside a leaf's whose ray passes the leaves reading the surface behind,
 //!   65536 traces the sun again only at a pixel whose texels toward it
 //!   differ from its own, 131072 keeps every slot's pipelines with the sun
-//!   alone, 262144 traces the leaves' own surfaces with no point light in a
+//!   alone or only the last slots in use, 262144 traces the leaves' own surfaces with no point light in a
 //!   slot, 524288 patches a draw none of whose lights takes a slot, 1048576
 //!   traces no sun before the frame's first receiver gives its inputs,
 //!   2097152 has the foliage read its own texel of its mask, not bilinear
