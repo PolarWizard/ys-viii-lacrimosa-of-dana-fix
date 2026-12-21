@@ -27,6 +27,7 @@
 - Water reflects the sea and the sky beyond a zone's own water
 - Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU the game draws its own
 - The traced sun shadows, and the point-light shadows on characters, need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
+- The traced shadows' images take about 190 MiB of video memory at 3840x2160 and 380 MiB at 7680x2160, and about 330 and 665 MiB while a fire, torch or lamp is near; `point_light_shadows = false` keeps them at the lower figures
 
 ### Frame rate and performance
 - Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS
