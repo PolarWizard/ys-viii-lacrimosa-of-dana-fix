@@ -1226,7 +1226,8 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
     unsafe {
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return Ok(()) };
-        let patched = patched_shader(r, read::<i32>(r + 0x1ed8), context).filter(|_| MODE.load(Relaxed) != OFF);
+        // With the point lights off no copy is bound, so none is made.
+        let patched = (MODE.load(Relaxed) != OFF).then(|| patched_shader(r, read::<i32>(r + 0x1ed8), context)).flatten();
         // A static receiver of the sun's shadow map, whose inputs the sun
         // takes, until this frame's mask holds the sun or gave it to the
         // sun's shadows: past that its cb0s are not even looked up.
