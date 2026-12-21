@@ -375,10 +375,11 @@ const LEAF_REACH: f32 = 0.25;
 const LEAST_SHARE: f32 = 3.0 / 255.0;
 /// `point.comp`'s flag for the grid's records to be written. Its others,
 /// bit 9 (only the eye's rays are traced), bit 10 (every ray finds its
-/// nearest blocker), bit 11 (each pixel refined casts its own eye ray) and
-/// bit 12 (each 2 x 2 block casts its own eye ray) and bit 16 (only a
-/// pixel whose blocks toward it differ traces the sun again), the harness
-/// sets through its sixth tuning value.
+/// nearest blocker), bit 11 (each pixel refined casts its own eye ray),
+/// bit 12 (each 2 x 2 block casts its own eye ray), bit 13 (no leaf's own
+/// surface is traced), bit 14 (the leaves are filtered and passed as the
+/// other surfaces) and bit 16 (only a pixel whose blocks toward it differ
+/// traces the sun again), the harness sets through its sixth tuning value.
 #[cfg(feature = "autotest")]
 const RECORDS_FLAG: u32 = 1 << 8;
 /// The harness's flag (bit 17 of the sixth tuning value) that keeps every
@@ -444,8 +445,9 @@ const LIGHTS_BYTES: usize = SHADOW + 80;
 /// light size, the filter's deviation, the light reach, the turned facets'
 /// cosine, the least share, flags (a number: bit 0 leaves the foliage the
 /// game's, bit 1 traces no leaf's or character's own surface and leaves the
-/// characters and the cut-out leaves the game's, bits 9 to 12, 14 and 16
-/// are `point.comp`'s, the rest are ignored), the
+/// characters and the cut-out leaves the game's, bits 9 to 14 and 16 are
+/// `point.comp`'s, 17 to 21 this file's (`ALL_SLOTS` to `NEAREST`), the
+/// rest are ignored), the
 /// foliage's offset and ramp, the filter's least deviation, the deviation
 /// below which edges are traced per pixel, a hard edge's deviation and how
 /// far from a leaf no leaf blocks it, in place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`,
