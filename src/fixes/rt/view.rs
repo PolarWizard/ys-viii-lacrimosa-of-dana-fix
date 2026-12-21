@@ -105,7 +105,7 @@ pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 #[cfg(feature = "autotest")]
 pub static TEST_HOLD_SCENE: AtomicBool = AtomicBool::new(false);
 /// For the test harness, while a `swing` is pending, the last frame's draws
-/// with its own view against the scene its shadow mask traced: the skinned
+/// with its own view against the scene its light mask traced: the skinned
 /// ones, those of them whose mesh and world matrix the characters it traced
 /// do not hold, and the static ones whose mesh the scene holds only at
 /// other places.
@@ -550,8 +550,8 @@ enum Pass {
     /// share is mixed with the colour HBAO+ darkened by the share of the four
     /// nearest points at the pixel's depth that the traced scene holds.
     Occlusion { depth: ID3D11Texture2D, normals: ID3D11Texture2D, strength: f32 },
-    /// The scene alone, for the shadow mask and the water reflections; HBAO+
-    /// runs as the game runs it.
+    /// The scene alone, for the light mask ([`point`]) and the water
+    /// reflections; HBAO+ runs as the game runs it.
     // shortcut: with the shadows alone, still allocates the two full-size colour images of the other passes (about 130 MB at 7680x2160); skip them if memory matters.
     Scene,
 }

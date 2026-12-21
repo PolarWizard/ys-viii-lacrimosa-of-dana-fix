@@ -1561,7 +1561,7 @@ impl Tracer {
                 }
             }
         }
-        // After every trace of the last top level (shadow mask, reflections)
+        // After every trace of the last top level (light mask, reflections)
         // submitted before this build.
         barrier(Stage::ALL_COMMANDS, build);
         self.tlas.build(&accel, cmd, self.instances.address, count);

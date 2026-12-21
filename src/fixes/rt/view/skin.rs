@@ -63,15 +63,15 @@
 //! the draw's vertex and index buffers, so DXVK's own buffers are only ever
 //! copied from; it writes view-space positions, through the draw's world
 //! matrix and the traced scene's view matrix, so one instance with an identity
-//! transform places them all where the game drew them in that scene (the sun
-//! shadows' draws are a frame newer than that view). The bottom level holds
-//! only the frame's skinned draws, one geometry each, so a character that
-//! moves or leaves the view is never kept in an old pose, and two characters
-//! sharing a mesh are two geometries. The instance's custom index carries
-//! [`super::tracer::SKINNED_INDEX`], so the occlusion knows its hits move, and
-//! its own mask bit, [`super::tracer::SKINNED_MASK`], so the occlusion's rays
-//! from a point on a skinned mesh can pass it by. The copies of the game's
-//! buffers are held until the frame that reads them is done.
+//! transform places them all where the game drew them in that scene (the
+//! point pass's draws are a frame newer than that view). The bottom level
+//! holds only the frame's skinned draws, one geometry each, so a character
+//! that moves or leaves the view is never kept in an old pose, and two
+//! characters sharing a mesh are two geometries. The instance's custom index
+//! carries [`super::tracer::SKINNED_INDEX`], so the occlusion knows its hits
+//! move, and its own mask bit, [`super::tracer::SKINNED_MASK`], so the
+//! occlusion's rays from a point on a skinned mesh can pass it by. The copies
+//! of the game's buffers are held until the frame that reads them is done.
 //!
 //! Each geometry has a group, the character it is part of, in a table the
 //! point pass's rays ([`super::point`]), the sun's among them, read by the
