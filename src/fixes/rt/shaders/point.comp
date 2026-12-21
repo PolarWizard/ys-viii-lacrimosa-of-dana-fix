@@ -678,6 +678,10 @@ float mapLit(vec3 p, float lift, out vec3 s, out float w, out vec4 held) {
     s = shadow.xyz / shadow.w;
     held = vec4(0.0);
     vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
+    // Faded out whole past the map's edges: lit whatever the taps hold.
+    if (fade.x * fade.y <= 0.0) {
+        return 1.0;
+    }
     float z = s.z - 0.0005 - lift / shadow.w;
     float filterValue = d.sunMap.x;
     float occluded = 0.0;
