@@ -1244,14 +1244,16 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
         // With the point lights off no copy is bound, so none is made.
         let patched = (MODE.load(Relaxed) != OFF).then(|| patched_shader(r, read::<i32>(r + 0x1ed8), context)).flatten();
         // A static receiver of the sun's shadow map, whose inputs the sun
-        // takes, until this frame's mask holds the sun or gave it to the
-        // sun's shadows: past that its cb0s are not even looked up.
+        // takes, until this frame's mask holds the sun and a receiver has
+        // given its inputs (those taken before any did wait for the first
+        // to check them), or gave it to the sun's shadows: past that its
+        // cb0s are not even looked up.
         let presents = read::<u32>(r + PRESENTS);
         let receiver = sun()
             && super::shadow::receives_sun(r)
             && !WINDOW.with(|w| {
                 let w = w.borrow();
-                (w.sun || w.sun_used) && w.camera.is_some_and(|c| c.0 == presents)
+                (w.sun && w.checked || w.sun_used) && w.camera.is_some_and(|c| c.0 == presents)
             });
         if patched.is_none() && !receiver {
             return Ok(());
