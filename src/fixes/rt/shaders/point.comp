@@ -343,9 +343,12 @@ vec4 mapSeen = vec4(0.0);
 shared uvec4 met[PROBE_RAYS];
 // REFINE's work group's traced texels and those within REACH round them:
 // their bits, depth and the parts of `penumbra`, with bit 31 set where
-// the map's share there is under 1 (0 outside the image).
+// the map's share there is under 1 (0 outside the image); and their
+// texels of `leafy`, the bits, depth and slope, 0 for none and where no
+// leaf's own surface is traced, which then leaves them unwritten.
 const int TILE = 8 + 2 * REACH;
 shared uvec3 tile[TILE * TILE];
+shared uvec3 leaves[TILE * TILE];
 // The spread's reach in traced texels each way, which a gaussian's
 // deviation is capped at 2/5 of; and per work group, a run of GROUP
 // texels along its axis, the strip of texels it spreads: their view depth
@@ -1344,14 +1347,13 @@ uvec2 packed(float open[15]) {
     return words;
 }
 
-// Writes traced texel t's `soft` texel from leaf `l`, its own or the one
-// beside it: the bits of the leaf texels round it at l's depth averaged by
-// a gaussian, l's depth and slope.
-void softLeaf(ivec2 t, uvec4 l) {
+// Writes traced texel t's `soft` texel, at `local` of the work group's
+// tile, from leaf `l`, its own or the one beside it: the bits of the leaf
+// texels round it at l's depth averaged by a gaussian, l's depth and slope.
+void softLeaf(ivec2 t, ivec2 local, uvec4 l) {
     float z = uintBitsToFloat(l.y);
     bool plain = (info.z & LEAVES_PLAIN) != 0u;
     float tolerance = plain ? 0.03 * z + 0.05 : LEAF_DEPTH * z + 0.25;
-    ivec2 size = imageSize(traced);
     float open[15];
     for (int s = FIRST; s < 15; s++) {
         open[s] = 0.0;
@@ -1359,12 +1361,8 @@ void softLeaf(ivec2 t, uvec4 l) {
     float weight = 0.0;
     for (int dy = -REACH; dy <= REACH; dy++) {
         for (int dx = -REACH; dx <= REACH; dx++) {
-            ivec2 q = t + ivec2(dx, dy);
-            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
-                continue;
-            }
-            uvec4 o = leafOf(q);
-            if (o.w == 0u || abs(uintBitsToFloat(o.y) - z) > tolerance) {
+            uvec3 o = leaves[(local.y + dy) * TILE + local.x + dx];
+            if (o.y == 0u || abs(uintBitsToFloat(o.y) - z) > tolerance) {
                 continue;
             }
             float w = plain ? SOFT_WEIGHT[abs(dx)] * SOFT_WEIGHT[abs(dy)] : LEAF_WEIGHT[abs(dx)] * LEAF_WEIGHT[abs(dy)];
@@ -1402,24 +1400,25 @@ uint shareBit(uvec4 q) {
 void refine(ivec2 t, ivec2 size) {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
     uvec4 c = imageLoad(traced, t);
-    uvec4 l = leafOf(t);
+    bool leafed = (info.z & NO_LEAVES) == 0u;
+    uvec3 held = leafed ? leaves[local.y * TILE + local.x] : uvec3(0u);
+    uvec4 l = uvec4(held, held.y != 0u ? 1u : 0u);
     bool writesSoft = (info.z & NO_SOFT) == 0u;
     // A texel whose ray passes between the solid texels of a leaf beside
     // it, where the game draws the leaf's edge or texels less solid than
     // LEAF_SOLID, reads that leaf, the one nearest the eye: the
     // surface behind it, metres back, would give it the light of the ground
     // or its own share back, in specks among the leaf's texels.
-    if (writesSoft && l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
-        ivec2 last = imageSize(traced) - 1;
+    if (writesSoft && leafed && l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
         for (int k = 0; k < 9; k++) {
-            uvec4 o = k == 4 ? uvec4(0u) : leafOf(clamp(t + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), last));
-            if (o.w != 0u && (l.w == 0u || uintBitsToFloat(o.y) < uintBitsToFloat(l.y))) {
-                l = o;
+            uvec3 o = k == 4 ? uvec3(0u) : leaves[(local.y + k / 3 - 1) * TILE + local.x + k % 3 - 1];
+            if (o.y != 0u && (l.w == 0u || uintBitsToFloat(o.y) < uintBitsToFloat(l.y))) {
+                l = uvec4(o, 1u);
             }
         }
     }
     if (l.w != 0u && writesSoft) {
-        softLeaf(t, l);
+        softLeaf(t, local, l);
     }
     float z = uintBitsToFloat(c.y);
     uint own = c.x & 0x7fffu;
@@ -1850,7 +1849,12 @@ void main() {
         ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
         for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i += 64) {
             ivec2 q = base + ivec2(i % TILE, i / TILE);
-            tile[i] = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
+            bool inside = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size));
+            tile[i] = inside ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
+            if ((info.z & NO_LEAVES) == 0u) {
+                uvec4 l = inside ? leafOf(q) : uvec4(0u);
+                leaves[i] = l.w != 0u ? l.xyz : uvec3(0u);
+            }
         }
         barrier();
     }
