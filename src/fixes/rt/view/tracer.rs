@@ -24,7 +24,7 @@ use super::super::gpu::{self, Buffer, Plain, Res, TopLevel, bytes, bytes_of, com
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent};
 use super::capture::{Draw, GROUPS, Instance, MeshKey};
-use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, reprojection};
+use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, reprojection, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
 use super::{HBAO_KEPT, MAP_CHANGED, Pass, cutout, fog_in_normals, harness_views, leaves_traced, shadow, skin, water};
@@ -923,7 +923,6 @@ impl Tracer {
     /// change, and past [`MAX_INSTANCES`] the least recently drawn. A group
     /// object's draw is dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
-        let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
         let now = Instant::now();
         let last = self.camera.replace((*view, now));

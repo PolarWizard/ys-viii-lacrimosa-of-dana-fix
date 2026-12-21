@@ -257,7 +257,7 @@ use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline,
 use super::super::{INTEROP, Interop};
 use super::TRACER;
 use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
-use super::math::{invert, multiply};
+use super::math::{invert, multiply, wide};
 use super::shadow::PRESENTS;
 use super::skin::{self, Skins};
 use super::tracer::{Image, MAX_INSTANCES, Surface, glsl_uint};
@@ -1585,7 +1585,6 @@ unsafe fn ensure_written(
                 *slot = Some(Masker::new(&d, &accel, &memory, vk_)?);
             }
             let masker = slot.as_mut().unwrap();
-            let wide = |m: &[f32]| -> [f64; 16] { std::array::from_fn(|i| f64::from(m[i])) };
             let posed_view = scene_view;
             let (view, scene_view) = (wide(&m[16..32]), wide(&scene_view));
             let (Some(unproject), Some(camera_to_world)) = (invert(&multiply(&view, &wide(&m[32..48]))), invert(&view)) else { return Ok(false) };

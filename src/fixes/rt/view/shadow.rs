@@ -29,7 +29,7 @@ use windows::core::Interface;
 use super::super::gpu::{self, Res, bytes_of, compute_pipeline, err, wait};
 use super::super::{INTEROP, Interop};
 use super::capture::{MeshKey, SKINNED_FAMILIES, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
-use super::math::multiply;
+use super::math::{multiply, wide};
 use super::tracer::Image;
 use super::TRACER;
 use crate::utils::{ModuleInfo, SUMMARY_PERIOD, SignatureHook, find, hook_at, lock, log, log_error, log_warn, read};
@@ -354,11 +354,6 @@ pub(super) fn bound_copies(context: &ID3D11DeviceContext1) -> Option<(Vec<u8>, V
     unsafe { context.PSGetConstantBuffers1(0, 1, Some(&mut ps), Some(&mut ps_first), Some(&mut ps_num)) };
     let copies = lock(&COPIES);
     Some((copies.get(VS, vs.as_ref()?, vs_first)?.to_vec(), copies.get(PS, ps.as_ref()?, ps_first)?.to_vec()))
-}
-
-/// A matrix of the game's, widened.
-fn wide(m: &[f32]) -> [f64; 16] {
-    std::array::from_fn(|i| f64::from(m[i]))
 }
 
 /// The matrix taking a world position, as a row vector, to the mask's UV and

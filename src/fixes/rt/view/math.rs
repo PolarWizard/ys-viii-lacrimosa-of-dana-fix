@@ -5,6 +5,11 @@ use ash::vk;
 
 use super::capture::Draw;
 
+/// A matrix of the game's, widened.
+pub(super) fn wide(m: &[f32]) -> [f64; 16] {
+    std::array::from_fn(|i| f64::from(m[i]))
+}
+
 /// `a * b` for 4x4 row-major matrices.
 pub(super) fn multiply(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     std::array::from_fn(|i| (0..4).map(|k| a[i / 4 * 4 + k] * b[k * 4 + i % 4]).sum())
@@ -164,7 +169,6 @@ pub(super) fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
 /// projection matrices. It is worked out in f64, as the world's points are
 /// far from its origin.
 pub(super) fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], old_projection: &[f32; 16]) -> Option<[f32; 16]> {
-    let wide = |m: &[f32; 16]| m.map(f64::from);
     let back = multiply(&invert(&wide(projection))?, &invert(&wide(view))?);
     Some(multiply(&multiply(&back, &wide(old_view)), &wide(old_projection)).map(|x| x as f32))
 }
