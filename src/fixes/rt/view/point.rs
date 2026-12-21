@@ -221,8 +221,9 @@
 //! again with that draw's lights alone, and the sun until the sun's shadows
 //! have taken it. A patched draw before the frame's first receiver, such as
 //! a character's where the characters draw first, traces the sun too, by the
-//! shadow matrix of the first static receiver the game recorded for the
-//! frame (it records a whole frame's cb0s before replaying it) and the map
+//! shadow matrix of the first static receiver among the cb0s the game
+//! recorded since its last replay (which hold that receiver's where it
+//! records the frame in one piece, and none where it does not) and the map
 //! and filter value the last frame's first receiver gave; where the frame's
 //! first receiver then gives other inputs, it traces the mask again with its
 //! own, so a frame traces the mask once where they hold; after a main pass

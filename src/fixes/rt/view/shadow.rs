@@ -456,9 +456,10 @@ pub(super) fn toward_sun(shadow: &[f32; 16], scene_view: &[f32; 16]) -> Option<(
     (length > 0.0).then(|| (light.map(|x| (x / length) as f32), sun_radius().to_radians().tan() as f32))
 }
 
-/// The shadow matrix of the first static receiver the game recorded for
-/// the frame being replayed: the record hook copies a whole frame's cb0s
-/// before its replay starts.
+/// The shadow matrix of the first static receiver among the cb0s the
+/// record hook copied since the last replay: the frame's first where the
+/// game records the frame in one piece before replaying it, and none
+/// where the receivers come in a later piece than the draw that asks.
 pub(super) fn frame_shadow() -> Option<[f32; 16]> {
     lock(&COPIES).shadow
 }
