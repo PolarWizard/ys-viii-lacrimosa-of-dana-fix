@@ -225,7 +225,8 @@
 //! frame (it records a whole frame's cb0s before replaying it) and the map
 //! and filter value the last frame's first receiver gave; where the frame's
 //! first receiver then gives other inputs, it traces the mask again with its
-//! own, so a frame traces the mask once where they hold. The sun's shadows
+//! own, so a frame traces the mask once where they hold; after a main pass
+//! whose receivers gave none, the next frame takes none. The sun's shadows
 //! then only encode slot 14 into the mask their receivers and the
 //! characters read.
 
@@ -570,7 +571,7 @@ struct Window {
     sun_inputs: Option<SunInputs>,
     /// The inputs taken for the camera before any receiver gave its own,
     /// whether its first receiver has given them, and the last such
-    /// receiver's inputs.
+    /// receiver's inputs, dropped after a main pass that had none.
     guessed: Option<SunInputs>,
     checked: bool,
     last: Option<SunInputs>,
@@ -1631,6 +1632,11 @@ pub fn after_main_pass(renderer: usize) {
         }
         (w.swapped, w.foliage, w.characters, w.vanilla, w.unheld, w.passes, w.submit) = (0, 0, 0, 0, 0, 0, Duration::ZERO);
         w.opened = Some(unsafe { read::<u32>(renderer + PRESENTS) });
+        // A main pass none of whose receivers gave sun inputs (the shadow
+        // casters off, no sun receiver) leaves the next frame none to take.
+        if !w.checked {
+            w.last = None;
+        }
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
     });
