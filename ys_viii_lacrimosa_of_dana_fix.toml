@@ -48,8 +48,8 @@ enable = false
 # water_reflections - traced reflections of the scene on water
 # point_light_shadows - traced shadows from fires, torches and lamps, which
 # cast none in the game. Characters receive them only with the game's shadow
-# casters on. While such a light is near they take about 140 MiB more video
-# memory at 3840x2160 and 285 MiB more at 7680x2160
+# casters on. While such a light is near they take up to about 190 MiB more
+# video memory at 3840x2160 and 380 MiB more at 7680x2160
 # Ray tracing needs DXVK (d3d11.dll and dxgi.dll, included) and a GPU whose
 # Vulkan driver offers ray queries. Without them the game draws its own
 # effects.
