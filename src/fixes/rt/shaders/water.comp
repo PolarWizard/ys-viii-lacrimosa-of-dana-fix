@@ -30,10 +30,11 @@
 // lies at the hit, and else its pixel keeps the water's own; toward the
 // screen's edges the screen's colour gives way to the recall's, and the
 // weight fades at the depth tolerance, so those regions have no hard borders.
-// With a shading block, what the screen and the recall leave of a hit takes
-// the surface's own colour, shaded as the game shades it, and the ray goes
-// on through the back of a surface the game culls, to what the game shows
-// behind it.
+// With a shading block, what the screen leaves of a hit takes the surface's
+// own colour, shaded as the game shades it, and the recall only what that
+// leaves: a surface that is not shaded, and the share a see-through one
+// lets by. The ray then goes on through the back of a surface the game
+// culls, to what the game shows behind it.
 // A miss takes the sky where its direction lies on screen, with the far
 // scenery the depth buffer holds as sky (the trees and hills past the traced
 // scene); else the sky the camera last saw in that direction, kept in the
@@ -120,8 +121,7 @@ layout(push_constant) uniform Params {
 };
 
 // Water pixels, reflections that hit (and of them off screen), misses, and
-// the hits the screen and the recall did not wholly colour: those shaded and
-// those not.
+// the hits the screen did not wholly colour: those shaded and those not.
 shared uint counts[6];
 
 // The water scene's instance mask bits: the main pass's water, the
@@ -368,6 +368,11 @@ void main() {
                         vec4 recalled = recall(hit, tol);
                         mirrored = recalled.rgb;
                         weight = recalled.a;
+                        // The screen's colour of the hit and its share, and
+                        // the share of the recall's that counts beside it.
+                        vec3 screen = vec3(0.0);
+                        float onScreen = 0.0;
+                        float beside = 1.0;
                         if (project(vec4(hit, 1.0), uv)) {
                             ivec2 at = ivec2(uv * vec2(size));
                             float shownAt = shownDistance(at, size);
@@ -381,12 +386,13 @@ void main() {
                                 // to its surroundings', not the occluder's shape.
                                 float stand = 0.5 * (1.0 - sure);
                                 vec3 sum = texelFetch(before, at, 0).rgb * match + seen.rgb * (1.0 - match) * seen.a;
-                                vec3 screen = (sum + (stand > 0.0 ? blurred(at, size) * stand : vec3(0.0))) / (sure + stand);
+                                screen = (sum + (stand > 0.0 ? blurred(at, size) * stand : vec3(0.0))) / (sure + stand);
                                 // Toward the edges the screen gives way to the
                                 // recall.
                                 float edge = inside(uv, size);
-                                float onScreen = (sure + stand) * edge;
-                                float earlier = weight * (1.0 - edge);
+                                onScreen = (sure + stand) * edge;
+                                beside = 1.0 - edge;
+                                float earlier = weight * beside;
                                 weight = onScreen + earlier;
                                 mirrored = (screen * onScreen + mirrored * earlier) / max(weight, 1.0e-4);
                             }
@@ -397,25 +403,30 @@ void main() {
                             // The start lies inside the mesh whose back the
                             // ray left through.
                             weight = 0.0;
-                        } else if (weight < 0.999 || (show & 6u) != 0u) {
-                            // What neither the screen nor the recall holds
-                            // takes the surface's own colour. It fills only
-                            // the share they leave, so their fades toward
-                            // the edges and across the depth tolerance blend
-                            // into it with no border of their own.
+                        } else if (shades && onScreen < 0.999 || (show & 6u) != 0u) {
+                            // What the screen does not hold takes the
+                            // surface's own colour ahead of the recall's,
+                            // which is coarse and as old as the camera's
+                            // last look. It fills the share the screen
+                            // leaves, so the screen's fades toward the edges
+                            // and across the depth tolerance blend into it
+                            // with no border of their own.
                             Shaded surface = shadeHit(records, shading, rayQueryGetIntersectionInstanceCustomIndexEXT(s, true),
                                 rayQueryGetIntersectionPrimitiveIndexEXT(s, true), rayQueryGetIntersectionBarycentricsEXT(s, true),
                                 rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true);
                             if ((surface.flags & HIT_SHADED) != 0u) {
-                                if (COUNT && weight < 0.999) atomicAdd(counts[4], 1u);
+                                if (COUNT && onScreen < 0.999) atomicAdd(counts[4], 1u);
                                 // A surface the game blends over what is
-                                // behind it fills by its alpha.
-                                float fill = (show & 2u) != 0u ? 1.0 : (1.0 - weight) * surface.alpha;
-                                mirrored = (show & 2u) != 0u ? surface.colour : (mirrored * weight + surface.colour * fill) / max(weight + fill, 1.0e-4);
-                                weight = min(weight + fill, 1.0);
+                                // behind it fills by its alpha, and the
+                                // recall keeps its share of the rest.
+                                float fill = (1.0 - onScreen) * surface.alpha;
+                                float earlier = recalled.a * beside * (1.0 - surface.alpha);
+                                weight = (show & 2u) != 0u ? 1.0 : onScreen + fill + earlier;
+                                mirrored = (show & 2u) != 0u ? surface.colour
+                                    : (screen * onScreen + surface.colour * fill + recalled.rgb * earlier) / max(weight, 1.0e-4);
                                 own = surface.colour;
                             } else {
-                                if (COUNT && weight < 0.999 && shades) atomicAdd(counts[5], 1u);
+                                if (COUNT && onScreen < 0.999 && shades) atomicAdd(counts[5], 1u);
                                 own = vec3(1.0, 0.0, 1.0);
                             }
                         }

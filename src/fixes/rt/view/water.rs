@@ -75,8 +75,7 @@ static BACKDROP_RECORDED: AtomicBool = AtomicBool::new(false);
 /// camera than the traced scene's; how many water passes the last frame ran;
 /// and, from the last pass waited for, its water pixels, their reflections
 /// that hit the scene, those of the hits off screen, those that missed, and
-/// the hits the screen and the recall left a share of: those shaded and
-/// those not.
+/// the hits the screen left a share of: those shaded and those not.
 #[cfg(feature = "autotest")]
 pub static LAST_WATER_DRAWS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -514,9 +513,11 @@ fn after_flush(ctx: &Context, first: bool) {
 /// regions have no hard borders. A camera cut, a map change being one, empties
 /// the grid, as it then holds another place.
 ///
-/// While [`SHADE_HITS`] is on, the share of a hit's colour the screen and the
-/// grid leave takes the surface's own, so what the camera never saw is
-/// mirrored too. The hit's record gives the mesh's kept vertices, its colour
+/// While [`SHADE_HITS`] is on, the share of a hit's colour the screen leaves
+/// takes the surface's own, so what the camera never saw is mirrored too,
+/// and what it saw is not mirrored in the grid's coarse cells. The grid
+/// keeps the hits that are not shaded and the share a see-through surface
+/// lets by. The hit's record gives the mesh's kept vertices, its colour
 /// textures' places in the colour table and its draw's constants, and the
 /// frame's shading block the light and the fog, so the shader repeats the
 /// game's own shading. The pixel shaders `00_p` and the `23_p` family
