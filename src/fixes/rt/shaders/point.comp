@@ -1574,9 +1574,12 @@ void loadStrip(int axis, ivec2 size) {
 // its shadow reaches t. So a texel among occluded ones keeps their
 // occlusion whatever their blockers' distances, a lit one whose occluded
 // neighbours' spread does not reach it, such as beside a contact, stays
-// lit, and an edge spreads both ways by its blockers' deviation. A slot
-// no texel there occludes skips the gaussians, one every texel there
-// occludes wholly the mean's, and taps four deviations off are left out.
+// lit, and an edge spreads both ways by its blockers' deviation. The mean
+// takes an occluded texel only where that texel's own gaussian reaches t,
+// so a wide shadow's spread over t does not carry a contact shadow beside
+// it. A slot no texel there occludes skips the gaussians, one every texel
+// there occludes wholly the mean's, and taps four deviations off are left
+// out.
 // SPREAD_X writes the occlusion and the deviation; SPREAD_Y, into
 // `penumbra`, the visibility left, the part the pixels take (0 to 1 as
 // the least deviation over the target's axes goes from half a texel to
@@ -1645,7 +1648,12 @@ void spreadSlots(ivec2 t, int axis) {
                     vec2 sum = vec2(0.0);
                     for (int k = -range; k <= range; k++) {
                         float zk = stripDepth[at + k];
-                        if (zk > 0.0 && abs(zk - z) <= tolerance) {
+                        // An occluded tap whose own gaussian does not
+                        // reach t is left out as one at another depth:
+                        // what light the wider shadow leaves there is
+                        // not known.
+                        bool reaches = k == 0 || ((stripSlots[at + k] >> s) & 1u) == 0u || float(abs(k)) <= 4.0 * clamp(devOf(byteOf(stripDeviation[at + k], s)) / along, 0.05, widest);
+                        if (zk > 0.0 && abs(zk - z) <= tolerance && reaches) {
                             sum += vec2(float(byteOf(stripOcclusion[at + k], s)) / 255.0, 1.0) * exp(-0.5 * float(k * k) / (g * g));
                         }
                     }
