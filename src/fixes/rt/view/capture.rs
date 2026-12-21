@@ -1015,9 +1015,9 @@ pub(crate) mod mats {
 
     pub(crate) static ARMED: AtomicBool = AtomicBool::new(false);
     /// Per cb0 upload (stage, buffer, first constant): its size and up to
-    /// 0x60 bytes, from +0xc0 of a vertex shader's, from +0x20 of a pixel
+    /// 0x80 bytes, from +0xc0 of a vertex shader's, from +0x20 of a pixel
     /// shader's (a BASIC one with no light ends at +0x70), zero past the end.
-    type Uploads = HashMap<(u32, usize, u32), (u32, Option<[u32; 24]>)>;
+    type Uploads = HashMap<(u32, usize, u32), (u32, Option<[u32; 32]>)>;
     static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
     pub(crate) static MATS: Mutex<Option<Mats>> = Mutex::new(None);
     /// While armed: the nanoseconds the materials and the tails took, the
@@ -1046,6 +1046,8 @@ pub(crate) mod mats {
         colours: HashMap<(String, [u32; 8]), u32>,
         lights: HashMap<(String, [u32; 8]), u32>,
         exponents: HashMap<(String, u32), u32>,
+        /// The pixel cb0's +0x50 to +0x70 and +0x80 to +0x90.
+        terms: HashMap<(String, [u32; 12]), u32>,
         formats: HashMap<(String, usize, i32), u32>,
         /// Per colour texture: bit 0 bound at slot 0, bit 1 as the second layer.
         textures: HashMap<usize, u8>,
@@ -1074,9 +1076,9 @@ pub(crate) mod mats {
             }
             let (size, first) = (read::<u32>(ctx.rsp as usize + 0x28), ctx.r9 as u32);
             let from = if stage == 5 { 0xc0 } else { 0x20 };
-            let length = (size as usize).saturating_sub(from).min(0x60);
+            let length = (size as usize).saturating_sub(from).min(0x80);
             let bytes = (length > 0).then(|| {
-                let mut bytes = [0u8; 0x60];
+                let mut bytes = [0u8; 0x80];
                 copy_mapped(base + first as usize * 16 + from, &mut bytes[..length]);
                 std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
             });
@@ -1116,6 +1118,7 @@ pub(crate) mod mats {
             if let Some(b) = pixel {
                 *m.lights.entry((family.clone(), std::array::from_fn(|i| b[i / 4 * 8 + i % 4]))).or_default() += 1;
                 *m.exponents.entry((family.clone(), b[23])).or_default() += 1;
+                *m.terms.entry((family.clone(), std::array::from_fn(|i| b[if i < 8 { 12 + i } else { 16 + i }]))).or_default() += 1;
             }
             let layer = match ps.as_str() {
                 "23_p" | "125_p" | "135_p" | "145_p" => Some(3),
@@ -1161,7 +1164,8 @@ pub(crate) mod mats {
     }
 
     /// Logs what `m` holds: per name its draws by upload size, its distinct
-    /// tints and pixel cb0 lights with the commonest, its slots' formats; the
+    /// tints, pixel cb0 lights and the constants after them with the
+    /// commonest, its slots' formats; the
     /// distinct colour textures; then the vertex bytes kept whole per mesh
     /// (as the leaves keep theirs), per buffer, and at 28 bytes a vertex, and
     /// the projection's depth terms.
@@ -1182,10 +1186,14 @@ pub(crate) mod mats {
             let mut exponents: Vec<_> = m.exponents.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, f(&[k.1]))).collect();
             exponents.sort_by_key(|c| std::cmp::Reverse(c.0));
             exponents.truncate(6);
+            let mut terms: Vec<_> = m.terms.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, k.1)).collect();
+            terms.sort_by_key(|c| std::cmp::Reverse(c.0));
+            let termed: Vec<String> = terms.iter().take(8).map(|(n, c)| format!("{n}x [{}]", f(c))).collect();
             let mut formats: Vec<_> = m.formats.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (k.1, k.2, *n)).collect();
             formats.sort();
             log(&format!("autotest: mats {name}: sizes {sizes:?}; {} tints: {}; slot formats {formats:?}", colours.len(), top.join(", ")));
             log(&format!("autotest: mats {name}: {} lights (shadowcolor, lightColor): {}; +0x7c {exponents:?}", lights.len(), lit.join(", ")));
+            log(&format!("autotest: mats {name}: {} pixel cb0 +0x50, +0x60, +0x80: {}", terms.len(), termed.join(", ")));
             let [with, vertex, pixel, tail, constants] = m.shaded.get(name).copied().unwrap_or_default();
             let mut materials: Vec<_> = m.materials.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, k.1, k.2)).collect();
             materials.sort_by_key(|c| std::cmp::Reverse(c.0));
