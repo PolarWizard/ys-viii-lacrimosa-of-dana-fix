@@ -299,7 +299,7 @@ unsafe fn receiver(r: usize, index: i32) -> Option<bool> {
 /// arguments are in `ctx`.
 pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
-    if !(on() || super::point::on()) || slot != 0 || (stage != VS && stage != PS) {
+    if !super::point::on() || slot != 0 || (stage != VS && stage != PS) {
         return;
     }
     unsafe {
@@ -1314,7 +1314,7 @@ pub(super) fn install(module: &ModuleInfo) {
         return;
     };
     let swap = hook_at(module, "rt (shadow swap)", before, |ctx| {
-        if on() || super::point::on() {
+        if super::point::on() {
             REPLAYED.store(true, Relaxed);
         }
         // First, while the game's cb0s are bound: the swap below binds copies.

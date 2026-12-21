@@ -495,9 +495,9 @@ pub(super) fn switch_on(points: bool) {
     MODE.store(if points { KEYED[1] } else { OFF }, Relaxed);
 }
 
-/// Whether the point lights are traced, so the draws are captured and the
-/// constants copied: never without the draw hooks that put the game's
-/// shader and t8 back.
+/// Whether the light mask is traced, for the point lights or the sun, so
+/// the draws are captured and the constants copied: never without the draw
+/// hooks that put the game's shader and t8 back.
 pub fn on() -> bool {
     (MODE.load(Relaxed) != OFF || sun()) && super::shadow::installed()
 }

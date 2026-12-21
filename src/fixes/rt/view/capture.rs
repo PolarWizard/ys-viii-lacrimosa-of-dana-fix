@@ -385,7 +385,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         }
         let kind = shader_kind(r);
         if kind == CASTER {
-            if shadow::on() || super::point::on() {
+            if super::point::on() {
                 caster(r, vb, ib, indices, stride);
             }
             return;
