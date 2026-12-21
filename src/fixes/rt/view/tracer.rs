@@ -1252,6 +1252,8 @@ impl Tracer {
         let wide_view = camera.view.map(|v| v.map(f64::from)).unwrap_or_default();
         let mut records: Vec<Record> = Vec::new();
         let mut meshes: Vec<u32> = Vec::new();
+        #[cfg(feature = "autotest")]
+        let mut leaf_records = 0u32;
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
@@ -1276,6 +1278,10 @@ impl Tracer {
                     // Its alpha entry went to another texture: it waits for its next draw.
                     let Some(alpha) = self.cutouts.alpha(leaf) else { continue };
                     records.push(Record::leaf(vertices, indices, !draw.two_sided, alpha, leaf.size));
+                    #[cfg(feature = "autotest")]
+                    {
+                        leaf_records += 1;
+                    }
                     (records.len() as u32 - 1, LEAF_MASK, facing | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE)
                 }
                 // Its vertices could not be copied.
@@ -1342,11 +1348,13 @@ impl Tracer {
                 self.blocks.iter().map(|b| b.free.initial_range().end).sum(),
                 self.blocks.iter().map(|b| b.free.initial_range().end - b.free.total_available()).sum(),
                 self.dead.len() as u64,
+                self.leaf_blocks.iter().map(|b| b.free.initial_range().end).sum(),
+                self.leaf_blocks.iter().map(|b| b.free.initial_range().end - b.free.total_available()).sum(),
             ];
             for (stat, value) in LAST_POOL.iter().zip(pool) {
                 stat.store(value, Relaxed);
             }
-            LAST_LEAVES.store(records.len() as u32, Relaxed);
+            LAST_LEAVES.store(leaf_records, Relaxed);
         }
         Ok(Placed { count, records, meshes })
     }

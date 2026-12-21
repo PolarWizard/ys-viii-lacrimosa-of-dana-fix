@@ -1169,18 +1169,20 @@ fn execute(line: &str, shots: &Path) {
             let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size) };
             let vram = super::rt::vram().map_or("n/a".into(), |(used, budget)| format!("{:.1} MB of {:.1}", mb(used), mb(budget)));
             let buffers = super::rt::LIVE.each_ref().map(|v| v.load(Relaxed));
-            let [meshes, blas, blocks, block_bytes, block_used, dead] = super::rt::view::LAST_POOL.each_ref().map(|v| v.load(Relaxed));
+            let [meshes, blas, blocks, block_bytes, block_used, dead, copy_bytes, copy_used] = super::rt::view::LAST_POOL.each_ref().map(|v| v.load(Relaxed));
             let map = in_game(CGLOBAL.load(Relaxed)).map(|(_, game_main)| narrow((game_main + MAP_PATH) as *const u8)).unwrap_or_default();
             log(&format!(
                 "autotest: mem map {map}, vram {vram}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB), \
-                 bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}",
+                 bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}, kept vertices {:.1} MB ({:.1} MB handed out)",
                 mb(process.PrivateUsage as u64),
                 mb(process.WorkingSetSize as u64),
                 buffers[0],
                 mb(buffers[1]),
                 mb(blas),
                 mb(block_bytes),
-                mb(block_used)
+                mb(block_used),
+                mb(copy_bytes),
+                mb(copy_used)
             ));
         }
         "dump" => {

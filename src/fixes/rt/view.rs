@@ -65,9 +65,10 @@ pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
 pub static LAST_LEAVES: AtomicU32 = AtomicU32::new(0);
 /// For the test harness, at the last traced frame: the cached meshes and
 /// their bottom levels' bytes, the blocks, their bytes and the bytes handed
-/// out from them, and the bottom levels waiting to be destroyed.
+/// out from them, the bottom levels waiting to be destroyed, and the bytes
+/// of the kept vertices' blocks and those handed out from them.
 #[cfg(feature = "autotest")]
-pub static LAST_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub static LAST_POOL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 /// For the test harness: how many of the last traced frame's instances are
 /// group objects', and whether the group objects' draws are left out.
 #[cfg(feature = "autotest")]
