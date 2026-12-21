@@ -174,13 +174,13 @@ pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: us
         }
         return;
     }
+    #[cfg(feature = "autotest")]
+    unsafe { mats::upload(ctx, mapped, next) };
     if ctx.rdx as u32 != 5 || ctx.r8 as u32 != 0 {
         return;
     }
     unsafe {
         let size = read::<u32>(ctx.rsp as usize + 0x28);
-        #[cfg(feature = "autotest")]
-        mats::upload(mapped, next, ctx.r9 as u32, size);
         if (size as usize) < size_of::<Matrices>() {
             return;
         }
@@ -665,39 +665,54 @@ fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 
 
 /// For the harness's `mats`: while armed, per static draw the scene takes,
 /// by its vertex and pixel shaders' names, the size of the vertex shader's
-/// cb0 upload, its `uColor[0..1]` (cb0 +0x100 to +0x120, recorded with the
-/// matrices) and the formats bound at pixel shader slots 0 to 3; the
-/// vertex buffers and meshes; and the last draw's projection.
+/// cb0 upload, its `uColor[0..1]`, the pixel shader cb0's `shadowcolor` and
+/// `lightColor` (+0x20, +0x40) and the float at +0x7c (the 3MAT shaders'
+/// terminator exponent, `lightvec.w`), and the formats bound
+/// at pixel shader slots 0 to 3; the distinct colour textures (slot 0, and
+/// the second layer's slot of the 3MAT "M" shaders); the vertex buffers and
+/// meshes; and the last draw's projection. `uColor` follows the matrices in
+/// the vertex cb0: four of them, so +0x100, in the plain shaders, three, so
+/// +0xc0, in the `r` ones (RDEF of 04_vv and 04r_vv: `uMatrix[4]` against
+/// `uMatrix[3]`).
 #[cfg(feature = "autotest")]
 pub(crate) mod mats {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+    use grapnel::Context;
     use windows::Win32::Graphics::Direct3D11::{D3D11_BUFFER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, ID3D11DeviceContext1};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
     use windows::core::Interface;
 
-    use super::{Draw, MeshKey, bound_shader, read_mapped, shader_name};
+    use super::{Draw, MeshKey, bound_shader, copy_mapped, shader_name};
     use crate::utils::{log, read};
 
     pub(crate) static ARMED: AtomicBool = AtomicBool::new(false);
-    /// Per cb0 upload (buffer, first constant): its size and `uColor[0..1]`.
-    type Upload = (u32, Option<[u32; 8]>);
-    static UPLOADS: Mutex<Option<HashMap<(usize, u32), Upload>>> = Mutex::new(None);
+    /// Per cb0 upload (stage, buffer, first constant): its size and up to
+    /// 0x60 bytes, from +0xc0 of a vertex shader's, from +0x20 of a pixel
+    /// shader's (a BASIC one with no light ends at +0x70), zero past the end.
+    type Uploads = HashMap<(u32, usize, u32), (u32, Option<[u32; 24]>)>;
+    static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
     pub(crate) static MATS: Mutex<Option<Mats>> = Mutex::new(None);
 
     #[derive(Default)]
     pub(crate) struct Mats {
         sizes: HashMap<(String, u32), u32>,
         colours: HashMap<(String, [u32; 8]), u32>,
+        lights: HashMap<(String, [u32; 8]), u32>,
+        exponents: HashMap<(String, u32), u32>,
         formats: HashMap<(String, usize, i32), u32>,
+        /// Per colour texture: bit 0 bound at slot 0, bit 1 as the second layer.
+        textures: HashMap<usize, u8>,
         buffers: HashMap<usize, (u32, u32)>,
         meshes: HashSet<MeshKey>,
         projection: [f32; 16],
     }
 
-    pub(super) unsafe fn upload(mapped: usize, next: usize, first: u32, size: u32) {
-        if !ARMED.load(Relaxed) {
+    pub(super) unsafe fn upload(ctx: &Context, mapped: usize, next: usize) {
+        let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
+        if !ARMED.load(Relaxed) || slot != 0 || !(5..=6).contains(&stage) {
             return;
         }
         unsafe {
@@ -705,8 +720,15 @@ pub(crate) mod mats {
             if base == 0 {
                 return;
             }
-            let colours = (size >= 0x120).then(|| read_mapped::<[u32; 8]>(base + first as usize * 16 + 0x100));
-            super::lock(&UPLOADS).get_or_insert_default().insert((read::<usize>(next), first), (size, colours));
+            let (size, first) = (read::<u32>(ctx.rsp as usize + 0x28), ctx.r9 as u32);
+            let from = if stage == 5 { 0xc0 } else { 0x20 };
+            let length = (size as usize).saturating_sub(from).min(0x60);
+            let bytes = (length > 0).then(|| {
+                let mut bytes = [0u8; 0x60];
+                copy_mapped(base + first as usize * 16 + from, &mut bytes[..length]);
+                std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+            });
+            super::lock(&UPLOADS).get_or_insert_default().insert((stage, read::<usize>(next), first), (size, bytes));
         }
     }
 
@@ -717,23 +739,37 @@ pub(crate) mod mats {
         unsafe {
             let name = |index: i32| {
                 let n = shader_name(r, index as usize);
-                String::from_utf8_lossy(&n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]).into_owned()
+                String::from_utf8_lossy(&n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]).trim_end_matches(".shd").to_owned()
             };
-            let family = format!("{}/{}", name(bound_shader(r)), name(draw.ps));
+            let (vs, ps) = (name(bound_shader(r)), name(draw.ps));
+            let family = format!("{vs}/{ps}");
             let (mut buffer, mut first) = (None, 0u32);
             context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
-            let upload = buffer.and_then(|b| super::lock(&UPLOADS).as_ref()?.get(&(b.as_raw() as usize, first)).copied());
+            let upload = buffer.and_then(|b| super::lock(&UPLOADS).as_ref()?.get(&(5, b.as_raw() as usize, first)).copied());
+            let (mut buffer, mut first) = (None, 0u32);
+            context.PSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
+            let pixel = buffer.and_then(|b| super::lock(&UPLOADS).as_ref()?.get(&(6, b.as_raw() as usize, first))?.1);
             let mut views = [None, None, None, None];
             context.PSGetShaderResources(0, Some(&mut views));
             let mut desc = D3D11_BUFFER_DESC::default();
             draw.vb.GetDesc(&mut desc);
             let mut mats = super::lock(&MATS);
             let m = mats.get_or_insert_default();
-            let (size, colours) = upload.unwrap_or((0, None));
+            let (size, bytes) = upload.unwrap_or((0, None));
             *m.sizes.entry((family.clone(), size)).or_default() += 1;
-            if let Some(c) = colours {
-                *m.colours.entry((family.clone(), c)).or_default() += 1;
+            if let Some(b) = bytes.filter(|_| size >= 0x120) {
+                let at = if vs.trim_end_matches("_vv").ends_with('r') { 0 } else { 16 };
+                *m.colours.entry((family.clone(), b[at..at + 8].try_into().unwrap())).or_default() += 1;
             }
+            if let Some(b) = pixel {
+                *m.lights.entry((family.clone(), std::array::from_fn(|i| b[i / 4 * 8 + i % 4]))).or_default() += 1;
+                *m.exponents.entry((family.clone(), b[23])).or_default() += 1;
+            }
+            let layer = match ps.as_str() {
+                "23_p" | "125_p" | "135_p" | "145_p" => Some(3),
+                "23r_p" | "125r_p" | "135r_p" | "145r_p" => Some(2),
+                _ => None,
+            };
             for (slot, view) in views.iter().enumerate() {
                 let format = view.as_ref().map_or(-1, |v| {
                     let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
@@ -741,6 +777,11 @@ pub(crate) mod mats {
                     desc.Format.0
                 });
                 *m.formats.entry((family.clone(), slot, format)).or_default() += 1;
+                let colour = ![-1, DXGI_FORMAT_B8G8R8X8_UNORM.0, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB.0].contains(&format);
+                let role = if slot == 0 { 1 } else if Some(slot) == layer { 2 } else { 0 };
+                if let (Some(resource), true, true) = (view.as_ref().and_then(|v| v.GetResource().ok()), colour, role != 0) {
+                    *m.textures.entry(resource.as_raw() as usize).or_default() |= role;
+                }
             }
             m.buffers.insert(draw.vb.as_raw() as usize, (desc.ByteWidth, draw.stride));
             m.meshes.insert(draw.key());
@@ -749,24 +790,34 @@ pub(crate) mod mats {
     }
 
     /// Logs what `m` holds: per name its draws by upload size, its distinct
-    /// tints with the commonest, its slots' formats; then the vertex bytes
-    /// kept whole per mesh (as the leaves keep theirs), per buffer, and at 28
-    /// bytes a vertex, and the projection's depth terms.
+    /// tints and pixel cb0 lights with the commonest, its slots' formats; the
+    /// distinct colour textures; then the vertex bytes kept whole per mesh
+    /// (as the leaves keep theirs), per buffer, and at 28 bytes a vertex, and
+    /// the projection's depth terms.
     pub(crate) fn log_all(m: &Mats) {
         let mut names: Vec<&String> = m.sizes.keys().map(|k| &k.0).collect();
         names.sort();
         names.dedup();
-        let f = |c: &[u32; 8]| c.map(|b| format!("{:.3}", f32::from_bits(b))).join(" ");
+        let f = |c: &[u32]| c.iter().map(|&b| format!("{:.3}", f32::from_bits(b))).collect::<Vec<_>>().join(" ");
         for name in names {
             let mut sizes: Vec<_> = m.sizes.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (k.1, *n)).collect();
             sizes.sort();
             let mut colours: Vec<_> = m.colours.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, k.1)).collect();
             colours.sort_by_key(|c| std::cmp::Reverse(c.0));
             let top: Vec<String> = colours.iter().take(4).map(|(n, c)| format!("{n}x [{}]", f(c))).collect();
+            let mut lights: Vec<_> = m.lights.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, k.1)).collect();
+            lights.sort_by_key(|c| std::cmp::Reverse(c.0));
+            let lit: Vec<String> = lights.iter().take(4).map(|(n, c)| format!("{n}x [{}]", f(c))).collect();
+            let mut exponents: Vec<_> = m.exponents.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, f(&[k.1]))).collect();
+            exponents.sort_by_key(|c| std::cmp::Reverse(c.0));
+            exponents.truncate(6);
             let mut formats: Vec<_> = m.formats.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (k.1, k.2, *n)).collect();
             formats.sort();
             log(&format!("autotest: mats {name}: sizes {sizes:?}; {} tints: {}; slot formats {formats:?}", colours.len(), top.join(", ")));
+            log(&format!("autotest: mats {name}: {} lights (shadowcolor, lightColor): {}; +0x7c {exponents:?}", lights.len(), lit.join(", ")));
         }
+        let role = |bit: u8| m.textures.values().filter(|&&r| r & bit != 0).count();
+        log(&format!("autotest: mats colour textures {}: {} at slot 0, {} as the second layer", m.textures.len(), role(1), role(2)));
         let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
         let indices: u64 = m.meshes.iter().map(|k| u64::from(k.2) * 4).sum();
         let per_mesh: u64 = m.meshes.iter().map(|k| m.buffers.get(&k.0).map_or(0, |b| u64::from(b.0).next_multiple_of(4))).sum::<u64>() + indices;
