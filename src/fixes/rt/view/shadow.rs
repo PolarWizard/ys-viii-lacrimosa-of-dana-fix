@@ -57,6 +57,9 @@ const CB_SIZE: usize = 4096;
 /// in its pixel shader cb0 the shadow filter mode does.
 const SHADOW_MATRIX: usize = 0xc0;
 const FILTER_MODE: usize = 0x2c;
+/// The bytes of a vertex shader cb0 copy the draws read: the world, view and
+/// projection matrices and the shadow matrix.
+pub(super) const VS_READ: usize = SHADOW_MATRIX + 64;
 /// The smallest pixel shader cb0 that holds the filter mode: six registers
 /// before the lights. The 0x20- and 0x50-byte layouts of other materials
 /// hold something else at `FILTER_MODE`.
@@ -346,14 +349,19 @@ unsafe fn copies_vertex(r: usize, index: i32) -> bool {
     unsafe { receiver(r, index) }.is_some()
 }
 
-/// The copies of the vertex and pixel shader cb0s bound on `context`.
-pub(super) fn bound_copies(context: &ID3D11DeviceContext1) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (mut vs, mut vs_first, mut vs_num) = (None, 0u32, 0u32);
-    unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut vs), Some(&mut vs_first), Some(&mut vs_num)) };
-    let (mut ps, mut ps_first, mut ps_num) = (None, 0u32, 0u32);
-    unsafe { context.PSGetConstantBuffers1(0, 1, Some(&mut ps), Some(&mut ps_first), Some(&mut ps_num)) };
+/// The copies of the vertex and pixel shader cb0s bound on `context`, as
+/// much of each as `vs` and `ps` hold, copied into them.
+pub(super) fn bound_copies<'a>(context: &ID3D11DeviceContext1, vs: &'a mut [u8], ps: &'a mut [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let (mut vs_buffer, mut vs_first, mut vs_num) = (None, 0u32, 0u32);
+    unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut vs_buffer), Some(&mut vs_first), Some(&mut vs_num)) };
+    let (mut ps_buffer, mut ps_first, mut ps_num) = (None, 0u32, 0u32);
+    unsafe { context.PSGetConstantBuffers1(0, 1, Some(&mut ps_buffer), Some(&mut ps_first), Some(&mut ps_num)) };
     let copies = lock(&COPIES);
-    Some((copies.get(VS, vs.as_ref()?, vs_first)?.to_vec(), copies.get(PS, ps.as_ref()?, ps_first)?.to_vec()))
+    let (vs_copy, ps_copy) = (copies.get(VS, vs_buffer.as_ref()?, vs_first)?, copies.get(PS, ps_buffer.as_ref()?, ps_first)?);
+    let (v, p) = (vs_copy.len().min(vs.len()), ps_copy.len().min(ps.len()));
+    vs[..v].copy_from_slice(&vs_copy[..v]);
+    ps[..p].copy_from_slice(&ps_copy[..p]);
+    Some((&vs[..v], &ps[..p]))
 }
 
 /// The matrix taking a world position, as a row vector, to the mask's UV and

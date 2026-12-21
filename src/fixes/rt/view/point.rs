@@ -302,6 +302,9 @@ const COUNT: usize = 0x1c;
 const LIST: usize = 0xa0;
 const BASIC_LIST: usize = 0x70;
 const MAX_LIGHTS: usize = 64;
+/// The bytes of a pixel shader cb0 copy the draws read: to the end of the
+/// longest light list.
+const PS_READ: usize = LIST + MAX_LIGHTS * 32;
 /// The radius from which a light counts as a fill, left untraced in every
 /// mode but traced (1): the designers' broad lights that light caves
 /// through their walls.
@@ -1408,10 +1411,12 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         context.OMGetRenderTargets(Some(&mut targets), None);
         let [Some(colour), Some(_)] = &targets else { return Ok(()) };
         let sun_inputs = |vs: &[u8], ps: &[u8]| if receiver { super::shadow::sun_inputs(context, vs, ps) } else { None };
+        // The cb0 copies' bytes, read here out of the copies' lock, which `ensure_written` takes.
+        let (mut vs_bytes, mut ps_bytes) = ([0; super::shadow::VS_READ], [0; PS_READ]);
         // A sun receiver the point lights do not patch traces the sun.
         let Some((patched, at)) = patched else {
-            if let Some((vs, ps)) = super::shadow::bound_copies(context).filter(|(vs, _)| vs.len() >= 192)
-                && let Some(inputs) = sun_inputs(&vs, &ps)
+            if let Some((vs, ps)) = super::shadow::bound_copies(context, &mut vs_bytes, &mut ps_bytes).filter(|(vs, _)| vs.len() >= 192)
+                && let Some(inputs) = sun_inputs(vs, ps)
             {
                 let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
                 ensure_written(context, colour, &m, presents, None, true, Some(inputs))?;
@@ -1419,11 +1424,11 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             return Ok(());
         };
         let vanilla = || WINDOW.with(|w| w.borrow_mut().vanilla += 1);
-        let Some((vs, ps)) = super::shadow::bound_copies(context).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= at) else {
+        let Some((vs, ps)) = super::shadow::bound_copies(context, &mut vs_bytes, &mut ps_bytes).filter(|(vs, ps)| vs.len() >= 192 && ps.len() >= at) else {
             vanilla();
             return Ok(());
         };
-        let inputs = sun_inputs(&vs, &ps);
+        let inputs = sun_inputs(vs, ps);
         let count = (f32::from_le_bytes(ps[COUNT..COUNT + 4].try_into().unwrap()) as usize).min(MAX_LIGHTS);
         let Some(list) = ps.get(at..at + count * 32) else {
             vanilla();
@@ -1583,8 +1588,7 @@ unsafe fn ensure_written(
                 w.sun_inputs = Some(i);
             }
             let want_sun = sun() && !w.sun_used && w.sun_inputs.is_some();
-            let key = lights.map(|(count, list)| [count, list].concat());
-            let held = key.as_ref().is_none_or(|key| w.lights == *key);
+            let held = lights.is_none_or(|(count, list)| w.lights.len() == count.len() + list.len() && w.lights.starts_with(count) && w.lights.ends_with(list));
             if same && held && (w.sun || !want_sun) {
                 return Ok(true);
             }
@@ -1593,7 +1597,7 @@ unsafe fn ensure_written(
             if !trace || w.passes >= 3 {
                 return Ok(same && held);
             }
-            let key = key.unwrap_or_else(|| if same { w.lights.clone() } else { vec![0; 4] });
+            let key = lights.map_or_else(|| if same { w.lights.clone() } else { vec![0; 4] }, |(count, list)| [count, list].concat());
             let list = &key[4..];
             let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
                 t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address)))
