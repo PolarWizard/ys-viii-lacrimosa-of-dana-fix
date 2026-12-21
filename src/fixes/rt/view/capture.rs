@@ -140,7 +140,7 @@ pub(super) static CASTERS: Mutex<Option<HashSet<MeshKey>>> = Mutex::new(None);
 /// Empties [`CASTERS`] for the frame's shadow pass, by the game's answer in
 /// AL to whether every map node casts.
 pub(super) fn begin_casters(ctx: &mut Context) {
-    *lock(&CASTERS) = (ctx.rax as u8 == 0 && super::point::on()).then(HashSet::new);
+    *lock(&CASTERS) = (ctx.rax as u8 == 0 && (super::point::on() || super::hits_shaded())).then(HashSet::new);
 }
 
 /// A model draw, holding its buffers so the game cannot free them before the
