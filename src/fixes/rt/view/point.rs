@@ -1063,7 +1063,10 @@ impl Masker {
                     return Err("the shadow map's image cannot be sampled".into());
                 }
                 let view = image_view(&self.device, surface.image, surface.format, surface.aspects() & !vk::ImageAspectFlags::STENCIL, 0, "point shadow map view")?;
-                self.shadow_views[i] = Some((view, texture.clone()));
+                // One left here is of a pass that was never submitted.
+                if let Some((old, _map)) = self.shadow_views[i].replace((view, texture.clone())) {
+                    unsafe { self.device.destroy_image_view(old, None) };
+                }
                 Some((view, surface.lent()))
             }
             None => None,
