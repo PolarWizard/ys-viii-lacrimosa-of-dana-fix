@@ -874,9 +874,9 @@ fn execute(line: &str, shots: &Path) {
         "shchars" => super::rt::view::shadow::TEST_NO_CHARACTERS.store(arg(0, 1) == 0, Relaxed),
         "skins" => super::rt::view::skin::TEST_LOG_GROUPS.store(2, Relaxed),
         // Logs, then empties, how the skinned bottom levels were made and
-        // how many skinned receivers read the characters' mask; with a
-        // count, the next that many shadow-pass layout changes and receivers
-        // that miss a mesh traced nearly where they are log their details.
+        // how many skinned receivers read the mask; with a count, the next
+        // that many shadow-pass layout changes and receivers that miss a
+        // mesh traced nearly where they are log their details.
         "skinstats" => {
             use super::rt::view::{shadow::TEST_LOG_MATCH, shadow::TEST_MATCH, skin::TEST_BUILDS, skin::TEST_LOG_CHANGES};
             if let Some(n) = args.first().and_then(|x| x.parse::<u32>().ok()) {

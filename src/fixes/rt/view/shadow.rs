@@ -129,23 +129,23 @@ pub static TEST_SUN_RADIUS: AtomicU32 = AtomicU32::new(u32::MAX);
 #[cfg(feature = "autotest")]
 pub static TEST_ONE_ROW: AtomicBool = AtomicBool::new(false);
 
-/// For the test harness, whether the characters keep the game's shadow map
-/// and no samples are traced for them.
+/// For the test harness, whether the characters' draws keep the game's
+/// shadow map.
 #[cfg(feature = "autotest")]
 pub static TEST_NO_CHARACTERS: AtomicBool = AtomicBool::new(false);
 
 /// For the test harness, since it was last emptied: the main passes, and
-/// their skinned receiver draws: all, those that read the characters' mask,
-/// those whose mesh the characters traced hold with a world matrix less
-/// than 0.1 from theirs in every element, but not theirs, those whose mesh
-/// they do not hold that near, and those whose mask was not written for the
-/// characters or whose shadow matrix is not the lifted writer's; and the
-/// largest element difference (f32 bits) of the second kind.
+/// their skinned receiver draws: all, those that read the mask, those whose
+/// mesh the characters traced hold with a world matrix less than 0.1 from
+/// theirs in every element, but not theirs, those whose mesh they do not
+/// hold that near, and those whose mask was not written for the characters
+/// or whose shadow matrix is not the lifted writer's; and the largest
+/// element difference (f32 bits) of the second kind.
 #[cfg(feature = "autotest")]
 pub static TEST_MATCH: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
 /// For the test harness: how many more skinned receiver draws that do not
-/// read the characters' mask, but whose mesh was traced nearly where they
-/// are drawn, are logged.
+/// read the mask, but whose mesh was traced nearly where they are drawn,
+/// are logged.
 #[cfg(feature = "autotest")]
 pub static TEST_LOG_MATCH: AtomicU32 = AtomicU32::new(0);
 
@@ -881,9 +881,9 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
 }
 
 /// For the test harness: counts a skinned receiver draw of `key` with vertex
-/// cb0 `m` into [`TEST_MATCH`] by whether it reads the characters' mask, and
-/// if not, why; logs one whose mesh was traced with a world matrix less than
-/// 0.1 from its own in every element, or whose mask was not for it, while
+/// cb0 `m` into [`TEST_MATCH`] by whether it reads the mask, and if not,
+/// why; logs one whose mesh was traced with a world matrix less than 0.1
+/// from its own in every element, or whose mask was not for it, while
 /// [`TEST_LOG_MATCH`] asks.
 #[cfg(feature = "autotest")]
 fn test_match(key: MeshKey, m: &[f32; 64], read_mask: bool) {
