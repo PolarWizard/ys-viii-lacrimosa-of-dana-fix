@@ -38,3 +38,26 @@ vec4 colourAt(uvec2 table, uint entry, uint modes, vec2 uv) {
     }
     return mix(mix(c[0], c[1], f.x), mix(c[2], c[3], f.x), f.y);
 }
+
+// The most points across that colourOver's places spread over.
+const float COLOUR_SPAN = 8.0;
+
+// colourAt's colour as a ray reads it whose footprint is `width` of the
+// texture coordinates across: the table holds each texture at one size, so
+// a footprint wider than its points takes the mean of 4 x 4 places spread
+// over it, each blended as colourAt blends, over at most COLOUR_SPAN
+// points. Read at one place, a texture's detail finer than the footprint
+// flickers from pixel to pixel and frame to frame.
+vec4 colourOver(uvec2 table, uint entry, uint modes, vec2 uv, float width) {
+    // Less the point the blend itself covers; a width that is not a number
+    // reads one place.
+    float span = min(width * float(COLOUR_SIZE) - 1.0, COLOUR_SPAN);
+    if (!(span > 0.0)) {
+        return colourAt(table, entry, modes, uv);
+    }
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < 16; k++) {
+        sum += colourAt(table, entry, modes, uv + (vec2(k & 3, k >> 2) - 1.5) * span / (4.0 * float(COLOUR_SIZE)));
+    }
+    return sum / 16.0;
+}

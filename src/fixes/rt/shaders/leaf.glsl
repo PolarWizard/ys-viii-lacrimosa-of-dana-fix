@@ -88,6 +88,21 @@ void hitCorners(Leaf rec, int triangle, out vec3 p[3]) {
     }
 }
 
+// How far the first texture coordinates move per unit of length across
+// `triangle`, whose corners placed in the scene are p: the root of its area
+// in them over its area in the scene; 0 for a triangle with no area there.
+float uvPerLength(Leaf rec, int triangle, vec3 p[3]) {
+    uvec3 at = cornerWords(rec, triangle);
+    Words v = Words(rec.vertices);
+    vec2 uv[3];
+    for (int k = 0; k < 3; k++) {
+        uv[k] = uintBitsToFloat(uvec2(v.w[at[k] + 12u], v.w[at[k] + 13u]));
+    }
+    vec2 a = uv[1] - uv[0], b = uv[2] - uv[0];
+    float area = length(cross(p[1] - p[0], p[2] - p[0]));
+    return area > 0.0 ? sqrt(abs(a.x * b.y - a.y * b.x) / area) : 0.0;
+}
+
 // The surface at barycentrics b of `triangle`, from the record's kept
 // vertices: both pairs of texture coordinates, both colours, and the
 // normal, in the mesh's space and not of unit length.

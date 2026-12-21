@@ -543,7 +543,17 @@ fn after_flush(ctx: &Context, first: bool) {
 /// `rimcolor.rgb` times the light's colour screened with the point lights'
 /// sum, times `saturate(1 - N.V)` to the power `rimcolor.w` (`23_p` 89-94,
 /// 261-266), is added unshaded, with the ray's origin for the eye.
-/// Highlights, normal maps and the fog's volumes are left out. The mirrored
+/// Highlights, normal maps and the fog's volumes are left out. The colour
+/// table holds each texture at one size, where the game's sampler takes a
+/// smaller level of a distant surface's, so the hit reads its textures over
+/// its ray's footprint, the mean of 4 x 4 places across it. The footprint is
+/// the ray's length from the eye times the angle between the rays of two
+/// pixels side by side: a pixel's own, plus twice what the ripples' tilt
+/// changes by from one pixel to the next, so rippled water, which scatters
+/// its rays, reads wider. Read at a point, a texture's detail finer than the
+/// rays lie apart flickers as the camera turns: looking down at the river
+/// of mp1131, a slow turn changes the shaded reflections by 2.45 levels a
+/// frame read at a point and by 2.12 read over the footprint. The mirrored
 /// ray then also goes on through the back of a one-sided surface, a second ray
 /// from that hit with back faces culled: the game's rasterizer culls that
 /// face, so a true mirror image shows what lies behind it. Such a ray

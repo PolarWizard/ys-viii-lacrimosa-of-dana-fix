@@ -138,12 +138,15 @@ struct Shaded {
 // behind it by; a leaf's is 1: the game draws a leaf whole where its alpha
 // passes the test, and the ray met it only where it is solid. The normal is
 // the vertices', placed by the matrix's own rows as the game places it, on
-// the winding's front side. No highlights or normal maps.
+// the winding's front side. No highlights or normal maps. The textures are
+// read over the ray's footprint, `across` wide at p in the scene's units
+// (0 reads them at a point), taken as wide in the second layer's
+// coordinates as in the first's.
 // HIT_SHADED stays clear for the characters, a record with no material, no
 // kept vertices or no colour in the table, a family the water leaves out
 // (with `gated`), and the back of a one-sided surface: the game culls it,
 // so what it shows there lies behind.
-Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b, bool front, mat4x3 place, vec3 p, vec3 dir, bool gated) {
+Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b, bool front, mat4x3 place, vec3 p, vec3 dir, bool gated, float across) {
     Shaded s = Shaded(vec3(0.0), 1.0, 0u, 1.0);
     Leaf rec;
     if (records == uvec2(0u) || shading == uvec2(0u) || !recordOf(records, instance, rec)) {
@@ -163,17 +166,25 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     bool scrolls = (rec.shade & SCROLLS) != 0u;
 
     vec4 c1 = scrolls ? c.colour1 : min(c.colour1 + add, 1.0);
-    vec4 texel = colourAt(f.colours, first, modes, c.uv0 + (scrolls ? add.xy : vec2(0.0)));
+    vec3 corner[3];
+    hitCorners(rec, triangle, corner);
+    float width = 0.0;
+    if (across > 0.0) {
+        vec3 placed[3];
+        for (int k = 0; k < 3; k++) {
+            placed[k] = mat3(place) * corner[k];
+        }
+        width = across * uvPerLength(rec, triangle, placed);
+    }
+    vec4 texel = colourOver(f.colours, first, modes, c.uv0 + (scrolls ? add.xy : vec2(0.0)), width);
     vec3 tex = texel.rgb;
     s.alpha = rec.alpha != uvec2(0u) ? 1.0 : texel.a * c.colour0.a * float(rec.tint >> 24u) / 255.0;
     if (second != NO_COLOUR) {
-        vec4 layer = colourAt(f.colours, second, modes >> 4u, c.uv1 + (scrolls ? add.zw : vec2(0.0)));
+        vec4 layer = colourOver(f.colours, second, modes >> 4u, c.uv1 + (scrolls ? add.zw : vec2(0.0)), width);
         tex = mix(tex, layer.rgb, layer.a * c1.w);
     }
     vec3 lit = tex * c.colour0.rgb * tint * f.light.rgb;
 
-    vec3 corner[3];
-    hitCorners(rec, triangle, corner);
     vec3 face = normalize(facet(place, corner));
     if ((dot(face, dir) > 0.0) == front) {
         face = -face;

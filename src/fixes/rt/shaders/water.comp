@@ -34,7 +34,8 @@
 // own colour, shaded as the game shades it, and the recall only what that
 // leaves: a surface that is not shaded, and the share a see-through one
 // lets by. The ray then goes on through the back of a surface the game
-// culls, to what the game shows behind it.
+// culls, to what the game shows behind it. A shaded hit reads its textures
+// over the footprint of its pixel's ray, which the ripples' tilt widens.
 // A miss takes the sky where its direction lies on screen, with the far
 // scenery the depth buffer holds as sky (the trees and hills past the traced
 // scene); else the sky the camera last saw in that direction, kept in the
@@ -311,8 +312,25 @@ void main() {
                     // water, across silhouettes too, as the ray finds what
                     // the tilt points it at.
                     int reach = max(1, size.y / 540);
-                    vec2 slope = vec2(luma(px + ivec2(reach, 0), size) - luma(px - ivec2(reach, 0), size),
-                                      luma(px + ivec2(0, reach), size) - luma(px - ivec2(0, reach), size));
+                    bool shades = SHADES && shading != uvec2(0u) && records != uvec2(0u);
+                    vec2 slope;
+                    // How far apart, in radians, the rays of two pixels side
+                    // by side leave the mirror, for a shaded hit's footprint:
+                    // a pixel's own angle, plus twice the tilt's change from
+                    // one pixel to the next, which is the slope's, read as
+                    // how far the colour at the pixel lies off the mean of
+                    // the slope's two ends. Rippled water so reads a hit's
+                    // textures over what its pixels' rays scatter across.
+                    float spread = 0.0;
+                    if (shades) {
+                        vec2 high = vec2(luma(px + ivec2(reach, 0), size), luma(px + ivec2(0, reach), size));
+                        vec2 low = vec2(luma(px - ivec2(reach, 0), size), luma(px - ivec2(0, reach), size));
+                        slope = high - low;
+                        spread = 2.0 / (proj[1][1] * float(size.y)) + 0.4 * length(high + low - 2.0 * dot(c.rgb, vec3(0.299, 0.587, 0.114))) / float(reach);
+                    } else {
+                        slope = vec2(luma(px + ivec2(reach, 0), size) - luma(px - ivec2(reach, 0), size),
+                                     luma(px + ivec2(0, reach), size) - luma(px - ivec2(0, reach), size));
+                    }
                     vec3 tilt = vec3(clamp(slope, -0.2, 0.2) * vec2(1.0, -1.0), 0.0);
                     vec3 r = reflect(dir, normalize(upward + 0.1 * (tilt - upward * dot(tilt, upward))));
                     // Never into the water.
@@ -320,7 +338,6 @@ void main() {
                         r = reflect(dir, upward);
                     }
                     rayQueryEXT s;
-                    bool shades = SHADES && shading != uvec2(0u) && records != uvec2(0u);
                     // Whether the ray went on through the back of a surface
                     // the game culls, from `past` along it. The scene's
                     // static meshes are all one-sided, so the second ray
@@ -417,7 +434,8 @@ void main() {
                             // with no border of their own.
                             Shaded surface = shadeHit(records, shading, rayQueryGetIntersectionInstanceCustomIndexEXT(s, true),
                                 rayQueryGetIntersectionPrimitiveIndexEXT(s, true), rayQueryGetIntersectionBarycentricsEXT(s, true),
-                                rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true);
+                                rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true,
+                                (t + rayQueryGetIntersectionTEXT(s, true)) * spread);
                             if ((surface.flags & HIT_SHADED) != 0u) {
                                 if (COUNT && onScreen < 0.999) atomicAdd(counts[4], 1u);
                                 // A surface the game blends over what is
