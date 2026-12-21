@@ -49,7 +49,9 @@ enable = false
 # point_light_shadows - traced shadows from fires, torches and lamps, which
 # cast none in the game. Characters receive them only with the game's shadow
 # casters on. While such a light is near they take up to about 190 MiB more
-# video memory at 3840x2160 and 380 MiB more at 7680x2160
+# video memory at 3840x2160 and 380 MiB more at 7680x2160. With sun_shadows
+# false they take about 330 and 665 MiB there, and once such a light has been
+# near, about 140 and 285 MiB of it stay until the game closes
 # Ray tracing needs DXVK (d3d11.dll and dxgi.dll, included) and a GPU whose
 # Vulkan driver offers ray queries. Without them the game draws its own
 # effects.
