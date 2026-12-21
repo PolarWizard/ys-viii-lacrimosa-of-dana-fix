@@ -51,7 +51,8 @@
 //!   the bottom level's (green the same, magenta not, grey no copy, yellow
 //!   the characters), its vertex colour, its texture coordinates' fraction;
 //!   `viewshow 4`: its colour from the colour table before any light (grey
-//!   no copy or no table, magenta no entry for its texture).
+//!   no copy or no table, magenta no entry for its texture, blue the back
+//!   of a face the game culls).
 //! - `lights <show> [name]`: the point lights per pixel, from the frame's
 //!   upload list against the traced scene, while anything traces:
 //!   `show` 0 paints nothing, 1 the lights in range, 2 those facing, 3

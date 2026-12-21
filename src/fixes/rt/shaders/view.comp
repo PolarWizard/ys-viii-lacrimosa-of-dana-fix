@@ -87,11 +87,14 @@ void main() {
         // 4 the surface's colour before any light: its texture's, the second
         // layer's mixed in by its alpha and the second vertex colour's,
         // times the first vertex colour. Grey without kept vertices or a
-        // colour table, magenta without an entry for the texture.
+        // colour table, magenta without an entry for the texture, blue the
+        // back of a face the game culls, which its frame never shows.
         if (show == 4u) {
             uvec2 table = shading == uvec2(0u) ? uvec2(0u) : Shading(shading).colours;
             color = vec3(0.25);
-            if (held && rec.vertices != uvec2(0u) && table != uvec2(0u)) {
+            if (held && rec.oneSided != 0u && !rayQueryGetIntersectionFrontFaceEXT(q, true)) {
+                color = vec3(0.0, 0.0, 1.0);
+            } else if (held && rec.vertices != uvec2(0u) && table != uvec2(0u)) {
                 uint first = rec.colours & 0xffffu, second = rec.colours >> 16u, modes = (rec.bits >> 16u) & 0xffu;
                 color = vec3(1.0, 0.0, 1.0);
                 if (first != NO_COLOUR) {
