@@ -139,7 +139,11 @@
 //! 15 slots of 4 bits, the fills (radius 50 or more) none but in the
 //! harness's traced-everything mode; a light in no slot reads the 16th, 15
 //! (whole), or 0 in the debug view, which shows only what the trace takes
-//! away. Each slot's penumbra comes from the light's 5 cm radius: each
+//! away. Lights at one place with one radius share a slot, traced once, as
+//! the stronger of them: a warp crystal holds two, one a fortieth of the
+//! other's colour at the Nameless Coast camp, whose own rays, cast where
+//! its share alone reached 3 steps, cost the frame 0.44 ms there at 7680 x
+//! 2160. Each slot's penumbra comes from the light's 5 cm radius: each
 //! traced texel's occlusion becomes the mean over the texels at its depth,
 //! along the rows, then the columns, by a gaussian whose deviation on the
 //! surface is half that radius times the blocker's distance over the
@@ -1585,17 +1589,26 @@ fn takes_slot(mode: u8, radius: f32) -> bool {
 }
 
 /// The slot of each light of `list` (eight floats each, in view space) in
-/// `mode`, and each light's field as the patched shaders read it from cb2:
-/// the word (bit 5) and the shift (bits 0-4) of its four bits. The lights
-/// that may be traced, in every mode but traced (1) those under
-/// `FILL_RADIUS`, take the slots nearest the eye first, the nearest point
-/// of their reach, all but [`SUN_SLOT`] with the `sun`; the rest share the
-/// last slot.
-fn slots(list: &[[f32; 8]], mode: u8, sun: bool) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
+/// `mode` that the pass traces it in, and each light's field as the patched
+/// shaders read it from cb2: the word (bit 5) and the shift (bits 0-4) of
+/// its four bits. The lights that may be traced, in every mode but traced
+/// (1) those under `FILL_RADIUS`, take the slots nearest the eye first, the
+/// nearest point of their reach, all but [`SUN_SLOT`] with the `sun`; the
+/// rest share the last slot. Of the lights at one place with one radius,
+/// within a centimetre, such as the two of a warp crystal, only the one
+/// traced farthest out by the least share `least` takes a slot and is
+/// traced, and the others read its slot: their rays would be its rays.
+fn slots(list: &[[f32; 8]], mode: u8, sun: bool, least: f32) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
+    // The part of its radius out to which a light's share is `least` or more.
+    let traced = |l: &[f32; 8]| 1.0 - (least / l[4].max(l[5]).max(l[6]).max(1.0e-9)).powf(1.0 / l[7].max(1.0e-3));
+    let lead = |i: usize| {
+        let same = |j: &usize| (0..4).all(|k| (list[i][k] - list[*j][k]).abs() <= 0.01);
+        (0..list.len()).filter(same).max_by(|&a, &b| traced(&list[a]).total_cmp(&traced(&list[b])).then(b.cmp(&a))).unwrap_or(i)
+    };
     let mut order: Vec<(f32, usize)> = list
         .iter()
         .enumerate()
-        .filter(|(_, l)| takes_slot(mode, l[3]))
+        .filter(|&(i, l)| takes_slot(mode, l[3]) && lead(i) == i)
         .map(|(i, l)| (((l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt() - l[3]).max(0.0), i))
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1605,7 +1618,10 @@ fn slots(list: &[[f32; 8]], mode: u8, sun: bool) -> ([u32; MAX_LIGHTS], [[u32; 4
             *s = slot as u32;
         }
     }
-    let fields = slots.map(|s| [((s >> 3) << 5) | ((s & 7) * 4), 0, 0, 0]);
+    let fields = std::array::from_fn(|i| {
+        let s = if i < list.len() { slots[lead(i).min(MAX_LIGHTS - 1)] } else { (SLOTS - 1) as u32 };
+        [((s >> 3) << 5) | ((s & 7) * 4), 0, 0, 0]
+    });
     (slots, fields)
 }
 
@@ -1704,7 +1720,8 @@ unsafe fn ensure_written(
                 (map, to_shadow, [*filter, super::shadow::CHARACTER_LIFT, toward.map_or(0.0, |t| t.1), 0.0])
             });
             let toward = toward.filter(|_| to_shadow.is_some());
-            let (mut slots, fields) = slots(&viewed, mode, toward.is_some());
+            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
+            let (mut slots, fields) = slots(&viewed, mode, toward.is_some(), least);
             let slotted = slots[..viewed.len().min(MAX_LIGHTS)].iter().any(|&s| s < (SLOTS - 1) as u32);
             if let Some((dir, _)) = toward {
                 let at = lights.len().min(MAX_LIGHTS - 1);
@@ -1712,7 +1729,6 @@ unsafe fn ensure_written(
                 lights.push([dir[0], dir[1], dir[2], -2.0 * SUN_FAR, 0.0, 0.0, 0.0, 0.0]);
                 slots[at] = SUN_SLOT;
             }
-            let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
             // The leaves' own surfaces serve only a point light in a slot, or mode 3's view of slot 15.
             let leafy = own_surfaces() && mode != OFF && (slotted || mode == BLOCKED_VIEW || flags as u32 & LEAVES != 0);
             let mut params = Params {
