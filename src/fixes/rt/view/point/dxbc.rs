@@ -238,7 +238,7 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
     // Seven temps more: the four texels' words (two a texel), their parts of
     // the light given back, the fractions (and the mask's last texel), the
     // texels, a load's address and a scratch.
-    let m = temps_tokens[1];
+    let m = *temps_tokens.get(1)?;
     let [words, near, back, frac, texel, address, tmp] = std::array::from_fn(|i| m + i as u32);
     let resources = instructions.iter().rposition(|&(code, ..)| code == DCL_RESOURCE).unwrap_or_else(|| temps.saturating_sub(1));
     let declared = instructions.iter().enumerate().find_map(|(n, &(code, start, len))| {
@@ -258,7 +258,7 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
             && at_op(n + 4).is_some_and(|(c, _)| c == ADD)
     })?;
     let (_, ishl) = at_op(start + 3)?;
-    let counter = temp_component(&ishl[3..])?;
+    let counter = temp_component(ishl.get(3..)?)?;
     let test = (start + 4..instructions.len()).find(|&n| {
         let (Some((GE, ge)), Some((IF, branch))) = (at_op(n), at_op(n + 1)) else { return false };
         let cb = ge.get(5).is_some_and(|&t| (t >> 12) & 0xff == 8);
