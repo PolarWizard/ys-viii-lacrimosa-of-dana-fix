@@ -3,8 +3,8 @@
 //! each frame a compute shader skins every captured skinned draw from its
 //! palette into one bottom-level acceleration structure, which is updated in
 //! place while the same meshes are drawn. The scene skins the main pass's
-//! draws; the sun shadows and the point lights each skin the shadow pass's
-//! in each of their two slots, each with a [`Skins`] of its own.
+//! draws; the point lights' pass skins the shadow pass's in each of its two
+//! slots, each with a [`Skins`] of its own.
 //!
 //! # How it was found
 //!
@@ -74,10 +74,11 @@
 //! buffers are held until the frame that reads them is done.
 //!
 //! Each geometry has a group, the character it is part of, in a table the
-//! sun shadows' rays read by the geometry's index, so a ray from a body can
-//! pass that body's own meshes: the draws that share a world matrix, bit for
-//! bit, are one group. The frame's own commands write the table, after the
-//! passes that trace the last bottom level and before the build.
+//! point pass's rays ([`super::point`]), the sun's among them, read by the
+//! geometry's index, so a ray from a body can pass that body's own meshes:
+//! the draws that share a world matrix, bit for bit, are one group. The
+//! frame's own commands write the table, after the passes that trace the
+//! last bottom level and before the build.
 //!
 //! While a layout holds the same skinned draws as the last, in the same
 //! order, with the same meshes at the same places in the input buffer, the

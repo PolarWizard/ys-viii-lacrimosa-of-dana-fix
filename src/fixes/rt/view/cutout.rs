@@ -20,11 +20,12 @@
 //! texture's measure says: an instance with its own mask bit, 0x04, and
 //! `FORCE_NO_OPAQUE`, so a ray whose mask holds the bit gets each of its
 //! triangles as a candidate, and its shader decides by the texture's alpha
-//! there whether the triangle blocks it. The sun's rays ([`super::shadow`]),
-//! the reflections' ([`super::water`]) and the debug view's do; the
-//! occlusion's rays, its eye's ray included, have mask 0x03 and pass the
-//! leaves, as leaves that occlude darken the ground round every plant (0.3 to
-//! 0.6 ms more at 7680x2160 besides).
+//! there whether the triangle blocks it. The point pass's rays
+//! ([`super::point`]), the sun's among them, the reflections'
+//! ([`super::water`]) and the debug view's do; the occlusion's rays, its
+//! eye's ray included, have mask 0x03 and pass the leaves, as leaves that
+//! occlude darken the ground round every plant (0.3 to 0.6 ms more at
+//! 7680x2160 besides).
 //!
 //! A ray's shader never reads the game's textures or buffers. The alpha of a
 //! leaf's texture is copied once, from its first mip level no larger than 512,

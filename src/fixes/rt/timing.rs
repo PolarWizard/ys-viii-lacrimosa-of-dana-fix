@@ -20,10 +20,11 @@
 //!
 //! The line's `frame sum` adds the parts of the frame command buffer only.
 //! The water passes stamp their own command buffers, read once their fences
-//! are, and follow the sum as their mean per pass. The shadow mask pass is
-//! not in the line: it logs its own `rt shadow gpu:` line. The line's `cpu`
-//! leaves out the CPU time of those two passes' submits and of the draw
-//! hooks' capture.
+//! are, and follow the sum as their mean per pass. The point lights' mask
+//! pass and the sun mask's encode are not in the line: they log their own
+//! GPU time, in the `rt: light mask` and `rt shadow gpu:` lines. The line's
+//! `cpu` leaves out the CPU time of the water, mask and encode passes'
+//! submits and of the draw hooks' capture.
 
 use std::time::{Duration, Instant};
 

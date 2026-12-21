@@ -1,8 +1,9 @@
 //! Ray tracing over the triangles the game draws. Each frame's model draws
 //! are captured into a traced scene, which the ambient occlusion traced here
-//! in place of the game's SSAO or HBAO+, the sun shadows ([`shadow`]) and
-//! the water reflections ([`water`]) trace. The `[ray_tracing]` config
-//! switches each of the three; builds with developer keys also have a key
+//! in place of the game's SSAO or HBAO+, the point-light shadows
+//! ([`point`]), which trace the sun for the sun shadows ([`shadow`]) too,
+//! and the water reflections ([`water`]) trace. The `[ray_tracing]` config
+//! switches each of the four; builds with developer keys also have a key
 //! for each, a debug view of the scene and a switch that keeps HBAO+.
 
 use std::cell::{Cell, RefCell};
@@ -227,8 +228,9 @@ fn tracing() -> bool {
     VIEW.on() || AO.load(Relaxed) || water::reflecting() || point::on()
 }
 
-/// Whether a pass whose rays test the leaves is on: the sun's, the water's
-/// reflected ones and the debug view's. The occlusion's rays pass the
+/// Whether a pass whose rays test the leaves is on: the point lights' (and
+/// the sun's on their path), the water's reflected ones and the debug
+/// view's. The occlusion's rays pass the
 /// leaves, so with it alone no leaf is captured, copied or built.
 fn leaves_traced() -> bool {
     VIEW.on() || water::reflecting() || point::on()
@@ -367,7 +369,7 @@ fn fog_into_normals(module: &ModuleInfo) {
 /// recorded there too. XMM7 keeps the area's strength, so the payload
 /// carries it, and [`around_hbao`] neither traces the occlusion nor runs
 /// HBAO+ where it is 0 or below: the area stays as undarkened as the game
-/// leaves it, while the sun shadows and the water reflections trace. The
+/// leaves it, while the shadows and the water reflections trace. The
 /// SSAO passes keep their own strength checks. The hook logs each time the
 /// strength crosses 0.
 ///
@@ -602,8 +604,9 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
 /// with the debug view on, the frame's model draws are traced over the scene
 /// colour after it; with ray-traced occlusion on, that occlusion replaces it.
-/// With only the sun shadows or the water reflections on, the scene is built
-/// for them and `pass` runs as the game runs it. A command 0x14 that is one of
+/// With only the shadows (the point lights' or the sun's) or the water
+/// reflections on, the scene is built for them and `pass` runs as the game
+/// runs it. A command 0x14 that is one of
 /// the water pass's markers runs that pass instead. Ray tracing's detour of
 /// `Cmd14_HBAO` ([`super::detour_hbao`]) calls this around the original. While
 /// anything traces, the command is recorded whatever the game's Ambient
@@ -807,7 +810,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 /// other hooks the traced effects need: the bone palettes ([`skin`]), the
 /// water ([`water`]), the fog in the normals target ([`fog_into_normals`]),
 /// the game's occlusion option ([`follow_switches_over_ao_option`]) and the
-/// sun shadows ([`shadow`]).
+/// draws of the sun shadows and the point-light shadows ([`shadow`]).
 ///
 /// # How it was found
 ///
