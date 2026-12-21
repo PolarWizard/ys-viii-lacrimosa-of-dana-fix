@@ -1131,7 +1131,7 @@ impl Masker {
     /// to the map's (`sun.1`) and the map's filter value and character lift
     /// (`sun.2`); by the sun's own pipelines if `alone`, where no other light
     /// has a slot. Returns the CPU time of the flush and the submit.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn pass(
         &mut self,
         vk_: &Interop,
@@ -1517,7 +1517,6 @@ fn slots(list: &[[f32; 8]], mode: u8, sun: bool) -> ([u32; MAX_LIGHTS], [[u32; 4
 /// fields through `context`. Traced again for a draw's lights, the mask
 /// holds that draw's lights alone, and the sun until the sun's shadows have
 /// taken it; traced again for the sun, it keeps the lights it held.
-#[allow(clippy::too_many_arguments)]
 unsafe fn ensure_written(
     context: &ID3D11DeviceContext1,
     colour: &ID3D11RenderTargetView,
