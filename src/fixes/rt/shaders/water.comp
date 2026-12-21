@@ -102,6 +102,9 @@ layout(push_constant) uniform Params {
     // instance at its custom index; zero keeps the leaves out of the
     // reflected rays.
     uvec2 records;
+    // The device address of the frame's shading block; zero when the
+    // reflections' hits are not shaded.
+    uvec2 shading;
 };
 
 // Water pixels, reflections that hit (and of them off screen), and misses.

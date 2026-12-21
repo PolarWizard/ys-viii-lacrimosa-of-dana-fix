@@ -26,7 +26,8 @@ struct Leaf {
     // Its colour textures as places in a table of them, the first in bits
     // 0 to 15 and the second layer's above; 0xffff is none.
     uint colours;
-    // The draw's tint, four bytes of 0 to 1.
+    // The draw's tint times its light's colour, three bytes of TINT_ONE
+    // to 1, and its alpha, a byte of 0 to 1.
     uint tint;
     // Bytes 0 to 2 the colour its shadows keep; byte 3 what shades it, the
     // bits below.
@@ -41,6 +42,8 @@ struct Leaf {
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
 
+// The byte that holds 1 in a tint's first three.
+const uint TINT_ONE = 128u;
 // Byte 3 of `shade`. The family of the draw's pixel shader: 0 none that a
 // hit is shaded by, 1 the plain one, 2 to 9 the three-material ones.
 const uint FAMILY_SHIFT = 24u, FAMILY_MASK = 15u, FAMILY_BASIC = 1u;

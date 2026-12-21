@@ -2,6 +2,7 @@
 //! records them, the draws as it replays them and the group objects'
 //! instance records, sorted by vertex shader into what the scene holds.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(feature = "autotest")]
@@ -48,10 +49,32 @@ pub(super) const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"1
 pub(super) const PS_FAMILIES: [&[u8]; 9] = [b"00", b"23", b"120", b"125", b"130", b"135", b"140", b"145", b"150"];
 /// Those of them that blend a second colour texture over the first.
 const LAYERED: [&[u8]; 4] = [b"23", b"125", b"135", b"145"];
+/// The vertex shader families whose surfaces a ray's hit is shaded as: those
+/// that draw with the pixel shaders of [`PS_FAMILIES`].
+const TINTED: [&[u8]; 3] = [b"04", b"23", b"45"];
+/// The pixel shaders whose surfaces the water shades where its reflections
+/// hit them, by their file names without the `_p`.
+const HIT_SHADED: [&[u8]; 18] = [
+    b"00", b"00r", b"23", b"23r", b"120", b"120r", b"125", b"125r", b"130", b"130r", b"135", b"135r", b"140", b"140r", b"145", b"145r", b"150", b"150r",
+];
+/// Bits of [`Material::family`] over the family: the game draws the surface
+/// without its shadow map's term; `uColor[1]` moves its texture coordinates;
+/// its pixel shader is the family's `r` variant; the water shades it.
+pub(super) const UNSHADOWED: u8 = 0x10;
+pub(super) const SCROLLS: u8 = 0x20;
+pub(super) const R_PS: u8 = 0x40;
+pub(super) const WATER_SHADES: u8 = 0x80;
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
 type Matrices = [f32; 48];
+/// The 96 bytes after them, cb0 +0xc0 to +0x120, which hold `uColor[0..1]`:
+/// at their start in the `r` vertex shaders, whose cb0 has three matrices,
+/// and at +0x100 in the others, whose cb0 has four.
+type Tail = [f32; 24];
+/// What is copied of a cb0: the tail only while rays' hits are shaded, and
+/// where the recorded constants reach its end.
+type Constants = (Matrices, Option<Tail>);
 
 /// A mesh, by its vertex and index buffers and index count.
 pub(super) type MeshKey = (usize, usize, u32);
@@ -69,7 +92,7 @@ pub(super) type Instance = (MeshKey, [u32; 16]);
 /// hands the same (buffer, first constant) out again every 16 buffers of
 /// 4096 offsets; a copy left under a key would pass for the matrices of a
 /// later draw whose own cb0 was not copied.
-static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Matrices>>> = LazyLock::new(Default::default);
+static CONSTANTS: LazyLock<Mutex<HashMap<(usize, u32), Constants>>> = LazyLock::new(Default::default);
 /// Set by each replayed draw, so the next record starts a new list's copies.
 static REPLAYED: AtomicBool = AtomicBool::new(false);
 /// Whether `CONSTANTS` was emptied since tracing went off. Nothing is copied
@@ -155,6 +178,9 @@ pub(super) struct Draw {
     pub(super) layer: Option<ID3D11Texture2D>,
     pub(super) modes: u8,
     pub(super) colours: [Option<cutout::Colour>; 2],
+    /// What a ray's hit on it is shaded by ([`material`]); None for a draw
+    /// no hit is shaded as.
+    pub(super) material: Option<Material>,
     /// For the test harness: its pixel shader's index in the shader table.
     #[cfg(feature = "autotest")]
     pub(super) ps: i32,
@@ -202,12 +228,18 @@ pub(super) unsafe fn record_constants(ctx: &mut Context, mapped: usize, next: us
         let matrices = read_mapped::<Matrices>(base + first as usize * 16);
         #[cfg(feature = "autotest")]
         check_mapped_read(&matrices, base + first as usize * 16);
+        #[cfg(feature = "autotest")]
+        let started = std::time::Instant::now();
+        let tail = (hits_shaded() && size as usize >= size_of::<Matrices>() + size_of::<Tail>())
+            .then(|| read_mapped::<Tail>(base + first as usize * 16 + size_of::<Matrices>()));
+        #[cfg(feature = "autotest")]
+        mats::tail(tail.is_some(), started);
         let mut constants = lock(&CONSTANTS);
         if REPLAYED.swap(false, Relaxed) {
             constants.clear();
         }
         EMPTIED.store(false, Relaxed);
-        constants.insert((read::<usize>(next), first), matrices);
+        constants.insert((read::<usize>(next), first), (matrices, tail));
     }
 }
 
@@ -486,6 +518,160 @@ pub(super) unsafe fn layer(r: usize, context: &ID3D11DeviceContext1) -> (Option<
     (texture, modes(0) | modes(slot) << 4)
 }
 
+/// What shades a draw's surface where a ray hits it.
+#[derive(Clone, Copy)]
+pub(super) struct Material {
+    /// `uColor[0]` of the vertex shader's cb0, which the first vertex colour
+    /// is multiplied by.
+    pub(super) tint: [f32; 4],
+    /// `uColor[1]`: added to the second vertex colour, or, with [`SCROLLS`],
+    /// to the first texture coordinates (x, y) and the second (z, w).
+    pub(super) add: [f32; 4],
+    /// `shadowcolor` and `lightColor` of the pixel shader's cb0: what a
+    /// shaded surface's colour is multiplied by, and a lit one's.
+    pub(super) shade: [f32; 3],
+    pub(super) light: [f32; 3],
+    /// The exponent of the falloff from the lit side to the shaded one.
+    pub(super) k: f32,
+    /// The pixel shader's family as [`ps_family`] numbers it, in bits 0 to
+    /// 3, and [`UNSHADOWED`], [`SCROLLS`], [`R_PS`] and [`WATER_SHADES`].
+    pub(super) family: u8,
+}
+
+/// Why a static draw has no [`Material`]: its vertex shader is of no family
+/// in [`TINTED`], its pixel shader of none in [`PS_FAMILIES`], its vertex
+/// cb0's tail was not copied, or its pixel cb0 was not.
+#[derive(Clone, Copy)]
+pub(super) enum Unshaded {
+    Vertex,
+    Pixel,
+    Tail,
+    Constants,
+}
+
+/// What the frame's hits are shaded by besides their surfaces' materials,
+/// from the main pass's draws that have one.
+pub(super) struct FrameSource {
+    /// The view matrix the draws it is from were recorded with.
+    pub(super) view: [f32; 16],
+    /// The direction to the light: of a three-material pixel shader's cb0,
+    /// in `view`'s space, and of a plain `04` vertex shader's, in the
+    /// world's.
+    pub(super) lightvec: [Option<[f32; 3]>; 2],
+    /// `fogparam[0..1]`, `fogden[0..1]` and `fogcolor[0..1]` of a vertex
+    /// shader's cb0.
+    pub(super) fog: Option<[f32; 24]>,
+    /// The pixel cb0's point lights, at most 64, in `view`'s space:
+    /// position, radius, colour, falloff exponent.
+    pub(super) lights: Vec<[f32; 8]>,
+}
+
+thread_local! {
+    /// The source of the draws captured since the tracer last took it.
+    pub(super) static FRAME: RefCell<Option<FrameSource>> = const { RefCell::new(None) };
+}
+
+/// `N` floats at byte `at` of a constant buffer's copy; None past its end.
+fn floats<const N: usize>(bytes: &[u8], at: usize) -> Option<[f32; N]> {
+    let bytes = bytes.get(at..at + 4 * N)?;
+    Some(std::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())))
+}
+
+/// The material of the draw being replayed, whose vertex cb0's tail is
+/// `tail` and whose view matrix is `view`, and the frame's source from it.
+///
+/// # How it was found
+///
+/// The constant tables (RDEF) of the game's `usershd` shaders. Every model
+/// vertex shader's cb0 starts with `uMatrix[4]` and holds `uColor[2]` at
+/// +0x100, but for the `r` variants, with `uMatrix[3]` and `uColor[2]` at
+/// +0xc0. `uColor[0]` multiplies the vertex's first colour (`04r_vv`: `mul
+/// o3, v2, cb0[12]`); `uColor[1]` is added to its second (`23r_vv`: `add r3,
+/// v5, cb0[13]`), or in the `u` variants to its texture coordinates
+/// (`23ur_vv`: `add o2.xy, v6.xyxx, cb0[13].xyxx`). In the plain and `u`
+/// shaders of families 04 and 23, `lightvec` is at +0x120 and the height
+/// fog's `fogparam[2]`, `fogden[2]` and `fogcolor[2]` from +0x130; `04_vv`
+/// takes the dot product of the world-space normal and `lightvec` (`dp3
+/// r0.x, r3, cb0[18]`) for the falloff it hands the plain pixel shader.
+///
+/// Every pixel shader of [`PS_FAMILIES`], `r` variants included, has
+/// `shadowcolor` at cb0 +0x20 and `lightColor` at +0x40, and reads only the
+/// latter's rgb. `shadowcolor.w` below zero turns the shadow map's term off
+/// (`00_p`), and the `r` variants sample no shadow map. The three-material
+/// ones have `lightvec` at +0x70, in view space, with the falloff's
+/// exponent in its w (`23_p`: `sat(1 - N.L) ^ cb0[7].w`); the plain one
+/// squares. The light count is the float at +0x1c and the lights follow from
+/// +0xa0 in the three-material shaders and +0x70 in the plain one, 32 bytes
+/// each. `Mesh_BuildDrawConstants` (0x1403040b0) writes all of them per
+/// draw, `shadowcolor` and `lightColor` from the draw's material: one map
+/// holds several values of each.
+///
+/// # Why it works
+///
+/// With the surface's colour, these are all the constants of the game's
+/// formula for a lit map surface short of its normal map, specular and rim
+/// terms: `C = lerp(A, A * shadowcolor, d)` with `A = texture * COLOR0 *
+/// uColor[0] * lightColor` and `d` the larger of the falloff and the
+/// shadow. The fog and the light's direction are the same on every draw of
+/// a frame, so one draw gives them: the first of the newest view, as the
+/// draws captured before the main pass's are the late passes of the frame
+/// before.
+unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>, view: &[f32]) -> Result<Material, Unshaded> {
+    let name = unsafe { shader_name(r, bound_shader(r) as usize) };
+    let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
+    let letters = &name[digits.len()..name.iter().position(|&c| c == b'_').unwrap_or(digits.len())];
+    if !TINTED.contains(&digits) {
+        return Err(Unshaded::Vertex);
+    }
+    let (family, r_ps) = unsafe { ps_family(r) }.ok_or(Unshaded::Pixel)?;
+    let tail = tail.ok_or(Unshaded::Tail)?;
+    let (plain, basic) = (!letters.contains(&b'r'), family == 1);
+    let colours = if plain { 16 } else { 0 };
+    let shaded = HIT_SHADED.iter().any(|n| n.strip_suffix(b"r").map_or((*n, false), |d| (d, true)) == (PS_FAMILIES[family as usize - 1], r_ps));
+    let mut flags = if r_ps { UNSHADOWED | R_PS } else { 0 };
+    flags |= if letters.contains(&b'u') { SCROLLS } else { 0 } | if shaded { WATER_SHADES } else { 0 };
+    let renew = FRAME.with(|f| f.borrow().as_ref().is_none_or(|s| s.view[..] != *view));
+    let (material, lightvec, lights) = shadow::bound_copy(context, true, |ps| {
+        let [shade, light] = [floats::<4>(ps, 0x20)?, floats::<4>(ps, 0x40)?];
+        let lightvec = if basic { None } else { Some(floats::<4>(ps, 0x70)?) };
+        let material = Material {
+            tint: tail[colours..colours + 4].try_into().unwrap(),
+            add: tail[colours + 4..colours + 8].try_into().unwrap(),
+            shade: [shade[0], shade[1], shade[2]],
+            light: [light[0], light[1], light[2]],
+            k: lightvec.map_or(2.0, |l| l[3]),
+            family: family | flags | if shade[3] < 0.0 { UNSHADOWED } else { 0 },
+        };
+        let lights = if renew {
+            let count = (floats::<1>(ps, 0x1c)?[0] as usize).min(64);
+            (0..count).map_while(|i| floats::<8>(ps, if basic { 0x70 } else { 0xa0 } + i * 32)).collect()
+        } else {
+            Vec::new()
+        };
+        Some((material, lightvec.map(|l| [l[0], l[1], l[2]]), lights))
+    })
+    .flatten()
+    .ok_or(Unshaded::Constants)?;
+    FRAME.with(|f| {
+        let mut f = f.borrow_mut();
+        if renew {
+            *f = Some(FrameSource { view: view.try_into().unwrap(), lightvec: [None; 2], fog: None, lights });
+        }
+        let Some(source) = f.as_mut() else { return };
+        source.lightvec[0] = source.lightvec[0].or(lightvec);
+        let world = digits == b"04" && source.lightvec[1].is_none();
+        if plain && digits != FOLIAGE_FAMILY && (source.fog.is_none() || world) {
+            shadow::bound_copy(context, false, |vs| {
+                source.fog = source.fog.or(floats(vs, 0x130));
+                if world {
+                    source.lightvec[1] = floats(vs, 0x120);
+                }
+            });
+        }
+    });
+    Ok(material)
+}
+
 /// For the test harness: the nanoseconds [`layer`] has taken so far.
 #[cfg(feature = "autotest")]
 pub(super) static LAYER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -596,7 +782,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         } else {
             None
         };
-        let Some(matrices) = matrices(context) else { return };
+        let Some((matrices, tail)) = matrices(context) else { return };
         let group = match stream.filter(|_| grouped) {
             Some((buffer, count)) => {
                 let Some(group) = group_worlds(buffer, count, &matrices[..16]) else { return };
@@ -614,6 +800,11 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         let (layer, modes) = if texture.is_some() && hits_shaded() { layer(r, context) } else { (None, 0) };
         #[cfg(feature = "autotest")]
         LAYER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        #[cfg(feature = "autotest")]
+        let started = std::time::Instant::now();
+        let material = (!(skinned || is_water || far || sea) && hits_shaded()).then(|| material(r, context, tail.as_ref(), &matrices[16..32]));
+        #[cfg(feature = "autotest")]
+        mats::material(started);
         let draw = Draw {
             vb: vb.clone(),
             ib: ib.clone(),
@@ -632,12 +823,13 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             layer,
             modes,
             colours: [None; 2],
+            material: material.and_then(Result::ok),
             #[cfg(feature = "autotest")]
             ps: read::<i32>(r + 0x1ed8),
         };
         #[cfg(feature = "autotest")]
         if !(skinned || is_water || far || sea) {
-            mats::draw(r, context, &draw);
+            mats::draw(r, context, &draw, material);
         }
         if far {
             return water::push_far(draw, context, colour);
@@ -672,13 +864,14 @@ unsafe fn bones(context: &ID3D11DeviceContext1, stride: u32) -> Option<Arc<[[f32
     buffer.and_then(|b| skin::palette(b.as_raw() as usize, first))
 }
 
-/// The matrices the bound cb0 starts with, as recorded; None when they were
-/// not copied or the world matrix flattens the mesh.
-unsafe fn matrices(context: &ID3D11DeviceContext1) -> Option<Matrices> {
+/// The matrices the bound cb0 starts with and the tail after them, as
+/// recorded; None when they were not copied or the world matrix flattens
+/// the mesh.
+unsafe fn matrices(context: &ID3D11DeviceContext1) -> Option<Constants> {
     let (mut buffer, mut first) = (None, 0u32);
     unsafe { context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None) };
-    let matrices = lock(&CONSTANTS).get(&(buffer?.as_raw() as usize, first)).copied()?;
-    (!vanishing(&matrices[..16])).then_some(matrices)
+    let constants = lock(&CONSTANTS).get(&(buffer?.as_raw() as usize, first)).copied()?;
+    (!vanishing(&constants.0[..16])).then_some(constants)
 }
 
 /// Hands a skinned draw of the shadow pass to the point lights' pass, which
@@ -689,7 +882,7 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
     unsafe {
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
-        let (Some(bones), Some(matrices)) = (bones(context, stride), matrices(context)) else { return };
+        let (Some(bones), Some((matrices, _))) = (bones(context, stride), matrices(context)) else { return };
         let (vb, ib) = (vb as *mut c_void, ib as *mut c_void);
         let (Some(vb), Some(ib)) = (ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) else { return };
         let draw = Draw {
@@ -710,6 +903,7 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
             layer: None,
             modes: 0,
             colours: [None; 2],
+            material: None,
             #[cfg(feature = "autotest")]
             ps: -1,
         };
@@ -763,19 +957,24 @@ fn group_worlds(stream: usize, count: usize, world: &[f32]) -> Option<Vec<[f32; 
 /// meshes; and the last draw's projection. `uColor` follows the matrices in
 /// the vertex cb0: four of them, so +0x100, in the plain shaders, three, so
 /// +0xc0, in the `r` ones (RDEF of 04_vv and 04r_vv: `uMatrix[4]` against
-/// `uMatrix[3]`).
+/// `uMatrix[3]`). Then what hit shading made of them: per name the draws
+/// with a [`Material`] and those without by [`Unshaded`], the distinct
+/// materials, the values the record cannot hold, the distinct fog blocks of
+/// the plain 04 and 23 vertex shaders, the tails copied, the time the
+/// materials and tails took a frame, and the shading block.
 #[cfg(feature = "autotest")]
 pub(crate) mod mats {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
 
     use grapnel::Context;
     use windows::Win32::Graphics::Direct3D11::{D3D11_BUFFER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, ID3D11DeviceContext1};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
     use windows::core::Interface;
 
-    use super::{Draw, MeshKey, bound_shader, copy_mapped, shader_name};
+    use super::{Draw, Material, MeshKey, Unshaded, bound_shader, copy_mapped, floats, shader_name, shadow};
     use crate::utils::{log, read};
 
     pub(crate) static ARMED: AtomicBool = AtomicBool::new(false);
@@ -785,6 +984,25 @@ pub(crate) mod mats {
     type Uploads = HashMap<(u32, usize, u32), (u32, Option<[u32; 24]>)>;
     static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
     pub(crate) static MATS: Mutex<Option<Mats>> = Mutex::new(None);
+    /// While armed: the nanoseconds the materials and the tails took, the
+    /// tails copied, the frames traced, and the tracer's last shading block.
+    static NS: AtomicU64 = AtomicU64::new(0);
+    static TAILS: AtomicU32 = AtomicU32::new(0);
+    pub(in super::super) static FRAMES: AtomicU32 = AtomicU32::new(0);
+    pub(in super::super) static BLOCK: Mutex<String> = Mutex::new(String::new());
+
+    pub(super) fn tail(copied: bool, started: Instant) {
+        if ARMED.load(Relaxed) {
+            NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            TAILS.fetch_add(u32::from(copied), Relaxed);
+        }
+    }
+
+    pub(super) fn material(started: Instant) {
+        if ARMED.load(Relaxed) {
+            NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct Mats {
@@ -798,6 +1016,14 @@ pub(crate) mod mats {
         buffers: HashMap<usize, (u32, u32)>,
         meshes: HashSet<MeshKey>,
         projection: [f32; 16],
+        /// Per name: the draws with a material, then without by `Unshaded`.
+        shaded: HashMap<String, [u32; 5]>,
+        /// Tint, add, shade, light and exponent, as bits, and the family byte.
+        materials: HashMap<(String, [u32; 15], u8), u32>,
+        /// Components of tint times light the record clips, of the tint
+        /// outside 0 to 1, and exponents outside 0 to 64.
+        clipped: [u32; 3],
+        fogs: HashSet<[u32; 24]>,
     }
 
     pub(super) unsafe fn upload(ctx: &Context, mapped: usize, next: usize) {
@@ -822,7 +1048,7 @@ pub(crate) mod mats {
         }
     }
 
-    pub(super) unsafe fn draw(r: usize, context: &ID3D11DeviceContext1, draw: &Draw) {
+    pub(super) unsafe fn draw(r: usize, context: &ID3D11DeviceContext1, draw: &Draw, material: Option<Result<Material, Unshaded>>) {
         if !ARMED.load(Relaxed) {
             return;
         }
@@ -873,6 +1099,25 @@ pub(crate) mod mats {
                     *m.textures.entry(resource.as_raw() as usize).or_default() |= role;
                 }
             }
+            let shaded = m.shaded.entry(family.clone()).or_default();
+            match material {
+                Some(Ok(k)) => {
+                    shaded[0] += 1;
+                    let values: Vec<u32> = k.tint.iter().chain(&k.add).chain(&k.shade).chain(&k.light).chain([&k.k]).map(|x| x.to_bits()).collect();
+                    *m.materials.entry((family.clone(), values.try_into().unwrap(), k.family)).or_default() += 1;
+                    m.clipped[0] += (0..3).filter(|&i| !(0.0..=255.0 / 128.0).contains(&(k.tint[i] * k.light[i]))).count() as u32;
+                    m.clipped[1] += k.tint.iter().filter(|x| !(0.0..=1.0).contains(*x)).count() as u32;
+                    m.clipped[2] += u32::from(!(k.k > 0.0 && k.k <= 64.0));
+                }
+                Some(Err(why)) => shaded[1 + why as usize] += 1,
+                None => {}
+            }
+            if vs.starts_with("04") || vs.starts_with("23") {
+                let plain = !vs.trim_end_matches("_vv").contains('r');
+                if let Some(Some(fog)) = shadow::bound_copy(context, false, |vs| floats::<24>(vs, 0x130)).filter(|_| plain) {
+                    m.fogs.insert(fog.map(f32::to_bits));
+                }
+            }
             m.buffers.insert(draw.vb.as_raw() as usize, (desc.ByteWidth, draw.stride));
             m.meshes.insert(draw.key());
             m.projection.copy_from_slice(&draw.matrices[32..48]);
@@ -905,7 +1150,32 @@ pub(crate) mod mats {
             formats.sort();
             log(&format!("autotest: mats {name}: sizes {sizes:?}; {} tints: {}; slot formats {formats:?}", colours.len(), top.join(", ")));
             log(&format!("autotest: mats {name}: {} lights (shadowcolor, lightColor): {}; +0x7c {exponents:?}", lights.len(), lit.join(", ")));
+            let [with, vertex, pixel, tail, constants] = m.shaded.get(name).copied().unwrap_or_default();
+            let mut materials: Vec<_> = m.materials.iter().filter(|(k, _)| &k.0 == name).map(|(k, n)| (*n, k.1, k.2)).collect();
+            materials.sort_by_key(|c| std::cmp::Reverse(c.0));
+            let top: Vec<String> = materials
+                .iter()
+                .take(4)
+                .map(|(n, v, byte)| format!("{n}x tint [{}] add [{}] shade [{}] light [{}] k {} byte {byte:#04x}", f(&v[..4]), f(&v[4..8]), f(&v[8..11]), f(&v[11..14]), f(&v[14..])))
+                .collect();
+            log(&format!(
+                "autotest: mats {name}: {with} of {} draws shaded (not: vertex family {vertex}, pixel family {pixel}, no tail {tail}, no pixel constants {constants}); {} materials: {}",
+                sizes.iter().map(|s| s.1).sum::<u32>(),
+                materials.len(),
+                top.join(", ")
+            ));
         }
+        let [ns, frames] = [NS.swap(0, Relaxed), u64::from(FRAMES.swap(0, Relaxed))];
+        log(&format!(
+            "autotest: mats hit shading: {} tails copied, materials and tails {:.1} us a frame over {frames} frames; clipped: {} tint x light, {} tint, {} exponents; {} fog blocks; {}",
+            TAILS.swap(0, Relaxed),
+            ns as f64 / 1000.0 / frames.max(1) as f64,
+            m.clipped[0],
+            m.clipped[1],
+            m.clipped[2],
+            m.fogs.len(),
+            super::lock(&BLOCK)
+        ));
         let role = |bit: u8| m.textures.values().filter(|&&r| r & bit != 0).count();
         log(&format!("autotest: mats colour textures {}: {} at slot 0, {} as the second layer", m.textures.len(), role(1), role(2)));
         let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);

@@ -4,7 +4,8 @@
 // The frame's shading block, at the device address the push constants
 // give. Directions and positions are in the traced scene's view space.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Shading {
-    // The game's light: its colour, and 1 once a frame gave one.
+    // 1 in all four once a frame gave the block's light; each record's
+    // tint holds its own draw's light colour.
     vec4 light;
     // The direction to the light the game's shaders shade by.
     vec4 lightvec;

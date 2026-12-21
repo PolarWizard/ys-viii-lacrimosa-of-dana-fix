@@ -728,6 +728,9 @@ pub(super) struct Params {
     /// bytes as the shader's `uvec2` is; 0 keeps the leaves out of the
     /// reflected rays.
     records: [u32; 2],
+    /// The device address of the frame's shading block; 0 when the
+    /// reflections' hits are not shaded.
+    shading: [u32; 2],
 }
 
 // Where water.comp's std430 block places each member, the recall's dispatch
@@ -737,14 +740,14 @@ const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Params, unproject) == 64 && offset_of!(Params, view) == 128 && offset_of!(Params, rect) == 192);
     assert!(offset_of!(Params, show) == 208 && offset_of!(Params, backdrop) == 212 && offset_of!(Params, records) == 224);
-    assert!(size_of::<Params>() == 232);
+    assert!(offset_of!(Params, shading) == 232 && size_of::<Params>() == 240);
     assert!(RECALL[0].is_multiple_of(8) && RECALL[1].is_multiple_of(8));
     let shader = include_str!("../shaders/water.comp");
     assert!(super::tracer::glsl_uint(shader, "NEAR_WATER = ") == NEAR_WATER as u32 && super::tracer::glsl_uint(shader, "FAR_SEA = ") == FAR_SEA as u32);
     assert!(MAGIC >> 47 != 0 && MAGIC >> 47 != 0x1ffff);
 };
 
-// SAFETY: 58 four-byte values in its 232 bytes, as asserted above.
+// SAFETY: 60 four-byte values in its 240 bytes, as asserted above.
 unsafe impl gpu::Plain for Params {}
 
 /// For the test harness, whether the reflected rays leave the leaves out.
@@ -1117,7 +1120,7 @@ impl Water {
             dst_offset: offset,
             extent: vk::Extent3D { width: right - left, height: bottom - top, depth: 1 },
         };
-        let records = tracer.records.address;
+        let (records, shading) = (tracer.records.address, tracer.shading());
         #[cfg(feature = "autotest")]
         let records = if TEST_NO_LEAVES.load(Relaxed) { 0 } else { records };
         let params = Params {
@@ -1129,6 +1132,7 @@ impl Water {
             backdrop,
             unused: 0,
             records: [records as u32, (records >> 32) as u32],
+            shading: if shades_hits() { [shading as u32, (shading >> 32) as u32] } else { [0; 2] },
         };
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;

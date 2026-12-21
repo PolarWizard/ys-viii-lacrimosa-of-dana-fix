@@ -296,12 +296,20 @@ unsafe fn receiver(r: usize, index: i32) -> Option<bool> {
     kind
 }
 
+/// Whether the record hook copies the cb0s: for the light mask, which the
+/// point pass traces for the point lights and the sun, or for the rays' hits
+/// that are shaded by them. The swap hook starts each frame's copies anew,
+/// so nothing is copied without it.
+fn copying() -> bool {
+    super::point::on() || installed() && super::hits_shaded()
+}
+
 /// Copies a receiver's vertex shader cb0 and every pixel shader cb0 that can
 /// hold the filter mode while the game records them; `Gfx_RecordSetCB`'s
 /// arguments are in `ctx`.
 pub(super) unsafe fn record(ctx: &Context, mapped: usize, next: usize) {
     let (stage, slot) = (ctx.rdx as u32, ctx.r8 as u32);
-    if !super::point::on() || slot != 0 || (stage != VS && stage != PS) {
+    if !copying() || slot != 0 || (stage != VS && stage != PS) {
         return;
     }
     unsafe {
@@ -362,6 +370,20 @@ pub(super) fn bound_copies<'a>(context: &ID3D11DeviceContext1, vs: &'a mut [u8],
     vs[..v].copy_from_slice(&vs_copy[..v]);
     ps[..p].copy_from_slice(&ps_copy[..p]);
     Some((&vs[..v], &ps[..p]))
+}
+
+/// Runs `f` on the copy of the cb0 bound on `context` for its pixel shader,
+/// or else its vertex shader; None when that cb0 was not copied.
+pub(super) fn bound_copy<R>(context: &ID3D11DeviceContext1, pixel: bool, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let (mut buffer, mut first) = (None, 0u32);
+    unsafe {
+        if pixel {
+            context.PSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
+        } else {
+            context.VSGetConstantBuffers1(0, 1, Some(&mut buffer), Some(&mut first), None);
+        }
+    }
+    lock(&COPIES).get(if pixel { PS } else { VS }, buffer.as_ref()?, first).map(f)
 }
 
 /// The matrix taking a world position, as a row vector, to the mask's UV and
@@ -1328,7 +1350,7 @@ pub(super) fn install(module: &ModuleInfo) {
         return;
     };
     let swap = hook_at(module, "rt (shadow swap)", before, |ctx| {
-        if super::point::on() {
+        if copying() {
             REPLAYED.store(true, Relaxed);
         }
         // First, while the game's cb0s are bound: the swap below binds copies.

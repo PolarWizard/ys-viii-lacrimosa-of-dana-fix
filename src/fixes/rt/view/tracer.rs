@@ -23,7 +23,7 @@ use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 use super::super::gpu::{self, Buffer, Plain, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent};
-use super::capture::{CASTERS, Draw, GROUPS, Instance, LEAFY_STRIDE, MeshKey};
+use super::capture::{self, CASTERS, Draw, FrameSource, GROUPS, Instance, LEAFY_STRIDE, Material, MeshKey};
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
@@ -155,7 +155,8 @@ pub(super) struct Record {
     /// The surface's colour textures, the first and the second layer's, as
     /// places in a table of them; 0xffff is none.
     colours: [u16; 2],
-    /// The draw's tint, four bytes of 0 to 1.
+    /// The draw's tint times its light's colour, three bytes of
+    /// [`TINT_ONE`] to 1, and its alpha, a byte of 0 to 1.
     tint: u32,
     /// Bytes 0 to 2: the colour its shadows keep, 0 to 1 each. Byte 3:
     /// what shades it, 0 for nothing.
@@ -173,8 +174,8 @@ unsafe impl Plain for Record {}
 
 impl Record {
     /// The record of a static mesh with its kept `vertices` and `indices`,
-    /// 0 for none: no textures, a white tint and shadow colour, nothing
-    /// that shades it, the exponent 2, nothing added.
+    /// 0 for none: no textures, a tint of 1 and a white shadow colour,
+    /// nothing that shades it, the exponent 2, nothing added.
     fn solid(vertices: vk::DeviceAddress, indices: vk::DeviceAddress, one_sided: bool) -> Self {
         Self {
             vertices,
@@ -183,7 +184,7 @@ impl Record {
             size: [0; 2],
             one_sided: u32::from(one_sided),
             colours: [0xffff; 2],
-            tint: 0xffff_ffff,
+            tint: 0xff00_0000 | (TINT_ONE * 0x01_0101),
             shade: 0x00ff_ffff,
             bits: 0x200,
             add: [0.0; 4],
@@ -195,7 +196,23 @@ impl Record {
     fn leaf(vertices: vk::DeviceAddress, indices: vk::DeviceAddress, one_sided: bool, alpha: vk::DeviceAddress, size: [u16; 2]) -> Self {
         Self { alpha, size, ..Self::solid(vertices, indices, one_sided) }
     }
+
+    /// Sets what shades the surface, from its draw's material: the tint
+    /// with the light's colour in it, which the game's formula only ever
+    /// multiplies it by, and which lies above 1 on some maps.
+    fn shade_by(&mut self, m: &Material) {
+        let part = |x: f32, most: f32, one: f32| (x.clamp(0.0, most) * one).round() as u32;
+        let tint = |i: usize| part(m.tint[i] * m.light[i], 255.0 / TINT_ONE as f32, TINT_ONE as f32) << (8 * i);
+        let shade = |i: usize| part(m.shade[i], 1.0, 255.0) << (8 * i);
+        self.tint = part(m.tint[3], 1.0, 255.0) << 24 | tint(0) | tint(1) | tint(2);
+        self.shade = u32::from(m.family) << 24 | shade(0) | shade(1) | shade(2);
+        self.bits = self.bits & !0xffff | part(m.k, 255.0, 256.0);
+        self.add = m.add;
+    }
 }
+
+/// The byte that holds a tint of 1 in a record.
+const TINT_ONE: u32 = 128;
 
 /// The number after the first `key` in a shader's source, hexadecimal after
 /// `0x` and else decimal, so a constant both sides hold is compared when
@@ -242,6 +259,11 @@ const _: () = {
     assert!(offset_of!(Params, records) == 64 && offset_of!(Params, shading) == 72 && offset_of!(Params, show) == 80 && size_of::<Params>() == 84);
     assert!(offset_of!(Shading, fog) == 48 && offset_of!(Shading, height) == 144 && offset_of!(Shading, colours) == 160);
     assert!(offset_of!(Shading, light_count) == 168 && offset_of!(Shading, lights) == 176 && size_of::<Shading>() == 2224);
+    let leaf = include_str!("../shaders/leaf.glsl");
+    assert!(glsl_uint(leaf, "TINT_ONE = ") == TINT_ONE && glsl_uint(leaf, "FAMILY_SHIFT = ") == 24 && glsl_uint(leaf, "FAMILY_MASK = ") == 15);
+    assert!(glsl_uint(leaf, "UNSHADOWED = ") == (capture::UNSHADOWED as u32) << 24 && glsl_uint(leaf, "SCROLLS = ") == (capture::SCROLLS as u32) << 24);
+    assert!(glsl_uint(leaf, "R_PS = ") == (capture::R_PS as u32) << 24 && glsl_uint(leaf, "WATER_SHADES = ") == (capture::WATER_SHADES as u32) << 24);
+    assert!(capture::PS_FAMILIES.len() <= 15 && glsl_uint(leaf, "FAMILY_BASIC = ") == 1 && capture::PS_FAMILIES[0][0] == b'0');
     let colour = include_str!("../shaders/colour.glsl");
     assert!(glsl_uint(colour, "COLOUR_SIZE = ") == cutout::COLOUR_SIZE && glsl_uint(colour, "NO_COLOUR = ") == cutout::NO_COLOUR as u32);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
@@ -466,9 +488,11 @@ pub(super) struct Tracer {
     /// record its mesh's [`Mesh::index`].
     pub(super) records: Buffer,
     pub(super) recorded: Vec<Record>,
-    /// The shading block, in device memory, and what it holds.
+    /// The shading block, in device memory, what it holds, and the camera
+    /// cuts seen when its fog was taken.
     shading: Buffer,
     shaded: Option<Shading>,
+    fog_cuts: u32,
     pub(super) placed_meshes: Vec<u32>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
@@ -525,7 +549,9 @@ unsafe impl Plain for Params {}
 /// What the frame's passes need to colour their rays' hits, one block for
 /// them all, `Shading` in `hit.glsl`: the game's light and fog, in the
 /// scene's view space, the colour table's device address, 0 for none, and
-/// the point lights.
+/// the point lights. `light` is 1 in all four once a frame gave the rest
+/// with a direction to the light: each record's tint holds its own draw's
+/// light colour.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 struct Shading {
@@ -542,6 +568,73 @@ struct Shading {
 
 // SAFETY: 556 four-byte values in its 2224 bytes.
 unsafe impl Plain for Shading {}
+
+impl Shading {
+    /// Sets all but the colour table from the frame's `source`, moved into
+    /// the view space of `view`, the scene's. The fog stays as it was when
+    /// the source has none.
+    ///
+    /// The game's matrices are row-vector, so a point of the source's view
+    /// space goes through that view's inverse and then `view`, and a point
+    /// of the scene's has its world height in the third column of `view`'s
+    /// inverse. The sun's direction is the one the point lights' pass
+    /// traces its sun along: the frame's shadow matrix's.
+    fn light(&mut self, source: &FrameSource, view: &[f32; 16]) {
+        let scene = view.map(f64::from);
+        let (Some(to_world), Some(from_source)) = (invert(&scene), invert(&source.view.map(f64::from))) else { return };
+        let to_scene = multiply(&from_source, &scene);
+        let moved = |p: &[f32], w: f64, m: &[f64; 16]| -> [f32; 3] {
+            std::array::from_fn(|j| ((0..3).map(|i| f64::from(p[i]) * m[i * 4 + j]).sum::<f64>() + w * m[12 + j]) as f32)
+        };
+        let sun = shadow::frame_shadow().and_then(|shadow| shadow::toward_sun(&shadow, view));
+        let lightvecs = [source.lightvec[0].map(|l| moved(&l, 0.0, &to_scene)), source.lightvec[1].map(|l| moved(&l, 0.0, &scene))];
+        // A zero vector is no direction: normalized, it is not a number.
+        let toward = [lightvecs[0], lightvecs[1], sun.map(|s| s.0)].into_iter().flatten().find(|v| v.iter().map(|x| x * x).sum::<f32>() > 0.0);
+        let [x, y, z] = toward.unwrap_or_default();
+        // Without a direction to the light the block is not filled.
+        self.light = [1.0, 1.0, 1.0, f32::from(toward.is_some())];
+        self.lightvec = [x, y, z, 0.0];
+        self.sun = sun.map_or([0.0; 4], |(d, tangent)| [d[0], d[1], d[2], tangent]);
+        if let Some(fog) = &source.fog {
+            self.fog = std::array::from_fn(|i| std::array::from_fn(|j| fog[i * 4 + j]));
+            self.has_fog = 1;
+        }
+        self.height = [2, 6, 10, 14].map(|i| to_world[i] as f32);
+        self.light_count = source.lights.len() as u32;
+        for (i, l) in source.lights.iter().enumerate() {
+            let [x, y, z] = moved(l, 1.0, &to_scene);
+            self.lights[2 * i] = [x, y, z, l[3]];
+            self.lights[2 * i + 1] = [l[4], l[5], l[6], l[7]];
+        }
+        #[cfg(feature = "autotest")]
+        if capture::mats::ARMED.load(Relaxed) {
+            let angle = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| {
+                let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| f64::from(a[i]) * f64::from(b[i])).sum::<f64>();
+                a.zip(b).map(|(a, b)| (dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()).clamp(-1.0, 1.0).acos().to_degrees())
+            };
+            let sun_at = sun.map(|s| s.0);
+            let up = [self.height[0], self.height[1], self.height[2]];
+            *lock(&capture::mats::BLOCK) = format!(
+                "shading block: lightvec {:?} (pixel {:?}, vertex {:?}), sun {:?}, height {:?}, fog {} {:?}, {} lights, the first {:?} {:?}; degrees: pixel to vertex {:?}, pixel to sun {:?}, vertex to sun {:?}, sun to up {:?}, lightvec to up {:?}",
+                self.lightvec,
+                lightvecs[0],
+                lightvecs[1],
+                self.sun,
+                self.height,
+                self.has_fog,
+                self.fog,
+                self.light_count,
+                self.lights[0],
+                self.lights[1],
+                angle(lightvecs[0], lightvecs[1]),
+                angle(lightvecs[0], sun_at),
+                angle(lightvecs[1], sun_at),
+                angle(sun_at, Some(up)),
+                angle(Some([x, y, z]), Some(up)),
+            );
+        }
+    }
+}
 
 /// What a frame builds for the meshes it sees for the first time.
 struct MeshBuild {
@@ -698,6 +791,7 @@ impl Tracer {
             recorded: Vec::new(),
             shading,
             shaded: None,
+            fog_cuts: 0,
             placed_meshes: Vec::new(),
             dead: Vec::new(),
             dead_untraced: false,
@@ -1026,6 +1120,13 @@ impl Tracer {
         Ok(())
     }
 
+    /// The shading block's device address once a frame has filled it, else
+    /// 0, with which no pass colours its rays' hits.
+    pub(super) fn shading(&self) -> vk::DeviceAddress {
+        let filled = self.shaded.is_some_and(|s| s.light[3] == 1.0) && self.shading.address.is_multiple_of(16);
+        if filled { self.shading.address } else { 0 }
+    }
+
     /// Checks `target` and the images `work` reads, holds them until the
     /// frame is done, and makes the traced images for them.
     fn targets(&mut self, target: &ID3D11Texture2D, work: &Pass) -> Res<Targets> {
@@ -1327,6 +1428,9 @@ impl Tracer {
             let record = &mut records[index as usize];
             record.colours = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
             record.bits |= u32::from(draw.modes) << 16;
+            if let Some(material) = &draw.material {
+                record.shade_by(material);
+            }
             #[cfg(feature = "autotest")]
             {
                 uncoloured += u32::from(record.colours[0] == cutout::NO_COLOUR);
@@ -1494,17 +1598,31 @@ impl Tracer {
         // level's barriers let the passes after it read these.
         let rerecord = *records != self.recorded;
         let table = self.cutouts.colour_table();
-        let shading = Shading {
+        // Without a source, as in a frame with no map draw, the last one's
+        // light stays. A camera cut may be a new map's first frame, whose
+        // fog is not the last map's.
+        let mut shading = self.shaded.unwrap_or(Shading {
             light: [0.0; 4],
             lightvec: [0.0; 4],
             sun: [0.0; 4],
             fog: [[0.0; 4]; 6],
             height: [0.0; 4],
-            colours: [table as u32, (table >> 32) as u32],
+            colours: [0; 2],
             light_count: 0,
             has_fog: 0,
             lights: [[0.0; 4]; 128],
-        };
+        });
+        shading.colours = [table as u32, (table >> 32) as u32];
+        #[cfg(feature = "autotest")]
+        if capture::mats::ARMED.load(Relaxed) {
+            capture::mats::FRAMES.fetch_add(1, Relaxed);
+        }
+        if let (Some(source), Some(view)) = (capture::FRAME.take(), &camera.view) {
+            if std::mem::replace(&mut self.fog_cuts, self.cuts) != self.cuts {
+                shading.has_fog = 0;
+            }
+            shading.light(&source, view);
+        }
         let reshade = self.shaded != Some(shading);
         if !leaf_copies.is_empty() || rerecord || reshade {
             barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
