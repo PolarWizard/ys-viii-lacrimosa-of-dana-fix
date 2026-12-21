@@ -260,7 +260,7 @@ use super::TRACER;
 use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
 use super::math::{invert, multiply};
 use super::skin::{self, Skins};
-use super::tracer::{Image, Surface};
+use super::tracer::{Image, MAX_INSTANCES, Surface, glsl_uint};
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 
 const SHADER: &[u8] = include_bytes!("../shaders/point.spv");
@@ -782,19 +782,19 @@ const _: () = assert!(size_of::<Params>() == 128);
 // `shadow_encode.comp` reads as bits 24 to 27 of the mask's y; the slots;
 // the spread's group; the records' grid and lights; the `Lights` arrays
 // the offsets above are laid from; the flags set here; and the bits a
-// character's and a leaf's surface take above every instance id.
-const _: () = {
-    use super::tracer::{MAX_INSTANCES, glsl_uint};
-    let p = include_str!("../shaders/point.comp");
-    assert!(glsl_uint(p, "SUN_SLOT = ") == SUN_SLOT && glsl_uint(include_str!("../shaders/shadow_encode.comp"), ".y >> ") == 4 * (SUN_SLOT - 8));
-    assert!(glsl_uint(p, "SLOTS = ") as usize == SLOTS && glsl_uint(p, "GROUP = ") == SPREAD_GROUP);
-    assert!(glsl_uint(p, "GRID_X = ") * glsl_uint(p, "GRID_Y = ") == RECORDS as u32 && 2 + 2 * glsl_uint(p, "RECORD_LIGHTS = ") == RECORD_WORDS as u32);
-    assert!(glsl_uint(p, "vec4 light[") as usize == 2 * MAX_LIGHTS && glsl_uint(p, "uvec4 probed[") as usize == MAX_LIGHTS && 4 * glsl_uint(p, "uvec4 slots[") as usize == MAX_LIGHTS);
-    assert!(1 << glsl_uint(p, "EYE_TEXELS = 1u << ") == EYE_TEXELS && 1 << glsl_uint(p, "NO_LEAVES = 1u << ") == NO_LEAVES && 1 << glsl_uint(p, "SUN = 1u << ") == SUN_FLAG);
-    #[cfg(feature = "autotest")]
-    assert!(1 << glsl_uint(p, "RECORDS = 1u << ") == RECORDS_FLAG);
-    assert!(MAX_INSTANCES <= glsl_uint(p, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(p, "LEAF = "));
-};
+// character's and a leaf's surface take above every instance id. Each
+// check is a const of its own: one const's evaluation may take only so
+// many steps (`long_running_const_eval`), and `glsl_uint` walks the source
+// a byte at a time, so the checks together would near that limit.
+const POINT_COMP: &str = include_str!("../shaders/point.comp");
+const _: () = assert!(glsl_uint(POINT_COMP, "SUN_SLOT = ") == SUN_SLOT && glsl_uint(include_str!("../shaders/shadow_encode.comp"), ".y >> ") == 4 * (SUN_SLOT - 8));
+const _: () = assert!(glsl_uint(POINT_COMP, "SLOTS = ") as usize == SLOTS && glsl_uint(POINT_COMP, "GROUP = ") == SPREAD_GROUP);
+const _: () = assert!(glsl_uint(POINT_COMP, "GRID_X = ") * glsl_uint(POINT_COMP, "GRID_Y = ") == RECORDS as u32 && 2 + 2 * glsl_uint(POINT_COMP, "RECORD_LIGHTS = ") == RECORD_WORDS as u32);
+const _: () = assert!(glsl_uint(POINT_COMP, "vec4 light[") as usize == 2 * MAX_LIGHTS && glsl_uint(POINT_COMP, "uvec4 probed[") as usize == MAX_LIGHTS && 4 * glsl_uint(POINT_COMP, "uvec4 slots[") as usize == MAX_LIGHTS);
+const _: () = assert!(1 << glsl_uint(POINT_COMP, "EYE_TEXELS = 1u << ") == EYE_TEXELS && 1 << glsl_uint(POINT_COMP, "NO_LEAVES = 1u << ") == NO_LEAVES && 1 << glsl_uint(POINT_COMP, "SUN = 1u << ") == SUN_FLAG);
+#[cfg(feature = "autotest")]
+const _: () = assert!(1 << glsl_uint(POINT_COMP, "RECORDS = 1u << ") == RECORDS_FLAG);
+const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
 
 /// A pixel shader table entry's bytecode address and, if it is one of
 /// [`PATCHED`], its patched copy and where its cb0's lights start.
