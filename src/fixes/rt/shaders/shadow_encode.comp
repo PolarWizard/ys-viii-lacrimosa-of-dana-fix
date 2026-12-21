@@ -82,15 +82,22 @@ float sunAt(vec2 pixel) {
     return sum;
 }
 
-// One column of one pixel row's band of texel rows per invocation.
+// One column of one pixel row's band of texel rows per invocation, over
+// the columns the receivers read and a spare one on each side. Pixel k's
+// centre lands on the corner between columns pad + k and pad + k + 1, and
+// its diagonal taps reach a column farther each way, so the target's
+// pixels read columns pad - 1 to pad + width + 1 and no pixel the rest.
+// The work groups start on a column that is a multiple of their width,
+// the first at or before pad - 2: groups that straddle those multiples
+// write the mask more slowly than groups over every column do.
 void main() {
     ivec2 size = imageSize(mask);
     int rows = size.y > 2 * int(target.y) ? 4 : 1;
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    if (at.x >= size.x || at.y >= size.y / rows) {
+    ivec2 pad = (ivec2(size.x, size.y / rows) - ivec2(target)) / 2;
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy) + ivec2(max(pad.x - 2, 0) & ~7, 0);
+    if (at.x >= min(size.x, pad.x + int(target.x) + 3) || at.y >= size.y / rows) {
         return;
     }
-    ivec2 pad = (ivec2(size.x, size.y / rows) - ivec2(target)) / 2;
     // The column's centre in the target's pixels, whose centres are at
     // k + 0.5; down, the boundary between the two pixel rows that read a
     // one-row texel, or the centre of the pixel row that reads a band.
