@@ -86,7 +86,7 @@
 //!   (x, y), and what each light's probe met.
 //! - `shsoft <degrees>`: the sun's radius for the traced shadows' penumbrae.
 //!   `shrows 1|4`: 1 forces one shadow mask texel row per pixel row, 4
-//!   keeps the default. `shleaves 1|2`: 2 leaves the group objects' draws
+//!   keeps the default. `nogroups 0|1`: 1 leaves the group objects' draws
 //!   out of the scene.
 //! - `waterleaves 0|1`: whether the reflections' rays test the leaves.
 //! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
@@ -895,7 +895,7 @@ fn execute(line: &str, shots: &Path) {
         }
         "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
         "freeze" => super::fixed_step::FROZEN.store(arg(0, 1) == 1, Relaxed),
-        "shleaves" => super::rt::view::TEST_NO_GROUPS.store(arg(0, 1) == 2, Relaxed),
+        "nogroups" => super::rt::view::TEST_NO_GROUPS.store(arg(0, 0) == 1, Relaxed),
         "nokept" => super::rt::view::TEST_NO_KEPT.store(arg(0, 1) == 1, Relaxed),
         "late" => super::rt::view::TEST_LOG_LATE.store(true, Relaxed),
         "waterleaves" => super::rt::view::water::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
