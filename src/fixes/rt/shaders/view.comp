@@ -8,7 +8,8 @@
 
 // One ray per pixel from the eye into the captured scene, which is in view
 // space. A hit is shaded by how squarely it faces the eye and a colour per
-// mesh; a miss is dark blue. A leaf is hit where its alpha is solid, so the
+// mesh, from the address of its kept vertices, or per instance where it has
+// none; a miss is dark blue. A leaf is hit where its alpha is solid, so the
 // view shows the leaves as the sun's rays meet them.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
@@ -20,6 +21,8 @@ layout(push_constant) uniform Params {
     mat4 unproject;
     // The device address of the scene's records.
     uvec2 records;
+    // For the test harness: 1 to 3 paint what each hit's kept vertices hold.
+    uint show;
 };
 
 void main() {
@@ -48,9 +51,33 @@ void main() {
         if (dot(n, dir) > 0.0) {
             n = -n;
         }
-        uint h = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) * 2654435761u;
+        int custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        Leaf rec;
+        bool held = recordOf(records, custom, rec);
+        // A mesh keeps its copy's address while it lives; the records' order changes.
+        uint h = (held && rec.vertices != uvec2(0u) ? rec.vertices.x : uint(custom)) * 2654435761u;
         vec3 tint = 0.55 + 0.45 * vec3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0;
         color = tint * (0.3 + 0.7 * dot(n, -dir));
+        // For the test harness, flat colours a shot can count: 1 the kept
+        // vertices against the bottom level's, 2 the first vertex colour, 3
+        // the first texture coordinates' fraction.
+        if (show >= 1u && show <= 3u) {
+            int triangle = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+            if (!held) {
+                color = vec3(1.0, 1.0, 0.0);
+            } else if (rec.vertices == uvec2(0u)) {
+                color = vec3(0.25);
+            } else if (show == 1u) {
+                vec3 c[3];
+                hitCorners(rec, triangle, c);
+                float off = max(distance(c[0], p[0]), max(distance(c[1], p[1]), distance(c[2], p[2])));
+                float reach = max(length(p[0]), max(length(p[1]), length(p[2])));
+                color = off <= 1.0e-3 + 1.0e-5 * reach ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0);
+            } else {
+                Surface s = hitSurface(rec, triangle, rayQueryGetIntersectionBarycentricsEXT(q, true));
+                color = show == 2u ? s.colour0.rgb : vec3(fract(s.uv0), 0.0);
+            }
+        }
     }
     imageStore(target, px, vec4(color, 1.0));
 }

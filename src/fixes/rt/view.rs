@@ -42,6 +42,10 @@ pub mod water;
 static VIEW: DevSwitch<false> = DevSwitch::new(VK_PRIOR);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// For the test harness, in the debug view: 1 to 3 paint what each hit's kept
+/// vertices hold.
+#[cfg(feature = "autotest")]
+pub static SHOW_HITS: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last HBAO command's raw max view depth (f32
 /// bits) and the last traced frame's instance count.
 #[cfg(feature = "autotest")]
@@ -125,6 +129,15 @@ pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
 /// new path came after `Map_Load` had freed the old map's buffers, as the
 /// counts above show.
 static MAP_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// What the debug view paints, the test harness's `SHOW_HITS`, 0 in other
+/// builds: each mesh in a tint of its own.
+fn hits_view() -> u32 {
+    #[cfg(feature = "autotest")]
+    return SHOW_HITS.load(Relaxed);
+    #[cfg(not(feature = "autotest"))]
+    0
+}
 
 /// Whether the group objects' draws are captured: while the game draws them
 /// into the shadow map, as only then do they cast shadows at all.

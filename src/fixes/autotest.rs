@@ -46,6 +46,10 @@
 //!   ambient occlusion strength in memory, written again every frame and
 //!   after every map change; without a value it stops and puts back the
 //!   area's own.
+//! - `viewshow 0|1|2|3`, in the debug view: 0 each mesh in a tint of its
+//!   own; 1, 2, 3 each hit's kept vertices against
+//!   the bottom level's (green the same, magenta not, grey no copy, yellow
+//!   the characters), its vertex colour, its texture coordinates' fraction.
 //! - `lights <show> [name]`: the point lights per pixel, from the frame's
 //!   upload list against the traced scene, while anything traces:
 //!   `show` 0 paints nothing, 1 the lights in range, 2 those facing, 3
@@ -93,6 +97,8 @@
 //!   keeps the default. `nogroups 0|1`: 1 leaves the group objects' draws
 //!   out of the scene.
 //! - `waterleaves 0|1`: whether the reflections' rays test the leaves.
+//!   `hitshade 0|1`: whether the static meshes' vertices are kept for the
+//!   reflections' hits; send it before the first warp.
 //! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
 //!   out of the traced scene. `late`: logs the next frame's static draws
 //!   that only the late passes recorded.
@@ -903,6 +909,7 @@ fn execute(line: &str, shots: &Path) {
         "nokept" => super::rt::view::TEST_NO_KEPT.store(arg(0, 1) == 1, Relaxed),
         "late" => super::rt::view::TEST_LOG_LATE.store(true, Relaxed),
         "waterleaves" => super::rt::view::water::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
+        "hitshade" => super::rt::view::water::SHADE_HITS.store(arg(0, 1) == 1, Relaxed),
         "grass" => {
             use super::grass_shadows as g;
             let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
@@ -914,6 +921,7 @@ fn execute(line: &str, shots: &Path) {
                 _ => log_error("autotest: grass mode|filter|push|recv <value>"),
             }
         }
+        "viewshow" => super::rt::view::SHOW_HITS.store(arg(0, 0) as u32, Relaxed),
         "lights" => {
             use super::rt::view::lights;
             lights::SHOW.store(arg(0, 0) as u32, Relaxed);

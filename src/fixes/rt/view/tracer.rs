@@ -239,7 +239,7 @@ const _: () = {
     assert!(size_of::<Record>() == 64 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
     assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
     assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48);
-    assert!(offset_of!(Params, records) == 64 && size_of::<Params>() == 72);
+    assert!(offset_of!(Params, records) == 64 && offset_of!(Params, show) == 72 && size_of::<Params>() == 76);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
     let common = include_str!("../shaders/common.glsl");
     assert!(glsl_uint(common, "STATIC_INSTANCES = ") == STATIC_MASK as u32 && glsl_uint(common, "SKINNED_INSTANCES = ") == SKINNED_MASK as u32);
@@ -506,9 +506,11 @@ struct Params {
     unproject: [f32; 16],
     /// The device address of the scene's records.
     records: [u32; 2],
+    /// What the view paints ([`super::hits_view`]).
+    show: u32,
 }
 
-// SAFETY: 18 four-byte values in its 72 bytes, as asserted above.
+// SAFETY: 19 four-byte values in its 76 bytes, as asserted above.
 unsafe impl Plain for Params {}
 
 /// What a frame builds for the meshes it sees for the first time.
@@ -1462,7 +1464,7 @@ impl Tracer {
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
         match work {
             Pass::View => {
-                let params = Params { unproject, records: [self.records.address as u32, (self.records.address >> 32) as u32] };
+                let params = Params { unproject, records: [self.records.address as u32, (self.records.address >> 32) as u32], show: super::hits_view() };
                 unsafe {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
                     d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
