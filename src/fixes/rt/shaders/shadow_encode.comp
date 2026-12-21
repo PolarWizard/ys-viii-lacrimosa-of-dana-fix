@@ -87,15 +87,17 @@ float sunAt(vec2 pixel) {
 // centre lands on the corner between columns pad + k and pad + k + 1, and
 // its diagonal taps reach a column farther each way, so the target's
 // pixels read columns pad - 1 to pad + width + 1 and no pixel the rest.
-// The work groups start on a column that is a multiple of their width,
-// the first at or before pad - 2: groups that straddle those multiples
-// write the mask more slowly than groups over every column do.
+// With four rows, only over the target's pixel rows: no pixel reads the
+// bands above and below them. The work groups start on a column and a band
+// that are multiples of their size, the first at or before pad - 2 and the
+// first pixel row's: groups that straddle those multiples write the mask
+// more slowly than groups over all of it do.
 void main() {
     ivec2 size = imageSize(mask);
     int rows = size.y > 2 * int(target.y) ? 4 : 1;
     ivec2 pad = (ivec2(size.x, size.y / rows) - ivec2(target)) / 2;
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy) + ivec2(max(pad.x - 2, 0) & ~7, 0);
-    if (at.x >= min(size.x, pad.x + int(target.x) + 3) || at.y >= size.y / rows) {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy) + (ivec2(max(pad.x - 2, 0), rows == 4 ? pad.y : 0) & ~7);
+    if (at.x >= min(size.x, pad.x + int(target.x) + 3) || at.y >= (rows == 4 ? pad.y + int(target.y) : size.y)) {
         return;
     }
     // The column's centre in the target's pixels, whose centres are at

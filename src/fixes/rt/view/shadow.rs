@@ -800,9 +800,12 @@ impl Masker {
             // One column of a pixel row's texel rows per invocation, over
             // the target's columns and two on each side of it, one more
             // than the receivers' taps reach, from the multiple of 8 at or
-            // before the first: up to 7 columns more.
+            // before the first: up to 7 columns more. With four texel rows
+            // per pixel row, over the target's pixel rows alone, from the
+            // multiple of 8 at or before the first.
+            let tall = if mask.height == 4 * padded(mask.target.1) { mask.target.1 + 7 } else { mask.height };
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.encode);
-            d.cmd_dispatch(cmd, (mask.target.0 + 12).div_ceil(8), padded(mask.target.1).div_ceil(8), 1);
+            d.cmd_dispatch(cmd, (mask.target.0 + 12).div_ceil(8), tall.div_ceil(8), 1);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
             Interop::relayout(d, cmd, &lent, true);
             barrier(compute, all);
