@@ -204,9 +204,9 @@
 //! toward the sun a static receiver's shadow matrix gives (the direction
 //! along which its UV holds, `sun_direction` in the sun's module), a point
 //! 10 km off at which every ray aims. It takes the same eye rays, trace,
-//! refinement and filter, but not the leaves' own while no point light has
-//! a slot outside mode 3, is never probed or too
-//! faint, and a static facet whose cosine to it is under 0.1 keeps it. The
+//! refinement and filter, but never from a leaf's own surface (no draw
+//! reads a leaf's sun bit), is never probed or too faint, and a static
+//! facet whose cosine to it is under 0.1 keeps it. The
 //! sun's receivers are not foliage, and a foliage draw reads only its own
 //! lights' fields: a light in no slot reads slot 15's 15, which the patch
 //! keeps 1.0 whatever leaf or surface the texel holds (in mode 3 slot 15
