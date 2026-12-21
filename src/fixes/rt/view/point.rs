@@ -109,7 +109,8 @@
 //! the plane (a blade or a far limb is narrower than the samples' spacing,
 //! and a character's draw reads its texel whatever surface the texel
 //! holds); elsewhere, at creases and silhouettes, and everywhere in a
-//! target of 1440 lines or fewer, its own eye ray finds it. Without the
+//! target of 1440 lines or fewer (where the samples are not cast), its own
+//! eye ray finds it. Without the
 //! character ray, at Castaway Village at night this saves 0.73 ms of the
 //! mask's GPU time at 7680 x 2160 (RTX 5090) against an eye ray per block,
 //! and about 550 pixels change by more than 8 levels, fewer than between
@@ -1260,14 +1261,16 @@ impl Masker {
             d.cmd_dispatch(cmd, self.count[i] as u32, 1, 1);
             gpu::barrier(d, cmd, compute, compute);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 2);
-            // The eye's samples, one per two traced texels each way; the
-            // trace, the spread along x and y, the
-            // refinement and the filter per traced texel.
+            // The eye's samples, one per two traced texels each way, unless
+            // every texel casts its own eye ray and TRACE reads none; the
+            // trace, the spread along x and y, the refinement and the filter
+            // per traced texel.
             let traced = (mask.size.0.div_ceil(TRACE_SCALE), mask.size.1.div_ceil(TRACE_SCALE));
             let sampled = (traced.0.div_ceil(2), traced.1.div_ceil(2));
             let groups = |(w, h): (u32, u32)| (w.div_ceil(8), h.div_ceil(8));
             let spread = [(spread_x, (traced.0.div_ceil(SPREAD_GROUP), traced.1)), (spread_y, (traced.0, traced.1.div_ceil(SPREAD_GROUP)))];
-            let stages = [(3, &[(eye, groups(sampled))][..]), (4, &[(trace, groups(traced))]), (5, &spread), (6, &[(refine, groups(traced))]), (7, &[(filter, groups(traced))])];
+            let samples = if params.info[2] & EYE_TEXELS != 0 { &[][..] } else { &[(eye, groups(sampled))][..] };
+            let stages = [(3, samples), (4, &[(trace, groups(traced))]), (5, &spread), (6, &[(refine, groups(traced))]), (7, &[(filter, groups(traced))])];
             for (stamp, dispatches) in stages {
                 for &(pipeline, (x, y)) in dispatches {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
