@@ -105,7 +105,10 @@
 //! - `waterleaves 0|1`: whether the reflections' rays test the leaves.
 //!   `hitshade 0|1`: whether the static meshes' vertices, colours and
 //!   materials are kept for the reflections' hits; send it before the
-//!   first warp.
+//!   first warp. `watershade 0|1`: 0 leaves the hits unshaded while
+//!   `hitshade` is on. `watershow <bits>`: 1 mirrors only the hits' own
+//!   shaded colour, 2 writes it in place of the water's pixel, magenta
+//!   where a hit has none, 4 stops the rays at the backs of culled faces.
 //! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
 //!   out of the traced scene. `late`: logs the next frame's static draws
 //!   that only the late passes recorded.
@@ -917,6 +920,8 @@ fn execute(line: &str, shots: &Path) {
         "late" => super::rt::view::TEST_LOG_LATE.store(true, Relaxed),
         "waterleaves" => super::rt::view::water::TEST_NO_LEAVES.store(arg(0, 1) == 0, Relaxed),
         "hitshade" => super::rt::view::water::SHADE_HITS.store(arg(0, 1) == 1, Relaxed),
+        "watershade" => super::rt::view::water::TEST_NO_SHADE.store(arg(0, 1) == 0, Relaxed),
+        "watershow" => super::rt::view::water::TEST_SHOW.store(arg(0, 0) as u32, Relaxed),
         "grass" => {
             use super::grass_shadows as g;
             let value = args.get(1).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
@@ -1144,7 +1149,7 @@ fn execute(line: &str, shots: &Path) {
                 let passes = w::LAST_WATER_PASSES.load(Relaxed);
                 let of_pass = |n: &AtomicU32| if passes == 0 { 0 } else { n.load(Relaxed) };
                 line += &format!(
-                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {passes} passes ({:.3} ms gpu), {} pixels, {} hits ({} off screen), {} sky",
+                    ", water: {} draws ({} placed, {} unbuilt, {} stale), {passes} passes ({:.3} ms gpu), {} pixels, {} hits ({} off screen), {} sky, {} shaded, {} unshaded",
                     w::LAST_WATER_DRAWS.load(Relaxed),
                     w::LAST_WATER_PLACED.load(Relaxed),
                     w::LAST_WATER_UNBUILT.load(Relaxed),
@@ -1153,7 +1158,9 @@ fn execute(line: &str, shots: &Path) {
                     of_pass(&w::LAST_WATER_PIXELS),
                     of_pass(&w::LAST_WATER_HITS),
                     of_pass(&w::LAST_WATER_OFFSCREEN),
-                    of_pass(&w::LAST_WATER_MISSES)
+                    of_pass(&w::LAST_WATER_MISSES),
+                    of_pass(&w::LAST_WATER_SHADED),
+                    of_pass(&w::LAST_WATER_UNSHADED)
                 );
                 use super::rt::view::shadow as s;
                 let mask = s::LAST_SHADOW_MASK.load(Relaxed);

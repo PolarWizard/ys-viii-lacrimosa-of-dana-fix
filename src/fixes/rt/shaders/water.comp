@@ -5,6 +5,7 @@
 #include "common.glsl"
 #include "corners.glsl"
 #include "leaf.glsl"
+#include "colour.glsl"
 
 // Reflections on water, one invocation per pixel of the rectangle of the
 // scene colour the water's meshes cover. The eye's ray goes into the water
@@ -29,6 +30,10 @@
 // lies at the hit, and else its pixel keeps the water's own; toward the
 // screen's edges the screen's colour gives way to the recall's, and the
 // weight fades at the depth tolerance, so those regions have no hard borders.
+// With a shading block, what the screen and the recall leave of a hit takes
+// the surface's own colour, shaded as the game shades it, and the ray goes
+// on through the back of a surface the game culls, to what the game shows
+// behind it.
 // A miss takes the sky where its direction lies on screen, with the far
 // scenery the depth buffer holds as sky (the trees and hills past the traced
 // scene); else the sky the camera last saw in that direction, kept in the
@@ -69,6 +74,8 @@ layout(binding = 5) buffer Stats {
     uint hits;
     uint offscreen;
     uint misses;
+    uint shaded;
+    uint unshaded;
 };
 // What the camera has seen in each world direction, per cell: the colour,
 // alpha 1 where the cell holds a surface and 0.5 where it holds the sky, then
@@ -78,6 +85,7 @@ layout(binding = 6) readonly buffer Recall {
 };
 // The depth buffer as the backdrop left it.
 layout(binding = 7) uniform sampler2D backdropDepth;
+#include "hit.glsl"
 
 layout(push_constant) uniform Params {
     // The game's projection, row-vector, which GLSL's column-major mat4
@@ -93,6 +101,10 @@ layout(push_constant) uniform Params {
     mat4 view;
     // The pixels traced: origin and size.
     ivec4 rect;
+    // Bit 0 shows the water cyan, for the debug view. For the test harness:
+    // bit 1 mirrors only the hits' own shaded colour, bit 2 writes it in
+    // place of the water's pixel, magenta where a hit has none, and bit 3
+    // stops the rays at the backs of the surfaces the game culls.
     uint show;
     // Elements 10 and 14 of the backdrop's projection, so its view-space z
     // is backdropB / (depth - backdropQ); 0 when no backdrop sea is placed.
@@ -107,8 +119,10 @@ layout(push_constant) uniform Params {
     uvec2 shading;
 };
 
-// Water pixels, reflections that hit (and of them off screen), and misses.
-shared uint counts[4];
+// Water pixels, reflections that hit (and of them off screen), misses, and
+// the hits the screen and the recall did not wholly colour: those shaded and
+// those not.
+shared uint counts[6];
 
 // The water scene's instance mask bits: the main pass's water, the
 // backdrop's sea.
@@ -220,13 +234,23 @@ float inside(vec2 uv, ivec2 size) {
     return smoothstep(0.0, 0.03, min(margin.x, margin.y));
 }
 
+// Whether the front of a static mesh lies between the eye and view-space
+// point p. Back faces pass, as the game's rasterizer culls them.
+bool hidden(vec3 p) {
+    float reach = length(p);
+    rayQueryEXT eye;
+    rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, vec3(0.0), 0.0, p / reach, reach * 0.999);
+    while (rayQueryProceedEXT(eye)) {}
+    return rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+}
+
 float luma(ivec2 p, ivec2 size) {
     return dot(texelFetch(before, clamp(p, ivec2(0), size - 1), 0).rgb, vec3(0.299, 0.587, 0.114));
 }
 
 void main() {
     if (COUNT) {
-        if (gl_LocalInvocationIndex < 4u) {
+        if (gl_LocalInvocationIndex < 6u) {
             counts[gl_LocalInvocationIndex] = 0u;
         }
         barrier();
@@ -272,7 +296,7 @@ void main() {
             float facing = dot(upward, -dir);
             if (level > 0.0 && facing > 0.0) {
                 if (COUNT) atomicAdd(counts[0], 1u);
-                if (show != 0u) {
+                if ((show & 1u) != 0u) {
                     c.rgb = vec3(0.0, 1.0, 1.0) * (0.3 + 0.7 * facing);
                 } else {
                     float t = rayQueryGetIntersectionTEXT(q, true);
@@ -292,19 +316,47 @@ void main() {
                         r = reflect(dir, upward);
                     }
                     rayQueryEXT s;
-                    // A leaf's triangles are candidates, hit where the
-                    // leaf's alpha is solid.
-                    rayQueryInitializeEXT(s, scene, gl_RayFlagsNoneEXT, records != uvec2(0u) ? SOLID_INSTANCES | LEAF_INSTANCES : SOLID_INSTANCES,
-                        origin, 0.0, r, 1.0e4);
-                    while (rayQueryProceedEXT(s)) {
-                        if (leafAlpha(records, rayQueryGetIntersectionInstanceCustomIndexEXT(s, false), rayQueryGetIntersectionPrimitiveIndexEXT(s, false),
-                                rayQueryGetIntersectionBarycentricsEXT(s, false)) >= LEAF_SOLID) {
-                            rayQueryConfirmIntersectionEXT(s);
+                    bool shades = shading != uvec2(0u) && records != uvec2(0u);
+                    // Whether the ray went on through the back of a surface
+                    // the game culls, from `past` along it. The scene's
+                    // static meshes are all one-sided, so the second ray
+                    // culls their backs; a leaf's back comes as a candidate.
+                    bool through = false;
+                    float past = 0.0;
+                    for (int k = 0; k < 2; k++) {
+                        // A leaf's triangles are candidates, hit where the
+                        // leaf's alpha is solid.
+                        rayQueryInitializeEXT(s, scene, through ? gl_RayFlagsCullBackFacingTrianglesEXT : gl_RayFlagsNoneEXT,
+                            records != uvec2(0u) ? SOLID_INSTANCES | LEAF_INSTANCES : SOLID_INSTANCES, origin, past, r, 1.0e4);
+                        while (rayQueryProceedEXT(s)) {
+                            int leaf = rayQueryGetIntersectionInstanceCustomIndexEXT(s, false);
+                            if (shades && Leaves(records).l[leaf].oneSided != 0u && !rayQueryGetIntersectionFrontFaceEXT(s, false)) {
+                                continue;
+                            }
+                            if (leafAlpha(records, leaf, rayQueryGetIntersectionPrimitiveIndexEXT(s, false), rayQueryGetIntersectionBarycentricsEXT(s, false)) >= LEAF_SOLID) {
+                                rayQueryConfirmIntersectionEXT(s);
+                            }
                         }
+                        Leaf met;
+                        if (!shades || through || (show & 8u) != 0u || rayQueryGetIntersectionTypeEXT(s, true) != gl_RayQueryCommittedIntersectionTriangleEXT
+                                || rayQueryGetIntersectionFrontFaceEXT(s, true) || !recordOf(records, rayQueryGetIntersectionInstanceCustomIndexEXT(s, true), met)
+                                || met.oneSided == 0u) {
+                            break;
+                        }
+                        through = true;
+                        // From just short of the culled face: a ray's range
+                        // leaves out a triangle at its very start, and a
+                        // front face may lie in the culled one's plane.
+                        // Nothing else lies in the gap, or the first ray
+                        // had met it.
+                        float met_at = rayQueryGetIntersectionTEXT(s, true);
+                        past = max(met_at - (1.0e-5 * met_at + 1.0e-4), 0.0);
                     }
                     vec3 mirrored = vec3(0.0);
                     // How much of the mirrored colour is the reflection's.
                     float weight = 0.0;
+                    // For the test harness's view of the shaded colour alone.
+                    vec3 own = c.rgb;
                     vec2 uv;
                     if (rayQueryGetIntersectionTypeEXT(s, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
                         if (COUNT) atomicAdd(counts[1], 1u);
@@ -341,6 +393,29 @@ void main() {
                         } else if (COUNT) {
                             atomicAdd(counts[2], 1u);
                         }
+                        if (through && !far && hidden(origin)) {
+                            // The start lies inside the mesh whose back the
+                            // ray left through.
+                            weight = 0.0;
+                        } else if (weight < 0.999 || (show & 6u) != 0u) {
+                            // What neither the screen nor the recall holds
+                            // takes the surface's own colour. It fills only
+                            // the share they leave, so their fades toward
+                            // the edges and across the depth tolerance blend
+                            // into it with no border of their own.
+                            Shaded surface = shadeHit(records, shading, rayQueryGetIntersectionInstanceCustomIndexEXT(s, true),
+                                rayQueryGetIntersectionPrimitiveIndexEXT(s, true), rayQueryGetIntersectionBarycentricsEXT(s, true),
+                                rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true);
+                            if ((surface.flags & HIT_SHADED) != 0u) {
+                                if (COUNT && weight < 0.999) atomicAdd(counts[4], 1u);
+                                mirrored = (show & 2u) != 0u ? surface.colour : mix(surface.colour, mirrored, weight);
+                                weight = 1.0;
+                                own = surface.colour;
+                            } else {
+                                if (COUNT && weight < 0.999 && shades) atomicAdd(counts[5], 1u);
+                                own = vec3(1.0, 0.0, 1.0);
+                            }
+                        }
                     } else {
                         if (COUNT) atomicAdd(counts[3], 1u);
                         // The recall's sky over the average, which is the
@@ -362,18 +437,12 @@ void main() {
                         }
                         mirrored /= max(weight, 1.0e-4);
                         // The far sea lies where the screen shows nothing nearer.
-                        if (!far) {
-                            float reach = length(origin);
-                            rayQueryEXT eye;
-                            rayQueryInitializeEXT(eye, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, vec3(0.0), 0.0, origin / reach, reach * 0.999);
-                            while (rayQueryProceedEXT(eye)) {}
-                            if (rayQueryGetIntersectionTypeEXT(eye, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
-                                weight = 0.0;
-                            }
+                        if (!far && hidden(origin)) {
+                            weight = 0.0;
                         }
                     }
                     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
-                    c.rgb = mix(c.rgb, mirrored, fresnel * weight * level);
+                    c.rgb = (show & 4u) != 0u ? own : mix(c.rgb, mirrored, fresnel * weight * level);
                 }
                 imageStore(target, px, c);
             }
@@ -387,5 +456,7 @@ void main() {
         atomicAdd(hits, counts[1]);
         atomicAdd(offscreen, counts[2]);
         atomicAdd(misses, counts[3]);
+        atomicAdd(shaded, counts[4]);
+        atomicAdd(unshaded, counts[5]);
     }
 }

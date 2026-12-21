@@ -74,7 +74,9 @@ static BACKDROP_RECORDED: AtomicBool = AtomicBool::new(false);
 /// scene, those whose mesh is not built yet, those recorded with another
 /// camera than the traced scene's; how many water passes the last frame ran;
 /// and, from the last pass waited for, its water pixels, their reflections
-/// that hit the scene, those of the hits off screen, and those that missed.
+/// that hit the scene, those of the hits off screen, those that missed, and
+/// the hits the screen and the recall left a share of: those shaded and
+/// those not.
 #[cfg(feature = "autotest")]
 pub static LAST_WATER_DRAWS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
@@ -93,6 +95,14 @@ pub static LAST_WATER_HITS: AtomicU32 = AtomicU32::new(0);
 pub static LAST_WATER_OFFSCREEN: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_WATER_MISSES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_SHADED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "autotest")]
+pub static LAST_WATER_UNSHADED: AtomicU32 = AtomicU32::new(0);
+/// The pass's counters, in the order the shader keeps its counts.
+#[cfg(feature = "autotest")]
+static OF_PASS: [&AtomicU32; 6] =
+    [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES, &LAST_WATER_SHADED, &LAST_WATER_UNSHADED];
 /// The frame's draws, placed, unbuilt, stale and passes so far, published
 /// to the `LAST_WATER_` counters as the next frame records.
 #[cfg(feature = "autotest")]
@@ -148,7 +158,8 @@ pub(super) fn reflecting() -> bool {
 }
 
 /// Whether the reflections' hits are shaded from the surface they meet, not
-/// only from the screen's pixels: off, but for the test harness.
+/// only from the screen's pixels: off, but for the test harness and, in
+/// builds with developer keys, Numpad 6.
 pub static SHADE_HITS: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn shades_hits() -> bool {
@@ -323,10 +334,11 @@ fn record_marker(ctx: &Context, kind: i32) -> bool {
     on
 }
 
-/// In builds with developer keys, Numpad 4 switches the reflections.
+/// In builds with developer keys, Numpad 4 switches the reflections and
+/// Numpad 6 the shading of their hits.
 #[cfg(feature = "dev-keys")]
 fn poll_key() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD4;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NUMPAD4, VK_NUMPAD6};
 
     use crate::fixes::window::DevKey;
 
@@ -334,6 +346,12 @@ fn poll_key() {
     if KEY.pressed() {
         let on = !REFLECT.fetch_xor(true, Relaxed);
         log(&format!("rt: water reflections (Numpad 4) {}", if on { "on" } else { "off" }));
+    }
+    static SHADE: DevKey = DevKey::new(VK_NUMPAD6);
+    if SHADE.pressed() {
+        let on = !SHADE_HITS.fetch_xor(true, Relaxed);
+        // A mesh's vertices, colours and material are kept at its draws.
+        log(&format!("rt: water hit shading (Numpad 6) {}", if on { "on: a surface is shaded once it was drawn since" } else { "off" }));
     }
 }
 
@@ -353,7 +371,7 @@ fn after_flush(ctx: &Context, first: bool) {
         BATCH.with(|b| *b.borrow_mut() = Batch::EMPTY);
         UNBUILT.with(|u| u.borrow_mut().clear());
         #[cfg(feature = "autotest")]
-        for counter in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES] {
+        for counter in OF_PASS {
             counter.store(0, Relaxed);
         }
     }
@@ -495,6 +513,32 @@ fn after_flush(ctx: &Context, first: bool) {
 /// way to the grid's, and the weight fades at the depth tolerance, so the
 /// regions have no hard borders. A camera cut, a map change being one, empties
 /// the grid, as it then holds another place.
+///
+/// While [`SHADE_HITS`] is on, the share of a hit's colour the screen and the
+/// grid leave takes the surface's own, so what the camera never saw is
+/// mirrored too. The hit's record gives the mesh's kept vertices, its colour
+/// textures' places in the colour table and its draw's constants, and the
+/// frame's shading block the light and the fog, so the shader repeats the
+/// game's own shading. The pixel shaders `00_p` and the `23_p` family
+/// multiply the texture at t0 by the vertex colour times `uColor[0]` (the
+/// vertex shader's `mul o3, v2, cb0[16]` in `04_vv`), `23_p` after blending
+/// in its second texture by that texture's alpha and the second vertex
+/// colour's (`23_p` instructions 67-69, 105-107), and by `lightColor`; then
+/// blend toward that colour times `shadowcolor` by the larger of the shadow
+/// map's share and a term of how far the normal turns from `lightvec`,
+/// `min(1 - N.L, 1)` squared in `04_vv` (instructions 104-107) and
+/// `saturate(1 - N.L)` to the power `lightvec.w` in `23_p` (110-114); add
+/// the second vertex colour and clamp (`00_p` 215-222, `23_p` 258-288). A
+/// ray toward the sun stands in for the shadow map, on the surfaces whose
+/// shader reads one. The fog is the vertex shader's two height fogs
+/// (`04_vv` instructions 30-57) at the eye's depth to the hit, as the screen's
+/// colour of the same surface carries it. Point lights, highlights, rim
+/// light, normal maps and the fog's volumes are left out. The mirrored ray
+/// then also goes on through the back of a one-sided surface, a second ray
+/// from that hit with back faces culled: the game's rasterizer culls that
+/// face, so a true mirror image shows what lies behind it. Such a ray
+/// counts only where the eye sees its start, as a miss does, since a start
+/// inside a rock leaves through the rock's back.
 ///
 /// Water mirrors about world up, so the slightly tilted triangles of a level
 /// stretch mirror one continuous image, with no seam at each polygon edge. The
@@ -753,6 +797,12 @@ unsafe impl gpu::Plain for Params {}
 /// For the test harness, whether the reflected rays leave the leaves out.
 #[cfg(feature = "autotest")]
 pub static TEST_NO_LEAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// For the test harness, whether a pass leaves its hits unshaded while
+/// [`SHADE_HITS`] is on, and bits 1 and up of the shader's `show`.
+#[cfg(feature = "autotest")]
+pub static TEST_NO_SHADE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "autotest")]
+pub static TEST_SHOW: AtomicU32 = AtomicU32::new(0);
 
 /// What one water pass writes from the host or reads while it runs. A frame
 /// can run two passes, one per late-pass layer, so two of these take turns,
@@ -765,7 +815,7 @@ struct Slot {
     in_flight: bool,
     instances: Buffer,
     /// The pass's counts, copied from the shader's: water pixels, hits, hits
-    /// off screen, misses.
+    /// off screen, misses, hits shaded and hits left unshaded.
     #[cfg(feature = "autotest")]
     counts: Buffer,
     /// The views of the game's images the pass in flight reads, and those
@@ -793,7 +843,7 @@ impl Slot {
                 timing.water(stamps[0], stamps[1]);
             }
             #[cfg(feature = "autotest")]
-            for (i, counter) in [&LAST_WATER_PIXELS, &LAST_WATER_HITS, &LAST_WATER_OFFSCREEN, &LAST_WATER_MISSES].into_iter().enumerate() {
+            for (i, counter) in OF_PASS.into_iter().enumerate() {
                 counter.store(unsafe { read::<u32>(self.counts.mapped + 4 * i) }, Relaxed);
             }
         }
@@ -842,13 +892,13 @@ impl Water {
         ];
         let tlas = TopLevel::new(d, &t.accel, &t.memory, MAX_WATER, "create water top level")?;
         let transfer = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let stats = Buffer::new(d, &t.memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
+        let stats = Buffer::new(d, &t.memory, 40, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
         let cells = u64::from(RECALL[0]) * u64::from(RECALL[1]);
         let recall = Buffer::new(d, &t.memory, cells * 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         #[cfg(feature = "autotest")]
         let counts = [
-            Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
-            Buffer::new(d, &t.memory, 16, vk::BufferUsageFlags::TRANSFER_DST, true)?,
+            Buffer::new(d, &t.memory, 24, vk::BufferUsageFlags::TRANSFER_DST, true)?,
+            Buffer::new(d, &t.memory, 24, vk::BufferUsageFlags::TRANSFER_DST, true)?,
         ];
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
@@ -1123,12 +1173,17 @@ impl Water {
         let (records, shading) = (tracer.records.address, tracer.shading());
         #[cfg(feature = "autotest")]
         let records = if TEST_NO_LEAVES.load(Relaxed) { 0 } else { records };
+        #[cfg(feature = "autotest")]
+        let shading = if TEST_NO_SHADE.load(Relaxed) { 0 } else { shading };
+        let show = u32::from(VIEW.on());
+        #[cfg(feature = "autotest")]
+        let show = show | TEST_SHOW.load(Relaxed) << 1;
         let params = Params {
             projection,
             unproject: unproject.map(|x| x as f32),
             view,
             rect: [left, top, right - left, bottom - top].map(|x| x as i32),
-            show: u32::from(VIEW.on()),
+            show,
             backdrop,
             unused: 0,
             records: [records as u32, (records >> 32) as u32],
@@ -1151,7 +1206,7 @@ impl Water {
                 d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
             }
             d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
-            d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 32 - cleared, 0);
+            d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 40 - cleared, 0);
             if forget {
                 d.cmd_fill_buffer(cmd, self.recall.buffer, 0, vk::WHOLE_SIZE, 0);
             }
@@ -1171,7 +1226,7 @@ impl Water {
             d.cmd_copy_image(cmd, o.colour.surface.image, general, dest.image, general, &[traced]);
             #[cfg(feature = "autotest")]
             {
-                d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 16 }]);
+                d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 24 }]);
                 barrier(Stage::TRANSFER, Stage::HOST);
             }
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 1);
