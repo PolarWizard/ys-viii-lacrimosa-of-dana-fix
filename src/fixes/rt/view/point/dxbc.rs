@@ -26,7 +26,8 @@
 //! ```
 //!
 //! `rC` counts the lights; the `ge` is the radius test, after which
-//! `if_nz` skips the light; the first `exp` after it leaves the light's
+//! `if_nz` skips the light (nothing between its `endif` and the first `exp`
+//! writes `rC`); that `exp` leaves the light's
 //! attenuation, `pow(1 - d/r, e)`, in `rA`, which every term of the
 //! light's diffuse and specular share is then multiplied by (in `00_p`
 //! `rA` is not `rT`). Each uses t0 to t4 at most and only cb0, and no
@@ -54,7 +55,8 @@
 //! mask of two words reads z 0 and w 1). Their product with the depth
 //! between it and the pixel is how far the pixel stands off it;
 //! `saturate(|off| * cb2[0].y + cb2[0].z)` is the part of the light that
-//! texel gives back to it. After the radius test it reads
+//! texel gives back to it. Past the radius test's `endif`, so only for a
+//! light in range, just before that `exp`, it reads
 //! light `rC`'s field from `cb2[rC].x`, the word (bit 5) and the shift
 //! (bits 0-4) of its four bits, and of each texel takes that word (`movc`),
 //! shifts and masks the field down and turns it into fifteenths,
@@ -346,6 +348,9 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         if n == start {
             out.extend_from_slice(&load);
         }
+        if n == attenuation {
+            out.extend_from_slice(&visibility);
+        }
         if n == temps {
             out.extend_from_slice(&[tokens[s], m + 7]);
         } else if Some(n) == declared {
@@ -363,9 +368,6 @@ pub(super) fn patch(dxbc: &[u8], slot: u32) -> Option<Vec<u8>> {
         }
         if n == constants {
             out.extend_from_slice(&declare_fields);
-        }
-        if n == test {
-            out.extend_from_slice(&visibility);
         }
         if n == attenuation {
             out.extend_from_slice(&scale);
