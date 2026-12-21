@@ -193,7 +193,7 @@ pub(super) unsafe fn release() {
 }
 
 /// Settles the mask passes that are done, without waiting for the others, so
-/// the shadow map they hold is let go when no pass follows.
+/// their GPU time is added up when no pass follows.
 pub(super) fn settle_done() {
     MASKER.with(|slot| {
         let Ok(mut slot) = slot.try_borrow_mut() else { return };
@@ -595,13 +595,13 @@ struct Slot {
 }
 
 thread_local! {
-    /// The shadow pass's skinned draws, for the mask passes of the frame
-    /// whose Present count they hold.
+    /// The shadow pass's skinned draws, for the point lights' passes of the
+    /// frame whose Present count they hold.
     static CASTERS: ManuallyDrop<RefCell<(u32, Vec<Draw>)>> = const { ManuallyDrop::new(RefCell::new((0, Vec::new()))) };
 }
 
-/// Keeps `draw`, a skinned draw of renderer `r`'s shadow pass, for the mask
-/// passes of its frame.
+/// Keeps `draw`, a skinned draw of renderer `r`'s shadow pass, for the point
+/// lights' passes of its frame, which trace the sun too.
 pub(super) fn cast(r: usize, draw: Draw) {
     let presents = unsafe { read::<u32>(r + PRESENTS) };
     CASTERS.with(|c| {
@@ -868,7 +868,7 @@ unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         // Only draws the traced scene holds whole: static ones by mesh and
         // world matrix, so no instanced foliage, two-sided, see-through or
         // cut-out draws, the leaves included, whose surface the eye's ray
-        // does not find; skinned ones once the mask pass has traced the
+        // does not find; skinned ones once the point lights' pass has traced the
         // shadow pass's draws ([`ensure_written`]).
         let key: MeshKey = (read::<usize>(payload + 0x18), read::<usize>(payload + 0x10), read::<u32>(payload));
         let world: [u32; 16] = std::array::from_fn(|i| m[i].to_bits());
@@ -1317,8 +1317,8 @@ pub fn after_main_pass(renderer: usize) {
 /// averaged over two more pixel rows. The encode writes the soft visibility
 /// there as a 4x2 ordered dither, whose ranks put each pair of consecutive
 /// levels two columns apart, so those weights bring it back within 0.09
-/// where it is even over the texels. Screen-locked and without history, the mask neither trails
-/// nor crawls.
+/// where it is even over the texels. Screen-locked and without history, the
+/// mask leaves no trail.
 ///
 /// The sun's direction comes from the shadow matrix itself, so it matches the
 /// shadow map: the direction along which both of its UV coordinates hold,
