@@ -1,12 +1,12 @@
 //! Traced shadows for the game's point lights on the map's 3MAT and BASIC
 //! surfaces, its foliage and the characters (`point_light_shadows` in the
-//! config's `[ray_tracing]`): the pixel shaders `23_p`, `120_p` to `150_p`, `00_p` and
-//! the toon `15_p` and `17_p`, with the sun's shadow map and without it
-//! (`r`), are drawn as copies patched to scale
-//! each light by its visibility in a per-pixel mask, and the mask is traced
-//! before the first such draw of each frame, the fill lights left untraced.
-//! In builds with developer keys, Numpad 3 steps through off, traced, and a
-//! view of only the light the trace takes away.
+//! config's `[ray_tracing]`): the pixel shaders `23_p`, `120_p` to `150_p`,
+//! `00_p` and the toon `15_p` and `17_p`, with the sun's shadow map and
+//! without it (`r`), are drawn as copies patched to scale each light by its
+//! visibility in a per-pixel mask, and the mask is traced before the first
+//! such draw of each frame, the fill lights left untraced. In builds with
+//! developer keys, Numpad 3 steps through off, traced, and a view of only
+//! the light the trace takes away.
 //!
 //! # How it was found
 //!
@@ -35,9 +35,8 @@
 //! bushes, the jungle's canopy cards and the group objects.
 //! Their vertex shaders, `23_vv`, `04_vv`, `45_vv` and their `r` and `u`
 //! kin, hold the world, view and projection matrices at the start of their
-//! cb0. The game has no depth
-//! prepass, and the main pass draws before the HBAO+ command, so the
-//! frame's depth is not there to trace from.
+//! cb0. The game has no depth prepass, and the main pass draws before the
+//! HBAO+ command, so the frame's depth is not there to trace from.
 //!
 //! # Why it works
 //!
@@ -87,15 +86,14 @@
 //! light left to a pixel, by more than 0.25), against 0.9 and 0.7 %, and
 //! a fern frond beside them 5.7 and 2.4 % against 0.3 and 1.6 %; a static
 //! camera over the swaying foliage and an idling character there changed
-//! 1.36 levels a frame (the game's picture 0.67) against 1.02. Most of that bush lies in the
-//! shadow of the warp crystal before it and of its own leaves, and the
-//! ferns of the camp's card field keep 33/40/28 of their 52/55/33 (mean
-//! RGB). Where a leaf's ray
-//! meets nothing solid, a blade of grass shares the light of the ground it
-//! grows from, read soft as it lies behind the blade along the view (per
-//! pixel, the ground's shadow edges lay as straight lines across the
-//! camp's flower field: fine horizontal structure 4 % above the vertical,
-//! against the game's picture; 2 % soft).
+//! 1.36 levels a frame (the game's picture 0.67) against 1.02. Most of that
+//! bush lies in the shadow of the warp crystal before it and of its own
+//! leaves, and the ferns of the camp's card field keep 33/40/28 of their
+//! 52/55/33 (mean RGB). Where a leaf's ray meets nothing solid, a blade of
+//! grass shares the light of the ground it grows from, read soft as it lies
+//! behind the blade along the view (per pixel, the ground's shadow edges
+//! lay as straight lines across the camp's flower field: fine horizontal
+//! structure 4 % above the vertical, against the game's picture; 2 % soft).
 //! Before the first patched draw of a frame and camera that is not foliage,
 //! a Vulkan submission of its own, after DXVK's work so far, traces the
 //! mask, one texel per pixel of the target. Into the scene the last HBAO+
@@ -104,16 +102,17 @@
 //! drew them, skinned into a scene of their own, rays from the eye through
 //! the centre of each 4 x 4 block find the surface, a character's (either
 //! face) if one stands before the static one, ending where the ray leaves
-//! the last light's sphere. Per 2 x 2 block, where the four such samples round its centre
-//! lie on the plane of the nearest (within 1 cm and a five-hundredth of its
-//! distance, normals alike), the block's surface is where its own ray meets
-//! that plane, or a character its ray meets before the plane (a blade or a
-//! far limb is narrower than the samples' spacing, and a character's draw
-//! reads its texel whatever surface the texel holds); elsewhere, at creases
-//! and silhouettes, and everywhere in a target of 1440 lines or fewer,
-//! its own eye ray finds it. Without the character ray, at Castaway Village at night this saves 0.73 ms of the mask's GPU
-//! time at 7680 x 2160 (RTX 5090) against an eye ray per block, and about
-//! 550 pixels change by more than 8 levels, fewer than between
+//! the last light's sphere. Per 2 x 2 block, where the four such samples
+//! round its centre lie on the plane of the nearest (within 1 cm and a
+//! five-hundredth of its distance, normals alike), the block's surface is
+//! where its own ray meets that plane, or a character its ray meets before
+//! the plane (a blade or a far limb is narrower than the samples' spacing,
+//! and a character's draw reads its texel whatever surface the texel
+//! holds); elsewhere, at creases and silhouettes, and everywhere in a
+//! target of 1440 lines or fewer, its own eye ray finds it. Without the
+//! character ray, at Castaway Village at night this saves 0.73 ms of the
+//! mask's GPU time at 7680 x 2160 (RTX 5090) against an eye ray per block,
+//! and about 550 pixels change by more than 8 levels, fewer than between
 //! two shots of the game's own picture (about 800). From each block's
 //! surface a ray goes toward each light's centre, the light taken from the
 //! draw's own cb0 and moved into the scene's space; the first blocker
@@ -152,86 +151,85 @@
 //! of one its own, its slot's bits averaged round it, only from pixels at
 //! its depth, by a gaussian along each axis of the target whose deviation
 //! is 8 mm on the surface's plane, from where the rays one pixel over meet
-//! it, but at least half a pixel; by up to two taps each way, a pixel or, along an axis
-//! where the gaussian is 1.5 pixels or wider, two apart. Where a block's
-//! neighbours within two blocks at its depth hold its bits, its pixels take
-//! them as they are. Elsewhere, in a block whose neighbours within two
-//! blocks at its depth differ in the sun's bit, every pixel whose filter's
-//! deviation is under 2.5 pixels traces the sun again, unless the spread
-//! takes it whole at its block, from where its own ray meets its block's
-//! plane (or, beside a block at another depth or at a grazing angle, from
-//! its own eye ray): the sun's edge then lies where it falls at the pixel,
-//! not on the blocks' grid, and a blocker thinner than a block, such as a
-//! grass blade, shades the pixels whose rays meet it whichever way the
-//! block grid falls on it, where one ray per block meets it or not as the
-//! view turns. On a sunlit grass slope under trees (mp1131), in a frozen
-//! pan of half a pixel a frame, the shadow's change at its edges between
-//! frames a pixel apart is 4.4 levels (36 % of edge pixels over 4) against
-//! 6.5 (42 %) tracing only the pixels toward a differing block where the
-//! filter is under 1.5 pixels, and 3.4 for the game's shadow map; a still
-//! view changes by more than 8 levels at 0.42 % of its pixels, for 0.24 to
-//! 0.29 ms more at 7680 x 2160. A block's pixels are traced all or none: where the filter
-//! steps two pixels a pixel averages only pixels of its own parity, so a
-//! block split in halves by which pixels traced again shows as a one-pixel
-//! checker (the Nameless Coast camp's boulder, shaded through a field of
-//! grass cards: 2146 pixels over a threshold in a 400 x 360 window, against
-//! 172 with a two-pixel gaussian on half-resolution texels). A light that a
-//! 64-ray probe finds inside a static mesh, 16 back faces or more
-//! within 4 m, is not traced, nor are lights the pixel lies outside of or
-//! whose facet is turned more than 30 degrees past edge-on from. Nor is a
-//! light whose share there, taken without the facet's cosine, is under 3
-//! steps of the target's colour; from 3 to 6 steps it is traced in a part
-//! of the texels that grows with the share, so its shadow fades in rather
-//! than stopping at a line. The late passes of the frame, which share its
-//! camera, read the same mask, so one submission serves the frame. Later
-//! draws whose list differs from the one traced stay the game's. The
-//! characters' scene replaces the static scene's skinned instance, of the
-//! frame before, in every ray, so a character's shadow and the light on it
-//! follow it in the frame it moves; a character draw whose mesh and world
-//! matrix the shadow pass did not draw stays the game's. A ray from a
-//! character passes the character itself, its group (the draws of one
-//! world matrix), as the sun's rays do: at the Nameless Coast camp a
-//! character 1.6 m from the campfire shades the side of one 3.2 m away
-//! that faces the fire, and on neither does its own body block a ray. A
-//! character's facet turned from the light starts its ray toward the
-//! light, into its own body, so a sole's ray does not start under the
-//! ground. Without the shadow pass's characters (its casters off), the
-//! static scene's skinned instance of the frame before stands in, and the
-//! characters stay the game's.
+//! it, but at least half a pixel; by up to two taps each way, a pixel or,
+//! along an axis where the gaussian is 1.5 pixels or wider, two apart.
+//! Where a block's neighbours within two blocks at its depth hold its bits,
+//! its pixels take them as they are. Elsewhere, in a block whose neighbours
+//! within two blocks at its depth differ in the sun's bit, every pixel
+//! whose filter's deviation is under 2.5 pixels traces the sun again,
+//! unless the spread takes it whole at its block, from where its own ray
+//! meets its block's plane (or, beside a block at another depth or at a
+//! grazing angle, from its own eye ray): the sun's edge then lies where it
+//! falls at the pixel, not on the blocks' grid, and a blocker thinner than
+//! a block, such as a grass blade, shades the pixels whose rays meet it
+//! whichever way the block grid falls on it, where one ray per block meets
+//! it or not as the view turns. On a sunlit grass slope under trees
+//! (mp1131), in a frozen pan of half a pixel a frame, the shadow's change
+//! at its edges between frames a pixel apart is 4.4 levels (36 % of edge
+//! pixels over 4) against 6.5 (42 %) tracing only the pixels toward a
+//! differing block where the filter is under 1.5 pixels, and 3.4 for the
+//! game's shadow map; a still view changes by more than 8 levels at 0.42 %
+//! of its pixels, for 0.24 to 0.29 ms more at 7680 x 2160. A block's pixels
+//! are traced all or none: where the filter steps two pixels a pixel
+//! averages only pixels of its own parity, so a block split in halves by
+//! which pixels traced again shows as a one-pixel checker (the Nameless
+//! Coast camp's boulder, shaded through a field of grass cards: 2146 pixels
+//! over a threshold in a 400 x 360 window, against 172 with a two-pixel
+//! gaussian on half-resolution texels). A light that a 64-ray probe finds
+//! inside a static mesh, 16 back faces or more within 4 m, is not traced,
+//! nor are lights the pixel lies outside of or whose facet is turned more
+//! than 30 degrees past edge-on from. Nor is a light whose share there,
+//! taken without the facet's cosine, is under 3 steps of the target's
+//! colour; from 3 to 6 steps it is traced in a part of the texels that
+//! grows with the share, so its shadow fades in rather than stopping at a
+//! line. The late passes of the frame, which share its camera, read the
+//! same mask, so one submission serves the frame. Later draws whose list
+//! differs from the one traced stay the game's. The characters' scene
+//! replaces the static scene's skinned instance, of the frame before, in
+//! every ray, so a character's shadow and the light on it follow it in the
+//! frame it moves; a character draw whose mesh and world matrix the shadow
+//! pass did not draw stays the game's. A ray from a character passes the
+//! character itself, its group (the draws of one world matrix), as the
+//! sun's rays do: at the Nameless Coast camp a character 1.6 m from the
+//! campfire shades the side of one 3.2 m away that faces the fire, and on
+//! neither does its own body block a ray. A character's facet turned from
+//! the light starts its ray toward the light, into its own body, so a
+//! sole's ray does not start under the ground. Without the shadow pass's
+//! characters (its casters off), the static scene's skinned instance of the
+//! frame before stands in, and the characters stay the game's.
 //!
 //! With the traced sun shadows on, the sun is traced here too, as a light
-//! in slot 14 (the point lights then take the 14 nearest):
-//! toward the sun a static receiver's shadow matrix gives (the direction
-//! along which its UV holds, `sun_direction` in the sun's module), a point
-//! 10 km off at which every ray aims. It takes the same eye rays, trace,
-//! refinement and filter, but never from a leaf's own surface (no draw
-//! reads a leaf's sun bit), is never probed or too faint, and a static
-//! facet whose cosine to it is under 0.1 keeps it. The
-//! sun's receivers are not foliage, and a foliage draw reads only its own
-//! lights' fields: a light in no slot reads slot 15's 15, which the patch
-//! keeps 1.0 whatever leaf or surface the texel holds (in mode 3 slot 15
-//! holds 0, which the texel's depth moves toward 1). Its
-//! penumbra is spread as the lights' are, from the disc's angular radius
-//! (`SUN_RADIUS` there): a deviation of half its tangent times the
-//! blocker's distance. Each traced texel also takes the sun's share of the game's
-//! shadow map, read as the receivers read it, by that receiver's shadow
-//! map, matrix and filter value: the whole answer on such a grazing facet,
-//! elsewhere only for casters the scene lacks and a character's body on
-//! itself, and each pixel's sun visibility is the lesser of the two. The
-//! frame's first static sun receiver traces the mask, with the lights the
-//! mask held for its camera; a patched draw whose lights differ traces it
-//! again with that draw's lights alone, and the sun until the sun's shadows
-//! have taken it. A patched draw before the frame's first receiver, such as
-//! a character's where the characters draw first, traces the sun too, by the
-//! shadow matrix of the first static receiver among the cb0s the game
-//! recorded since its last replay (which hold that receiver's where it
-//! records the frame in one piece, and none where it does not) and the map
-//! and filter value the last frame's first receiver gave; where the frame's
-//! first receiver then gives other inputs, it traces the mask again with its
-//! own, so a frame traces the mask once where they hold; after a main pass
-//! whose receivers gave none, the next frame takes none. The sun's shadows
-//! then only encode slot 14 into the mask their receivers and the
-//! characters read.
+//! in slot 14 (the point lights then take the 14 nearest): toward the sun a
+//! static receiver's shadow matrix gives (the direction along which its UV
+//! holds, `sun_direction` in the sun's module), a point 10 km off at which
+//! every ray aims. It takes the same eye rays, trace, refinement and
+//! filter, but never from a leaf's own surface (no draw reads a leaf's sun
+//! bit), is never probed or too faint, and a static facet whose cosine to
+//! it is under 0.1 keeps it. The sun's receivers are not foliage, and a
+//! foliage draw reads only its own lights' fields: a light in no slot reads
+//! slot 15's 15, which the patch keeps 1.0 whatever leaf or surface the
+//! texel holds (in mode 3 slot 15 holds 0, which the texel's depth moves
+//! toward 1). Its penumbra is spread as the lights' are, from the disc's
+//! angular radius (`SUN_RADIUS` there): a deviation of half its tangent
+//! times the blocker's distance. Each traced texel also takes the sun's
+//! share of the game's shadow map, read as the receivers read it, by that
+//! receiver's shadow map, matrix and filter value: the whole answer on such
+//! a grazing facet, elsewhere only for casters the scene lacks and a
+//! character's body on itself, and each pixel's sun visibility is the
+//! lesser of the two. The frame's first static sun receiver traces the
+//! mask, with the lights the mask held for its camera; a patched draw whose
+//! lights differ traces it again with that draw's lights alone, and the sun
+//! until the sun's shadows have taken it. A patched draw before the frame's
+//! first receiver, such as a character's where the characters draw first,
+//! traces the sun too, by the shadow matrix of the first static receiver
+//! among the cb0s the game recorded since its last replay (which hold that
+//! receiver's where it records the frame in one piece, and none where it
+//! does not) and the map and filter value the last frame's first receiver
+//! gave; where the frame's first receiver then gives other inputs, it
+//! traces the mask again with its own, so a frame traces the mask once
+//! where they hold; after a main pass whose receivers gave none, the next
+//! frame takes none. The sun's shadows then only encode slot 14 into the
+//! mask their receivers and the characters read.
 
 mod dxbc;
 
@@ -327,11 +325,11 @@ const SUN_FAR: f32 = 1.0e4;
 /// grass-blade shadows on the sunlit slope of mp1131 per pixel: in a pan of
 /// half a pixel a frame their edges change 4.37 levels against 4.34 at 3
 /// pixels, and at the Nameless Coast camp at night the pass takes 0.05 ms
-/// less). The
-/// filter serves the edges whose penumbra is under a traced texel, such as
-/// where a caster meets the surface: without it the shadow of the Nameless
-/// Coast camp's grass cards on its boulder shows the texels' two-pixel
-/// blocks (15886 pixels off by more than 8 levels at 7680 x 2160).
+/// less). The filter serves the edges whose penumbra is under a traced
+/// texel, such as where a caster meets the surface: without it the shadow
+/// of the Nameless Coast camp's grass cards on its boulder shows the
+/// texels' two-pixel blocks (15886 pixels off by more than 8 levels at
+/// 7680 x 2160).
 ///
 /// 8 mm gives the hard shadow edges of Castaway Village at night, about
 /// 7.5 m off, about the width a two-pixel gaussian on half-resolution
@@ -446,14 +444,13 @@ const LIGHTS_BYTES: usize = SHADOW + 80;
 /// game's, bit 1 traces no leaf's or character's own surface and leaves the
 /// characters and the cut-out leaves the game's, bits 9 to 14 and 16 are
 /// `point.comp`'s, 17 to 21 this file's (`ALL_SLOTS` to `NEAREST`), the
-/// rest are ignored), the
-/// foliage's offset and ramp, the filter's least deviation, the deviation
-/// below which edges are traced per pixel, a hard edge's deviation and how
-/// far from a leaf no leaf blocks it, in place of `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`,
-/// `TURNED`, `LEAST_SHARE`, none, `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR`,
-/// `REFINE_BELOW`, `GRID` and `LEAF_REACH`;
-/// whether the next mask pass logs its grid's records, and the pixel they
-/// centre on plus one (0 spreads them over the target).
+/// rest are ignored), the foliage's offset and ramp, the filter's least
+/// deviation, the deviation below which edges are traced per pixel, a hard
+/// edge's deviation and how far from a leaf no leaf blocks it, in place of
+/// `LIGHT_SIZE`, `SOFT`, `LIGHT_REACH`, `TURNED`, `LEAST_SHARE`, none,
+/// `FOLIAGE_OFF`, `FOLIAGE_RAMP`, `FLOOR`, `REFINE_BELOW`, `GRID` and
+/// `LEAF_REACH`; whether the next mask pass logs its grid's records, and
+/// the pixel they centre on plus one (0 spreads them over the target).
 #[cfg(feature = "autotest")]
 pub static TEST_TUNE: [AtomicU32; 12] = [const { AtomicU32::new(u32::MAX) }; 12];
 #[cfg(feature = "autotest")]
@@ -729,8 +726,8 @@ struct Masker {
     mask: Option<Mask>,
     /// `STAMPS` timestamps per slot, their valid bits, ms per tick, and the
     /// GPU time of the characters' build, the probe, the eye's samples, the
-    /// trace, the spread, the refinement and the filter and the count of the passes
-    /// since the last log line.
+    /// trace, the spread, the refinement and the filter and the count of the
+    /// passes since the last log line.
     stamps: vk::QueryPool,
     stamp_mask: u64,
     tick_ms: f64,
@@ -1656,10 +1653,10 @@ unsafe fn ensure_written(
 /// Writes the lights' `fields` into `mask`'s constant buffers through
 /// `context`, the foliage's with its offset `foliage_off` and ramp
 /// `foliage_ramp`, read at its own texel if `nearest`. The fields hold in
-/// `cb2[0].w` the mask's texels per pixel, and in `cb2[1].yz` the offset to the
-/// point among them the pixel's centre falls on and the part of the way to
-/// the next texel it takes: the others' read their texel, a texel per pixel;
-/// the foliage's read bilinear among the four texels round it (the
+/// `cb2[0].w` the mask's texels per pixel, and in `cb2[1].yz` the offset to
+/// the point among them the pixel's centre falls on and the part of the way
+/// to the next texel it takes: the others' read their texel, a texel per
+/// pixel; the foliage's read bilinear among the four texels round it (the
 /// harness's NEAREST flag: its texel), and hold in `cb2[0].yz` the scale and
 /// offset that turn its distance off a texel's surface into the part of the
 /// light given back, which the others' give none.
