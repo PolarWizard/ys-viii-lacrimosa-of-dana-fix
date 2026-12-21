@@ -566,7 +566,16 @@ fn after_flush(ctx: &Context, first: bool) {
 /// the mirror by up to about a degree before the ray is cast, so the
 /// reflection breaks up as on rippled water, across silhouettes too; a flat
 /// mirror copies upright trunks and posts into sharp stripes over the moving
-/// water.
+/// water. That slope, between the pixels a 540th of the height either side,
+/// differs from each pixel to the next by what moves the ray 5 pixels at
+/// 7680x2160, on a tilt that moves it 27. The screen's colour of a hit is as
+/// coarse as the screen and bears that; a shaded hit's is as fine as its
+/// texture and its leaves' outlines, and shimmers under a turning camera.
+/// While [`SHADE_HITS`] is on, the slope is read between ends twice as far
+/// apart as the mean of three rows: two thirds of the tilt, changing half as
+/// much. Looking down at the river of mp1131, a slow turn then changes the
+/// shaded reflections by 1.57 levels a frame, where the water without them
+/// changes by 1.51.
 ///
 /// A ray that hits nothing takes the sky where its direction projects on
 /// screen. The far scenery (the hills, a lone tree out at sea) is not in the

@@ -35,7 +35,8 @@
 // leaves: a surface that is not shaded, and the share a see-through one
 // lets by. The ray then goes on through the back of a surface the game
 // culls, to what the game shows behind it. A shaded hit reads its textures
-// over the footprint of its pixel's ray, which the ripples' tilt widens.
+// over the footprint of its pixel's ray, which the ripples' tilt widens, and
+// the tilt is then read from a wider, steadier slope.
 // A miss takes the sky where its direction lies on screen, with the far
 // scenery the depth buffer holds as sky (the trees and hills past the traced
 // scene); else the sky the camera last saw in that direction, kept in the
@@ -323,10 +324,25 @@ void main() {
                     // textures over what its pixels' rays scatter across.
                     float spread = 0.0;
                     if (shades) {
-                        vec2 high = vec2(luma(px + ivec2(reach, 0), size), luma(px + ivec2(0, reach), size));
-                        vec2 low = vec2(luma(px - ivec2(reach, 0), size), luma(px - ivec2(0, reach), size));
-                        slope = high - low;
-                        spread = 2.0 / (proj[1][1] * float(size.y)) + 0.4 * length(high + low - 2.0 * dot(c.rgb, vec3(0.299, 0.587, 0.114))) / float(reach);
+                        // A hit's own colour is as fine as its texture and
+                        // its leaves' outlines, where the screen's is as
+                        // coarse as the screen. The slope between two pixels
+                        // changes from each pixel to the next by what throws
+                        // the ray many pixels aside, and such a reflection
+                        // shimmers under a moving camera. Read between ends
+                        // twice as far apart, as the mean of three rows, the
+                        // slope keeps the ripples' shape and changes less.
+                        slope = vec2(0.0);
+                        vec2 ends = vec2(0.0);
+                        for (int j = -1; j <= 1; j++) {
+                            vec2 high = vec2(luma(px + ivec2(2 * reach, j * reach), size), luma(px + ivec2(j * reach, 2 * reach), size));
+                            vec2 low = vec2(luma(px + ivec2(-2 * reach, j * reach), size), luma(px + ivec2(j * reach, -2 * reach), size));
+                            slope += (high - low) / 6.0;
+                            if (j == 0) {
+                                ends = high + low;
+                            }
+                        }
+                        spread = 2.0 / (proj[1][1] * float(size.y)) + 0.1 * length(ends - 2.0 * dot(c.rgb, vec3(0.299, 0.587, 0.114))) / float(reach);
                     } else {
                         slope = vec2(luma(px + ivec2(reach, 0), size) - luma(px - ivec2(reach, 0), size),
                                      luma(px + ivec2(0, reach), size) - luma(px - ivec2(0, reach), size));
