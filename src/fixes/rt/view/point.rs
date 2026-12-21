@@ -1590,7 +1590,7 @@ pub fn after_main_pass(renderer: usize) {
             let gpu: f64 = stages.iter().sum();
             let enclosed: Vec<u32> = (0..64).filter(|i| enclosed >> i & 1 != 0).collect();
             log(&format!(
-                "rt: point lights ({}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, spread {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
+                "rt: light mask (point lights {}): {} draws patched ({} of foliage, {} of characters), {} left the game's ({} not held by the scene), {} mask passes, submit {} us, {gpu:.3} ms GPU per pass (characters {:.3}, probe {:.3}, eye {:.3}, trace {:.3}, spread {:.3}, refine {:.3}, filter {:.3}), lights left untraced as enclosed {enclosed:?}",
                 name(MODE.load(Relaxed)),
                 w.swapped,
                 w.foliage,
@@ -1825,6 +1825,6 @@ fn log_records(words: &[u32]) -> Vec<(u32, bool)> {
 /// Logs an error of the mask pass and switches the point lights, and the sun
 /// on their path, off.
 pub(super) fn fail(e: &str) {
-    log_error(&format!("rt: point lights off: {e}"));
+    log_error(&format!("rt: point-light and sun shadows off: {e}"));
     off();
 }
