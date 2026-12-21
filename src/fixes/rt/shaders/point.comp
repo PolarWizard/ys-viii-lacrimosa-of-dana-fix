@@ -286,6 +286,8 @@ const float GRAZING = 0.1;
 // For the harness: REFINE traces the sun again only at a pixel whose
 // texels toward it differ from its own.
 const uint EDGE_PIXELS = 1u << 16u;
+// REFINE leaves `soft` unwritten: no draw that reads it reads this pass.
+const uint NO_SOFT = 1u << 22u;
 // The instance a surface on a character is given: this bit and its group;
 // and the bit a leaf's surface is given with its instance id.
 const uint CHARACTER = 0x8000u;
@@ -1300,19 +1302,20 @@ uint shareBit(uvec4 q) {
     return q.z | (((q.w >> 16u) & 0xffu) < 254u ? 1u << 31u : 0u);
 }
 
-// Writes traced texel t's `soft` texel, from its leaf where it has one, and
-// the mask of its pixels where its neighbours hold its bits, or fills `fine`
-// for them.
+// Writes traced texel t's `soft` texel (but with NO_SOFT), from its leaf
+// where it has one, and the mask of its pixels where its neighbours hold
+// its bits, or fills `fine` for them.
 void refine(ivec2 t, ivec2 size) {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
     uvec4 c = imageLoad(traced, t);
     uvec4 l = leafOf(t);
+    bool writesSoft = (info.z & NO_SOFT) == 0u;
     // A texel whose ray passes between the solid texels of a leaf beside
     // it, where the game draws the leaf's edge or texels less solid than
     // LEAF_SOLID, reads that leaf, the one nearest the eye: the
     // surface behind it, metres back, would give it the light of the ground
     // or its own share back, in specks among the leaf's texels.
-    if (l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
+    if (writesSoft && l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
         ivec2 last = imageSize(traced) - 1;
         for (int k = 0; k < 9; k++) {
             uvec4 o = k == 4 ? uvec4(0u) : leafOf(clamp(t + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), last));
@@ -1321,7 +1324,7 @@ void refine(ivec2 t, ivec2 size) {
             }
         }
     }
-    if (l.w != 0u) {
+    if (l.w != 0u && writesSoft) {
         softLeaf(t, l);
     }
     float z = uintBitsToFloat(c.y);
@@ -1367,7 +1370,7 @@ void refine(ivec2 t, ivec2 size) {
         spreadWhole |= ((pen.z >> (2 * s)) & 3u) == 3u ? 1u << s : 0u;
     }
     if (z <= 0.0 || vary == 0u || whole()) {
-        if (l.w == 0u) {
+        if (l.w == 0u && writesSoft) {
             imageStore(soft, t, uvec4(packed(softened(open, pen)), c.yz));
         }
         // A pixel's penumbra is its own where no texel round it has a part
@@ -1414,7 +1417,7 @@ void refine(ivec2 t, ivec2 size) {
     for (int s = FIRST; s < 15; s++) {
         open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : open[s];
     }
-    if (l.w == 0u) {
+    if (l.w == 0u && writesSoft) {
         imageStore(soft, t, uvec4(packed(softened(open, pen)), c.yz));
     }
     vec3 n = unpackNormal(c.w);

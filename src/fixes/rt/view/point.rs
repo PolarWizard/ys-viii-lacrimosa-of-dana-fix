@@ -408,6 +408,12 @@ const EYE_TEXELS: u32 = 1 << 12;
 const EYE_TEXELS_BELOW: u32 = 1440;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
+/// `point.comp`'s flag for REFINE to leave the foliage's mask unwritten,
+/// set for a pass of the sun alone: only a patched foliage draw reads that
+/// mask, and outside mode 3 and the harness's `PATCH_ALL` a draw is patched
+/// only where one of its lights takes a slot, so it never holds the lights
+/// of such a pass.
+const NO_SOFT: u32 = 1 << 22;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
 /// the foliage's mask holds, along that one's normal, and still take its
 /// mask whole, and over how much farther the game's light comes back to it.
@@ -797,6 +803,7 @@ const _: () = assert!(glsl_uint(POINT_COMP, "SLOTS = ") as usize == SLOTS && gls
 const _: () = assert!(glsl_uint(POINT_COMP, "GRID_X = ") * glsl_uint(POINT_COMP, "GRID_Y = ") == RECORDS as u32 && 2 + 2 * glsl_uint(POINT_COMP, "RECORD_LIGHTS = ") == RECORD_WORDS as u32);
 const _: () = assert!(glsl_uint(POINT_COMP, "vec4 light[") as usize == 2 * MAX_LIGHTS && glsl_uint(POINT_COMP, "uvec4 probed[") as usize == MAX_LIGHTS && 4 * glsl_uint(POINT_COMP, "uvec4 slots[") as usize == MAX_LIGHTS);
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "EYE_TEXELS = 1u << ") == EYE_TEXELS && 1 << glsl_uint(POINT_COMP, "NO_LEAVES = 1u << ") == NO_LEAVES && 1 << glsl_uint(POINT_COMP, "SUN = 1u << ") == SUN_FLAG);
+const _: () = assert!(1 << glsl_uint(POINT_COMP, "NO_SOFT = 1u << ") == NO_SOFT);
 #[cfg(feature = "autotest")]
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "RECORDS = 1u << ") == RECORDS_FLAG);
 const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
@@ -1636,13 +1643,13 @@ unsafe fn ensure_written(
             let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
             // The leaves' own surfaces serve only a point light in a slot, or mode 3's view of slot 15.
             let leafy = own_surfaces() && mode != OFF && (slotted || mode == BLOCKED_VIEW || flags as u32 & LEAVES != 0);
-            let params = Params {
+            let mut params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
                 info: [
                     target.0,
                     target.1,
-                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
+                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG & !NO_SOFT) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
                     // The lights' count, which the pass sets.
                     0,
                 ],
@@ -1653,6 +1660,9 @@ unsafe fn ensure_written(
             let device = colour.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
             let sun = to_shadow.filter(|_| toward.is_some());
             let alone = sun.is_some() && slots[..lights.len().min(MAX_LIGHTS)].iter().all(|&s| s >= SUN_SLOT) && params.info[2] & ALL_SLOTS == 0;
+            if alone && mode != BLOCKED_VIEW && flags as u32 & PATCH_ALL == 0 {
+                params.info[2] |= NO_SOFT;
+            }
             let leaves = params.info[2] & NO_LEAVES == 0;
             masker.ensure_mask(&device, target, [!alone, !alone && leaves, alone, alone && leaves], presents)?;
             if let Some(mask) = &masker.mask {
