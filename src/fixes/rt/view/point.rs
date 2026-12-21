@@ -1083,38 +1083,49 @@ impl Masker {
         if let Some(old) = self.mask.take() {
             unsafe { old.destroy(&self.device) };
         }
-        let image = Image::new(&self.device, device, target.0, target.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
-        let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
-        let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let share = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT)?;
-        let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
-        let mut parts = Vec::with_capacity(PARTS.len());
-        for k in 0..PARTS.len() {
-            parts.push(part(&self.device, device, k, want[PARTS[k].0], target)?);
-        }
-        let parts: [Image; 8] = parts.try_into().map_err(|_| "point mask parts".to_string())?;
-        let view = |texture| {
-            let mut srv = None;
-            unsafe { device.CreateShaderResourceView(texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
-            srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())
-        };
-        let srvs = [view(&image.texture)?, view(&soft.texture)?];
-        let desc = D3D11_BUFFER_DESC {
-            ByteWidth: (MAX_LIGHTS * 16) as u32,
-            Usage: D3D11_USAGE_DYNAMIC,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            ..Default::default()
-        };
-        let buffer = || {
-            let mut fields = None;
-            unsafe { device.CreateBuffer(&desc, None, Some(&mut fields)) }.map_err(|e| format!("CreateBuffer: {e}"))?;
-            fields.ok_or_else(|| "CreateBuffer gave no buffer".to_string())
-        };
-        let fields = [buffer()?, buffer()?];
+        // Each view made, with its texture, so that a later step's error frees
+        // the views before the textures go.
+        let mut made = Vec::new();
+        let built = (|| -> Res<Mask> {
+            let mut keep = |image: Res<Image>| image.inspect(|i| made.push((i.view, i.texture.clone())));
+            let image = keep(Image::new(&self.device, device, target.0, target.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT))?;
+            let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
+            let traced = keep(Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT))?;
+            let soft = keep(Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT))?;
+            let share = keep(Image::new(&self.device, device, w, h, DXGI_FORMAT_R32_FLOAT, vk::Format::R32_SFLOAT))?;
+            let eyes = keep(Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT))?;
+            let mut parts = Vec::with_capacity(PARTS.len());
+            for k in 0..PARTS.len() {
+                parts.push(keep(part(&self.device, device, k, want[PARTS[k].0], target))?);
+            }
+            let parts: [Image; 8] = parts.try_into().map_err(|_| "point mask parts".to_string())?;
+            let view = |texture| {
+                let mut srv = None;
+                unsafe { device.CreateShaderResourceView(texture, None, Some(&mut srv)) }.map_err(|e| format!("CreateShaderResourceView: {e}"))?;
+                srv.ok_or_else(|| "CreateShaderResourceView gave no view".to_string())
+            };
+            let srvs = [view(&image.texture)?, view(&soft.texture)?];
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: (MAX_LIGHTS * 16) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let buffer = || {
+                let mut fields = None;
+                unsafe { device.CreateBuffer(&desc, None, Some(&mut fields)) }.map_err(|e| format!("CreateBuffer: {e}"))?;
+                fields.ok_or_else(|| "CreateBuffer gave no buffer".to_string())
+            };
+            let fields = [buffer()?, buffer()?];
+            Ok(Mask { image, soft, srvs, traced, eyes, share, parts, whole: want, taken: [presents; 4], fields, size: target })
+        })();
+        let mask = built.inspect_err(|_| {
+            for &(view, _) in &made {
+                unsafe { self.device.destroy_image_view(view, None) };
+            }
+        })?;
         log(&format!("rt: point light mask {}x{}", target.0, target.1));
-        let mask = Mask { image, soft, srvs, traced, eyes, share, parts, whole: want, taken: [presents; 4], fields, size: target };
         #[cfg(feature = "autotest")]
         log_mask(&mask);
         self.mask = Some(mask);
