@@ -143,11 +143,22 @@
 //! lights has a slot under the last three runs its filter on a pipeline
 //! compiled for those alone: the stage loops over the slots it carries,
 //! and with the sun, a fire and a warp crystal at the Nameless Coast camp
-//! it takes 0.24 ms against 0.46 so at 7680 x 2160. Lights at one place with one radius share a slot, traced once, as
-//! the stronger of them: a warp crystal holds two, one a fortieth of the
-//! other's colour at the Nameless Coast camp, whose own rays, cast where
-//! its share alone reached 3 steps, cost the frame 0.44 ms there at 7680 x
-//! 2160. Each slot's penumbra comes from the light's 5 cm radius: each
+//! it takes 0.24 ms against 0.46 so at 7680 x 2160. Lights at one place
+//! with one radius share a slot, traced once, as the stronger of them: a
+//! warp crystal holds two, one a fortieth of the other's colour at the
+//! Nameless Coast camp, whose own rays, cast where its share alone reached
+//! 3 steps, cost the frame 0.44 ms there at 7680 x 2160. A static
+//! surface's ray toward a light that stands where it stood is cast only
+//! where the pass before did not find the light open with every texel
+//! round it agreeing, and at one texel of each 2 x 2 in turn: the static
+//! meshes stand where they stood too, one that has come since is met
+//! within four passes and the texels round it then cast theirs. The
+//! characters' ray is cast at every texel, at their posed meshes or, with
+//! none posed, at the scene's skinned instance. With the scene held the
+//! trace takes 1.31 ms against 1.44 at that camp, 0.54 against 0.76 among
+//! the Chamber of Stone's nine torches and 1.03 against 1.53 in Castaway
+//! Village at night. Each slot's penumbra comes from the light's 5 cm
+//! radius: each
 //! traced texel's occlusion becomes the mean over the texels at its depth,
 //! along the rows, then the columns, by a gaussian whose deviation on the
 //! surface is half that radius times the blocker's distance over the
@@ -444,6 +455,12 @@ const EYE_TEXELS: u32 = 1 << 12;
 /// 2160 lines than at 1080, and the rays the planes save grow with the
 /// target's area, so the lower targets give them up.
 const EYE_TEXELS_BELOW: u32 = 1440;
+/// The harness's flags (bits 2 and 3 of the sixth tuning value) that cast
+/// every ray again whatever the pass before found, and that give each of
+/// the lights at one place its own slot, to set each beside the built-in
+/// way in one boot.
+const TRACE_ALL: u32 = 1 << 2;
+const APART: u32 = 1 << 3;
 /// `point.comp`'s flag for no leaf's own surface to be traced.
 const NO_LEAVES: u32 = 1 << 13;
 /// `point.comp`'s flag for REFINE to leave the foliage's mask unwritten,
@@ -452,6 +469,17 @@ const NO_LEAVES: u32 = 1 << 13;
 /// only where one of its lights takes a slot, so it never holds the lights
 /// of such a pass.
 const NO_SOFT: u32 = 1 << 22;
+/// `point.comp`'s flag for TRACE to keep what the pass before found open,
+/// the bits above it holding the pass's turn; and how far from its place
+/// in that pass a light may be found and still count as standing there:
+/// room for the arithmetic that brings its place from the frame's view
+/// space back to the world, and no more, since a shadow's edge moves by
+/// its light's move times the receiver's distance past the blocker over
+/// the blocker's from the light, many times the move for a blocker near
+/// the light, and only a texel that cast its ray finds the edge. A light
+/// that moves is traced in full.
+const HELD: u32 = 1 << 23;
+const STILL: f32 = 0.001;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
 /// the foliage's mask holds, along that one's normal, and still take its
 /// mask whole, and over how much farther the game's light comes back to it.
@@ -481,7 +509,8 @@ const LIGHT_SLOTS: usize = PROBED + MAX_LIGHTS * 16;
 const PIXELS: usize = LIGHT_SLOTS + MAX_LIGHTS * 4;
 const POSED: usize = PIXELS + 16;
 const SHADOW: usize = POSED + 16;
-const LIGHTS_BYTES: usize = SHADOW + 80;
+const BEFORE: usize = SHADOW + 80;
+const LIGHTS_BYTES: usize = BEFORE + 64 + MAX_LIGHTS * 4;
 
 /// For the test harness, as f32 bits, NaN keeping the built-in value: the
 /// light size, the filter's deviation, the light reach, the turned facets'
@@ -769,6 +798,10 @@ struct Masker {
     /// every slot, the sun's alone, and every slot but for the filter's,
     /// which carries those from [`FEW`] up (`FIRST`).
     pipelines: [[vk::Pipeline; 7]; 3],
+    /// The last pass that carried the lights' slots, whose answers the
+    /// mask's images hold, and how many such passes there were.
+    history: Option<History>,
+    turn: u32,
     sets: [vk::DescriptorSet; 2],
     cmds: [vk::CommandBuffer; 2],
     fences: [vk::Fence; 2],
@@ -804,6 +837,19 @@ struct Masker {
     /// can name the meshes.
     #[cfg(feature = "autotest")]
     taken: Option<Taken>,
+}
+
+/// A pass that carried the lights' slots: the world to its clip space, whose
+/// w is the view depth; per light in a slot, the slot, its place in the
+/// world and the distance from it within which its share was twice the
+/// least traced or more, so that every texel there traced it; its Present
+/// count; and the target's size, the mode and the tuning values its
+/// answers depend on.
+struct History {
+    clip: [f64; 16],
+    lights: Vec<(u32, [f64; 3], f32)>,
+    presents: u32,
+    key: [u32; 7],
 }
 
 /// A records pass's lights (eight floats each, in the scene's space), what
@@ -853,7 +899,7 @@ const _: () = assert!(glsl_uint(POINT_COMP, "SLOTS = ") as usize == SLOTS && gls
 const _: () = assert!(glsl_uint(POINT_COMP, "GRID_X = ") * glsl_uint(POINT_COMP, "GRID_Y = ") == RECORDS as u32 && 2 + 2 * glsl_uint(POINT_COMP, "RECORD_LIGHTS = ") == RECORD_WORDS as u32);
 const _: () = assert!(glsl_uint(POINT_COMP, "vec4 light[") as usize == 2 * MAX_LIGHTS && glsl_uint(POINT_COMP, "uvec4 probed[") as usize == MAX_LIGHTS && 4 * glsl_uint(POINT_COMP, "uvec4 slots[") as usize == MAX_LIGHTS);
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "EYE_TEXELS = 1u << ") == EYE_TEXELS && 1 << glsl_uint(POINT_COMP, "NO_LEAVES = 1u << ") == NO_LEAVES && 1 << glsl_uint(POINT_COMP, "SUN = 1u << ") == SUN_FLAG);
-const _: () = assert!(1 << glsl_uint(POINT_COMP, "NO_SOFT = 1u << ") == NO_SOFT);
+const _: () = assert!(1 << glsl_uint(POINT_COMP, "NO_SOFT = 1u << ") == NO_SOFT && 1 << glsl_uint(POINT_COMP, "HELD = 1u << ") == HELD);
 #[cfg(feature = "autotest")]
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "RECORDS = 1u << ") == RECORDS_FLAG);
 const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
@@ -861,8 +907,9 @@ const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && 
 // `POSED`, `SHADOW` and `LIGHTS_BYTES` add: `glsl_uint` stops the build
 // where a key is missing.
 const _: () = assert!(glsl_uint(POINT_COMP, "SUN_FAR = 1.0e") == 4 && SUN_FAR == 1.0e4);
-const _: (u32, u32, u32, u32) =
-    (glsl_uint(POINT_COMP, "vec4 pixels;"), glsl_uint(POINT_COMP, "uvec4 posed;"), glsl_uint(POINT_COMP, "mat4 toShadow;"), glsl_uint(POINT_COMP, "vec4 sunMap;"));
+const _: (u32, u32, u32, u32, u32) =
+    (glsl_uint(POINT_COMP, "vec4 pixels;"), glsl_uint(POINT_COMP, "uvec4 posed;"), glsl_uint(POINT_COMP, "mat4 toShadow;"), glsl_uint(POINT_COMP, "vec4 sunMap;"), glsl_uint(POINT_COMP, "mat4 before;"));
+const _: () = assert!(4 * glsl_uint(POINT_COMP, "vec4 within[") as usize == MAX_LIGHTS);
 
 /// A pixel shader table entry's bytecode address and, if it is one of
 /// [`PATCHED`], its patched copy and where its cb0's lights start.
@@ -1064,6 +1111,8 @@ impl Masker {
             posed: [Posed::new(d, accel, memory)?, Posed::new(d, accel, memory)?],
             layout,
             pipelines,
+            history: None,
+            turn: 0,
             sets: [sets[0], sets[1]],
             cmds: [cmds[0], cmds[1]],
             fences: [fence()?, fence()?],
@@ -1146,6 +1195,7 @@ impl Masker {
             // DXVK does not see the passes, so they must be done before an image goes.
             self.settle(0)?;
             self.settle(1)?;
+            self.history = None;
             let mask = self.mask.as_mut().unwrap();
             // All made before any goes, so an error leaves the images and `whole` in step.
             let mut made = Vec::new();
@@ -1176,6 +1226,7 @@ impl Masker {
         self.settle(0)?;
         self.settle(1)?;
         super::shadow::settle_all()?;
+        self.history = None;
         if let Some(old) = self.mask.take() {
             unsafe { old.destroy(&self.device) };
         }
@@ -1228,6 +1279,32 @@ impl Masker {
         Ok(())
     }
 
+    /// Takes `now`, the pass about to run, as the history, and gives what
+    /// that pass keeps of the one before, if that was this frame's or the
+    /// last one's with `now`'s settings: the scene's space (`from_scene` to
+    /// the world) to its clip space, and per light of `lights` (in the
+    /// scene's space, with their `slots`) the distance within which every
+    /// texel traced it then, less how far it has moved since, 0 where its
+    /// slot held no light within [`STILL`] of it.
+    fn keep(&mut self, now: History, lights: &[[f32; 8]], slots: &[u32; MAX_LIGHTS], from_scene: &[f64; 16]) -> Option<([f32; 16], [f32; MAX_LIGHTS])> {
+        let before = self.history.replace(now)?;
+        let now = self.history.as_ref()?;
+        if before.key != now.key || now.presents.wrapping_sub(before.presents) > 1 {
+            return None;
+        }
+        let mut within = [0.0; MAX_LIGHTS];
+        for (i, (l, &slot)) in lights.iter().zip(slots).enumerate().take(MAX_LIGHTS) {
+            let at = transform([l[0], l[1], l[2]].map(f64::from), from_scene);
+            if let Some((_, was, traced)) = before.lights.iter().find(|(s, _, _)| *s == slot) {
+                let moved = (0..3).map(|k| (at[k] - was[k]).powi(2)).sum::<f64>().sqrt() as f32;
+                if moved <= STILL {
+                    within[i] = traced - moved;
+                }
+            }
+        }
+        Some((multiply(from_scene, &before.clip).map(|x| x as f32), within))
+    }
+
     /// Traces the mask by `params` with the first [`MAX_LIGHTS`] of `lights`
     /// (eight floats each, in the scene's space), their `slots`, the
     /// filter's `pixels` and how far from a leaf no leaf blocks it (the
@@ -1238,7 +1315,8 @@ impl Masker {
     /// (`sun.1`) and the map's filter value and character lift (`sun.2`); by
     /// the pipelines of `family`: 0 every slot's, 1 the sun's alone, where
     /// no other light has a slot, 2 every slot's but for the filter of those
-    /// from [`FEW`] up.
+    /// from [`FEW`] up; keeping of the pass before what `before` holds, as
+    /// [`Masker::keep`] gives it.
     /// Returns the CPU time of the flush and the submit.
     #[expect(clippy::too_many_arguments)]
     fn pass(
@@ -1253,6 +1331,7 @@ impl Masker {
         casters: Vec<Draw>,
         sun: Option<(&ID3D11Texture2D, [f32; 16], [f32; 4])>,
         family: usize,
+        before: Option<([f32; 16], [f32; MAX_LIGHTS])>,
     ) -> Res<Duration> {
         let i = self.next;
         self.next ^= 1;
@@ -1268,6 +1347,10 @@ impl Masker {
             std::ptr::write((buffer.mapped + LIGHT_SLOTS) as *mut [u32; MAX_LIGHTS], *slots);
             std::ptr::write((buffer.mapped + PIXELS) as *mut [f32; 4], pixels);
             std::ptr::write((buffer.mapped + POSED) as *mut [u64; 2], [groups, self.posed[i].bounds.address]);
+            if let Some((clip, within)) = before {
+                std::ptr::write((buffer.mapped + BEFORE) as *mut [f32; 16], clip);
+                std::ptr::write((buffer.mapped + BEFORE + 64) as *mut [f32; MAX_LIGHTS], within);
+            }
             if let Some((_, to_shadow, map)) = sun {
                 std::ptr::write((buffer.mapped + SHADOW) as *mut [f32; 16], to_shadow);
                 std::ptr::write((buffer.mapped + SHADOW + 64) as *mut [f32; 4], map);
@@ -1615,15 +1698,16 @@ fn takes_slot(mode: u8, radius: f32) -> bool {
 /// its four bits. The lights that may be traced, in every mode but traced
 /// (1) those under `FILL_RADIUS`, take the slots nearest the eye first, the
 /// nearest point of their reach, from the slot below the last down, all
-/// but [`SUN_SLOT`] with the `sun`; the rest share the last slot. Of the lights at one place with one radius,
-/// within a centimetre, such as the two of a warp crystal, only the one
-/// traced farthest out by the least share `least` takes a slot and is
-/// traced, and the others read its slot: their rays would be its rays.
-fn slots(list: &[[f32; 8]], mode: u8, sun: bool, least: f32) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
+/// but [`SUN_SLOT`] with the `sun`; the rest share the last slot. Of the
+/// lights at one place with one radius, within a centimetre, such as the
+/// two of a warp crystal, only the one traced farthest out by the least
+/// share `least` takes a slot and is traced, and the others read its slot:
+/// their rays would be its rays (with `apart`, each takes its own).
+fn slots(list: &[[f32; 8]], mode: u8, sun: bool, least: f32, apart: bool) -> ([u32; MAX_LIGHTS], [[u32; 4]; MAX_LIGHTS]) {
     // The part of its radius out to which a light's share is `least` or more.
     let traced = |l: &[f32; 8]| 1.0 - (least / l[4].max(l[5]).max(l[6]).max(1.0e-9)).powf(1.0 / l[7].max(1.0e-3));
     let lead = |i: usize| {
-        let same = |j: &usize| (0..4).all(|k| (list[i][k] - list[*j][k]).abs() <= 0.01);
+        let same = |j: &usize| if apart { *j == i } else { (0..4).all(|k| (list[i][k] - list[*j][k]).abs() <= 0.01) };
         (0..list.len()).filter(same).max_by(|&a, &b| traced(&list[a]).total_cmp(&traced(&list[b])).then(b.cmp(&a))).unwrap_or(i)
     };
     let mut order: Vec<(f32, usize)> = list
@@ -1743,7 +1827,7 @@ unsafe fn ensure_written(
             });
             let toward = toward.filter(|_| to_shadow.is_some());
             let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
-            let (mut slots, fields) = slots(&viewed, mode, toward.is_some(), least);
+            let (mut slots, fields) = slots(&viewed, mode, toward.is_some(), least, flags as u32 & APART != 0);
             let slotted = slots[..viewed.len().min(MAX_LIGHTS)].iter().any(|&s| s < (SLOTS - 1) as u32);
             if let Some((dir, _)) = toward {
                 let at = lights.len().min(MAX_LIGHTS - 1);
@@ -1759,7 +1843,7 @@ unsafe fn ensure_written(
                 info: [
                     target.0,
                     target.1,
-                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG & !NO_SOFT) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
+                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG & !NO_SOFT & !(HELD | 3 << 24)) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
                     // The lights' count, which the pass sets.
                     0,
                 ],
@@ -1777,11 +1861,39 @@ unsafe fn ensure_written(
             masker.ensure_mask(&device, target, [!alone, !alone && leaves, alone, alone && leaves], presents)?;
             let few = slots[..lights.len().min(MAX_LIGHTS)].iter().all(|&s| s >= FEW);
             let family = if alone { 1 } else if few && params.info[2] & ALL_SLOTS == 0 { 2 } else { 0 };
+            // A pass that writes every texel's answers for the lights' slots
+            // keeps the open ones of the pass before, where each light and
+            // the view's surfaces are found again; the harness's records and
+            // nearest blockers need every ray. The sun's own pass leaves the
+            // other slots open in what it writes.
+            let mut before = None;
+            if alone {
+                masker.history = None;
+            } else if let Some(from_scene) = invert(&scene_view) {
+                let traced = |l: &[f32; 8]| {
+                    let strongest = l[4].max(l[5]).max(l[6]);
+                    if strongest > 2.0 * least { l[3] * (1.0 - (2.0 * least / strongest).powf(1.0 / l[7].max(1.0e-3))) } else { 0.0 }
+                };
+                let slotted = lights.iter().zip(&slots).filter(|(l, s)| **s < (SLOTS - 1) as u32 && l[3] > 0.0);
+                // The clip's w is the view depth, positive ahead.
+                let ahead = if m[32 + 11] < 0.0 { -1.0 } else { 1.0 };
+                let now = History {
+                    clip: multiply(&view, &wide(&m[32..48])).map(|x| x * ahead),
+                    lights: slotted.map(|(l, &s)| (s, transform([l[0], l[1], l[2]].map(f64::from), &from_scene), traced(l))).collect(),
+                    presents,
+                    key: [target.0, target.1, u32::from(mode), reach.to_bits(), turned.to_bits(), least.to_bits(), flags as u32],
+                };
+                before = masker.keep(now, &lights, &slots, &from_scene).filter(|_| matches!(mode, TRACED | FILLS_UNTRACED) && flags as u32 & (TRACE_ALL | 3 << 9) == 0);
+                masker.turn = masker.turn.wrapping_add(1);
+                if before.is_some() {
+                    params.info[2] |= HELD | (masker.turn & 3) << 24;
+                }
+            }
             if let Some(mask) = &masker.mask {
                 write_fields(context, mask, fields, foliage_off, foliage_ramp, flags as u32 & NEAREST != 0)?;
             }
             let casters = if own_surfaces() { casters(presents) } else { Vec::new() };
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, family)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, family, before)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;

@@ -84,16 +84,18 @@
 //!   in metres on the surface, how far from the light nothing blocks it, the cosine
 //!   down to which a facet turned from a light is traced, the least share
 //!   traced, flags (1 leaves the foliage the game's, 2 traces no leaf's or
-//!   character's own surface and leaves those the game's, 512 traces only the
-//!   eye's rays, 1024 finds every ray's nearest blocker, 2048 casts an eye
-//!   ray for every pixel refined, 4096 one for every 2 x 2 block, 8192
-//!   traces no leaf's own surface, 16384 traces the leaves with the
-//!   surfaces' rules and blur, a leaf passing its own mesh and a texel
-//!   beside a leaf's whose ray passes the leaves reading the surface behind,
-//!   65536 traces the sun again only at a pixel whose texels toward it
-//!   differ from its own, 131072 keeps every slot's pipelines with the sun
-//!   alone or only the last slots in use, 262144 traces the leaves' own surfaces with no point light in a
-//!   slot, 524288 patches a draw none of whose lights takes a slot, 1048576
+//!   character's own surface and leaves those the game's, 4 casts every ray
+//!   whatever the pass before found, 8 gives each of the lights at one place
+//!   its own slot, 512 traces only the eye's rays, 1024 finds every ray's
+//!   nearest blocker, 2048 casts an eye ray for every pixel refined, 4096
+//!   one for every 2 x 2 block, 8192 traces no leaf's own surface, 16384
+//!   traces the leaves with the surfaces' rules and blur, a leaf passing
+//!   its own mesh and a texel beside a leaf's whose ray passes the leaves
+//!   reading the surface behind, 65536 traces the sun again only at a pixel
+//!   whose texels toward it differ from its own, 131072 keeps every slot's
+//!   pipelines with the sun alone or only the last slots in use, 262144
+//!   traces the leaves' own surfaces with no point light in a slot, 524288
+//!   patches a draw none of whose lights takes a slot, 1048576
 //!   traces no sun before the frame's first receiver gives its inputs,
 //!   2097152 has the foliage read its own texel of its mask, not bilinear
 //!   among the four round it), how far
