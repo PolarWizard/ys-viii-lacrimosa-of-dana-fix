@@ -1121,15 +1121,16 @@ impl Masker {
         Ok(())
     }
 
-    /// Traces the mask by `params` with `lights` (eight floats each, in the
-    /// scene's space), their `slots`, the filter's `pixels` and how far from a
-    /// leaf no leaf blocks it (the fourth of `pixels`), and the shadow
-    /// pass's skinned draws `casters` skinned into the scene's space, the
-    /// view space of `view`, in a submission of its own, after DXVK's work so
-    /// far; with the sun, reading its shadow map `sun.0` by the scene's space
-    /// to the map's (`sun.1`) and the map's filter value and character lift
-    /// (`sun.2`); by the sun's own pipelines if `alone`, where no other light
-    /// has a slot. Returns the CPU time of the flush and the submit.
+    /// Traces the mask by `params` with the first [`MAX_LIGHTS`] of `lights`
+    /// (eight floats each, in the scene's space), their `slots`, the
+    /// filter's `pixels` and how far from a leaf no leaf blocks it (the
+    /// fourth of `pixels`), and the shadow pass's skinned draws `casters`
+    /// skinned into the scene's space, the view space of `view`, in a
+    /// submission of its own, after DXVK's work so far; with the sun,
+    /// reading its shadow map `sun.0` by the scene's space to the map's
+    /// (`sun.1`) and the map's filter value and character lift (`sun.2`); by
+    /// the sun's own pipelines if `alone`, where no other light has a slot.
+    /// Returns the CPU time of the flush and the submit.
     #[expect(clippy::too_many_arguments)]
     fn pass(
         &mut self,
@@ -1150,9 +1151,11 @@ impl Masker {
         let groups = self.posed[i].prepare(&self.device, &self.accel, &self.memory, casters, view)?;
         self.groups[i] = groups;
         let buffer = &self.lights[i];
+        let n = lights.len().min(MAX_LIGHTS);
+        // SAFETY: the buffer's lights take bytes 16 to `PROBED`, room for `MAX_LIGHTS`, and slot `i`'s pass is done.
         unsafe {
             std::ptr::write_bytes(buffer.mapped as *mut u8, 0, 16);
-            std::ptr::copy_nonoverlapping(lights.as_ptr() as *const u8, (buffer.mapped + 16) as *mut u8, lights.len() * 32);
+            std::ptr::copy_nonoverlapping(lights.as_ptr() as *const u8, (buffer.mapped + 16) as *mut u8, n * 32);
             std::ptr::write((buffer.mapped + LIGHT_SLOTS) as *mut [u32; MAX_LIGHTS], *slots);
             std::ptr::write((buffer.mapped + PIXELS) as *mut [f32; 4], pixels);
             std::ptr::write((buffer.mapped + POSED) as *mut [u64; 2], [groups, 0]);
@@ -1189,7 +1192,8 @@ impl Masker {
         {
             self.records[i] = params.info[2] & RECORDS_FLAG != 0;
         }
-        self.count[i] = lights.len().min(MAX_LIGHTS);
+        self.count[i] = n;
+        params.info[3] = n as u32;
         params.lights = [buffer.address as u32, (buffer.address >> 32) as u32];
         let d = &self.device;
         let mask = self.mask.as_ref().ok_or_else(|| "no mask".to_string())?;
@@ -1625,7 +1629,8 @@ unsafe fn ensure_written(
                     target.0,
                     target.1,
                     u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
-                    lights.len() as u32,
+                    // The lights' count, which the pass sets.
+                    0,
                 ],
                 lights: [0; 2],
                 records: [records as u32, (records >> 32) as u32],
