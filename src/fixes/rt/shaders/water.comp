@@ -57,9 +57,12 @@
 // instead. Only water pixels are read and written: the output already holds
 // the scene colour, copied into it, so the rectangle copied back leaves every
 // other pixel as it was. The counts the test harness reads are kept only when
-// COUNT is set.
+// COUNT is set. A pipeline shades hits only with SHADES set: without it the
+// compiler drops the shading, whose code slows the pass a little even when
+// no block is given.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
+layout(constant_id = 3) const bool SHADES = false;
 layout(constant_id = 1) const int RECALL_WIDTH = 2048;
 layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
 layout(binding = 0) uniform accelerationStructureEXT scene;
@@ -102,7 +105,8 @@ layout(push_constant) uniform Params {
     mat4 view;
     // The pixels traced: origin and size.
     ivec4 rect;
-    // Bit 0 shows the water cyan, for the debug view. For the test harness:
+    // Bit 0 shows the water cyan, for the debug view. For the test harness,
+    // with SHADES:
     // bit 1 mirrors only the hits' own shaded colour, bit 2 writes it in
     // place of the water's pixel, magenta where a hit has none, and bit 3
     // stops the rays at the backs of the surfaces the game culls.
@@ -316,7 +320,7 @@ void main() {
                         r = reflect(dir, upward);
                     }
                     rayQueryEXT s;
-                    bool shades = shading != uvec2(0u) && records != uvec2(0u);
+                    bool shades = SHADES && shading != uvec2(0u) && records != uvec2(0u);
                     // Whether the ray went on through the back of a surface
                     // the game culls, from `past` along it. The scene's
                     // static meshes are all one-sided, so the second ray
@@ -403,7 +407,7 @@ void main() {
                             // The start lies inside the mesh whose back the
                             // ray left through.
                             weight = 0.0;
-                        } else if (shades && onScreen < 0.999 || (show & 6u) != 0u) {
+                        } else if (SHADES && (shades && onScreen < 0.999 || (show & 6u) != 0u)) {
                             // What the screen does not hold takes the
                             // surface's own colour ahead of the recall's,
                             // which is coarse and as old as the camera's
@@ -456,7 +460,7 @@ void main() {
                         }
                     }
                     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
-                    c.rgb = (show & 4u) != 0u ? own : mix(c.rgb, mirrored, fresnel * weight * level);
+                    c.rgb = SHADES && (show & 4u) != 0u ? own : mix(c.rgb, mirrored, fresnel * weight * level);
                 }
                 imageStore(target, px, c);
             }

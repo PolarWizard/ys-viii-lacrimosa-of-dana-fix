@@ -871,8 +871,10 @@ impl Slot {
 /// pass's barriers order it after the one before on the queue.
 struct Water {
     layout: vk::PipelineLayout,
-    /// The sky average's, the recall's, then the water's.
-    pipelines: [vk::Pipeline; 3],
+    /// The sky average's, the recall's, then the water's without and with
+    /// its hits' shading; the last is the one before it in a build that
+    /// cannot turn the shading on.
+    pipelines: [vk::Pipeline; 4],
     slots: [Slot; 2],
     /// The slot the next pass takes.
     next: usize,
@@ -945,13 +947,18 @@ impl Water {
         }
         .map_err(err("water pipeline layout"))?;
         // The water shader counts only for the test harness; then the
-        // recall's grid.
-        let constants = [vk::Bool32::from(cfg!(feature = "autotest")), RECALL[0], RECALL[1]];
-        let entries: [_; 3] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: 4 * i as u32, size: 4 });
-        let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
-        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let pipeline = |spv| compute_pipeline(d, layout, spv, Some(&specialization), "water pipeline");
-        let pipelines = [pipeline(SKY_SHADER)?, pipeline(RECALL_SHADER)?, pipeline(WATER_SHADER)?];
+        // recall's grid, and whether the water shader shades its hits.
+        let entries: [_; 4] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: 4 * i as u32, size: 4 });
+        let pipeline = |spv, shades: bool| {
+            let constants = [vk::Bool32::from(cfg!(feature = "autotest")), RECALL[0], RECALL[1], vk::Bool32::from(shades)];
+            let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
+            compute_pipeline(d, layout, spv, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "water pipeline")
+        };
+        let plain = pipeline(WATER_SHADER, false)?;
+        // Only the developer keys and the test harness turn the shading on;
+        // any other build has no use for its pipeline and takes the plain one.
+        let shading = if cfg!(any(feature = "dev-keys", feature = "autotest")) { pipeline(WATER_SHADER, true)? } else { plain };
+        let pipelines = [pipeline(SKY_SHADER, false)?, pipeline(RECALL_SHADER, false)?, plain, shading];
 
         let pool = unsafe {
             d.create_command_pool(
@@ -1188,6 +1195,7 @@ impl Water {
         let show = u32::from(VIEW.on());
         #[cfg(feature = "autotest")]
         let show = show | TEST_SHOW.load(Relaxed) << 1;
+        let shading = if shades_hits() { shading } else { 0 };
         let params = Params {
             projection,
             unproject: unproject.map(|x| x as f32),
@@ -1197,7 +1205,7 @@ impl Water {
             backdrop,
             unused: 0,
             records: [records as u32, (records >> 32) as u32],
-            shading: if shades_hits() { [shading as u32, (shading >> 32) as u32] } else { [0; 2] },
+            shading: [shading as u32, (shading >> 32) as u32],
         };
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
@@ -1230,7 +1238,7 @@ impl Water {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             d.cmd_dispatch(cmd, RECALL[0] / 8, RECALL[1] / 8, 1);
             barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[2]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[if shading != 0 { 3 } else { 2 }]);
             d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);
             barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
             d.cmd_copy_image(cmd, o.colour.surface.image, general, dest.image, general, &[traced]);
