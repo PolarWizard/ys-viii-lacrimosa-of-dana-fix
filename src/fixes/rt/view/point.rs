@@ -613,6 +613,17 @@ struct Mask {
     size: (u32, u32),
 }
 
+impl Mask {
+    /// Frees the images' views and lets go of their textures, the views of
+    /// those and the constant buffers; the GPU must be done with every pass
+    /// that reads or writes them.
+    unsafe fn destroy(self, d: &ash::Device) {
+        for image in [&self.image, &self.traced, &self.eyes, &self.soft, &self.share].into_iter().chain(&self.parts) {
+            unsafe { d.destroy_image_view(image.view, None) };
+        }
+    }
+}
+
 /// The images one path of the pass alone reads: per image its group (0
 /// every slot's path, 1 its leaves', 2 the sun's alone, 3 its leaves'), its
 /// binding in `point.comp`, its size (0 a texel per traced texel, 1 two
@@ -945,11 +956,7 @@ impl Masker {
         self.settle(1)?;
         super::shadow::settle_all()?;
         if let Some(old) = self.mask.take() {
-            unsafe {
-                for image in [&old.image, &old.traced, &old.eyes, &old.soft, &old.share].into_iter().chain(&old.parts) {
-                    self.device.destroy_image_view(image.view, None);
-                }
-            }
+            unsafe { old.destroy(&self.device) };
         }
         let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
@@ -1167,9 +1174,7 @@ pub(super) unsafe fn release() {
     if let Some(masker) = masker {
         unsafe {
             if let Some(mask) = masker.mask {
-                for image in [&mask.image, &mask.traced, &mask.eyes, &mask.soft, &mask.share].into_iter().chain(&mask.parts) {
-                    masker.device.destroy_image_view(image.view, None);
-                }
+                mask.destroy(&masker.device);
             }
             masker.device.destroy_sampler(masker.sampler, None);
             for (view, _map) in masker.shadow_views.into_iter().flatten() {
@@ -1609,15 +1614,26 @@ pub fn after_main_pass(renderer: usize) {
         w.target = None;
     });
     // Off, the characters the last passes traced would hold the game's
-    // buffers: let go of them once those passes are done.
+    // buffers: let go of them once those passes are done. The mask's images
+    // go then too, once the sun's passes, which read them, are done as well.
     if !on() {
         MASKER.with(|m| {
             let Ok(mut m) = m.try_borrow_mut() else { return };
             let Some(masker) = m.as_mut() else { return };
+            let mut done = true;
             for i in 0..masker.posed.len() {
                 if masker.settle(i).is_ok() {
                     masker.posed[i].skins.release();
+                } else {
+                    done = false;
                 }
+            }
+            if done
+                && masker.mask.is_some()
+                && super::shadow::settle_all().is_ok()
+                && let Some(mask) = masker.mask.take()
+            {
+                unsafe { mask.destroy(&masker.device) };
             }
         });
     }
