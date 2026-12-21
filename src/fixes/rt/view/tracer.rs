@@ -1290,7 +1290,7 @@ impl Tracer {
         let mut records: Vec<Record> = Vec::new();
         let mut meshes: Vec<u32> = Vec::new();
         #[cfg(feature = "autotest")]
-        let mut leaf_records = 0u32;
+        let (mut leaf_records, mut uncoloured) = (0u32, 0u32);
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
@@ -1327,6 +1327,10 @@ impl Tracer {
             let record = &mut records[index as usize];
             record.colours = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
             record.bits |= u32::from(draw.modes) << 16;
+            #[cfg(feature = "autotest")]
+            {
+                uncoloured += u32::from(record.colours[0] == cutout::NO_COLOUR);
+            }
             meshes.push(mesh.index);
             #[cfg(feature = "autotest")]
             if *last != camera.frame {
@@ -1395,6 +1399,7 @@ impl Tracer {
                 stat.store(value, Relaxed);
             }
             LAST_LEAVES.store(leaf_records, Relaxed);
+            super::LAST_COLOURS[2].store(uncoloured, Relaxed);
         }
         Ok(Placed { count, records, meshes })
     }

@@ -63,6 +63,13 @@ pub static LAST_CUT_OUT: AtomicU32 = AtomicU32::new(0);
 pub static LAST_KEPT: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "autotest")]
 pub static LAST_LEAVES: AtomicU32 = AtomicU32::new(0);
+/// For the test harness, at the last traced frame: the colour table's
+/// entries in use, the textures the frame copies into it, and the records
+/// whose first texture has no entry; and since the start, the traced frames
+/// and the microseconds their draws took to read their second layers and
+/// samplers.
+#[cfg(feature = "autotest")]
+pub static LAST_COLOURS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 /// For the test harness, at the last traced frame: the cached meshes and
 /// their bottom levels' bytes, the blocks, their bytes and the bytes handed
 /// out from them, the bottom levels waiting to be destroyed, and the bytes
@@ -533,6 +540,14 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             tracer.wait()?;
             tracer.cutouts.classify(&tracer.device, &mut draws);
             tracer.cutouts.colours(&tracer.device, &mut draws);
+            #[cfg(feature = "autotest")]
+            {
+                let [used, copies] = tracer.cutouts.colour_counts();
+                LAST_COLOURS[0].store(used, Relaxed);
+                LAST_COLOURS[1].store(copies, Relaxed);
+                LAST_COLOURS[3].fetch_add(1, Relaxed);
+                LAST_COLOURS[4].store((capture::LAYER_NS.load(Relaxed) / 1000) as u32, Relaxed);
+            }
             #[cfg(feature = "autotest")]
             LAST_CUT_OUT.store(tracer.cutouts.left_out, Relaxed);
             tracer.frame(interop, &Camera { frame, view, projection }, draws, &target, &work)?;

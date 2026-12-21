@@ -486,6 +486,10 @@ pub(super) unsafe fn layer(r: usize, context: &ID3D11DeviceContext1) -> (Option<
     (texture, modes(0) | modes(slot) << 4)
 }
 
+/// For the test harness: the nanoseconds [`layer`] has taken so far.
+#[cfg(feature = "autotest")]
+pub(super) static LAYER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Notes a draw's mesh and matrices if it is a model the view shows.
 pub(super) unsafe fn capture(r: usize, entry: usize) {
     REPLAYED.store(true, Relaxed);
@@ -605,7 +609,11 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
+        #[cfg(feature = "autotest")]
+        let started = std::time::Instant::now();
         let (layer, modes) = if texture.is_some() && hits_shaded() { layer(r, context) } else { (None, 0) };
+        #[cfg(feature = "autotest")]
+        LAYER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         let draw = Draw {
             vb: vb.clone(),
             ib: ib.clone(),

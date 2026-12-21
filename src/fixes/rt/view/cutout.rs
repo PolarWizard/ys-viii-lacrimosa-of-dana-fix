@@ -562,6 +562,14 @@ impl Cutouts {
         colour.filter(|c| self.colours.hold(c.entry, c.generation, self.frame)).map_or(NO_COLOUR, |c| c.entry)
     }
 
+    /// For the test harness: the colour table's entries used by the last two
+    /// frames, and the copies this frame queued.
+    #[cfg(feature = "autotest")]
+    pub(super) fn colour_counts(&self) -> [u32; 2] {
+        let used = self.colours.entries.iter().filter(|e| e.generation != 0 && e.last_used + 1 >= self.frame).count();
+        [used as u32, self.colour_copies.len() as u32]
+    }
+
     /// The colour table's device address, 0 before it is made.
     pub(super) fn colour_table(&self) -> vk::DeviceAddress {
         self.colours.address(0).unwrap_or(0)

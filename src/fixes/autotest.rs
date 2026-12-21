@@ -49,7 +49,9 @@
 //! - `viewshow 0|1|2|3`, in the debug view: 0 each mesh in a tint of its
 //!   own; 1, 2, 3 each hit's kept vertices against
 //!   the bottom level's (green the same, magenta not, grey no copy, yellow
-//!   the characters), its vertex colour, its texture coordinates' fraction.
+//!   the characters), its vertex colour, its texture coordinates' fraction;
+//!   `viewshow 4`: its colour from the colour table before any light (grey
+//!   no copy or no table, magenta no entry for its texture).
 //! - `lights <show> [name]`: the point lights per pixel, from the frame's
 //!   upload list against the traced scene, while anything traces:
 //!   `show` 0 paints nothing, 1 the lights in range, 2 those facing, 3
@@ -1114,6 +1116,8 @@ fn execute(line: &str, shots: &Path) {
                     super::rt::view::LAST_LEAVES.load(Relaxed),
                     super::rt::view::LAST_GROUPED.load(Relaxed)
                 );
+                let [used, copies, uncoloured, frames, layer] = super::rt::view::LAST_COLOURS.each_ref().map(|n| n.load(Relaxed));
+                line += &format!(", {used} colour entries ({copies} copies), {uncoloured} uncoloured instances, layer reads {layer} us in {frames} frames");
                 let [late, only, back, soon] = super::rt::view::LAST_LATE.each_ref().map(|n| n.load(Relaxed));
                 line += &format!(", {late} late static draws ({only} late only), {back} instances dropped in view drawn again ({soon} within 120 frames)");
                 let [measure, blas, tlas, view, cpu, sync, wait] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
