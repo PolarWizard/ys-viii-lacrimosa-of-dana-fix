@@ -1041,8 +1041,7 @@ impl Masker {
     /// count `presents` takes (`want`) made whole, and those no pass took for
     /// [`KEEP`] frames made a texel.
     fn ensure_mask(&mut self, device: &ID3D11Device, target: (u32, u32), want: [bool; 4], presents: u32) -> Res<()> {
-        let size = target;
-        if let Some(mask) = self.mask.as_mut().filter(|m| m.size == size) {
+        if let Some(mask) = self.mask.as_mut().filter(|m| m.size == target) {
             for g in 0..4 {
                 if want[g] {
                     mask.taken[g] = presents;
@@ -1059,7 +1058,7 @@ impl Masker {
             // All made before any goes, so an error leaves the images and `whole` in step.
             let mut made = Vec::new();
             for k in (0..PARTS.len()).filter(|&k| change[PARTS[k].0]) {
-                match part(&self.device, device, k, !mask.whole[PARTS[k].0], size) {
+                match part(&self.device, device, k, !mask.whole[PARTS[k].0], target) {
                     Ok(new) => made.push((k, new)),
                     Err(e) => {
                         for (_, new) in made {
@@ -1088,7 +1087,7 @@ impl Masker {
         if let Some(old) = self.mask.take() {
             unsafe { old.destroy(&self.device) };
         }
-        let image = Image::new(&self.device, device, size.0, size.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
+        let image = Image::new(&self.device, device, target.0, target.1, DXGI_FORMAT_R32G32_UINT, vk::Format::R32G32_UINT)?;
         let (w, h) = (target.0.div_ceil(TRACE_SCALE), target.1.div_ceil(TRACE_SCALE));
         let traced = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let soft = Image::new(&self.device, device, w, h, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
@@ -1096,7 +1095,7 @@ impl Masker {
         let eyes = Image::new(&self.device, device, w.div_ceil(2), h.div_ceil(2), DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT)?;
         let mut parts = Vec::with_capacity(PARTS.len());
         for k in 0..PARTS.len() {
-            parts.push(part(&self.device, device, k, want[PARTS[k].0], size)?);
+            parts.push(part(&self.device, device, k, want[PARTS[k].0], target)?);
         }
         let parts: [Image; 8] = parts.try_into().map_err(|_| "point mask parts".to_string())?;
         let view = |texture| {
@@ -1118,8 +1117,8 @@ impl Masker {
             fields.ok_or_else(|| "CreateBuffer gave no buffer".to_string())
         };
         let fields = [buffer()?, buffer()?];
-        log(&format!("rt: point light mask {}x{}", size.0, size.1));
-        let mask = Mask { image, soft, srvs, traced, eyes, share, parts, whole: want, taken: [presents; 4], fields, size };
+        log(&format!("rt: point light mask {}x{}", target.0, target.1));
+        let mask = Mask { image, soft, srvs, traced, eyes, share, parts, whole: want, taken: [presents; 4], fields, size: target };
         #[cfg(feature = "autotest")]
         log_mask(&mask);
         self.mask = Some(mask);
@@ -1643,32 +1642,7 @@ unsafe fn ensure_written(
             let leaves = params.info[2] & NO_LEAVES == 0;
             masker.ensure_mask(&device, target, [!alone, !alone && leaves, alone, alone && leaves], presents)?;
             if let Some(mask) = &masker.mask {
-                // The fields hold in cb2[0].w the mask's texels per pixel, and
-                // in cb2[1].yz the offset to the point among them the pixel's
-                // centre falls on and the part of the way to the next texel
-                // it takes: the others' read their texel, a texel per pixel;
-                // the foliage's read bilinear among the four texels round it
-                // (the harness's NEAREST flag: its texel), and hold in
-                // cb2[0].yz the scale and offset that turn its distance off
-                // a texel's surface into the part of the light given back,
-                // which the others' give none.
-                let mut fields = fields;
-                fields[0][3] = 1.0f32.to_bits();
-                let ramp = foliage_ramp.max(1.0e-3);
-                let mut foliage = fields;
-                foliage[0][1] = (1.0 / ramp).to_bits();
-                foliage[0][2] = (-foliage_off / ramp).to_bits();
-                foliage[0][3] = (1.0 / TRACE_SCALE as f32).to_bits();
-                if flags as u32 & NEAREST == 0 {
-                    foliage[1][1] = (-0.5f32).to_bits();
-                    foliage[1][2] = 1.0f32.to_bits();
-                }
-                for (buffer, fields) in mask.fields.iter().zip([fields, foliage]) {
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
-                    std::ptr::write(mapped.pData as *mut [[u32; 4]; MAX_LIGHTS], fields);
-                    context.Unmap(buffer, 0);
-                }
+                write_fields(context, mask, fields, foliage_off, foliage_ramp, flags as u32 & NEAREST != 0)?;
             }
             let casters = if own_surfaces() { casters(presents) } else { Vec::new() };
             w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, alone)?;
@@ -1679,6 +1653,38 @@ unsafe fn ensure_written(
             Ok(true)
         })
     })
+}
+
+/// Writes the lights' `fields` into `mask`'s constant buffers through
+/// `context`, the foliage's with its offset `foliage_off` and ramp
+/// `foliage_ramp`, read at its own texel if `nearest`. The fields hold in
+/// cb2[0].w the mask's texels per pixel, and in cb2[1].yz the offset to the
+/// point among them the pixel's centre falls on and the part of the way to
+/// the next texel it takes: the others' read their texel, a texel per pixel;
+/// the foliage's read bilinear among the four texels round it (the
+/// harness's NEAREST flag: its texel), and hold in cb2[0].yz the scale and
+/// offset that turn its distance off a texel's surface into the part of the
+/// light given back, which the others' give none.
+unsafe fn write_fields(context: &ID3D11DeviceContext1, mask: &Mask, mut fields: [[u32; 4]; MAX_LIGHTS], foliage_off: f32, foliage_ramp: f32, nearest: bool) -> Res<()> {
+    fields[0][3] = 1.0f32.to_bits();
+    let ramp = foliage_ramp.max(1.0e-3);
+    let mut foliage = fields;
+    foliage[0][1] = (1.0 / ramp).to_bits();
+    foliage[0][2] = (-foliage_off / ramp).to_bits();
+    foliage[0][3] = (1.0 / TRACE_SCALE as f32).to_bits();
+    if !nearest {
+        foliage[1][1] = (-0.5f32).to_bits();
+        foliage[1][2] = 1.0f32.to_bits();
+    }
+    for (buffer, fields) in mask.fields.iter().zip([fields, foliage]) {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            std::ptr::write(mapped.pData as *mut [[u32; 4]; MAX_LIGHTS], fields);
+            context.Unmap(buffer, 0);
+        }
+    }
+    Ok(())
 }
 
 /// In builds with developer keys, Numpad 3 steps through the keyed modes.
