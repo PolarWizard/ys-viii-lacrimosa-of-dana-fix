@@ -52,7 +52,10 @@
 //!   the characters), its vertex colour, its texture coordinates' fraction;
 //!   `viewshow 4`: its colour from the colour table before any light (grey
 //!   no copy or no table, magenta no entry for its texture, blue the back
-//!   of a face the game culls).
+//!   of a face the game culls); `viewshow 5`: what shades it (green the
+//!   plain family, red the three-material ones, plus blue where its
+//!   texture coordinates scroll, at half without the shadow map's term,
+//!   black no family).
 //! - `lights <show> [name]`: the point lights per pixel, from the frame's
 //!   upload list against the traced scene, while anything traces:
 //!   `show` 0 paints nothing, 1 the lights in range, 2 those facing, 3
@@ -100,8 +103,9 @@
 //!   keeps the default. `nogroups 0|1`: 1 leaves the group objects' draws
 //!   out of the scene.
 //! - `waterleaves 0|1`: whether the reflections' rays test the leaves.
-//!   `hitshade 0|1`: whether the static meshes' vertices are kept for the
-//!   reflections' hits; send it before the first warp.
+//!   `hitshade 0|1`: whether the static meshes' vertices, colours and
+//!   materials are kept for the reflections' hits; send it before the
+//!   first warp.
 //! - `nokept 1|0`: 1 leaves the instances the game did not draw this frame
 //!   out of the traced scene. `late`: logs the next frame's static draws
 //!   that only the late passes recorded.
