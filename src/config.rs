@@ -116,8 +116,9 @@ pub struct RayTracingConfig {
     /// whatever its Ambient Occlusion option.
     pub ambient_occlusion: bool,
     /// Traced sun shadows in place of the game's shadow map on the static
-    /// scenery the traced scene holds; instanced, two-sided, see-through and
-    /// cut-out draws keep the shadow map.
+    /// scenery the traced scene holds and on the characters the shadow pass
+    /// draws; instanced, two-sided, see-through and cut-out draws keep the
+    /// shadow map.
     pub sun_shadows: bool,
     /// Traced reflections of the scene on water.
     pub water_reflections: bool,
