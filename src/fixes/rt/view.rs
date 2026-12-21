@@ -708,7 +708,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             {
                 tracer.kept.clear();
                 tracer.skins.release();
-                shadow::release_characters();
+                point::release_characters();
                 let dead = tracer.dead.len();
                 tracer.evict_freed();
                 tracer.dead_untraced |= tracer.dead.len() > dead;

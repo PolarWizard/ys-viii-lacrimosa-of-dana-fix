@@ -28,7 +28,7 @@ use windows::core::Interface;
 
 use super::super::gpu::{self, Res, bytes_of, compute_pipeline, err, wait};
 use super::super::{INTEROP, Interop};
-use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
+use super::capture::{MeshKey, SKINNED_FAMILIES, STATIC_FAMILIES, bound_shader, copy_mapped, instance_stream, shader_name};
 use super::math::multiply;
 use super::tracer::Image;
 use super::TRACER;
@@ -594,41 +594,6 @@ struct Slot {
     in_flight: bool,
 }
 
-thread_local! {
-    /// The shadow pass's skinned draws, for the point lights' passes of the
-    /// frame whose Present count they hold.
-    static CASTERS: ManuallyDrop<RefCell<(u32, Vec<Draw>)>> = const { ManuallyDrop::new(RefCell::new((0, Vec::new()))) };
-}
-
-/// Keeps `draw`, a skinned draw of renderer `r`'s shadow pass, for the point
-/// lights' passes of its frame, which trace the sun too.
-pub(super) fn cast(r: usize, draw: Draw) {
-    let presents = unsafe { read::<u32>(r + PRESENTS) };
-    CASTERS.with(|c| {
-        let (at, draws) = &mut *c.borrow_mut();
-        if *at != presents {
-            draws.clear();
-            *at = presents;
-        }
-        draws.push(draw);
-    });
-}
-
-/// The shadow pass's skinned draws of the frame of Present count
-/// `presents`.
-pub(super) fn casters(presents: u32) -> Vec<Draw> {
-    CASTERS.with(|c| {
-        let (at, draws) = &*c.borrow();
-        if *at == presents { draws.clone() } else { Vec::new() }
-    })
-}
-
-/// While nothing is traced or the traced shadows are off, lets go of the
-/// shadow pass's draws, which hold the game's buffers.
-pub(super) fn release_characters() {
-    CASTERS.with(|c| c.borrow_mut().1.clear());
-}
-
 // The swap state belongs to the main thread, which replays the commands. It
 // is never dropped: at exit the D3D11 objects may outlive DXVK's device.
 thread_local! {
@@ -1119,8 +1084,7 @@ fn poll_key() -> bool {
 
 /// Called at the HBAO+ command of `renderer`, once the main pass is drawn:
 /// polls the developer key, publishes the tallies and lets the next frame
-/// write its mask; with the sun shadows and the point lights both off, lets
-/// go of the characters, which the point lights' late passes trace too.
+/// write its mask.
 pub fn after_main_pass(renderer: usize) {
     #[cfg(feature = "dev-keys")]
     let switched = poll_key();
@@ -1158,9 +1122,6 @@ pub fn after_main_pass(renderer: usize) {
         // The camera stays: the late passes read the mask the main pass encoded for their frame.
         w.target = None;
     });
-    if !on() && !super::point::on() {
-        release_characters();
-    }
 }
 
 /// Hooks the game's draw command around its draw call, where the shadow input

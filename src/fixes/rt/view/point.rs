@@ -818,6 +818,39 @@ thread_local! {
     static SHADERS: ManuallyDrop<RefCell<HashMap<i32, Seen>>> = ManuallyDrop::new(RefCell::new(HashMap::new()));
     /// The game's pixel shader and t8 view, put back after the draw.
     static PENDING: ManuallyDrop<RefCell<Option<Bound>>> = const { ManuallyDrop::new(RefCell::new(None)) };
+    /// The shadow pass's skinned draws, for the passes of the frame whose
+    /// Present count they hold.
+    static CASTERS: ManuallyDrop<RefCell<(u32, Vec<Draw>)>> = const { ManuallyDrop::new(RefCell::new((0, Vec::new()))) };
+}
+
+/// Keeps `draw`, a skinned draw of renderer `r`'s shadow pass, for the
+/// passes of its frame, which trace the characters for the point lights and
+/// the sun.
+pub(super) fn cast(r: usize, draw: Draw) {
+    let presents = unsafe { read::<u32>(r + PRESENTS) };
+    CASTERS.with(|c| {
+        let (at, draws) = &mut *c.borrow_mut();
+        if *at != presents {
+            draws.clear();
+            *at = presents;
+        }
+        draws.push(draw);
+    });
+}
+
+/// The shadow pass's skinned draws of the frame of Present count
+/// `presents`.
+fn casters(presents: u32) -> Vec<Draw> {
+    CASTERS.with(|c| {
+        let (at, draws) = &*c.borrow();
+        if *at == presents { draws.clone() } else { Vec::new() }
+    })
+}
+
+/// While nothing is traced or the pass is off, lets go of the shadow pass's
+/// draws, which hold the game's buffers.
+pub(super) fn release_characters() {
+    CASTERS.with(|c| c.borrow_mut().1.clear());
 }
 
 /// The characters as a slot's pass traces them: the shadow pass's skinned
@@ -1636,7 +1669,7 @@ unsafe fn ensure_written(
                     context.Unmap(buffer, 0);
                 }
             }
-            let casters = if own_surfaces() { super::shadow::casters(presents) } else { Vec::new() };
+            let casters = if own_surfaces() { casters(presents) } else { Vec::new() };
             w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, alone)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
@@ -1724,10 +1757,12 @@ pub fn after_main_pass(renderer: usize) {
         // The camera stays: the late passes read the mask the main pass traced for their frame.
         w.target = None;
     });
-    // Off, the characters the last passes traced would hold the game's
-    // buffers: let go of them once those passes are done. The mask's images
-    // go then too, once the sun's passes, which read them, are done as well.
+    // Off, the shadow pass's draws and the characters the last passes traced
+    // would hold the game's buffers: let go of the draws now and of the
+    // characters once those passes are done. The mask's images go then too,
+    // once the sun's passes, which read them, are done as well.
     if !on() {
+        release_characters();
         MASKER.with(|m| {
             let Ok(mut m) = m.try_borrow_mut() else { return };
             let Some(masker) = m.as_mut() else { return };
