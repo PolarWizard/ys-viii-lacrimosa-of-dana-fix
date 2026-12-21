@@ -251,12 +251,12 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
 use windows::core::Interface;
 
-use super::super::gpu::{self, Buffer, Res, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::{INTEROP, Interop};
 use super::TRACER;
 use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
-use super::shadow::Posed;
 use super::math::{invert, multiply};
+use super::skin::{self, Skins};
 use super::tracer::{Image, Surface};
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 
@@ -779,6 +779,43 @@ thread_local! {
     static SHADERS: ManuallyDrop<RefCell<HashMap<i32, Seen>>> = ManuallyDrop::new(RefCell::new(HashMap::new()));
     /// The game's pixel shader and t8 view, put back after the draw.
     static PENDING: ManuallyDrop<RefCell<Option<Bound>>> = const { ManuallyDrop::new(RefCell::new(None)) };
+}
+
+/// The characters as a slot's pass traces them: the shadow pass's skinned
+/// draws, skinned into a bottom level of their own, and a top level holding
+/// it, built from the instance in `instance`. They are rebuilt once the
+/// slot's pass that binds them is done.
+struct Posed {
+    skins: Skins,
+    tlas: TopLevel,
+    instance: Buffer,
+}
+
+impl Posed {
+    fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties) -> Res<Self> {
+        let skins = Skins::new(d, "shadow pass")?;
+        let tlas = TopLevel::new(d, accel, memory, 1, "create the characters' top level")?;
+        let instance = Buffer::new(d, memory, 64, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        Ok(Posed { skins, tlas, instance })
+    }
+
+    /// Lays out `casters`, seen with `view`, for the slot's next pass: the
+    /// device address of their groups, 0 without any.
+    fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
+        // Only the slot's own pass traces them, and the caller waited for it.
+        let Some(address) = self.skins.prepare(d, accel, memory, casters, view, &|| Ok(()))? else { return Ok(0) };
+        unsafe { (self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR).write(skin::instance(address)) };
+        Ok(self.skins.groups())
+    }
+
+    /// Frees them; the GPU must be done with them.
+    unsafe fn destroy(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
+        unsafe {
+            self.skins.destroy(d, accel);
+            self.tlas.destroy(d, accel);
+            self.instance.destroy(d);
+        }
+    }
 }
 
 impl Masker {
