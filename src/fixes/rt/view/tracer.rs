@@ -23,11 +23,11 @@ use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 use super::super::gpu::{self, Buffer, Plain, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent};
-use super::capture::{CASTERS, Draw, GROUPS, Instance, MeshKey};
+use super::capture::{CASTERS, Draw, GROUPS, Instance, LEAFY_STRIDE, MeshKey};
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
-use super::{MAP_CHANGED, Pass, cutout, shadow, skin, water};
+use super::{MAP_CHANGED, Pass, cutout, hits_shaded, shadow, skin, water};
 use crate::utils::{lock, log, log_error, log_warn, read};
 
 const VIEW_SHADER: &[u8] = include_bytes!("../shaders/view.spv");
@@ -112,10 +112,10 @@ pub(super) fn settle_tracing(d: &ash::Device) -> Res<()> {
 }
 
 pub(super) struct Mesh {
-    /// Its static and water instances' custom index, which the debug view
-    /// reads as a tint: how many meshes the cache held when this one
-    /// entered it, so two meshes can share one once others were evicted.
-    /// Below [`SKINNED_INDEX`], the bit that tells the skinned
+    /// Its water instances' custom index, and the test harness's name for
+    /// it: how many meshes the cache held when this one entered it, so two
+    /// meshes can share one once others were evicted. Below
+    /// [`SKINNED_INDEX`], the bit that tells the skinned
     /// instance's hits.
     pub(super) index: u32,
     structure: vk::AccelerationStructureKHR,
@@ -129,30 +129,73 @@ pub(super) struct Mesh {
     /// Its vertex and index buffers, held so their addresses, the cache's
     /// key, cannot pass to new buffers while the mesh is cached.
     buffers: [ID3D11Buffer; 2],
-    /// Once drawn as a leaf: the block of [`Tracer::leaf_blocks`] and the
-    /// range of it that hold a copy of its vertices and indices, and their
-    /// device addresses.
-    pub(super) leaf: Option<(usize, Range<u64>, vk::DeviceAddress, vk::DeviceAddress)>,
+    /// Its vertices and indices, kept in device memory once it is drawn
+    /// as a leaf or while a pass reads the surface at its rays' hits: the
+    /// block of [`Tracer::leaf_blocks`] and the range of it that hold the
+    /// copy, and their device addresses.
+    pub(super) copy: Option<(usize, Range<u64>, vk::DeviceAddress, vk::DeviceAddress)>,
 }
 
-/// What a ray reads at a leaf instance, whose custom index is its record's
-/// place in the scene's records: the device addresses of the mesh's vertices
-/// and indices and of its texture's alpha, the alpha grid's width and
-/// height, and whether the game culls the leaf's back faces. `Leaf` in
-/// `leaf.glsl` holds the same layout.
+/// What a ray reads at a static or leaf instance, whose custom index is its
+/// record's place in the scene's records. `Leaf` in `leaf.glsl` holds the
+/// same layout.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct LeafRecord {
+pub(super) struct Record {
+    /// The device addresses of the mesh's kept vertices and indices; 0
+    /// where the mesh has no copy.
     pub(super) vertices: vk::DeviceAddress,
     indices: vk::DeviceAddress,
+    /// A leaf's texture's alpha, and the alpha grid's width and height;
+    /// 0 for a static mesh.
     alpha: vk::DeviceAddress,
     size: [u16; 2],
+    /// Whether the game culls the draw's back faces.
     one_sided: u32,
+    /// The surface's colour textures, the first and the second layer's, as
+    /// places in a table of them; 0xffff is none.
+    colours: [u16; 2],
+    /// The draw's tint, four bytes of 0 to 1.
+    tint: u32,
+    /// Bytes 0 to 2: the colour its shadows keep, 0 to 1 each. Byte 3:
+    /// what shades it, 0 for nothing.
+    shade: u32,
+    /// Bits 0 to 15: the exponent of the light's falloff across the
+    /// surface, times 256. Bits 16 to 23: how the colour textures repeat.
+    bits: u32,
+    /// What the draw adds to the vertices' second colour or to their
+    /// texture coordinates.
+    add: [f32; 4],
 }
 
-// SAFETY: the fields fill its 32 bytes.
-unsafe impl Plain for LeafRecord {}
-const _: () = assert!(size_of::<LeafRecord>() == 32);
+// SAFETY: the fields fill its 64 bytes.
+unsafe impl Plain for Record {}
+
+impl Record {
+    /// The record of a static mesh with its kept `vertices` and `indices`,
+    /// 0 for none: no textures, a white tint and shadow colour, nothing
+    /// that shades it, the exponent 2, nothing added.
+    fn solid(vertices: vk::DeviceAddress, indices: vk::DeviceAddress, one_sided: bool) -> Self {
+        Self {
+            vertices,
+            indices,
+            alpha: 0,
+            size: [0; 2],
+            one_sided: u32::from(one_sided),
+            colours: [0xffff; 2],
+            tint: 0xffff_ffff,
+            shade: 0x00ff_ffff,
+            bits: 0x200,
+            add: [0.0; 4],
+        }
+    }
+
+    /// The record of a leaf whose texture's alpha is the grid at `alpha`,
+    /// of `size` points.
+    fn leaf(vertices: vk::DeviceAddress, indices: vk::DeviceAddress, one_sided: bool, alpha: vk::DeviceAddress, size: [u16; 2]) -> Self {
+        Self { alpha, size, ..Self::solid(vertices, indices, one_sided) }
+    }
+}
 
 /// The number after the first `key` in a shader's source, hexadecimal after
 /// `0x` and else decimal, so a constant both sides hold is compared when
@@ -193,7 +236,9 @@ pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
 // view's push constants; and the 64-byte instances the instance buffers are
 // sized by. They hold the instance masks and the skinned index bit under their own names.
 const _: () = {
-    assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24 && offset_of!(LeafRecord, one_sided) == 28);
+    assert!(size_of::<Record>() == 64 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
+    assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
+    assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48);
     assert!(offset_of!(Params, records) == 64 && size_of::<Params>() == 72);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
     let common = include_str!("../shaders/common.glsl");
@@ -406,16 +451,18 @@ pub(super) struct Tracer {
     /// How many camera cuts the traced frames have seen.
     pub(super) cuts: u32,
     blocks: Vec<Block>,
-    /// The blocks of the leaves' vertices and indices.
+    /// The blocks of the meshes' kept vertices and indices.
     leaf_blocks: Vec<Block>,
     /// When the GPU last refused the memory for a mesh seen for the first
     /// time. Such a mesh is left out of the scene and built at a later
     /// draw; none is tried for a second after a refusal, as each try
     /// allocates the frame's whole build input first.
     starved: Option<Instant>,
-    /// The scene's leaf records, in device memory, and what it holds.
+    /// The scene's records, in device memory, what it holds, and per
+    /// record its mesh's [`Mesh::index`].
     pub(super) records: Buffer,
-    pub(super) recorded: Vec<LeafRecord>,
+    pub(super) recorded: Vec<Record>,
+    pub(super) placed_meshes: Vec<u32>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
     /// after its wait for the last one: work submitted before that frame's
@@ -457,7 +504,7 @@ pub(super) struct Tracer {
 struct Params {
     /// The projection's inverse, worked out in f64.
     unproject: [f32; 16],
-    /// The leaf records' device address.
+    /// The device address of the scene's records.
     records: [u32; 2],
 }
 
@@ -504,11 +551,13 @@ struct Targets {
     lent: Vec<Lent>,
 }
 
-/// The instances a frame wrote into the instance buffer: how many, and the
-/// leaf records the leaves' custom indices count into.
+/// The instances a frame wrote into the instance buffer: how many, the
+/// records their custom indices count into, and each record's mesh's
+/// [`Mesh::index`].
 struct Placed {
     count: u32,
-    records: Vec<LeafRecord>,
+    records: Vec<Record>,
+    meshes: Vec<u32>,
 }
 
 impl Tracer {
@@ -591,7 +640,7 @@ impl Tracer {
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
         let cutouts = cutout::Cutouts::new(d, &memory)?;
         let record_usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
-        let records = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * size_of::<LeafRecord>() as u64, record_usage, false)?;
+        let records = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * size_of::<Record>() as u64, record_usage, false)?;
         let timing = Timing::new(&instance, d, vk_.physical_device, vk_.queue_family);
         let skins = skin::Skins::new(d, "main pass")?;
         Ok(Tracer {
@@ -610,6 +659,7 @@ impl Tracer {
             starved: None,
             records,
             recorded: Vec::new(),
+            placed_meshes: Vec::new(),
             dead: Vec::new(),
             dead_untraced: false,
             tlas,
@@ -698,10 +748,12 @@ impl Tracer {
                     bounds[axis + 3] = bounds[axis + 3].max(p[axis]);
                 }
             }
+            #[cfg(feature = "autotest")]
+            let leaf = self.kept.iter().any(|((k, _), (d, ..))| *k == key && d.leaf.is_some());
             if let Some(mesh) = self.meshes.get_mut(&key).filter(|_| vertices > 0) {
                 mesh.bounds = Some(bounds);
                 #[cfg(feature = "autotest")]
-                if mesh.leaf.is_some() {
+                if leaf {
                     log(&format!("rt: a mesh of {} triangles is traced as a leaf, its vertices within {bounds:?}", key.2 / 3));
                 }
             }
@@ -782,7 +834,7 @@ impl Tracer {
         self.meshes.retain(|_, mesh| {
             let held = mesh.buffers.iter().all(|b| unsafe { references(b) } > ours[&(b.as_raw() as usize)]);
             if !held {
-                dead.push((mesh.structure, mesh.block, mesh.range.clone(), mesh.leaf.as_ref().map(|leaf| (leaf.0, leaf.1.clone()))));
+                dead.push((mesh.structure, mesh.block, mesh.range.clone(), mesh.copy.as_ref().map(|copy| (copy.0, copy.1.clone()))));
             }
             held
         });
@@ -906,7 +958,7 @@ impl Tracer {
         let water_draws = water::to_build();
         let starved = self.starved.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
         let staged = self.stage_meshes(&draws, &water_draws, starved);
-        let leaf_copies = self.stage_leaves(&draws, starved);
+        let leaf_copies = self.stage_copies(&draws, starved);
         match &camera.view {
             Some(view) => self.keep(camera.frame, draws, view, &camera.projection),
             None => self.kept.clear(),
@@ -931,6 +983,7 @@ impl Tracer {
         self.temp.extend(staged.scratch);
         self.pending = staged.pending;
         self.recorded = placed.records;
+        self.placed_meshes = placed.meshes;
         Ok(())
     }
 
@@ -1112,22 +1165,26 @@ impl Tracer {
         }
         for f in &fresh {
             let index = self.meshes.len() as u32;
-            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, range: f.range.clone(), address: f.address, bounds: None, buffers: f.buffers.clone(), leaf: None });
+            self.meshes.insert(f.key, Mesh { index, structure: f.structure, block: f.block, range: f.range.clone(), address: f.address, bounds: None, buffers: f.buffers.clone(), copy: None });
         }
         MeshBuild { fresh, input, scratch, pending }
     }
 
-    /// Gives each mesh of `draws` first drawn as a leaf its place in the leaf
-    /// blocks, and returns the copies that fill it: from, to and the bytes.
-    fn stage_leaves(&mut self, draws: &[Draw], starved: bool) -> Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> {
+    /// Gives each mesh of `draws` first drawn as a leaf, or with the
+    /// 88-byte vertex while a pass reads the surface at its rays' hits, its
+    /// place in the leaf blocks, and returns the copies that fill it: from,
+    /// to and the bytes.
+    fn stage_copies(&mut self, draws: &[Draw], starved: bool) -> Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> {
         let d = self.device.clone();
-        // A mesh first drawn as a leaf: its vertices and indices are copied
-        // from DXVK's buffers into device memory, where they stay for the
-        // rays to read the texture coordinates of the triangles they cross.
+        // Its vertices and indices are copied from DXVK's buffers into
+        // device memory, where they stay for the rays to read the texture
+        // coordinates of the triangles they cross. A static mesh with
+        // another vertex gets none: where its fields lie is not known.
         // shortcut: the whole 88-byte vertices, three cache lines per triangle read; copy the coordinates and alpha alone if the trace's time needs it.
         let mut leaf_copies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> = Vec::new();
-        for draw in draws.iter().filter(|d| d.leaf.is_some() && !starved) {
-            let Some(mesh) = self.meshes.get_mut(&draw.key()).filter(|m| m.leaf.is_none()) else { continue };
+        let shaded = hits_shaded();
+        for draw in draws.iter().filter(|d| (d.leaf.is_some() || shaded && d.stride == LEAFY_STRIDE) && !starved) {
+            let Some(mesh) = self.meshes.get_mut(&draw.key()).filter(|m| m.copy.is_none()) else { continue };
             let (Some((vb, vb_offset)), Some((ib, ib_offset))) = (unsafe { vulkan_buffer(&draw.vb) }, unsafe { vulkan_buffer(&draw.ib) }) else {
                 continue;
             };
@@ -1137,7 +1194,7 @@ impl Tracer {
             let ib_at = vb_size.next_multiple_of(4);
             let ib_size = u64::from(draw.indices) * 4;
             let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
-            // Without its copy the leaf is left out, and tried again at a later draw.
+            // Without its copy a leaf is left out, and tried again at a later draw.
             let Ok((block, range)) = room(&mut self.leaf_blocks, &d, &self.memory, ib_at + ib_size, usage, 16 << 20).map_err(|e| log_starved(&e)) else {
                 self.starved = Some(Instant::now());
                 continue;
@@ -1145,7 +1202,7 @@ impl Tracer {
             let (to, offset) = (&self.leaf_blocks[block].buffer, range.start);
             leaf_copies.push((vb, to.buffer, vk::BufferCopy { src_offset: vb_offset, dst_offset: offset, size: vb_size }));
             leaf_copies.push((ib, to.buffer, vk::BufferCopy { src_offset: ib_offset, dst_offset: offset + ib_at, size: ib_size }));
-            mesh.leaf = Some((block, range, to.address + offset, to.address + offset + ib_at));
+            mesh.copy = Some((block, range, to.address + offset, to.address + offset + ib_at));
         }
         leaf_copies
     }
@@ -1191,7 +1248,8 @@ impl Tracer {
         #[cfg(feature = "autotest")]
         let mut kept = 0u32;
         let wide_view = camera.view.map(|v| v.map(f64::from)).unwrap_or_default();
-        let mut records: Vec<LeafRecord> = Vec::new();
+        let mut records: Vec<Record> = Vec::new();
+        let mut meshes: Vec<u32> = Vec::new();
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
@@ -1199,23 +1257,29 @@ impl Tracer {
             #[cfg(not(feature = "autotest"))]
             let _ = last;
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
-            if count == MAX_INSTANCES {
+            if count == MAX_INSTANCES || records.len() == MAX_INSTANCES as usize {
                 break;
             }
             // A leaf's triangles are candidates the ray's shader tests by
             // the texture's alpha; rays that test nothing leave its mask bit out.
             let facing = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE;
-            let (index, mask, flags) = match (&draw.leaf, mesh.leaf.clone()) {
-                (None, _) => (mesh.index, STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty()),
+            let (index, mask, flags) = match (&draw.leaf, mesh.copy.clone()) {
+                // Without a copy it still blocks rays: its record names no vertices.
+                (None, copy) => {
+                    let (vertices, indices) = copy.map_or((0, 0), |c| (c.2, c.3));
+                    records.push(Record::solid(vertices, indices, !draw.two_sided));
+                    (records.len() as u32 - 1, STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty())
+                }
                 (Some(leaf), Some((_, _, vertices, indices))) => {
                     // Its alpha entry went to another texture: it waits for its next draw.
                     let Some(alpha) = self.cutouts.alpha(leaf) else { continue };
-                    records.push(LeafRecord { vertices, indices, alpha, size: leaf.size, one_sided: u32::from(!draw.two_sided) });
+                    records.push(Record::leaf(vertices, indices, !draw.two_sided, alpha, leaf.size));
                     (records.len() as u32 - 1, LEAF_MASK, facing | vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE)
                 }
                 // Its vertices could not be copied.
                 (Some(_), None) => continue,
             };
+            meshes.push(mesh.index);
             #[cfg(feature = "autotest")]
             if *last != camera.frame {
                 if TEST_NO_KEPT.load(Relaxed) {
@@ -1226,7 +1290,7 @@ impl Tracer {
             // The shadow map takes the group objects whatever the caster mask.
             let casts = draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
             let mask = if casts { mask | mask << SUN_SHIFT } else { mask };
-            // A group object's instances share its leaf record.
+            // A group object's instances share its record.
             let single = [std::array::from_fn(|i| draw.matrices[i])];
             for world in draw.group.as_deref().unwrap_or(&single) {
                 let w = multiply(&world.map(f64::from), &wide_view);
@@ -1282,7 +1346,7 @@ impl Tracer {
             }
             LAST_LEAVES.store(records.len() as u32, Relaxed);
         }
-        Ok(Placed { count, records })
+        Ok(Placed { count, records, meshes })
     }
 
     /// Points the descriptor set at the scene and the image written.
@@ -1303,7 +1367,7 @@ impl Tracer {
     }
 
     /// Records the frame's commands: the new meshes' copies and builds, the
-    /// leaves' copies and records, the top level's build over `placed`, and
+    /// meshes' kept copies and the records, the top level's build over `placed`, and
     /// `work`'s pass into the target.
     fn record(
         &mut self,
@@ -1370,7 +1434,7 @@ impl Tracer {
         }
         self.skins.record(&d, &accel, cmd, &barrier);
         stamp(timing::BLAS);
-        // The leaves' vertices and the scene's leaf records, after the passes
+        // The kept vertices and the scene's records, after the passes
         // that trace the last scene and read the last records; the top
         // level's barriers let the passes after it read these.
         let rerecord = *records != self.recorded;

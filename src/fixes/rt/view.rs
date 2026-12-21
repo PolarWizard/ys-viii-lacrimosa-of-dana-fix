@@ -186,6 +186,13 @@ fn tracing() -> bool {
     VIEW.on() || water::reflecting() || point::on()
 }
 
+/// Whether a pass reads the surface at its rays' hits: the debug view, and
+/// the water where it shades its reflections' hits. Only then are the
+/// static meshes' vertices kept.
+fn hits_shaded() -> bool {
+    VIEW.on() || water::shades_hits()
+}
+
 /// Makes the `[ray_tracing]` switches, not the game's Ambient Occlusion
 /// option or the area's occlusion strength, decide whether the traced passes
 /// run. While any of them traces, the HBAO+ command they run from is
@@ -628,7 +635,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 /// draw reads, so an instance's box in the scene is where its triangles are
 /// drawn. A group draw of `45` then becomes one instance per record whose
 /// alpha is at least a half, each the record's placement times the draw's
-/// world matrix, all sharing the draw's mesh, bottom level and leaf record; at
+/// world matrix, all sharing the draw's mesh, bottom level and record; at
 /// most 4096 a frame, in the room the other instances leave, the nearest the
 /// eye first. Group draws are captured only while the game draws grass into
 /// its shadow map ([`grass_shadows::casting`]), and `45r`'s never, as the game

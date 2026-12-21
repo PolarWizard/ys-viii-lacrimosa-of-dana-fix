@@ -98,8 +98,9 @@ layout(push_constant) uniform Params {
     // is backdropB / (depth - backdropQ); 0 when no backdrop sea is placed.
     float backdropQ;
     float backdropB;
-    // The device address of the scene's leaf records, one per leaf instance
-    // at its custom index; zero keeps the leaves out of the reflected rays.
+    // The device address of the scene's records, one per static or leaf
+    // instance at its custom index; zero keeps the leaves out of the
+    // reflected rays.
     uvec2 records;
 };
 

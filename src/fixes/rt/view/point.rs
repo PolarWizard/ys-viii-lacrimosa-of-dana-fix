@@ -1941,9 +1941,9 @@ fn log_taken(r: usize, taken: &Taken) {
 fn placed(t: &super::tracer::Tracer, custom: u32, leaf: bool) -> Option<(MeshKey, &super::capture::Draw, [f64; 3], [f64; 3])> {
     let (key, mesh) = if leaf {
         let vertices = t.recorded.get(custom as usize).map(|record| record.vertices);
-        t.meshes.iter().find(|(_, m)| vertices.is_some() && m.leaf.as_ref().map(|l| l.2) == vertices)
+        t.meshes.iter().find(|(_, m)| vertices.is_some() && m.copy.as_ref().map(|l| l.2) == vertices)
     } else {
-        t.meshes.iter().find(|(_, m)| m.index == custom)
+        t.meshes.iter().find(|(_, m)| t.placed_meshes.get(custom as usize) == Some(&m.index))
     }?;
     let draw = t.kept.iter().find(|((k, _), _)| k == key).map(|(_, (draw, _, _))| draw)?;
     let b = mesh.bounds?;

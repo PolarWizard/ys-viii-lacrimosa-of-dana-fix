@@ -147,6 +147,14 @@ pub(super) fn reflecting() -> bool {
     REFLECT.load(Relaxed)
 }
 
+/// Whether the reflections' hits are shaded from the surface they meet, not
+/// only from the screen's pixels: off, but for the test harness.
+pub static SHADE_HITS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn shades_hits() -> bool {
+    reflecting() && SHADE_HITS.load(Relaxed)
+}
+
 /// The colour and depth textures `context` draws into, its colour target
 /// being `colour`.
 unsafe fn targets(context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) -> (Option<ID3D11Texture2D>, Option<ID3D11Texture2D>) {
@@ -716,7 +724,7 @@ pub(super) struct Params {
     /// into view-space z; 0 when no backdrop sea is placed.
     backdrop: [f32; 2],
     unused: u32,
-    /// The device address of the scene's leaf records, at a multiple of 8
+    /// The device address of the scene's records, at a multiple of 8
     /// bytes as the shader's `uvec2` is; 0 keeps the leaves out of the
     /// reflected rays.
     records: [u32; 2],

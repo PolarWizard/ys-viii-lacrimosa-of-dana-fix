@@ -18,7 +18,7 @@ layout(push_constant) uniform Params {
     // The inverse of the game's projection, row-vector, which GLSL's
     // column-major mat4 reads as its transpose, so view = unproject * clip.
     mat4 unproject;
-    // The device address of the scene's leaf records.
+    // The device address of the scene's records.
     uvec2 records;
 };
 

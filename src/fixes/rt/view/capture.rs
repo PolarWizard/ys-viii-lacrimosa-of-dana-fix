@@ -40,7 +40,7 @@ const GROUP_RECORD: usize = 0x34;
 const _: () = assert!(GROUP_RECORD == 13 * size_of::<f32>(), "group_worlds reads a record as 13 floats");
 /// The vertex these families draw with: the colour's alpha at byte 43 and the
 /// texture coordinates, two floats, at byte 48.
-const LEAFY_STRIDE: u32 = 88;
+pub(super) const LEAFY_STRIDE: u32 = 88;
 /// Vertex shader families whose vertices bones move, by the palette in cb1.
 pub(super) const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
 
