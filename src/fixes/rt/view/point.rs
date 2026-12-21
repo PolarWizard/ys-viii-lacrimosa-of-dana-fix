@@ -480,7 +480,11 @@ fn tune() -> [f32; 12] {
 /// game's). Numpad 3 steps through off, fills left out and the blocked
 /// light; the others are the harness's.
 const OFF: u8 = 0;
-const KEYED: [u8; 3] = [OFF, 2, 3];
+const TRACED: u8 = 1;
+const FILLS_UNTRACED: u8 = 2;
+const BLOCKED_VIEW: u8 = 3;
+#[cfg(feature = "dev-keys")]
+const KEYED: [u8; 3] = [OFF, FILLS_UNTRACED, BLOCKED_VIEW];
 const NAMES: [&str; 5] = ["off", "traced", "traced, fills untraced", "only the light the trace takes away", "every light whole"];
 
 /// The mode, the config's, switched with Numpad 3 and by the harness.
@@ -489,7 +493,7 @@ pub static MODE: AtomicU8 = AtomicU8::new(OFF);
 /// Sets the mode from the config's switch: traced with the fills left out,
 /// or off.
 pub(super) fn switch_on(points: bool) {
-    MODE.store(if points { KEYED[1] } else { OFF }, Relaxed);
+    MODE.store(if points { FILLS_UNTRACED } else { OFF }, Relaxed);
 }
 
 /// Whether the light mask is traced, for the point lights or the sun, so
@@ -1406,9 +1410,9 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             return Ok(());
         };
         let m: [f32; 48] = std::array::from_fn(|i| f32::from_le_bytes(vs[i * 4..i * 4 + 4].try_into().unwrap()));
-        // Each light of a draw takes a slot as `slots()` gives them: in mode 1, or under FILL_RADIUS.
+        // Each light of a draw that `takes_slot` takes one as `slots()` gives them.
         let mode = MODE.load(Relaxed);
-        if mode != 3 && tune()[5] as u32 & PATCH_ALL == 0 && !list.as_chunks::<32>().0.iter().any(|l| mode == 1 || f32::from_le_bytes(l[12..16].try_into().unwrap()) < FILL_RADIUS) {
+        if mode != BLOCKED_VIEW && tune()[5] as u32 & PATCH_ALL == 0 && !list.as_chunks::<32>().0.iter().any(|l| takes_slot(mode, f32::from_le_bytes(l[12..16].try_into().unwrap()))) {
             if let Some(inputs) = inputs {
                 ensure_written(context, colour, &m, presents, None, true, Some(inputs))?;
             }
@@ -1483,6 +1487,12 @@ fn transform(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
     std::array::from_fn(|j| (0..3).map(|i| p[i] * m[i * 4 + j]).sum::<f64>() + m[12 + j])
 }
 
+/// Whether a light of radius `radius` may take a slot in `mode`: in every
+/// mode but traced, only one under `FILL_RADIUS`.
+fn takes_slot(mode: u8, radius: f32) -> bool {
+    mode == TRACED || radius < FILL_RADIUS
+}
+
 /// The slot of each light of `list` (eight floats each, in view space) in
 /// `mode`, and each light's field as the patched shaders read it from cb2:
 /// the word (bit 5) and the shift (bits 0-4) of its four bits. The lights
@@ -1494,7 +1504,7 @@ fn slots(list: &[[f32; 8]], mode: u8, sun: bool) -> ([u32; MAX_LIGHTS], [[u32; 4
     let mut order: Vec<(f32, usize)> = list
         .iter()
         .enumerate()
-        .filter(|(_, l)| mode == 1 || l[3] < FILL_RADIUS)
+        .filter(|(_, l)| takes_slot(mode, l[3]))
         .map(|(i, l)| (((l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt() - l[3]).max(0.0), i))
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1613,7 +1623,7 @@ unsafe fn ensure_written(
             }
             let [size, soft, reach, turned, least, flags, foliage_off, foliage_ramp, floor, refine, grid, leaf_reach] = tune();
             // The leaves' own surfaces serve only a point light in a slot, or mode 3's view of slot 15.
-            let leafy = own_surfaces() && mode != OFF && (slotted || mode == 3 || flags as u32 & LEAVES != 0);
+            let leafy = own_surfaces() && mode != OFF && (slotted || mode == BLOCKED_VIEW || flags as u32 & LEAVES != 0);
             let params = Params {
                 unproject: unproject.map(|x| x as f32),
                 eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32, turned],
