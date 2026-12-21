@@ -1439,7 +1439,7 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize, copies: impl FnOnce(&
             vanilla();
             return Ok(());
         }
-        if character && !MASKER.with(|k| k.borrow().as_ref().is_some_and(|k| k.posed[k.next ^ 1].skins.holds(key, &m[..16]))) {
+        if character && !holds(key, &m[..16]) {
             WINDOW.with(|w| w.borrow_mut().unheld += 1);
             return Ok(());
         }
