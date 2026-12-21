@@ -58,8 +58,8 @@
 // of the texels round it at its depth. Where those hold its bits,
 // it writes its pixels' mask and flags its first pixel of `fine` UNIFORM.
 // Else each pixel takes the texel's bits and depth into `fine`, but where
-// the sun's bit differs among those texels, each of its pixels whose
-// filter is narrower than pixels.y pixels traces the sun again: its
+// the sun's bit differs among those texels and the filter at the texel's
+// centre is narrower than pixels.y pixels, each traces the sun again: its
 // surface is where its own ray meets the texel's plane, or, beside a texel
 // at another depth, at a grazing angle or with the EYE_RAYS flag, where
 // the eye's ray meets the scene. One ray per texel meets a blocker thinner
@@ -1187,6 +1187,19 @@ vec2 deviation(vec3 right, vec3 down) {
     return max(sqrt(max(s * s - p.z * p.z, vec2(0.0))), vec2(max(p.x, 1.0e-3)));
 }
 
+// Whether the filter at the centre of traced texel t, at view depth z on a
+// facet of normal n, is narrower than pixels.y pixels: REFINE's test for
+// tracing the sun again, one answer for all the texel's pixels.
+bool narrow(ivec2 t, float z, vec3 n) {
+    vec2 middle = vec2(t * SCALE) + 0.5 * float(SCALE);
+    vec3 dir = rayAt(middle);
+    vec3 right;
+    vec3 down;
+    footprint(middle, eye.xyz + dir * (z / max(dot(dir, forwardOf()), 1.0e-3)), n, right, down);
+    vec2 width = deviation(right, down);
+    return max(width.x, width.y) < Lights(lights).pixels.y;
+}
+
 // The mask's two words of fields for visibilities `open` of the slots
 // 0-14, in fifteenths, the last slot whole.
 uvec2 packed(float open[15]) {
@@ -1371,11 +1384,20 @@ void refine(ivec2 t, ivec2 size) {
     if (l.w == 0u) {
         imageStore(soft, t, uvec4(packed(softened(open, pen)), c.yz));
     }
-    Lights d = Lights(lights);
     vec3 n = unpackNormal(c.w);
     vec3 forward = forwardOf();
     vec3 dirT = rayAt(vec2(t * SCALE) + 0.5 * float(SCALE));
     vec3 s = eye.xyz + dirT * (z / max(dot(dirT, forward), 1.0e-3));
+    // Only the sun is traced again: the lights' rays aim at their
+    // centres, so their texels' bits, filtered, keep the pixels within
+    // 8 levels of tracing each pixel again but for 914 of 16.6 million
+    // at Castaway Village at night and 2275 at the Nameless Coast camp,
+    // none of them seen at 4x, for 0.1 to 0.2 ms at 7680 x 2160. The
+    // filter's width is taken once, at the texel's centre: taken per
+    // pixel, a texel where it crosses pixels.y would trace some of its
+    // pixels and not the others.
+    uint retraced = (info.z & (SUN | EYE_ONLY)) == SUN ? vary & ~spreadWhole & 1u << SUN_SLOT : 0u;
+    retraced = retraced != 0u && narrow(t, z, n) ? retraced : 0u;
     for (int k = 0; k < SCALE * SCALE; k++) {
         ivec2 sub = ivec2(k % SCALE, k / SCALE);
         ivec2 p = t * SCALE + sub;
@@ -1387,26 +1409,14 @@ void refine(ivec2 t, ivec2 size) {
         // The slots in which the texels whose centres surround the pixel's
         // differ.
         ivec2 side = 2 * sub - 1;
-        // Only the sun is traced again: the lights' rays aim at their
-        // centres, so their texels' bits, filtered, keep the pixels within
-        // 8 levels of tracing each pixel again but for 914 of 16.6 million
-        // at Castaway Village at night and 2275 at the Nameless Coast camp,
-        // none of them seen at 4x, for 0.1 to 0.2 ms at 7680 x 2160.
-        uint retraced = (info.z & SUN) != 0u ? 1u << SUN_SLOT : 0u;
         uint edge = (beside[4 + side.x] ^ own) | (beside[4 + 3 * side.y] ^ own) | (beside[4 + side.x + 3 * side.y] ^ own);
-        uint want = ((info.z & EDGE_PIXELS) != 0u ? edge : vary) & retraced & ~spreadWhole;
+        uint want = (info.z & EDGE_PIXELS) != 0u ? edge & retraced : retraced;
         vec2 at = vec2(p) + 0.5;
         vec3 dir = rayAt(at);
         float facing = dot(dir, n);
         float along = dot(s - eye.xyz, n) / min(facing, -1.0e-4);
         vec3 surface = eye.xyz + dir * along;
-        vec3 right;
-        vec3 down;
         if (want != 0u) {
-            footprint(at, surface, n, right, down);
-        }
-        vec2 width = want != 0u ? deviation(right, down) : vec2(0.0);
-        if (want != 0u && max(width.x, width.y) < d.pixels.y && (info.z & EYE_ONLY) == 0u) {
             uint seen = (c.x >> 16u) - 1u;
             vec3 normal = n;
             bool hit = true;
