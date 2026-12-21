@@ -1446,7 +1446,8 @@ void filtered(ivec2 t, ivec2 size) {
         uvec2 self = fineOf(p);
         float z = uintBitsToFloat(self.y);
         // The other slots hold the texel's bit all round it; a slot the
-        // spread takes whole needs no filter.
+        // spread takes whole needs no filter, and with none left the pixel
+        // reads no other.
         uint vary = (self.x >> 16u) & 0x7fffu;
         float visible[15];
         float part[15];
@@ -1459,7 +1460,7 @@ void filtered(ivec2 t, ivec2 size) {
             open[s] = float((self.x >> uint(s)) & 1u);
         }
         float weight = 1.0;
-        if (z > 0.0 && tune.y > 0.0) {
+        if (z > 0.0 && tune.y > 0.0 && vary != 0u) {
             vec2 at = vec2(p) + 0.5;
             vec3 dir = rayAt(at);
             vec3 surface = eye.xyz + dir * (z / max(dot(dir, forward), 1.0e-3));
