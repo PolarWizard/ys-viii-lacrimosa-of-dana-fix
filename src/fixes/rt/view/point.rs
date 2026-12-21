@@ -917,14 +917,19 @@ struct Posed {
     skins: Skins,
     tlas: TopLevel,
     instance: Buffer,
+    /// The box that holds their triangles, which their skinning widens: its
+    /// least and its greatest corner, four words each, in device memory.
+    bounds: Buffer,
 }
 
 impl Posed {
     fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties) -> Res<Self> {
-        let skins = Skins::new(d, "shadow pass")?;
+        let mut skins = Skins::new(d, "shadow pass")?;
         let tlas = TopLevel::new(d, accel, memory, 1, "create the characters' top level")?;
         let instance = Buffer::new(d, memory, 64, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
-        Ok(Posed { skins, tlas, instance })
+        let bounds = Buffer::new(d, memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        skins.bounds = bounds.address;
+        Ok(Posed { skins, tlas, instance, bounds })
     }
 
     /// Lays out `casters`, seen with `view`, for the slot's next pass: the
@@ -942,6 +947,7 @@ impl Posed {
             self.skins.destroy(d, accel);
             self.tlas.destroy(d, accel);
             self.instance.destroy(d);
+            self.bounds.destroy(d);
         }
     }
 }
@@ -1229,7 +1235,7 @@ impl Masker {
             std::ptr::copy_nonoverlapping(lights.as_ptr() as *const u8, (buffer.mapped + 16) as *mut u8, n * 32);
             std::ptr::write((buffer.mapped + LIGHT_SLOTS) as *mut [u32; MAX_LIGHTS], *slots);
             std::ptr::write((buffer.mapped + PIXELS) as *mut [f32; 4], pixels);
-            std::ptr::write((buffer.mapped + POSED) as *mut [u64; 2], [groups, 0]);
+            std::ptr::write((buffer.mapped + POSED) as *mut [u64; 2], [groups, self.posed[i].bounds.address]);
             if let Some((_, to_shadow, map)) = sun {
                 std::ptr::write((buffer.mapped + SHADOW) as *mut [f32; 16], to_shadow);
                 std::ptr::write((buffer.mapped + SHADOW + 64) as *mut [f32; 4], map);
@@ -1304,9 +1310,13 @@ impl Masker {
             gpu::barrier(d, cmd, all, compute);
             Interop::relayout(d, cmd, &lent, false);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
-            // The characters, skinned and built before the rays meet them.
+            // The characters, skinned and built before the rays meet them,
+            // their box empty before the skinning widens it: its corners'
+            // words order as the floats they hold.
             if groups != 0 {
                 let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
+                d.cmd_fill_buffer(cmd, posed.bounds.buffer, 0, 16, i32::MAX as u32);
+                d.cmd_fill_buffer(cmd, posed.bounds.buffer, 16, 16, i32::MIN as u32);
                 posed.skins.record(d, &self.accel, cmd, &barrier);
                 posed.tlas.build(&self.accel, cmd, posed.instance.address, 1);
                 barrier(vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, compute);

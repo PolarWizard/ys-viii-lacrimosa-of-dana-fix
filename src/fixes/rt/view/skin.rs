@@ -270,20 +270,22 @@ struct Params {
     stride_words: u32,
     vertices: u32,
     matrices: u32,
-    /// Fills the block to its size, so no byte pushed is padding.
+    /// Fills the block up to `bounds`, so no byte pushed is padding.
     unused: u32,
+    /// The box the positions written widen, 0 for none.
+    bounds: vk::DeviceAddress,
 }
 
-// skin.comp's block: a mat4, three uvec2 addresses, three uints; and no
-// more than the push constants every GPU has.
+// skin.comp's block: a mat4, three uvec2 addresses, four uints and a uvec2
+// address; and no more than the push constants every GPU has.
 const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Params, rest) == 64 && offset_of!(Params, bones) == 72 && offset_of!(Params, positions) == 80);
     assert!(offset_of!(Params, stride_words) == 88 && offset_of!(Params, vertices) == 92 && offset_of!(Params, matrices) == 96);
-    assert!(size_of::<Params>() == 104 && size_of::<Params>() <= 128);
+    assert!(offset_of!(Params, bounds) == 104 && size_of::<Params>() == 112 && size_of::<Params>() <= 128);
 };
 
-// SAFETY: the fields fill its 104 bytes, as asserted above.
+// SAFETY: the fields fill its 112 bytes, as asserted above.
 unsafe impl Plain for Params {}
 
 /// One skinned draw of the frame: its shader constants, the address of its
@@ -348,6 +350,9 @@ pub(super) struct Skins {
     /// since it was last built.
     update: bool,
     updates: u32,
+    /// The box the next frame's skinning widens to hold every position it
+    /// writes: the address of two corners of four words each, 0 for none.
+    pub(super) bounds: vk::DeviceAddress,
     /// For the test harness: the last layout's draws as mesh, triangles and
     /// world translation.
     #[cfg(feature = "autotest")]
@@ -381,6 +386,7 @@ impl Skins {
             placed: Vec::new(),
             update: false,
             updates: 0,
+            bounds: 0,
             #[cfg(feature = "autotest")]
             last_where: Vec::new(),
         })
@@ -636,6 +642,7 @@ impl Skins {
                     vertices,
                     matrices: (bones.len() / 4) as u32,
                     unused: 0,
+                    bounds: self.bounds,
                 },
                 index: input.buffer.address + ib_at,
                 indices: draw.indices,

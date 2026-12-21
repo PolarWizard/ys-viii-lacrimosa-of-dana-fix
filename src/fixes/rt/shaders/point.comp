@@ -181,7 +181,9 @@ layout(binding = 15, rg32ui) uniform uimage2D leafySun;
 // the distance from a leaf within which no leaf blocks it; in
 // posed.xy the device address of the characters' geometries' groups, the
 // character each is part of, 0 where none are traced (the scene's skinned
-// instance, of the frame before, then stands for them); the scene's space
+// instance, of the frame before, then stands for them), and in posed.zw
+// that of the box that holds their triangles, which their skinning writes;
+// the scene's space
 // to the shadow map's UV and depth (the game's row-vector matrix), and in
 // sunMap the receivers' shadow filter value, how much nearer the sun, in
 // the map's depth before the divide, the game reads it on a character,
@@ -494,6 +496,29 @@ uvec2 groups() {
     return Lights(lights).posed.xy;
 }
 
+// The characters' box: its least and its greatest corner, each coordinate a
+// float's bits with the low 31 flipped where it is negative, so that the
+// words order as the floats do.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Box { ivec4 corner[2]; };
+
+// Whether the ray from `origin` along `dir` between `tMin` and `tMax` meets
+// the characters' box, a centimetre wider each way: a ray that does not
+// meets none of them, and casts no query at them.
+bool nearCharacters(vec3 origin, vec3 dir, float tMin, float tMax) {
+    Box box = Box(Lights(lights).posed.zw);
+    ivec3 l = box.corner[0].xyz;
+    ivec3 h = box.corner[1].xyz;
+    vec3 low = intBitsToFloat(mix(l, l ^ 0x7fffffff, lessThan(l, ivec3(0)))) - 0.01;
+    vec3 high = intBitsToFloat(mix(h, h ^ 0x7fffffff, lessThan(h, ivec3(0)))) + 0.01;
+    // No coordinate of the direction is 0, so none of the products is 0 times infinity.
+    vec3 per = 1.0 / mix(dir, vec3(1.0e-30), equal(dir, vec3(0.0)));
+    vec3 a = (low - origin) * per;
+    vec3 b = (high - origin) * per;
+    vec3 enters = min(a, b);
+    vec3 leaves = max(a, b);
+    return max(max(enters.x, enters.y), max(enters.z, tMin)) <= min(min(leaves.x, leaves.y), min(leaves.z, tMax));
+}
+
 bool onCharacter(uint seen) {
     return seen != NONE && (seen & CHARACTER) != 0u;
 }
@@ -538,7 +563,7 @@ float reachOf(vec3 dir) {
 // `far`, through either face, as some of their meshes show both: then its
 // distance, CHARACTER and the group, triangle and facet normal, unturned.
 bool characterHit(vec3 dir, float near, float far, inout float t, inout uint seen, inout uint triangle, inout vec3 n) {
-    if (groups() == uvec2(0u) || far <= near) {
+    if (groups() == uvec2(0u) || far <= near || !nearCharacters(eye.xyz, dir, near, far)) {
         return false;
     }
     rayQueryEXT c;
@@ -608,7 +633,7 @@ bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, ou
 bool others(vec3 origin, vec3 dir, float tMin, float tMax, uint own, out uint group, out float t) {
     group = NONE;
     t = 0.0;
-    if (groups() == uvec2(0u) || tMax <= tMin) {
+    if (groups() == uvec2(0u) || tMax <= tMin || !nearCharacters(origin, dir, tMin, tMax)) {
         return false;
     }
     rayQueryEXT q;
