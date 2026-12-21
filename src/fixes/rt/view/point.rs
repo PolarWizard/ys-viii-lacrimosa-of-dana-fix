@@ -168,10 +168,9 @@
 //! pan of half a pixel a frame, the shadow's change at its edges between
 //! frames a pixel apart is 4.4 levels (36 % of edge pixels over 4) against
 //! 6.5 (42 %) tracing only the pixels toward a differing block where the
-//! filter is under 1.5 pixels, 5.0 for the pipeline that traces the sun
-//! alone and 3.4 for the game's shadow map; a still view changes by more
-//! than 8 levels at 0.42 % of its pixels, for 0.24 to 0.29 ms more at
-//! 7680 x 2160. A block's pixels are traced all or none: where the filter
+//! filter is under 1.5 pixels, and 3.4 for the game's shadow map; a still
+//! view changes by more than 8 levels at 0.42 % of its pixels, for 0.24 to
+//! 0.29 ms more at 7680 x 2160. A block's pixels are traced all or none: where the filter
 //! steps two pixels a pixel averages only pixels of its own parity, so a
 //! block split in halves by which pixels traced again shows as a one-pixel
 //! checker (the Nameless Coast camp's boulder, shaded through a field of
