@@ -39,26 +39,45 @@
 //! buffer writes, when it differs from the last, before it builds the top
 //! level: the passes submitted before it trace the last top level with the
 //! last records, and those after it the new ones.
+//!
+//! While a pass colours its rays' hits ([`super::hits_shaded`]), the colour
+//! of each texture such a hit can show is copied the same way into a second
+//! table, of 64 MiB: the first texture of every draw with the 88-byte
+//! vertex, and the second layer's of the shaders that blend one in
+//! ([`super::capture::layer`]), each once, from its first mip level no
+//! larger than 128, into an entry of 128 x 128 words of red, green, blue and
+//! alpha. A texture carries its entry under a second private-data key, so a
+//! leaf's texture holds an alpha entry and a colour entry at once; an entry
+//! goes, as the alpha's do, to the next texture once no draw of the last two
+//! scenes used it. A texture the game renders into gets none, as its copy
+//! would go stale. At most 128 are copied a frame; the rest ask again at
+//! their next draw, and until then their records name no entry.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use ash::vk;
-use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 use windows::core::{GUID, Interface};
 
 use super::super::gpu::{Buffer, Res, compute_pipeline, err, image_view};
-use super::capture::Draw;
+use super::capture::{Draw, LEAFY_STRIDE};
+use super::hits_shaded;
 use super::tracer::Surface;
 use crate::utils::{log, log_warn};
 
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
 const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");
+const COLOUR_SHADER: &[u8] = include_bytes!("../shaders/colour.spv");
 
 /// The private data each measured texture carries. It goes with the
 /// texture, so a texture freed and another made at its address starts
 /// unmeasured.
 const MEASURED: GUID = GUID::from_u128(0x6c1f4e7a_29b3_4d0e_9a51_c8d27f30b6e4);
+
+/// The private data of each texture with an entry of the colour table: a
+/// [`Mark`] whose state is unused.
+const COLOURED: GUID = GUID::from_u128(0x3e9a51d4_70c2_4b6f_8d13_5fa9e2c7b041);
 
 /// A measured texture's state: [`SOLID`], [`CUT_OUT`], or [`REPORTED`] for a
 /// cut-out texture whose draws left out were seen once (and logged, in a
@@ -105,6 +124,26 @@ const ENTRY_BYTES: u64 = (ALPHA_SIZE * ALPHA_SIZE) as u64;
 // `alpha.comp` writes each row as whole words, which fill an entry only if
 // its side is a multiple of four; a leaf keeps its grid's size in 16 bits.
 const _: () = assert!(ALPHA_SIZE.is_multiple_of(4) && ALPHA_SIZE <= u16::MAX as u32);
+
+/// The colour table: [`COLOUR_ENTRIES`] entries of a grid [`COLOUR_SIZE`] a
+/// side, a 32-bit word per point; and the most textures copied into it in
+/// one frame.
+pub(super) const COLOUR_SIZE: u32 = 128;
+const COLOUR_ENTRIES: usize = 1024;
+const COLOUR_BYTES: u64 = (COLOUR_SIZE * COLOUR_SIZE * 4) as u64;
+const MAX_COLOUR_COPIES: usize = 128;
+/// In a record, in place of a colour table entry: none.
+pub(super) const NO_COLOUR: u16 = u16::MAX;
+// `colour.comp` runs in whole groups of 8 x 8 points.
+const _: () = assert!(COLOUR_ENTRIES < NO_COLOUR as usize && COLOUR_SIZE.is_multiple_of(8));
+
+/// A draw's colour texture in the colour table: its entry, and the entry's
+/// generation when the draw was sorted.
+#[derive(Clone, Copy)]
+pub(super) struct Colour {
+    entry: u16,
+    generation: u32,
+}
 
 /// A draw traced as a leaf: its texture's alpha table entry, the entry's
 /// generation when the draw was sorted, and the width and height of the grid
@@ -206,7 +245,8 @@ struct Measuring {
     view: vk::ImageView,
 }
 
-/// A texture whose alpha this frame copies into `entry`, as a grid of `size`.
+/// A texture whose alpha, or colour, this frame copies into `entry` of its
+/// table, as a grid of `size`.
 struct Copying {
     texture: ID3D11Texture2D,
     view: vk::ImageView,
@@ -216,8 +256,8 @@ struct Copying {
 }
 
 pub(super) struct Cutouts {
-    /// The count's and the alpha copy's.
-    pipelines: [vk::Pipeline; 2],
+    /// The count's, the alpha copy's and the colour copy's.
+    pipelines: [vk::Pipeline; 3],
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -232,6 +272,10 @@ pub(super) struct Cutouts {
     /// types, to make it with.
     alphas: Table,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// The colour table, 64 MiB once a hit is coloured, and the textures
+    /// given an entry this frame, whose colour its command buffer copies.
+    colours: Table,
+    colour_copies: Vec<Copying>,
     /// The frames classified so far, from 1, so every entry starts unused for
     /// two frames.
     frame: u32,
@@ -256,15 +300,24 @@ fn grid(size: u32, level: u32, limit: u32) -> u32 {
     (size >> level).clamp(1, limit)
 }
 
-fn measured(texture: &ID3D11Texture2D) -> Option<Mark> {
+/// The mark `texture` carries under `key`.
+fn marked(texture: &ID3D11Texture2D, key: &GUID) -> Option<Mark> {
     let (mut mark, mut size) = (Mark::default(), size_of::<Mark>() as u32);
-    unsafe { texture.GetPrivateData(&MEASURED, &mut size, Some((&raw mut mark).cast::<c_void>())) }.ok()?;
+    unsafe { texture.GetPrivateData(key, &mut size, Some((&raw mut mark).cast::<c_void>())) }.ok()?;
     Some(mark)
 }
 
+fn put_mark(texture: &ID3D11Texture2D, key: &GUID, mark: Mark) {
+    // A texture left unmarked is only measured, or copied, again.
+    let _ = unsafe { texture.SetPrivateData(key, size_of::<Mark>() as u32, Some((&raw const mark).cast::<c_void>())) };
+}
+
+fn measured(texture: &ID3D11Texture2D) -> Option<Mark> {
+    marked(texture, &MEASURED)
+}
+
 fn set_mark(texture: &ID3D11Texture2D, mark: Mark) {
-    // A texture left unmarked is only measured again.
-    let _ = unsafe { texture.SetPrivateData(&MEASURED, size_of::<Mark>() as u32, Some((&raw const mark).cast::<c_void>())) };
+    put_mark(texture, &MEASURED, mark);
 }
 
 /// A view of the first level of `texture` no larger than `limit`, the layout
@@ -303,7 +356,7 @@ impl Cutouts {
             .map_err(err("cut-out descriptor set layout"))?;
         // A set per texture measured and per alpha copied in one frame. Each
         // set takes both bindings' descriptors from the pool, written or not.
-        let sets = MAX_MEASURED + ENTRIES as u32;
+        let sets = MAX_MEASURED + (ENTRIES + MAX_COLOUR_COPIES) as u32;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: sets },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: sets },
@@ -316,7 +369,7 @@ impl Cutouts {
         }
         .map_err(err("cut-out pipeline layout"))?;
         let pipeline = |spv| compute_pipeline(d, layout, spv, None, "cut-out pipeline");
-        let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?];
+        let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?, pipeline(COLOUR_SHADER)?];
         let counts = Buffer::new(d, memory, u64::from(MAX_MEASURED) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
         Ok(Cutouts {
             pipelines,
@@ -328,6 +381,8 @@ impl Cutouts {
             measuring: Vec::new(),
             alphas: Table::new("alpha", "cut-out textures' draws are left out", ENTRIES, ENTRY_BYTES),
             memory: *memory,
+            colours: Table::new("colour", "textures give the rays' hits no colour", COLOUR_ENTRIES, COLOUR_BYTES),
+            colour_copies: Vec::new(),
             frame: 1,
             copying: Vec::new(),
             copied: Vec::new(),
@@ -447,11 +502,77 @@ impl Cutouts {
         self.alphas.hold(leaf.entry, leaf.generation, self.frame).then(|| self.alphas.address(leaf.entry))?
     }
 
+    /// Gives the colour textures of each of this frame's `draws` with the
+    /// 88-byte vertex, the first and the second layer's, their entries of the
+    /// colour table, while a pass colours its rays' hits. Called after
+    /// [`Self::classify`], which starts the frame.
+    pub(super) fn colours(&mut self, d: &ash::Device, draws: &mut [Draw]) {
+        if !hits_shaded() {
+            return;
+        }
+        for draw in draws.iter_mut().filter(|draw| draw.stride == LEAFY_STRIDE) {
+            let first = draw.texture.as_ref().map(|(texture, _)| texture);
+            draw.colours = [first, draw.layer.as_ref()].map(|texture| self.colour(d, texture?));
+        }
+    }
+
+    /// The colour table entry of `texture`, for a draw of this frame. A
+    /// texture without one takes the entry no draw has used for longest, as
+    /// [`Self::leaf`] has it, unless this frame's copies are all taken; one
+    /// the game renders into, or that cannot be read, never gets one.
+    fn colour(&mut self, d: &ash::Device, texture: &ID3D11Texture2D) -> Option<Colour> {
+        let old = marked(texture, &COLOURED).unwrap_or(Mark { state: 0, entry: NO_ENTRY, generation: 0 });
+        if old.entry == NEVER {
+            return None;
+        }
+        if self.colours.hold(old.entry, old.generation, self.frame) {
+            return Some(Colour { entry: old.entry, generation: old.generation });
+        }
+        if self.colour_copies.len() >= MAX_COLOUR_COPIES {
+            return None;
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.BindFlags & D3D11_BIND_RENDER_TARGET.0 as u32 != 0 {
+            put_mark(texture, &COLOURED, Mark { entry: NEVER, ..old });
+            return None;
+        }
+        let free = self.colours.free(d, &self.memory, self.frame)?;
+        let (view, layout) = match level_view(d, texture, COLOUR_SIZE) {
+            Ok((view, layout, ..)) => (view, layout),
+            Err(e) => {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    log_warn(&format!("rt: a texture's colour cannot be read, it gives the rays' hits none: {e}"));
+                }
+                put_mark(texture, &COLOURED, Mark { entry: NEVER, ..old });
+                return None;
+            }
+        };
+        let (entry, generation) = (free as u16, self.colours.give(free, self.frame));
+        put_mark(texture, &COLOURED, Mark { entry, generation, ..old });
+        self.colour_copies.push(Copying { texture: texture.clone(), view, layout, entry, size: [COLOUR_SIZE as u16; 2] });
+        Some(Colour { entry, generation })
+    }
+
+    /// `colour`'s entry, for a record of this frame's scene, whose instance
+    /// keeps the entry from other textures; [`NO_COLOUR`] for no texture, or
+    /// one whose entry went to another while its draw was out of the scene.
+    pub(super) fn colour_entry(&mut self, colour: &Option<Colour>) -> u16 {
+        colour.filter(|c| self.colours.hold(c.entry, c.generation, self.frame)).map_or(NO_COLOUR, |c| c.entry)
+    }
+
+    /// The colour table's device address, 0 before it is made.
+    pub(super) fn colour_table(&self) -> vk::DeviceAddress {
+        self.colours.address(0).unwrap_or(0)
+    }
+
+
     /// Records into `cmd` a count of each queued texture's see-through
-    /// texels, and the copies of the queued alphas into their entries;
-    /// textures that cannot be measured are taken as solid.
+    /// texels, and the copies of the queued alphas and colours into their
+    /// entries; textures that cannot be measured are taken as solid.
     pub(super) fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, sampler: vk::Sampler) -> Res<()> {
-        if self.queued.is_empty() && self.copying.is_empty() {
+        if self.queued.is_empty() && self.copying.is_empty() && self.colour_copies.is_empty() {
             return Ok(());
         }
         let (pool, set_layout, pipeline_layout) = (self.pool, self.set_layout, self.layout);
@@ -493,23 +614,26 @@ impl Cutouts {
             unsafe { d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1) };
             self.measuring.push(Measuring { texture, texels: width * height, view });
         }
-        // An entry is given, and its copy queued, only once the table is made.
-        if let (false, Some(table)) = (self.copying.is_empty(), self.alphas.address(0)) {
-            // After the passes that trace the last scene, which read the table.
+        if !self.copying.is_empty() || !self.colour_copies.is_empty() {
+            // After the passes that trace the last scene, which read the tables.
             let after = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_WRITE)];
             let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
-            unsafe {
-                d.cmd_pipeline_barrier(cmd, all, compute, vk::DependencyFlags::empty(), &after, &[], &[]);
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
-            }
-            for c in std::mem::take(&mut self.copying) {
-                let address = table + u64::from(c.entry) * ENTRY_BYTES;
-                let [width, height] = c.size.map(u32::from);
-                bind(c.view, c.layout, None, &[&address.to_ne_bytes()[..], &width.to_ne_bytes(), &height.to_ne_bytes()].concat())?;
-                unsafe { d.cmd_dispatch(cmd, width.div_ceil(4).div_ceil(8), height.div_ceil(8), 1) };
-                self.copied.push((c.texture, c.view));
+            unsafe { d.cmd_pipeline_barrier(cmd, all, compute, vk::DependencyFlags::empty(), &after, &[], &[]) };
+            // The alphas, four points to a word and so to an invocation, then the colours, one.
+            let copies = [(1, std::mem::take(&mut self.copying), &self.alphas, 4), (2, std::mem::take(&mut self.colour_copies), &self.colours, 1)];
+            for (pipeline, copies, table, points) in copies {
+                unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[pipeline]) };
+                for c in copies {
+                    let [width, height] = c.size.map(u32::from);
+                    // An entry is given, and its copy queued, only once the table is made.
+                    if let Some(address) = table.address(c.entry) {
+                        bind(c.view, c.layout, None, &[&address.to_ne_bytes()[..], &width.to_ne_bytes(), &height.to_ne_bytes()].concat())?;
+                        unsafe { d.cmd_dispatch(cmd, width.div_ceil(points).div_ceil(8), height.div_ceil(8), 1) };
+                    }
+                    self.copied.push((c.texture, c.view));
+                }
             }
         }
         // The host reads the counts, and the passes submitted after this
@@ -522,17 +646,18 @@ impl Cutouts {
         Ok(())
     }
 
-    /// Frees the counters, the alpha table and the views of the textures
-    /// being measured and copied; the GPU must be done with them.
+    /// Frees the counters, the tables and the views of the textures being
+    /// measured and copied; the GPU must be done with them.
     pub(super) unsafe fn release(self, d: &ash::Device) {
-        let views = self.measuring.iter().map(|m| m.view).chain(self.copying.iter().map(|c| c.view)).chain(self.copied.iter().map(|c| c.1));
+        let copying = self.copying.iter().chain(&self.colour_copies).map(|c| c.view);
+        let views = self.measuring.iter().map(|m| m.view).chain(copying).chain(self.copied.iter().map(|c| c.1));
         for view in views {
             unsafe { d.destroy_image_view(view, None) };
         }
         unsafe {
             self.counts.destroy(d);
-            if let Some(alphas) = self.alphas.buffer {
-                alphas.destroy(d);
+            for table in [self.alphas.buffer, self.colours.buffer].into_iter().flatten() {
+                table.destroy(d);
             }
         }
     }

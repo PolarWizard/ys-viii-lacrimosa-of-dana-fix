@@ -11,15 +11,15 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BLEND_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, ID3D11Buffer, ID3D11DeviceContext1, ID3D11Texture2D,
+    D3D11_BLEND_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, ID3D11Buffer, ID3D11DeviceContext1, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
 use windows::core::Interface;
 
 use super::math::vanishing;
 use super::tracer::MAX_INSTANCES;
-use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, shadow, skin, tracing, water};
+use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, hits_shaded, shadow, skin, tracing, water};
 use crate::fixes::grass_shadows;
 use crate::utils::{lock, log, log_warn, read};
 
@@ -43,6 +43,11 @@ const _: () = assert!(GROUP_RECORD == 13 * size_of::<f32>(), "group_worlds reads
 pub(super) const LEAFY_STRIDE: u32 = 88;
 /// Vertex shader families whose vertices bones move, by the palette in cb1.
 pub(super) const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"110"];
+/// The pixel shader families of the map's lit surfaces, by the digits that
+/// start their file names: the plain one, then the three-material ones.
+pub(super) const PS_FAMILIES: [&[u8]; 9] = [b"00", b"23", b"120", b"125", b"130", b"135", b"140", b"145", b"150"];
+/// Those of them that blend a second colour texture over the first.
+const LAYERED: [&[u8]; 4] = [b"23", b"125", b"135", b"145"];
 
 /// The world, view and projection matrices a model vertex shader's cb0
 /// starts with.
@@ -145,6 +150,11 @@ pub(super) struct Draw {
     pub(super) front_ccw: bool,
     /// Whether the draw's rasterizer state culls no face.
     pub(super) two_sided: bool,
+    /// The second colour texture its pixel shader blends over the first, how
+    /// both repeat ([`layer`]), and the two's colour table entries.
+    pub(super) layer: Option<ID3D11Texture2D>,
+    pub(super) modes: u8,
+    pub(super) colours: [Option<cutout::Colour>; 2],
     /// For the test harness: its pixel shader's index in the shader table.
     #[cfg(feature = "autotest")]
     pub(super) ps: i32,
@@ -411,6 +421,71 @@ pub(super) unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(I
     }
 }
 
+/// The bound pixel shader's family, as 1 plus its place in [`PS_FAMILIES`],
+/// and whether it is the family's `r` variant, which samples no shadow map.
+/// None for a shader of no such family.
+///
+/// # How it was found
+///
+/// `Cmd05_BindShaderStage` (0x140017ea0) keeps the index of the pixel shader
+/// it last bound at `R+0x1ed8`, as it keeps the vertex shader's at
+/// `R+0x1ec8`, and both index the one shader table [`shader_name`] reads. A
+/// pixel shader's file name is its family's digits, the variant's letters
+/// and `_p`: `00_p`, `23r_p`.
+pub(super) unsafe fn ps_family(r: usize) -> Option<(u8, bool)> {
+    let index = usize::try_from(unsafe { read::<i32>(r + 0x1ed8) }).ok().filter(|&i| i < SHADERS.len())?;
+    let name = unsafe { shader_name(r, index) };
+    let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
+    let letters = &name[digits.len()..name.iter().position(|&c| c == b'_')?];
+    let family = PS_FAMILIES.iter().position(|f| *f == digits)?;
+    Some((family as u8 + 1, letters.contains(&b'r')))
+}
+
+/// The second colour texture the bound pixel shader blends over the first,
+/// None where it has none, and how both textures repeat: two bits per axis,
+/// the first's U then V in bits 0 to 3 and the second's in bits 4 to 7, each
+/// 0 to repeat, 1 to mirror, 2 to clamp.
+///
+/// # How it was found
+///
+/// The resource bindings of the game's `usershd` pixel shaders (RDEF of each
+/// one's DXBC) show a second colour texture, `tex2`, only in the families of
+/// [`LAYERED`], at register 3, or 2 in their `r` variants: the game numbers
+/// the textures past the first with a running count, and an `r` variant binds
+/// no shadow map before it. Each texture has its sampler at its own register
+/// number. `Gfx_BindMaterialTexture` (0x140307fa0) binds the material's own
+/// sampler there, whose U and V modes `Material_GetSamplerState`
+/// (0x1403c4130) takes from the material: clamp, mirror, else wrap.
+///
+/// # Why it works
+///
+/// The shader mixes `tex2` in by its alpha times the second vertex colour's,
+/// so its colour and alpha, read at the second texture coordinates, are all
+/// a hit needs of it. No family has another texture that feeds the colour.
+pub(super) unsafe fn layer(r: usize, context: &ID3D11DeviceContext1) -> (Option<ID3D11Texture2D>, u8) {
+    let modes = |slot: u32| {
+        let mut samplers = [None];
+        unsafe { context.PSGetSamplers(slot, Some(&mut samplers)) };
+        let [Some(sampler)] = samplers else { return 0 };
+        let mut desc = D3D11_SAMPLER_DESC::default();
+        unsafe { sampler.GetDesc(&mut desc) };
+        let mode = |address| match address {
+            D3D11_TEXTURE_ADDRESS_WRAP => 0u8,
+            D3D11_TEXTURE_ADDRESS_MIRROR => 1,
+            _ => 2,
+        };
+        mode(desc.AddressU) | mode(desc.AddressV) << 2
+    };
+    let slot = match unsafe { ps_family(r) } {
+        Some((family, r_variant)) if LAYERED.contains(&PS_FAMILIES[family as usize - 1]) => 3 - u32::from(r_variant),
+        _ => return (None, modes(0)),
+    };
+    let mut views = [None];
+    unsafe { context.PSGetShaderResources(slot, Some(&mut views)) };
+    let texture = views[0].as_ref().and_then(|view| unsafe { view.GetResource() }.ok()?.cast().ok());
+    (texture, modes(0) | modes(slot) << 4)
+}
+
 /// Notes a draw's mesh and matrices if it is a model the view shows.
 pub(super) unsafe fn capture(r: usize, entry: usize) {
     REPLAYED.store(true, Relaxed);
@@ -530,6 +605,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         // A skinned draw's texture alpha is not measured: every one blends, and
         // a share over the whole texture says nothing of the texels it uses.
         let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
+        let (layer, modes) = if texture.is_some() && hits_shaded() { layer(r, context) } else { (None, 0) };
         let draw = Draw {
             vb: vb.clone(),
             ib: ib.clone(),
@@ -545,6 +621,9 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             bones,
             front_ccw,
             two_sided,
+            layer,
+            modes,
+            colours: [None; 2],
             #[cfg(feature = "autotest")]
             ps: read::<i32>(r + 0x1ed8),
         };
@@ -620,6 +699,9 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
             bones: Some(bones),
             front_ccw: false,
             two_sided: true,
+            layer: None,
+            modes: 0,
+            colours: [None; 2],
             #[cfg(feature = "autotest")]
             ps: -1,
         };

@@ -239,7 +239,11 @@ const _: () = {
     assert!(size_of::<Record>() == 64 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
     assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
     assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48);
-    assert!(offset_of!(Params, records) == 64 && offset_of!(Params, show) == 72 && size_of::<Params>() == 76);
+    assert!(offset_of!(Params, records) == 64 && offset_of!(Params, shading) == 72 && offset_of!(Params, show) == 80 && size_of::<Params>() == 84);
+    assert!(offset_of!(Shading, fog) == 48 && offset_of!(Shading, height) == 144 && offset_of!(Shading, colours) == 160);
+    assert!(offset_of!(Shading, light_count) == 168 && offset_of!(Shading, lights) == 176 && size_of::<Shading>() == 2224);
+    let colour = include_str!("../shaders/colour.glsl");
+    assert!(glsl_uint(colour, "COLOUR_SIZE = ") == cutout::COLOUR_SIZE && glsl_uint(colour, "NO_COLOUR = ") == cutout::NO_COLOUR as u32);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
     let common = include_str!("../shaders/common.glsl");
     assert!(glsl_uint(common, "STATIC_INSTANCES = ") == STATIC_MASK as u32 && glsl_uint(common, "SKINNED_INSTANCES = ") == SKINNED_MASK as u32);
@@ -462,6 +466,9 @@ pub(super) struct Tracer {
     /// record its mesh's [`Mesh::index`].
     pub(super) records: Buffer,
     pub(super) recorded: Vec<Record>,
+    /// The shading block, in device memory, and what it holds.
+    shading: Buffer,
+    shaded: Option<Shading>,
     pub(super) placed_meshes: Vec<u32>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
@@ -506,12 +513,35 @@ struct Params {
     unproject: [f32; 16],
     /// The device address of the scene's records.
     records: [u32; 2],
+    /// The shading block's device address.
+    shading: [u32; 2],
     /// What the view paints ([`super::hits_view`]).
     show: u32,
 }
 
-// SAFETY: 19 four-byte values in its 76 bytes, as asserted above.
+// SAFETY: 21 four-byte values in its 84 bytes, as asserted above.
 unsafe impl Plain for Params {}
+
+/// What the frame's passes need to colour their rays' hits, one block for
+/// them all, `Shading` in `hit.glsl`: the game's light and fog, in the
+/// scene's view space, the colour table's device address, 0 for none, and
+/// the point lights.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Shading {
+    light: [f32; 4],
+    lightvec: [f32; 4],
+    sun: [f32; 4],
+    fog: [[f32; 4]; 6],
+    height: [f32; 4],
+    colours: [u32; 2],
+    light_count: u32,
+    has_fog: u32,
+    lights: [[f32; 4]; 128],
+}
+
+// SAFETY: 556 four-byte values in its 2224 bytes.
+unsafe impl Plain for Shading {}
 
 /// What a frame builds for the meshes it sees for the first time.
 struct MeshBuild {
@@ -643,6 +673,11 @@ impl Tracer {
         let cutouts = cutout::Cutouts::new(d, &memory)?;
         let record_usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
         let records = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * size_of::<Record>() as u64, record_usage, false)?;
+        let shading = Buffer::new(d, &memory, size_of::<Shading>() as u64, record_usage, false)?;
+        // The shaders read the block as one aligned to its vectors.
+        if !shading.address.is_multiple_of(16) {
+            log_warn("rt: the shading block's address is no multiple of 16; no pass colours its rays' hits");
+        }
         let timing = Timing::new(&instance, d, vk_.physical_device, vk_.queue_family);
         let skins = skin::Skins::new(d, "main pass")?;
         Ok(Tracer {
@@ -661,6 +696,8 @@ impl Tracer {
             starved: None,
             records,
             recorded: Vec::new(),
+            shading,
+            shaded: None,
             placed_meshes: Vec::new(),
             dead: Vec::new(),
             dead_untraced: false,
@@ -714,7 +751,7 @@ impl Tracer {
             }
             self.tlas.destroy(&d, &self.accel);
             let blocks = self.blocks.drain(..).chain(self.leaf_blocks.drain(..)).map(|block| block.buffer);
-            for buffer in blocks.chain(self.temp.drain(..)).chain([self.records, self.instances]) {
+            for buffer in blocks.chain(self.temp.drain(..)).chain([self.records, self.shading, self.instances]) {
                 buffer.destroy(&d);
             }
             self.cutouts.release(&d);
@@ -1287,6 +1324,9 @@ impl Tracer {
                 // Its vertices could not be copied.
                 (Some(_), None) => continue,
             };
+            let record = &mut records[index as usize];
+            record.colours = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
+            record.bits |= u32::from(draw.modes) << 16;
             meshes.push(mesh.index);
             #[cfg(feature = "autotest")]
             if *last != camera.frame {
@@ -1448,7 +1488,20 @@ impl Tracer {
         // that trace the last scene and read the last records; the top
         // level's barriers let the passes after it read these.
         let rerecord = *records != self.recorded;
-        if !leaf_copies.is_empty() || rerecord {
+        let table = self.cutouts.colour_table();
+        let shading = Shading {
+            light: [0.0; 4],
+            lightvec: [0.0; 4],
+            sun: [0.0; 4],
+            fog: [[0.0; 4]; 6],
+            height: [0.0; 4],
+            colours: [table as u32, (table >> 32) as u32],
+            light_count: 0,
+            has_fog: 0,
+            lights: [[0.0; 4]; 128],
+        };
+        let reshade = self.shaded != Some(shading);
+        if !leaf_copies.is_empty() || rerecord || reshade {
             barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
             for (from, to, region) in leaf_copies {
                 unsafe { d.cmd_copy_buffer(cmd, *from, *to, std::slice::from_ref(region)) };
@@ -1458,6 +1511,10 @@ impl Tracer {
                 for (i, chunk) in bytes(records).chunks(65536).enumerate() {
                     unsafe { d.cmd_update_buffer(cmd, self.records.buffer, i as u64 * 65536, chunk) };
                 }
+            }
+            if reshade {
+                unsafe { d.cmd_update_buffer(cmd, self.shading.buffer, 0, bytes_of(&shading)) };
+                self.shaded = Some(shading);
             }
         }
         // After every trace of the last top level (light mask, reflections)
@@ -1472,7 +1529,13 @@ impl Tracer {
         let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
         match work {
             Pass::View => {
-                let params = Params { unproject, records: [self.records.address as u32, (self.records.address >> 32) as u32], show: super::hits_view() };
+                let halves = |address: u64| [address as u32, (address >> 32) as u32];
+                let params = Params {
+                    unproject,
+                    records: halves(self.records.address),
+                    shading: halves(if self.shading.address.is_multiple_of(16) { self.shading.address } else { 0 }),
+                    show: super::hits_view(),
+                };
                 unsafe {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
                     d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);

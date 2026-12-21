@@ -5,6 +5,8 @@
 #include "common.glsl"
 #include "corners.glsl"
 #include "leaf.glsl"
+#include "colour.glsl"
+#include "hit.glsl"
 
 // One ray per pixel from the eye into the captured scene, which is in view
 // space. A hit is shaded by how squarely it faces the eye and a colour per
@@ -21,7 +23,11 @@ layout(push_constant) uniform Params {
     mat4 unproject;
     // The device address of the scene's records.
     uvec2 records;
-    // For the test harness: 1 to 3 paint what each hit's kept vertices hold.
+    // The device address of the frame's shading block, `Shading` in
+    // `hit.glsl`; 0 for none.
+    uvec2 shading;
+    // For the test harness: 1 to 3 paint what each hit's kept vertices hold,
+    // 4 its colour before any light.
     uint show;
 };
 
@@ -76,6 +82,27 @@ void main() {
             } else {
                 Surface s = hitSurface(rec, triangle, rayQueryGetIntersectionBarycentricsEXT(q, true));
                 color = show == 2u ? s.colour0.rgb : vec3(fract(s.uv0), 0.0);
+            }
+        }
+        // 4 the surface's colour before any light: its texture's, the second
+        // layer's mixed in by its alpha and the second vertex colour's,
+        // times the first vertex colour. Grey without kept vertices or a
+        // colour table, magenta without an entry for the texture.
+        if (show == 4u) {
+            uvec2 table = shading == uvec2(0u) ? uvec2(0u) : Shading(shading).colours;
+            color = vec3(0.25);
+            if (held && rec.vertices != uvec2(0u) && table != uvec2(0u)) {
+                uint first = rec.colours & 0xffffu, second = rec.colours >> 16u, modes = (rec.bits >> 16u) & 0xffu;
+                color = vec3(1.0, 0.0, 1.0);
+                if (first != NO_COLOUR) {
+                    Surface s = hitSurface(rec, rayQueryGetIntersectionPrimitiveIndexEXT(q, true), rayQueryGetIntersectionBarycentricsEXT(q, true));
+                    vec4 base = colourAt(table, first, modes, s.uv0);
+                    if (second != NO_COLOUR) {
+                        vec4 layer = colourAt(table, second, modes >> 4u, s.uv1);
+                        base.rgb = mix(base.rgb, layer.rgb, layer.a * s.colour1.w);
+                    }
+                    color = base.rgb * s.colour0.rgb;
+                }
             }
         }
     }

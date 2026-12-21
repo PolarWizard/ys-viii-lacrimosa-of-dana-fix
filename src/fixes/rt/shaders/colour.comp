@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Copies one mip level of a colour texture into its entry of the colour
+// table, which the rays whose hits are coloured read: a word of red, green,
+// blue and alpha, a byte each, per point of a grid spread evenly over the
+// level, row by row. A smaller level repeats its texels; on a larger one
+// each point takes the mean of up to 4 x 4 texels of its cell, weighted by
+// their alpha, so see-through texels add no colour. Each invocation writes
+// one word.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D tex;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Words { uint w[]; };
+
+layout(push_constant) uniform Params {
+    // The entry's device address.
+    uvec2 entry;
+    // The grid's width and height.
+    ivec2 size;
+};
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    ivec2 level = textureSize(tex, 0);
+    ivec2 from = p * level / size;
+    ivec2 to = max((p + 1) * level / size, from + 1);
+    ivec2 stride = max((to - from + 3) / 4, ivec2(1));
+    vec4 sum = vec4(0.0);
+    vec3 plain = vec3(0.0);
+    float n = 0.0;
+    for (int y = from.y; y < to.y; y += stride.y) {
+        for (int x = from.x; x < to.x; x += stride.x) {
+            vec4 t = texelFetch(tex, ivec2(x, y), 0);
+            sum += vec4(t.rgb * t.a, t.a);
+            plain += t.rgb;
+            n += 1.0;
+        }
+    }
+    // A cell see-through all over keeps its plain mean, as the texture's own
+    // filter would blend it in.
+    vec3 rgb = sum.a > 0.0 ? sum.rgb / sum.a : plain / n;
+    Words(entry).w[p.y * size.x + p.x] = packUnorm4x8(vec4(rgb, sum.a / n));
+}

@@ -5,7 +5,7 @@
 //! `glslang -V --target-env vulkan1.2 <name>.comp -o <name>.spv`, and
 //! `point.comp`'s stages 0 to 6 are a file each besides:
 //! `glslang -V --target-env vulkan1.2 -DSTAGE=<n> point.comp -o point<n>.spv`.
-//! `common.glsl` and `leaf.glsl` are only included by them. The build
+//! The `.glsl` files are only included by them. The build
 //! compiles no shader, so a changed `.comp` or include takes effect only
 //! once the `.spv` of every shader it reaches is rebuilt; what the build
 //! does compare is the constants both sides hold, read from the sources.
