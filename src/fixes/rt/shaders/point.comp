@@ -391,6 +391,10 @@ bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint
             continue;
         }
         tMin = t + 1.0e-3;
+        // A ray query's tMin may not pass its tMax: nothing is left to meet.
+        if (tMin >= tMax) {
+            break;
+        }
     }
     hit = uvec4(0u);
     t = 0.0;
