@@ -126,14 +126,14 @@ impl Batch {
     }
 }
 
-/// The backdrop's depth: the context and depth texture its sea drew with,
-/// until the backdrop's end copies it into `copy`, which the water pass
-/// reads; and the depth texture's width, height and format `copy` was last
-/// made for, whether or not that succeeded.
+/// The backdrop's depth and colour: the context and the two textures its sea
+/// drew with, until the backdrop's end copies them into `copies`, which the
+/// water pass reads; and each texture's width, height and format its copy was
+/// last made for, whether or not that succeeded.
 struct Backdrop {
-    drawn: Option<(ID3D11DeviceContext1, ID3D11Texture2D)>,
-    copy: Option<ID3D11Texture2D>,
-    made_for: Option<(u32, u32, DXGI_FORMAT)>,
+    drawn: Option<(ID3D11DeviceContext1, [ID3D11Texture2D; 2])>,
+    copies: [Option<ID3D11Texture2D>; 2],
+    made_for: [Option<(u32, u32, DXGI_FORMAT)>; 2],
 }
 
 // The main thread's, which replays the commands, as the view's state is;
@@ -149,7 +149,7 @@ thread_local! {
     /// whether one came in the frame before.
     static WATER_DRAWN: Cell<bool> = const { Cell::new(false) };
     static WANTS_SEA: Cell<bool> = const { Cell::new(false) };
-    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copy: None, made_for: None })) };
+    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copies: [None, None], made_for: [None; 2] })) };
 }
 
 pub(super) fn reflecting() -> bool {
@@ -212,7 +212,7 @@ fn flat(mesh: &Mesh) -> bool {
 }
 
 /// Adds a backdrop sea draw to what the next marker reflects, and notes the
-/// depth it draws into, which the backdrop's end copies. The backdrop draws
+/// depth and colour it draws into, which the backdrop's end copies. The backdrop draws
 /// into the main pass's colour and depth textures, which the water pass
 /// takes from it when no water draw follows.
 pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
@@ -223,7 +223,7 @@ pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour
     }
     let (Some(scene), Some(depth)) = (unsafe { targets(context, colour) }) else { return };
     BACKDROP.with(|b| {
-        b.borrow_mut().drawn.get_or_insert_with(|| (context.clone(), depth.clone()));
+        b.borrow_mut().drawn.get_or_insert_with(|| (context.clone(), [depth.clone(), scene.clone()]));
     });
     BATCH.with(|b| {
         let mut b = b.borrow_mut();
@@ -237,33 +237,35 @@ pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour
 }
 
 /// At the backdrop's end, before the main pass clears the depth buffer:
-/// copies the depth the backdrop's sea drew into, if it drew this frame.
+/// copies the depth and colour the backdrop's sea drew into, if it drew this
+/// frame.
 fn end_backdrop() {
     IN_BACKDROP.set(false);
     BACKDROP.with(|b| {
-        let mut b = b.borrow_mut();
-        let Some((context, depth)) = b.drawn.take() else { return };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { depth.GetDesc(&mut desc) };
-        let size = (desc.Width, desc.Height, desc.Format);
-        // Made again only when the depth texture changes, so a failure is
-        // not retried each frame.
-        if b.made_for != Some(size) {
-            b.made_for = Some(size);
-            // Bound as the depth texture is, so DXVK makes it a depth image
-            // like it, which shaders can also read.
-            desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            let mut copy = None;
-            let made = unsafe { depth.GetDevice() }.and_then(|device| unsafe { device.CreateTexture2D(&desc, None, Some(&mut copy)) });
-            if let Err(e) = made {
-                log_error(&format!("rt: no copy of the backdrop's depth, the far sea is not reflected: {e}"));
+        let Backdrop { drawn, copies, made_for } = &mut *b.borrow_mut();
+        let Some((context, drawn)) = drawn.take() else { return };
+        for ((texture, copy), made_for) in drawn.iter().zip(copies).zip(made_for) {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            let size = (desc.Width, desc.Height, desc.Format);
+            // Made again only when the texture changes, so a failure is not
+            // retried each frame.
+            if *made_for != Some(size) {
+                *made_for = Some(size);
+                // Bound as the texture is, so DXVK makes the depth's a depth
+                // image like it, which shaders can also read.
+                desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = 0;
+                *copy = None;
+                let made = unsafe { texture.GetDevice() }.and_then(|device| unsafe { device.CreateTexture2D(&desc, None, Some(copy)) });
+                if let Err(e) = made {
+                    log_error(&format!("rt: no copy of the backdrop's depth or colour, the far sea is not reflected: {e}"));
+                }
             }
-            b.copy = copy;
-        }
-        if let Some(copy) = &b.copy {
-            unsafe { context.CopyResource(copy, &depth) };
+            if let Some(copy) = copy {
+                unsafe { context.CopyResource(&*copy, texture) };
+            }
         }
     });
 }
@@ -366,9 +368,14 @@ fn after_flush(ctx: &Context, first: bool) {
         }
     }
     if !record_marker(ctx, if first { AFTER_LAYER_1 } else { AFTER_LAYER_2 }) && first {
-        // Nothing reflects them, and they hold the game's buffers.
+        // Nothing reflects them, and they hold the game's buffers; nor does
+        // anything read the backdrop's copies, two images of the target's size.
         BATCH.with(|b| *b.borrow_mut() = Batch::EMPTY);
         UNBUILT.with(|u| u.borrow_mut().clear());
+        BACKDROP.with(|b| {
+            let mut b = b.borrow_mut();
+            (b.copies, b.made_for) = ([None, None], [None; 2]);
+        });
         #[cfg(feature = "autotest")]
         for counter in OF_PASS {
             counter.store(0, Relaxed);
@@ -602,24 +609,30 @@ fn after_flush(ctx: &Context, first: bool) {
 /// of the scene colour's rectangle, which is copied back over the scene
 /// colour, so the effects and post-processing after it draw on top.
 ///
-/// The backdrop's sea is a second water scene in the same structure, under
-/// its own instance mask. Hooks before and after the backdrop's call record
+/// The backdrop's sea is a second water scene in the same structure, under its
+/// own instance mask. Hooks before and after the backdrop's call record
 /// markers, commands of type 0x14 like the pass's own. Between them, a draw
 /// whose vertex shader is a `32u` variant is kept for a water pass, not the
 /// scene, and the pass places those whose mesh is flat within a meter; one
 /// whose mesh is already built and not flat is dropped at once. The sea goes
-/// into the pass after layer 1 when water was drawn in layer 1, else into
-/// the pass after layer 2, so it is reflected once whichever layer holds the
-/// map's water, and also where no water of the map is in view. At the second
-/// marker, before the main pass clears it, the depth texture is copied into
-/// a texture made like it that shaders also read. Where the depth buffer
-/// holds the sky and the eye's ray finds no water, a second ray looks for the
-/// backdrop's sea, no farther than the copied depth's point by the
-/// backdrop's projection, so the sea behind an island, the lone tree or the
-/// far shore is not found. The far sea mirrors as the near water does, and
-/// as the mirrored ray depends only on the eye's ray, the two join with no
-/// seam where the near water ends. The pass unprojects the depth buffer with
-/// the traced frame's projection, which the main pass's draws share.
+/// into the pass after layer 1 when water was drawn in layer 1, else into the
+/// pass after layer 2, so it is reflected once whichever layer holds the map's
+/// water, and also where no water of the map is in view. At the second marker,
+/// before the main pass clears it, the depth texture is copied into a texture
+/// made like it that shaders also read, and the scene colour into another.
+/// Where the depth buffer holds the sky and the eye's ray finds no water, a
+/// second ray looks for the backdrop's sea, no farther than the copied depth's
+/// point by the backdrop's projection, so the sea behind an island, the lone
+/// tree or the far shore is not found. What the main pass and the late passes
+/// drew over the sea without depth is in the scene colour but not in the
+/// backdrop's copy: at the mouth of the cave in `map/mp7411` the wall and the
+/// floor run on and fade into white light in surfaces that leave the depth
+/// buffer at the sky. The reflection fades out as the two colours part, else
+/// the mirrored sky replaces those surfaces. The far sea mirrors as the near
+/// water does, and as the mirrored ray depends only on the eye's ray, the two
+/// join with no seam where the near water ends. The pass unprojects the depth
+/// buffer with the traced frame's projection, which the main pass's draws
+/// share.
 pub(super) fn install(module: &ModuleInfo) {
     const AFTER_LAYER_1_SIG: &str = "C7 44 24 20 01 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
          E8 ?? ?? ?? ??    41 B8 FF FF FF FF";
@@ -938,7 +951,7 @@ impl Water {
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
         // copied, 4 the colour written, 5 the sky average and counts, 6 the
-        // recall, 7 the backdrop's depth.
+        // recall, 7 the backdrop's depth, 8 its colour.
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let types = [
@@ -949,6 +962,7 @@ impl Water {
             T::STORAGE_IMAGE,
             T::STORAGE_BUFFER,
             T::STORAGE_BUFFER,
+            T::COMBINED_IMAGE_SAMPLER,
             T::COMBINED_IMAGE_SAMPLER,
         ];
         let bindings: Vec<_> = (0..)
@@ -1139,18 +1153,21 @@ impl Water {
         let depth_view_of = |surface: &Surface| image_view(d, surface.image, surface.format, vk::ImageAspectFlags::DEPTH, 0, "water depth view");
         let depth_view = depth_view_of(&depth)?;
         slot.views.push(depth_view);
-        // The backdrop's depth, copied at its end; while no backdrop sea is
-        // placed, or the copy cannot be read, the shader reads none, the
-        // binding takes the depth, and the near water reflects alone.
-        let copied = BACKDROP.with(|b| b.borrow().copy.clone()).filter(|_| backdrop[0] != 0.0);
-        slot.held.extend(copied.clone());
-        let far_depth = match copied.and_then(|copy| unsafe { Surface::of(&copy) }.ok()).filter(|s| s.usage.contains(vk::ImageUsageFlags::SAMPLED)) {
-            Some(surface) => {
-                let view = depth_view_of(&surface)?;
-                slot.views.push(view);
-                Some((surface, view))
+        // The backdrop's depth and colour, copied at its end; while no
+        // backdrop sea is placed, or a copy cannot be read, the shader reads
+        // neither, the bindings take the depth and the colour, and the near
+        // water reflects alone.
+        let copied = BACKDROP.with(|b| b.borrow().copies.clone()).map(|copy| copy.filter(|_| backdrop[0] != 0.0));
+        slot.held.extend(copied.iter().flatten().cloned());
+        let far = match copied.map(|copy| copy.and_then(|copy| unsafe { Surface::of(&copy) }.ok()).filter(|s| s.usage.contains(vk::ImageUsageFlags::SAMPLED))) {
+            [Some(depth), Some(colour)] => {
+                let depth_view = depth_view_of(&depth)?;
+                slot.views.push(depth_view);
+                let colour_view = image_view(d, colour.image, colour.format, vk::ImageAspectFlags::COLOR, 0, "backdrop colour view")?;
+                slot.views.push(colour_view);
+                Some(([depth, colour], [depth_view, colour_view]))
             }
-            None => {
+            _ => {
                 backdrop = [0.0; 2];
                 None
             }
@@ -1171,7 +1188,7 @@ impl Water {
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, source), image(vk::Sampler::null(), o.colour.view));
-        let far_info = image(tracer.sampler, far_depth.as_ref().map_or(depth_view, |(_, view)| *view));
+        let [far_depth, far_colour] = far.as_ref().map_or([depth_view, source], |(_, views)| *views).map(|view| image(tracer.sampler, view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         let recall = [vk::DescriptorBufferInfo { buffer: self.recall.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
@@ -1184,7 +1201,8 @@ impl Water {
             write(4, T::STORAGE_IMAGE).image_info(&colour_info),
             write(5, T::STORAGE_BUFFER).buffer_info(&stats),
             write(6, T::STORAGE_BUFFER).buffer_info(&recall),
-            write(7, T::COMBINED_IMAGE_SAMPLER).image_info(&far_info),
+            write(7, T::COMBINED_IMAGE_SAMPLER).image_info(&far_depth),
+            write(8, T::COMBINED_IMAGE_SAMPLER).image_info(&far_colour),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
         let forget = self.recall_cuts.replace(tracer.cuts) != Some(tracer.cuts);
@@ -1233,7 +1251,7 @@ impl Water {
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
         let mut lent = vec![o.before.surface.lent(), o.colour.surface.lent(), dest.lent(), depth.lent()];
-        lent.extend(far_depth.as_ref().map(|(far, _)| far.lent()));
+        lent.extend(far.iter().flat_map(|(copies, _)| copies).map(Surface::lent));
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))

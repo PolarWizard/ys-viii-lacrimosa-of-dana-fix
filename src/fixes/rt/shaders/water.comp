@@ -91,6 +91,8 @@ layout(binding = 6) readonly buffer Recall {
 };
 // The depth buffer as the backdrop left it.
 layout(binding = 7) uniform sampler2D backdropDepth;
+// The scene colour as the backdrop left it.
+layout(binding = 8) uniform sampler2D backdropColour;
 #include "hit.glsl"
 
 layout(push_constant) uniform Params {
@@ -494,6 +496,13 @@ void main() {
                         if (!far && hidden(origin)) {
                             weight = 0.0;
                         }
+                    }
+                    if (far) {
+                        // What was drawn over the sea since and wrote no
+                        // depth, such as walls that fade into the light of a
+                        // cave's mouth, covers the reflection too.
+                        vec3 over = abs(texelFetch(before, px, 0).rgb - texelFetch(backdropColour, px, 0).rgb);
+                        weight *= 1.0 - smoothstep(0.02, 0.1, max(over.r, max(over.g, over.b)));
                     }
                     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
                     c.rgb = SHADES && (show & 4u) != 0u ? own : mix(c.rgb, mirrored, fresnel * weight * level);
