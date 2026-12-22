@@ -61,28 +61,38 @@ pub(super) fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
 ///
 /// # Why it works
 ///
-/// The game's frustum test is the looser one, so a mesh it culls for the
-/// view is always outside here and stays. `Node_CullCallback` (0x1401c1100,
-/// `ys8.exe+0x1c1100`) rejects a node whose bounding sphere lies wholly
-/// beyond one of six planes: the near plane at half the camera's near
-/// distance, the far plane at 1.1 times its far distance, and the four side
-/// planes (`Camera_SelectActive` 0x140208e20 sets them). The sphere is
-/// centred on the box of the node's vertices with half the box's diagonal as
-/// its radius (`Node_ComputeBoundsFromPacks` 0x140391e80), times the node
-/// matrix's largest scale (`Node_Draw` 0x14037d060), so it holds the box of
-/// each of the node's meshes. The test has no term for distance or level of
-/// detail. A mesh whose box is not wholly outside and that the frame did not
-/// draw is therefore one the game hides or has freed: by a script's node
-/// group, by the callback's visibility boxes, or by `Node_Draw`'s group
-/// fade (the node's +0x10e at 0). The callback's cover clipping
-/// (`Map_IsMeshBGClipped` 0x1402a3bb0) hides none of the map's meshes: the
-/// callback calls it only while bit 0x100 of the scene's flag word
-/// (GameMain+0x1dd50) is set, and `Game_Draw3DPass` sets that bit
+/// `Node_CullCallback` (0x1401c1100, `ys8.exe+0x1c1100`) rejects a node whose
+/// bounding sphere lies wholly beyond one of six planes: the near plane at
+/// half the camera's near distance, the far plane at 1.1 times its far
+/// distance, and the four side planes (`Camera_SelectActive` 0x140208e20 sets
+/// them). The sphere is centred on the box of the node's vertices with half
+/// the box's diagonal as its radius (`Node_ComputeBoundsFromPacks`
+/// 0x140391e80), times the node matrix's largest scale (`Node_Draw`
+/// 0x14037d060), so it holds the box of each of the node's meshes. The side
+/// planes open 4/3 wider than the projection (`Mtx_Perspective43` 0x1401cef80
+/// scales by 4/3 / tan(fov / 2)), so before the eye the game's test is the
+/// looser one: a mesh it culls whose box reaches no farther back than the
+/// eye is outside here too, and stays. The test has no term for distance or
+/// level of detail. Such a mesh whose box is not wholly outside and that the
+/// frame did not draw is therefore one the game hides or has freed: by a
+/// script's node group, by the callback's visibility boxes, or by
+/// `Node_Draw`'s group fade (the node's +0x10e at 0). The callback's cover
+/// clipping (`Map_IsMeshBGClipped` 0x1402a3bb0) hides none of the map's
+/// meshes: the callback calls it only while bit 0x100 of the scene's flag
+/// word (GameMain+0x1dd50) is set, and `Game_Draw3DPass` sets that bit
 /// (0x14028e91c) only round the backdrop's `Map_DrawModels(GameMain, 1)`,
-/// clearing it after (0x14028e960). A box outside the frustum past a corner,
-/// beyond no single plane, reads as in view and is dropped until the game
-/// draws it again; the game's sphere test reads such a node as in view
-/// too, and draws it.
+/// clearing it after (0x14028e960). A box before the eye that is outside the
+/// frustum past a corner, beyond no single plane, reads as in view; the
+/// game's sphere test reads such a node as in view too, and draws it.
+///
+/// Behind the eye the game's wider side planes are the stricter ones. A box
+/// that reaches back past the eye can lie wholly beyond one of them and
+/// beyond none of the projection's: it is dropped with no part in view, until
+/// the game draws it again. It takes an eye just outside the mesh's bounding
+/// sphere. The Castaway Village's water channel (9048 indices, a sphere of
+/// 54 m) goes so near the village's crystal for 11 to 15 degrees of a camera
+/// turn. With it taken out of a frozen scene and put back, shots differ no
+/// more than two shots of the same scene do.
 pub(super) fn outside(bounds: &[f32; 6], to_clip: &[f64; 16]) -> bool {
     let corners: [[f64; 4]; 8] = std::array::from_fn(|corner| {
         let p: [f64; 3] = std::array::from_fn(|axis| f64::from(bounds[axis + 3 * (corner >> axis & 1)]));
