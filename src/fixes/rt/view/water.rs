@@ -38,6 +38,11 @@ const RECALL: [u32; 2] = [2048, 1024];
 /// 156 the ones that blend in the refraction drawn small.
 pub(super) const FAMILIES: [&[u8]; 2] = [b"155", b"156"];
 
+/// How the names of the vertex shaders the backdrops draw their sea with
+/// start: the variants of three static families whose texture coordinates
+/// scroll.
+pub(super) const SEA_SHADERS: [&[u8]; 3] = [b"04u", b"23u", b"32u"];
+
 /// The most water draws one pass places.
 const MAX_WATER: u32 = 512;
 
@@ -426,11 +431,19 @@ fn after_flush(ctx: &Context, first: bool) {
 /// family 32, like the backdrop's clouds, which write no depth, and its
 /// rivers. The main pass's water mesh ends at a straight line short of the
 /// horizon, and the depth buffer, cleared before the main pass, holds the sky
-/// over the backdrop's sea. In the 40 backdrop models under `map/bg*`, the
-/// nodes of render types 93 and 94, the two drawn with `32u` vertex shaders,
-/// are water by name and material (sea, lake, pool, river, falls and swamp),
-/// clouds, ground fog and smoke with an alpha-test chunk (`ALTT`) like the
-/// clouds, and sky fog domes.
+/// over the backdrop's sea. In the backdrop models, `map/bg*/*.it3` and the
+/// `map/mp*/bg*.it3` some zones have of their own, the nodes of render types
+/// 93 and 94, the two drawn with `32u` vertex shaders, are water by name and
+/// material (sea, lake, pool, river, falls and swamp), clouds, ground fog and
+/// smoke with an alpha-test chunk (`ALTT`) like the clouds, and sky fog domes.
+/// Other backdrops draw a plane as large with other scrolling shaders:
+/// `BG_sea` of `map/bg0001/bg0001t1.it3` to `bg0001t3.it3`, the same coast at
+/// other hours, is of type 70 (`04u_vv`), and `BG2_sea` of
+/// `map/mp4333/bg4333.it3` of type 85 (`23u_vv`). The other nodes of those two
+/// types are lakes, pools and rivers, whose level stretches are mirrored too,
+/// birds and light effects whose boxes are tens of meters high, a cloud and a
+/// fog layer on the sea's own plane, and a campfire of the village. The `40u`
+/// nodes are skies, ground fog, smoke and falls, never a sea.
 ///
 /// A zone's own sea also runs past the stretch that refracts. At the
 /// south-east cape, `map/mp1116/mp1116.it3` holds `HS_dist` (render type 155)
@@ -612,8 +625,8 @@ fn after_flush(ctx: &Context, first: bool) {
 /// The backdrop's sea is a second water scene in the same structure, under its
 /// own instance mask. Hooks before and after the backdrop's call record
 /// markers, commands of type 0x14 like the pass's own. Between them, a draw
-/// whose vertex shader is a `32u` variant is kept for a water pass, not the
-/// scene, and the pass places those whose mesh is flat within a meter; one
+/// whose vertex shader is one of [`SEA_SHADERS`] is kept for a water pass, not
+/// the scene, and the pass places those whose mesh is flat within a meter; one
 /// whose mesh is already built and not flat is dropped at once. The sea goes
 /// into the pass after layer 1 when water was drawn in layer 1, else into the
 /// pass after layer 2, so it is reflected once whichever layer holds the map's

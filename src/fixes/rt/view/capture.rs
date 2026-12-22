@@ -740,14 +740,14 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             return;
         }
         // Static surfaces whose texture coordinates scroll, the "u" variants
-        // of a family: the backdrop's (family 32's) are its sea, kept apart
-        // from the scene for the water pass; the map's that write no depth,
-        // as its sea's planes do, go to the water pass too, which mirrors in
-        // those that continue its water.
+        // of a family: the backdrop's of three families may be its sea, kept
+        // apart from the scene for the water pass; the map's that write no
+        // depth, as its sea's planes do, go to the water pass too, which
+        // mirrors in those that continue its water.
         let name = (kind == STATIC && water::reflecting() && (water::in_backdrop() || water::wants_sea()))
             .then(|| shader_name(r, bound_shader(r) as usize));
         let scrolls = name.is_some_and(|n| n.iter().find(|c| !c.is_ascii_digit()) == Some(&b'u'));
-        let far = water::in_backdrop() && name.is_some_and(|n| n.starts_with(b"32u"));
+        let far = water::in_backdrop() && name.is_some_and(|n| water::SEA_SHADERS.iter().any(|sea| n.starts_with(sea)));
         let mut sea = false;
         let raw = read::<usize>(r + 0x1cd8) as *mut c_void;
         let Some(context) = ID3D11DeviceContext1::from_raw_borrowed(&raw) else { return };
