@@ -713,6 +713,10 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             return;
         }
         let kind = shader_kind(r);
+        if water::in_backdrop() {
+            let name = (kind == STATIC).then(|| shader_name(r, bound_shader(r) as usize));
+            water::before_backdrop_draw(name.as_ref().map(|n| &n[..]), &(vb, ib, indices));
+        }
         if kind == CASTER {
             if super::point::on() {
                 caster(r, vb, ib, indices, stride);

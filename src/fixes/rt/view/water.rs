@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU32;
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Resource, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -19,7 +19,7 @@ use windows::core::Interface;
 use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
-use super::capture::Draw;
+use super::capture::{Draw, MeshKey};
 use super::math::{invert, multiply};
 use super::tracer::{Mesh, Surface, Tracer};
 use super::{TRACER, VIEW};
@@ -132,11 +132,13 @@ impl Batch {
 }
 
 /// The backdrop's depth and colour: the context and the two textures its sea
-/// drew with, until the backdrop's end copies them into `copies`, which the
-/// water pass reads; and each texture's width, height and format its copy was
-/// last made for, whether or not that succeeded.
+/// drew with, until the backdrop's end; whether what wrote the depth last are
+/// veils, whose depth the copy leaves out; the copies, which the water pass
+/// reads; and each texture's width, height and format its copy was last made
+/// for, whether or not that succeeded.
 struct Backdrop {
     drawn: Option<(ID3D11DeviceContext1, [ID3D11Texture2D; 2])>,
+    veiled: bool,
     copies: [Option<ID3D11Texture2D>; 2],
     made_for: [Option<(u32, u32, DXGI_FORMAT)>; 2],
 }
@@ -154,7 +156,7 @@ thread_local! {
     /// whether one came in the frame before.
     static WATER_DRAWN: Cell<bool> = const { Cell::new(false) };
     static WANTS_SEA: Cell<bool> = const { Cell::new(false) };
-    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, copies: [None, None], made_for: [None; 2] })) };
+    static BACKDROP: ManuallyDrop<RefCell<Backdrop>> = const { ManuallyDrop::new(RefCell::new(Backdrop { drawn: None, veiled: false, copies: [None, None], made_for: [None; 2] })) };
 }
 
 pub(super) fn reflecting() -> bool {
@@ -216,14 +218,43 @@ fn flat(mesh: &Mesh) -> bool {
     mesh.bounds.is_some_and(|b| b[5] - b[2] < FLAT)
 }
 
+/// Before the backdrop draws mesh `key` with vertex shader `name`, None for
+/// one of no static family: copies its depth when its sea is in it and this
+/// draw is the first of a run of veils, fog cards the sea shows through. A
+/// draw that writes no depth neither starts a run nor ends one.
+pub(super) unsafe fn before_backdrop_draw(name: Option<&[u8]>, key: &MeshKey) {
+    BACKDROP.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some((context, _)) = &b.drawn else { return };
+        let mut state = None;
+        unsafe { context.OMGetDepthStencilState(Some(&mut state), None) };
+        if let Some(state) = state {
+            let mut desc = D3D11_DEPTH_STENCIL_DESC::default();
+            unsafe { state.GetDesc(&mut desc) };
+            if desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO {
+                return;
+            }
+        }
+        let veil = name.is_some_and(|n| n.starts_with(b"40u") || n.starts_with(b"32u") && not_flat(key));
+        if veil && !b.veiled {
+            b.copy(DEPTH);
+        }
+        b.veiled = veil;
+    });
+}
+
+/// Whether mesh `key` is built and not flat.
+fn not_flat(key: &MeshKey) -> bool {
+    TRACER.with(|t| t.try_borrow().ok()?.as_ref()?.meshes.get(key).map(|mesh| !flat(mesh))).unwrap_or(false)
+}
+
 /// Adds a backdrop sea draw to what the next marker reflects, and notes the
-/// depth and colour it draws into, which the backdrop's end copies. The backdrop draws
-/// into the main pass's colour and depth textures, which the water pass
+/// depth and colour it draws into, which are copied for the pass. The backdrop
+/// draws into the main pass's colour and depth textures, which the water pass
 /// takes from it when no water draw follows.
 pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour: &ID3D11RenderTargetView) {
     // A surface already built and not flat is not sea, and needs no copy.
-    let built_not_flat = TRACER.with(|t| t.try_borrow().ok()?.as_ref()?.meshes.get(&draw.key()).map(|mesh| !flat(mesh))).unwrap_or(false);
-    if built_not_flat {
+    if not_flat(&draw.key()) {
         return;
     }
     let (Some(scene), Some(depth)) = (unsafe { targets(context, colour) }) else { return };
@@ -241,37 +272,52 @@ pub(super) unsafe fn push_far(draw: Draw, context: &ID3D11DeviceContext1, colour
     });
 }
 
+/// The backdrop's textures, by their places in [`Backdrop`].
+const DEPTH: usize = 0;
+const COLOUR: usize = 1;
+
+impl Backdrop {
+    /// Copies texture `which` of the two the backdrop's sea drew into, if it
+    /// drew this frame.
+    fn copy(&mut self, which: usize) {
+        let Some((context, drawn)) = &self.drawn else { return };
+        let (texture, copy, made_for) = (&drawn[which], &mut self.copies[which], &mut self.made_for[which]);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let size = (desc.Width, desc.Height, desc.Format);
+        // Made again only when the texture changes, so a failure is not
+        // retried each frame.
+        if *made_for != Some(size) {
+            *made_for = Some(size);
+            // Bound as the texture is, so DXVK makes the depth's a depth
+            // image like it, which shaders can also read.
+            desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            *copy = None;
+            let made = unsafe { texture.GetDevice() }.and_then(|device| unsafe { device.CreateTexture2D(&desc, None, Some(copy)) });
+            if let Err(e) = made {
+                log_error(&format!("rt: no copy of the backdrop's depth or colour, the far sea is not reflected: {e}"));
+            }
+        }
+        if let Some(copy) = copy {
+            unsafe { context.CopyResource(&*copy, texture) };
+        }
+    }
+}
+
 /// At the backdrop's end, before the main pass clears the depth buffer:
-/// copies the depth and colour the backdrop's sea drew into, if it drew this
-/// frame.
+/// copies the colour, and the depth unless its copy is from before the veils
+/// that ended the backdrop, and lets go of the textures.
 fn end_backdrop() {
     IN_BACKDROP.set(false);
     BACKDROP.with(|b| {
-        let Backdrop { drawn, copies, made_for } = &mut *b.borrow_mut();
-        let Some((context, drawn)) = drawn.take() else { return };
-        for ((texture, copy), made_for) in drawn.iter().zip(copies).zip(made_for) {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { texture.GetDesc(&mut desc) };
-            let size = (desc.Width, desc.Height, desc.Format);
-            // Made again only when the texture changes, so a failure is not
-            // retried each frame.
-            if *made_for != Some(size) {
-                *made_for = Some(size);
-                // Bound as the texture is, so DXVK makes the depth's a depth
-                // image like it, which shaders can also read.
-                desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                desc.CPUAccessFlags = 0;
-                desc.MiscFlags = 0;
-                *copy = None;
-                let made = unsafe { texture.GetDevice() }.and_then(|device| unsafe { device.CreateTexture2D(&desc, None, Some(copy)) });
-                if let Err(e) = made {
-                    log_error(&format!("rt: no copy of the backdrop's depth or colour, the far sea is not reflected: {e}"));
-                }
-            }
-            if let Some(copy) = copy {
-                unsafe { context.CopyResource(&*copy, texture) };
-            }
+        let mut b = b.borrow_mut();
+        b.copy(COLOUR);
+        if !std::mem::take(&mut b.veiled) {
+            b.copy(DEPTH);
         }
+        b.drawn = None;
     });
 }
 
@@ -636,7 +682,17 @@ fn after_flush(ctx: &Context, first: bool) {
 /// Where the depth buffer holds the sky and the eye's ray finds no water, a
 /// second ray looks for the backdrop's sea, no farther than the copied depth's
 /// point by the backdrop's projection, so the sea behind an island, the lone
-/// tree or the far shore is not found. What the main pass and the late passes
+/// tree or the far shore is not found. Fog cards stand over some seas:
+/// `BG2_groundfog_SE2` of `map/bg0001/bg0001t1.it3`, seen from the bay of
+/// `map/mp1120t1`, stands 1 km out down to the water, and the sea shows through
+/// it. Such nodes of the south coast's backdrops, of render types 102
+/// (`40u_vv`) and at night 94 (`32ur_vv`), lack the flag 0x800000 at
+/// `node+0x148` with which `Node_Draw` (0x14037d060) turns depth writes off, so
+/// the depth buffer holds the card in place of the sea behind it, which would
+/// stay dark between the mirrored water and the sky. `Node_Draw` draws the
+/// backdrop's nodes in the model's order, and the cards come last, after the
+/// land. So the depth is copied before a run of cards, and that copy stands
+/// when the backdrop ends with the run. What the main pass and the late passes
 /// drew over the sea without depth is in the scene colour but not in the
 /// backdrop's copy: at the mouth of the cave in `map/mp7411` the wall and the
 /// floor run on and fade into white light in surfaces that leave the depth

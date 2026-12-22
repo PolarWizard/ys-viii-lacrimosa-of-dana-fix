@@ -89,7 +89,7 @@ layout(binding = 5) buffer Stats {
 layout(binding = 6) readonly buffer Recall {
     uvec4 cells[];
 };
-// The depth buffer as the backdrop left it.
+// The depth buffer as the backdrop left it, but for the fog cards it ended with.
 layout(binding = 7) uniform sampler2D backdropDepth;
 // The scene colour as the backdrop left it.
 layout(binding = 8) uniform sampler2D backdropColour;
