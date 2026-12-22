@@ -151,14 +151,17 @@
 //! surface's ray toward a light that stands where it stood is cast only
 //! where the pass before did not find the light open with every texel
 //! round it agreeing, and at one texel of each 2 x 2 in turn: the static
-//! meshes stand where they stood too, one that has come since is met
-//! within four passes and the texels round it then cast theirs. The
-//! characters' ray is cast at every texel, at their posed meshes or, with
-//! none posed, at the scene's skinned instance. With the scene held the
-//! trace takes 1.31 ms against 1.44 at that camp, 0.54 against 0.76 among
-//! the Chamber of Stone's nine torches and 1.03 against 1.53 in Castaway
-//! Village at night. Each slot's penumbra comes from the light's 5 cm
-//! radius: each
+//! meshes stand where they stood too, and a ray is still cast at those
+//! alone that moved or came since, which the scene marks: without it such a
+//! mesh's shadow misses three texels in four on its first pass, for a mesh
+//! that moves by more than its width a frame on every one. Those rays take
+//! 0.03 ms in Castaway Village, where two rigid parts of the leader's model
+//! move every frame, and none while nothing moves. The characters' ray is
+//! cast at every texel, at their posed meshes or, with none posed, at the
+//! scene's skinned instance. With the scene held the trace takes 1.31 ms
+//! against 1.44 at that camp, 0.54 against 0.76 among the Chamber of
+//! Stone's nine torches and 1.03 against 1.53 in Castaway Village at night.
+//! Each slot's penumbra comes from the light's 5 cm radius: each
 //! traced texel's occlusion becomes the mean over the texels at its depth,
 //! along the rows, then the columns, by a gaussian whose deviation on the
 //! surface is half that radius times the blocker's distance over the
@@ -277,7 +280,7 @@ use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
 use super::math::{invert, multiply, wide};
 use super::shadow::PRESENTS;
 use super::skin::{self, Skins};
-use super::tracer::{Image, MAX_INSTANCES, Surface, glsl_uint};
+use super::tracer::{Image, MAX_INSTANCES, NEW_MASK, Surface, glsl_uint};
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 
 /// `point.comp` built for each value of its `STAGE`. A driver may compile
@@ -480,6 +483,9 @@ const NO_SOFT: u32 = 1 << 22;
 /// that moves is traced in full.
 const HELD: u32 = 1 << 23;
 const STILL: f32 = 0.001;
+/// `point.comp`'s flag for a scene that holds instances the one before it
+/// did not, at which the kept rays are still cast.
+const CAME: u32 = 1 << 26;
 /// How far a foliage pixel may stand off the leaf or surface its texel of
 /// the foliage's mask holds, along that one's normal, and still take its
 /// mask whole, and over how much farther the game's light comes back to it.
@@ -899,7 +905,8 @@ const _: () = assert!(glsl_uint(POINT_COMP, "SLOTS = ") as usize == SLOTS && gls
 const _: () = assert!(glsl_uint(POINT_COMP, "GRID_X = ") * glsl_uint(POINT_COMP, "GRID_Y = ") == RECORDS as u32 && 2 + 2 * glsl_uint(POINT_COMP, "RECORD_LIGHTS = ") == RECORD_WORDS as u32);
 const _: () = assert!(glsl_uint(POINT_COMP, "vec4 light[") as usize == 2 * MAX_LIGHTS && glsl_uint(POINT_COMP, "uvec4 probed[") as usize == MAX_LIGHTS && 4 * glsl_uint(POINT_COMP, "uvec4 slots[") as usize == MAX_LIGHTS);
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "EYE_TEXELS = 1u << ") == EYE_TEXELS && 1 << glsl_uint(POINT_COMP, "NO_LEAVES = 1u << ") == NO_LEAVES && 1 << glsl_uint(POINT_COMP, "SUN = 1u << ") == SUN_FLAG);
-const _: () = assert!(1 << glsl_uint(POINT_COMP, "NO_SOFT = 1u << ") == NO_SOFT && 1 << glsl_uint(POINT_COMP, "HELD = 1u << ") == HELD);
+const _: () = assert!(1 << glsl_uint(POINT_COMP, "NO_SOFT = 1u << ") == NO_SOFT && 1 << glsl_uint(POINT_COMP, "HELD = 1u << ") == HELD && 1 << glsl_uint(POINT_COMP, "CAME = 1u << ") == CAME);
+const _: () = assert!(glsl_uint(POINT_COMP, "NEW_INSTANCES = ") == NEW_MASK as u32);
 #[cfg(feature = "autotest")]
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "RECORDS = 1u << ") == RECORDS_FLAG);
 const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
@@ -1789,8 +1796,8 @@ unsafe fn ensure_written(
             }
             let key = lights.map_or_else(|| if same { w.lights.clone() } else { vec![0; 4] }, |(count, list)| [count, list].concat());
             let list = &key[4..];
-            let Some((made, tlas, scene_view, records)) = TRACER.with(|t| {
-                t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address)))
+            let Some((made, tlas, scene_view, records, came)) = TRACER.with(|t| {
+                t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address, t.came)))
             }) else {
                 return Ok(false);
             };
@@ -1843,7 +1850,7 @@ unsafe fn ensure_written(
                 info: [
                     target.0,
                     target.1,
-                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG & !NO_SOFT & !(HELD | 3 << 24)) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
+                    u32::from(mode) | (flags as u32 & !0x1ff & !SUN_FLAG & !NO_SOFT & !(HELD | 3 << 24 | CAME)) | if leafy { 0 } else { NO_LEAVES } | if target.1 <= EYE_TEXELS_BELOW { EYE_TEXELS } else { 0 } | if toward.is_some() { SUN_FLAG } else { 0 },
                     // The lights' count, which the pass sets.
                     0,
                 ],
@@ -1886,7 +1893,7 @@ unsafe fn ensure_written(
                 before = masker.keep(now, &lights, &slots, &from_scene).filter(|_| matches!(mode, TRACED | FILLS_UNTRACED) && flags as u32 & (TRACE_ALL | 3 << 9) == 0);
                 masker.turn = masker.turn.wrapping_add(1);
                 if before.is_some() {
-                    params.info[2] |= HELD | (masker.turn & 3) << 24;
+                    params.info[2] |= HELD | (masker.turn & 3) << 24 | if came { CAME } else { 0 };
                 }
             }
             if let Some(mask) = &masker.mask {
@@ -2114,7 +2121,7 @@ fn placed(t: &super::tracer::Tracer, custom: u32, leaf: bool) -> Option<(MeshKey
     } else {
         t.meshes.iter().find(|(_, m)| t.placed_meshes.get(custom as usize) == Some(&m.index))
     }?;
-    let draw = t.kept.iter().find(|((k, _), _)| k == key).map(|(_, (draw, _, _))| draw)?;
+    let draw = t.kept.iter().find(|((k, _), _)| k == key).map(|(_, (draw, ..))| draw)?;
     let b = mesh.bounds?;
     let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
     let corners = (0..8).map(|c| transform([b[if c & 1 == 0 { 0 } else { 3 }], b[if c & 2 == 0 { 1 } else { 4 }], b[if c & 4 == 0 { 2 } else { 5 }]].map(f64::from), &world));

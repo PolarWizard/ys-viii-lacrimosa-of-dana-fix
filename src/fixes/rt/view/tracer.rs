@@ -3,6 +3,7 @@
 //! it.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::ops::Range;
@@ -70,12 +71,16 @@ const CUT_GAP: Duration = Duration::from_secs(2);
 /// eye: each costs the sun's rays and the top level's build.
 const MAX_GROUPED: usize = 4096;
 /// The scene's instance mask bits: the static meshes, the skinned meshes'
-/// instance and the leaves. A ray that tests leaves adds their bit.
+/// instance and the leaves. A ray that tests leaves adds their bit. A
+/// static mesh or leaf that stands where the frame before's scene held none
+/// of its mesh has the last bit as well, for the point lights' rays that
+/// were open there.
 const STATIC_MASK: u8 = 0x01;
 pub(super) const SKINNED_MASK: u8 = 0x02;
 const LEAF_MASK: u8 = 0x04;
-/// How far left an instance's bit is repeated while it stops the sun's rays.
-pub(super) const SUN_SHIFT: u8 = 3;
+pub(super) const NEW_MASK: u8 = 0x08;
+/// How far left an instance's bits are repeated while it stops the sun's rays.
+pub(super) const SUN_SHIFT: u8 = 4;
 /// The custom index bit of the skinned meshes' instance, by which a hit on it
 /// is told; static meshes' indices stay far below it.
 pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
@@ -468,11 +473,13 @@ pub(super) struct Tracer {
     pub(super) accel: ash::khr::acceleration_structure::Device,
     pub(super) memory: vk::PhysicalDeviceMemoryProperties,
     pub(super) meshes: HashMap<MeshKey, Mesh>,
-    /// The instances traced, with the frame each was last drawn in and
-    /// [`Tracer::moving`] then: the frame's draws and the ones drawn before
-    /// that are not known to be gone, so meshes the game culls outside the
-    /// view still block rays.
-    pub(super) kept: HashMap<Instance, (Draw, u32, Duration)>,
+    /// The instances traced, with the frame each was last drawn in,
+    /// [`Tracer::moving`] then and the frame it came in: the frame's draws
+    /// and the ones drawn before that are not known to be gone, so meshes
+    /// the game culls outside the view still block rays.
+    pub(super) kept: HashMap<Instance, (Draw, u32, Duration, u32)>,
+    /// Whether the last traced scene holds an instance with [`NEW_MASK`].
+    pub(super) came: bool,
     /// The meshes built by the frame in flight, whose bounds are read from
     /// its build input once it is done: mesh, host address of the first
     /// vertex, stride and vertex count.
@@ -796,6 +803,7 @@ impl Tracer {
             memory,
             meshes: HashMap::new(),
             kept: HashMap::new(),
+            came: false,
             pending: Vec::new(),
             camera: None,
             projection: [0.0; 16],
@@ -1055,8 +1063,18 @@ impl Tracer {
                 LAST_LATE[2].fetch_add(1, Relaxed);
                 LAST_LATE[3].fetch_add(u32::from(frame.wrapping_sub(at) < 120), Relaxed);
             }
-            let before = self.kept.insert(draw.instance(), (draw, frame, self.moving));
-            if !grouped && before.is_none_or(|(_, last, _)| frame.wrapping_sub(last) > 1) {
+            let last = match self.kept.entry(draw.instance()) {
+                Entry::Occupied(mut kept) => {
+                    let (_, last, _, came) = *kept.get();
+                    kept.insert((draw, frame, self.moving, came));
+                    Some(last)
+                }
+                Entry::Vacant(kept) => {
+                    kept.insert((draw, frame, self.moving, frame));
+                    None
+                }
+            };
+            if !grouped && last.is_none_or(|last| frame.wrapping_sub(last) > 1) {
                 drawn.push(at);
             }
         }
@@ -1064,7 +1082,7 @@ impl Tracer {
         let to_clip = multiply(&wide(view), &wide(projection));
         let meshes = &self.meshes;
         let moving = self.moving;
-        self.kept.retain(|_instance, (draw, last, moved)| {
+        self.kept.retain(|_instance, (draw, last, moved, _)| {
             if *last == frame {
                 return true;
             }
@@ -1091,7 +1109,7 @@ impl Tracer {
         let excess = self.kept.len().saturating_sub(MAX_INSTANCES as usize);
         if excess > 0 {
             let mut oldest: Vec<_> =
-                self.kept.iter().filter(|(_, (_, last, _))| *last != frame).map(|(instance, (_, last, _))| (frame.wrapping_sub(*last), *instance)).collect();
+                self.kept.iter().filter(|(_, (_, last, ..))| *last != frame).map(|(instance, (_, last, ..))| (frame.wrapping_sub(*last), *instance)).collect();
             oldest.sort_unstable_by_key(|&(age, _)| std::cmp::Reverse(age));
             for (_, instance) in oldest.into_iter().take(excess) {
                 self.kept.remove(&instance);
@@ -1413,6 +1431,7 @@ impl Tracer {
         #[cfg(feature = "autotest")]
         let mut kept = 0u32;
         let wide_view = camera.view.map(|v| v.map(f64::from)).unwrap_or_default();
+        self.came = false;
         let mut records: Vec<Record> = Vec::new();
         let mut meshes: Vec<u32> = Vec::new();
         #[cfg(feature = "autotest")]
@@ -1420,7 +1439,7 @@ impl Tracer {
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
-        for (draw, last, _) in self.kept.values() {
+        for (draw, last, _, came) in self.kept.values() {
             #[cfg(not(feature = "autotest"))]
             let _ = last;
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
@@ -1450,6 +1469,9 @@ impl Tracer {
                 // Its vertices could not be copied.
                 (Some(_), None) => continue,
             };
+            let new = *came == camera.frame;
+            self.came |= new;
+            let mask = if new { mask | NEW_MASK } else { mask };
             let record = &mut records[index as usize];
             record.colours = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
             record.bits |= u32::from(draw.modes) << 16;

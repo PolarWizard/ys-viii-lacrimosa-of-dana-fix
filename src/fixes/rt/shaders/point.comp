@@ -62,11 +62,13 @@
 // (as REFINE left it in `fine`, the bit and whether it varies), and within
 // the distance of the light in which every texel traced it then
 // (`within`). The light and those meshes stand where they stood, so the
-// ray would pass again. The characters' ray is cast at every texel: at
-// their posed meshes, or with none posed at the scene's skinned instance
-// alone. One texel of each 2 x 2, by the pass's turn, casts every ray, so
-// a static blocker that has come since is met within four passes, and the
-// texels round one that meets it then differ and cast theirs.
+// ray would pass again; with CAME it is cast at those alone that stand
+// where the scene of the frame before held none of their mesh. The
+// characters' ray is cast at every texel: at their posed meshes, or with
+// none posed at the scene's skinned instance alone. One texel of each
+// 2 x 2, by the pass's turn, casts every ray, so what the kept answer
+// missed is met within four passes, and the texels round one that meets it
+// then differ and cast theirs.
 // REFINE, per traced texel: it writes its `soft` texel, from `leafy` where
 // it or a texel beside it holds a leaf, else its bits averaged with those
 // of the texels round it at its depth. Where those hold its bits,
@@ -320,6 +322,11 @@ const uint NO_SOFT = 1u << 22u;
 // TRACE keeps what the pass before found open; the pass's turn is in the
 // two bits above.
 const uint HELD = 1u << 23u;
+// The scene holds static meshes or leaves that stand where the scene of the
+// frame before held none of their mesh; and their instance mask bit, beside
+// their kind's.
+const uint CAME = 1u << 26u;
+const uint NEW_INSTANCES = 0x08u;
 // The instance a surface on a character is given: this bit and its group;
 // and the bit a leaf's surface is given with its instance id.
 const uint CHARACTER = 0x8000u;
@@ -1032,8 +1039,9 @@ uint heldOpen(vec3 surface, ivec2 px) {
 // by `noise` (which decides a faint light's fade-in), for the slots of
 // `want` (the others set); its lights' records from `record` if 0 or more;
 // the slots of `held`, as heldOpen() gives them, cast no ray at the static
-// and leaf meshes within the light's `within`, and with no character posed
-// one at the scene's skinned instance alone.
+// and leaf meshes within the light's `within` but at those with the
+// NEW_INSTANCES bit, and with no character posed at the scene's skinned
+// instance.
 // Sets `blockers`; with `map`, sunShare for the sun.
 uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, uint want, bool map, uint held) {
     uint bits = 0xffffu;
@@ -1097,13 +1105,14 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             bool skip = turned && !character && (!leaf || plain);
             uint mine = skip || (leaf && plain) ? seen & ~LEAF : NONE;
             float tMin = skip ? tune.w : 0.0;
-            uint scenery = ((groups() != uvec2(0u) ? STATIC_INSTANCES : SOLID_INSTANCES) | LEAF_INSTANCES) << (sun ? SUN_SHIFT : 0u);
+            // Without posed characters others() casts nothing, and the
+            // scene's skinned instance stands for them.
+            uint skinned = groups() != uvec2(0u) ? 0u : SKINNED_INSTANCES;
             if (length_ > (skip ? 2.0 : 1.0) * tune.w) {
-                // Without posed characters others() casts nothing: the
-                // scene's skinned instance is then a held slot's one blocker.
                 bool holds = ((held >> slot) & 1u) != 0u && distance < d.within[i >> 2u][i & 3u];
-                if (!holds || groups() == uvec2(0u)) {
-                    shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, holds ? SKINNED_INSTANCES : scenery, body, mine, leaf && !plain ? d.pixels.w : 0.0, sun, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
+                uint scenery = holds ? ((info.z & CAME) != 0u ? NEW_INSTANCES : 0u) : STATIC_INSTANCES | LEAF_INSTANCES;
+                if ((scenery | skinned) != 0u) {
+                    shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, (scenery | skinned) << (sun ? SUN_SHIFT : 0u), body, mine, leaf && !plain ? d.pixels.w : 0.0, sun, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
                 }
                 uint group;
                 if (!shadowed && others(from, ray / length_, tMin, length_ - tune.w, character ? seen & ~CHARACTER : NONE, group, tHit)) {
