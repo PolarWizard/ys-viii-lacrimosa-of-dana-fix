@@ -1,7 +1,8 @@
 //! The HUD channel: what the step projects, places or times for the draw
 //! besides the camera, the models and the effects. The skill and EXP
 //! popups, the billboard matrix, the debris, the damage numbers, the map
-//! clock, the speech bubble tails, the Flash menu tweens and the 2D orbs.
+//! clock, the message windows' opening and tails, the Flash menu tweens and
+//! the 2D orbs.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -48,12 +49,15 @@ const NUMBER_AGE: usize = 0x64;
 const UNPLACED: f32 = -9.999e6;
 
 // Message window fields.
+const WINDOW_TIMER: usize = 0x20; // f32, 0 closed, 7 or more fully open
 const WINDOW_TYPE: usize = 0x28; // i32
 const WINDOW_OWNER: usize = 0x40;
 const WINDOW_BOX: usize = 0xc00; // x and y
 const WINDOW_TAIL: usize = 0xc08; // the tail's x
 /// The types whose tail follows the owner.
 const TAILED: [i32; 4] = [4, 5, 6, 9];
+/// A window's timer moves by 0.5 a step; a much larger change is another window.
+const TIMER_MAX_MOVE: f32 = 1.5;
 
 // Debris fields.
 const DEBRIS_FLAGS: usize = 0x78; // u32
@@ -363,6 +367,8 @@ struct Prev {
     popups: Vec<(usize, i32)>,
     numbers: Vec<Number>,
     tails: Vec<Tail>,
+    /// Each window's timer.
+    timers: Vec<f32>,
     /// The debris and the orbs, sorted by address.
     debris: Vec<Debris>,
     orbs: Vec<Orb>,
@@ -374,6 +380,7 @@ struct Prev {
 struct Stats {
     popups: usize,
     tails: usize,
+    windows: usize,
     debris: usize,
     numbers: usize,
     tweens: usize,
@@ -405,7 +412,7 @@ impl State {
         open_debris: Vec::new(),
         open_orbs: Vec::new(),
         tweens: None,
-        stats: Stats { popups: 0, tails: 0, debris: 0, numbers: 0, tweens: 0, orbs: 0 },
+        stats: Stats { popups: 0, tails: 0, windows: 0, debris: 0, numbers: 0, tweens: 0, orbs: 0 },
     };
 
     fn tweens(&mut self) -> &mut Tweens {
@@ -437,12 +444,14 @@ impl State {
         prev.popups.clear();
         prev.numbers.clear();
         prev.tails.clear();
+        prev.timers.clear();
         prev.debris.clear();
         prev.orbs.clear();
         unsafe {
             prev.popups.extend(popups.iter().map(|&popup| (popup, read(popup + POPUP_UPDATES))));
             prev.numbers.extend((0..NUMBER_COUNT).map(|i| Number::read(gm + NUMBERS + i * NUMBER_SIZE)));
             prev.tails.extend((0..WINDOW_COUNT).map(|i| Tail::read(gm + WINDOWS + i * WINDOW_SIZE)));
+            prev.timers.extend((0..WINDOW_COUNT).map(|i| read::<f32>(gm + WINDOWS + i * WINDOW_SIZE + WINDOW_TIMER)));
             prev.debris.extend(objects.iter().filter_map(|&object| Debris::read(object)));
             prev.orbs.extend(orbs().into_iter().map(|orb| Orb::read(orb)));
             prev.clock = read(gm + CLOCK);
@@ -524,6 +533,15 @@ impl State {
             if cur.follows(was) {
                 unsafe { self.put(window + WINDOW_TAIL, lerp(was.x, cur.x, alpha)) };
                 self.stats.tails += 1;
+            }
+        }
+        for (i, &was) in prev.timers.iter().enumerate() {
+            let at = gm + WINDOWS + i * WINDOW_SIZE + WINDOW_TIMER;
+            let timer = unsafe { read::<f32>(at) };
+            // At 0 the step has freed the window's text, which the draw reads above 0.
+            if timer > 0.0 && timer != was && (timer - was).abs() <= TIMER_MAX_MOVE {
+                unsafe { self.put(at, lerp(was, timer, alpha)) };
+                self.stats.windows += 1;
             }
         }
         let clock = unsafe { read::<f32>(gm + CLOCK) };
@@ -623,8 +641,8 @@ pub(super) fn enable(on: bool) {
 pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut lock(&HUD).stats);
     format!(
-        "hud {} popups, {} tails, {} debris, {} numbers, {} tweens, {} orbs",
-        s.popups, s.tails, s.debris, s.numbers, s.tweens, s.orbs
+        "hud {} popups, {} tails, {} windows, {} debris, {} numbers, {} tweens, {} orbs",
+        s.popups, s.tails, s.windows, s.debris, s.numbers, s.tweens, s.orbs
     )
 }
 
@@ -660,7 +678,8 @@ impl Channel for Hud {
 /// the draw: the skill and EXP popups follow their actor, item sprites and
 /// ripples face the drawn camera, debris, damage numbers, speech bubble
 /// tails, Flash menu tweens and the SP and EXP orbs move between the last
-/// two steps, and water and swaying plants run on a blended map clock. In
+/// two steps, message windows open and close between them, and water and
+/// swaying plants run on a blended map clock. In
 /// builds with developer keys, F3 switches it off and on while
 /// interpolation runs, and every F8 switch-on turns it on.
 ///
@@ -712,6 +731,14 @@ impl Channel for Hud {
 ///   projected owner +0x40 for types 4, 5, 6 and 9 (+0x28; store
 ///   0x14033b5bc). The box +0xc00 and +0xc04 is written at setup.
 ///   `MsgWin_Draw` 0x14033f220 reads +0xc08 (0x14033f6aa).
+/// - Opening windows: `MsgWin_Update` 0x14033b260 adds the half step
+///   GameMain+0x185740 (0.5) to the timer +0x20 of an open window (flag
+///   +0xbea) and takes it off a closing one, within 0 to 9. `MsgWin_Draw`,
+///   and `MsgWin_GetOpenFraction` 0x1403417f0 for the face, scale and fade
+///   the window by the timer over 7, at most 1, so a box grows by a
+///   fourteenth of its size a step. The draw returns at 0. At 0 the update
+///   also frees the text +0x50 and clears the name, and a setup
+///   (`MsgWin_SetupPopup` 0x140349530) starts the timer at 0 again.
 /// - Flash tweens: `Rsf_EvalTracks` 0x14009eb70 runs only in the step
 ///   (`Rsf_PlayAction` 0x14009f390, `CRsf_Update` 0x14009eac0,
 ///   `MainMenuEx_Update` 0x1400e69a0, `GameMain_Update` 0x140289297). Per track
@@ -781,6 +808,10 @@ impl Channel for Hud {
 ///   not change.
 /// - Bubble tails: A blends +0xc08 when the type, the owner and the box
 ///   equal D's. The owner is only compared.
+/// - Opening windows: A blends +0x20 while the step left it above 0, so a
+///   window whose text the step freed is not drawn again, and while it moved
+///   by one step's worth, so a window set up again at once does not shrink
+///   from the size of the one before.
 /// - Flash tweens: the store hook keeps, per slot, the float of the last
 ///   store of this step and of the step before, each with its action and
 ///   the action's time. A blends a slot when both stores came from the same
