@@ -1272,7 +1272,13 @@ uvec4 trace(ivec2 px, int record) {
         return uvec4(bits, 0u, 0u, 0u);
     }
     vec3 forward = forwardOf();
-    float depth = t * dot(dir, forward);
+    // The view depth in this frame's view, which the depth buffer holds. The
+    // camera between two steps is their matrices' blend, whose axes are up to
+    // 1.5e-4 short of 1 at 2 degrees a step, so a distance along an axis of
+    // the scene's space, an earlier frame's view, is then off by 1.5 mm at
+    // 10 m. The unprojected point's w is one over its depth in this view.
+    vec4 ahead = unproject * vec4((2.0 * at / vec2(info.xy) - 1.0) * vec2(1.0, -1.0), 0.5, 1.0);
+    float depth = t / length(ahead.xyz - eye.xyz * ahead.w);
     // A point ahead of the surface along the ray by d of view depth lies
     // d / dot(dir, forward) along it, which is |dot(dir, n)| of that off the
     // surface's plane.
