@@ -117,7 +117,7 @@ void main() {
                 }
                 h = shadeHit(records, shading, instance, rayQueryGetIntersectionPrimitiveIndexEXT(q, true),
                     rayQueryGetIntersectionBarycentricsEXT(q, true), rayQueryGetIntersectionFrontFaceEXT(q, true),
-                    rayQueryGetIntersectionObjectToWorldEXT(q, true), dir * t, dir, false, 0.0);
+                    rayQueryGetIntersectionObjectToWorldEXT(q, true), dir * t, dir, 0.0);
                 flags |= F_RECORD | ((h.flags & HIT_SHADED) != 0u ? F_SHADED : 0u) | ((h.flags & HIT_SUN_BLOCKED) != 0u ? F_SUN_BLOCKED : 0u)
                     | ((h.flags & HIT_LEAF) != 0u ? F_LEAF : 0u);
             }

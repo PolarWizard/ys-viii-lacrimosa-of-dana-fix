@@ -52,18 +52,12 @@ const LAYERED: [&[u8]; 4] = [b"23", b"125", b"135", b"145"];
 /// The vertex shader families whose surfaces a ray's hit is shaded as: those
 /// that draw with the pixel shaders of [`PS_FAMILIES`].
 const TINTED: [&[u8]; 3] = [b"04", b"23", b"45"];
-/// The pixel shaders whose surfaces the water shades where its reflections
-/// hit them, by their file names without the `_p`.
-const HIT_SHADED: [&[u8]; 18] = [
-    b"00", b"00r", b"23", b"23r", b"120", b"120r", b"125", b"125r", b"130", b"130r", b"135", b"135r", b"140", b"140r", b"145", b"145r", b"150", b"150r",
-];
 /// Bits of [`Material::family`] over the family: the game draws the surface
 /// without its shadow map's term; `uColor[1]` moves its texture coordinates;
-/// its pixel shader is the family's `r` variant; the water shades it.
+/// its pixel shader is the family's `r` variant.
 pub(super) const UNSHADOWED: u8 = 0x10;
 pub(super) const SCROLLS: u8 = 0x20;
 pub(super) const R_PS: u8 = 0x40;
-pub(super) const WATER_SHADES: u8 = 0x80;
 /// What [`traits`] gives for a vertex shader besides [`SCROLLS`]: it is an
 /// `r` variant, of family 04, of the grass's family.
 const R_VS: u8 = 1;
@@ -420,10 +414,7 @@ unsafe fn traits(r: usize, index: i32) -> Option<u8> {
         let end = name.iter().position(|&c| c == b'_').unwrap_or(digits.len());
         let variant = |letter: u8| name[digits.len()..end].contains(&letter);
         let found = if name[end..].starts_with(b"_p") {
-            PS_FAMILIES.iter().position(|f| *f == digits).map(|family| {
-                let shaded = HIT_SHADED.iter().any(|n| n.strip_suffix(b"r").map_or((*n, false), |d| (d, true)) == (digits, variant(b'r')));
-                (family as u8 + 1) | if variant(b'r') { UNSHADOWED | R_PS } else { 0 } | if shaded { WATER_SHADES } else { 0 }
-            })
+            PS_FAMILIES.iter().position(|f| *f == digits).map(|family| (family as u8 + 1) | if variant(b'r') { UNSHADOWED | R_PS } else { 0 })
         } else {
             let bit = |set: bool, bit: u8| if set { bit } else { 0 };
             TINTED.contains(&digits).then(|| bit(variant(b'r'), R_VS) | bit(variant(b'u'), SCROLLS) | bit(digits == b"04", LIGHT_VS) | bit(digits == FOLIAGE_FAMILY, GRASS_VS))
@@ -583,7 +574,7 @@ pub(super) struct Material {
     /// exponent of how far it turns. No colour for the plain shader.
     pub(super) rim: [f32; 4],
     /// The pixel shader's family as [`ps_family`] numbers it, in bits 0 to
-    /// 3, and [`UNSHADOWED`], [`SCROLLS`], [`R_PS`] and [`WATER_SHADES`].
+    /// 3, and [`UNSHADOWED`], [`SCROLLS`] and [`R_PS`].
     pub(super) family: u8,
 }
 

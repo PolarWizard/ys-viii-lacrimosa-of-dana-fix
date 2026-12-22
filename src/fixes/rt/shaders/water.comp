@@ -452,7 +452,7 @@ void main() {
                             // with no border of their own.
                             Shaded surface = shadeHit(records, shading, rayQueryGetIntersectionInstanceCustomIndexEXT(s, true),
                                 rayQueryGetIntersectionPrimitiveIndexEXT(s, true), rayQueryGetIntersectionBarycentricsEXT(s, true),
-                                rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r, true,
+                                rayQueryGetIntersectionFrontFaceEXT(s, true), rayQueryGetIntersectionObjectToWorldEXT(s, true), hit, r,
                                 t * pixel + rayQueryGetIntersectionTEXT(s, true) * (pixel + scatter));
                             if ((surface.flags & HIT_SHADED) != 0u) {
                                 if (COUNT && onScreen < 0.999) atomicAdd(counts[4], 1u);

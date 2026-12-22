@@ -270,7 +270,7 @@ const _: () = {
     let leaf = include_str!("../shaders/leaf.glsl");
     assert!(glsl_uint(leaf, "TINT_ONE = ") == TINT_ONE && glsl_uint(leaf, "FAMILY_SHIFT = ") == 24 && glsl_uint(leaf, "FAMILY_MASK = ") == 15);
     assert!(glsl_uint(leaf, "UNSHADOWED = ") == (capture::UNSHADOWED as u32) << 24 && glsl_uint(leaf, "SCROLLS = ") == (capture::SCROLLS as u32) << 24);
-    assert!(glsl_uint(leaf, "R_PS = ") == (capture::R_PS as u32) << 24 && glsl_uint(leaf, "WATER_SHADES = ") == (capture::WATER_SHADES as u32) << 24);
+    assert!(glsl_uint(leaf, "R_PS = ") == (capture::R_PS as u32) << 24);
     assert!(capture::PS_FAMILIES.len() <= 15 && glsl_uint(leaf, "FAMILY_BASIC = ") == 1 && capture::PS_FAMILIES[0][0] == b'0');
     let colour = include_str!("../shaders/colour.glsl");
     assert!(glsl_uint(colour, "COLOUR_SIZE = ") == cutout::COLOUR_SIZE && glsl_uint(colour, "NO_COLOUR = ") == cutout::NO_COLOUR as u32);

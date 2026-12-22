@@ -19,7 +19,7 @@
 //! Where the ray's first hit lies at the depth buffer's distance, within
 //! 3 mm per metre and 1 cm,
 //! the hit's surface is the one whose colour the pixel shows. The pass runs
-//! `shadeHit` ungated on that hit, the function the water's pass runs on
+//! `shadeHit` on that hit, the function the water's pass runs on
 //! its reflections' hits, with the same records and shading block.
 
 use std::path::PathBuf;

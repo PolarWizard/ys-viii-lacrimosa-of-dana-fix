@@ -143,10 +143,9 @@ struct Shaded {
 // (0 reads them at a point), taken as wide in the second layer's
 // coordinates as in the first's.
 // HIT_SHADED stays clear for the characters, a record with no material, no
-// kept vertices or no colour in the table, a family the water leaves out
-// (with `gated`), and the back of a one-sided surface: the game culls it,
-// so what it shows there lies behind.
-Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b, bool front, mat4x3 place, vec3 p, vec3 dir, bool gated, float across) {
+// kept vertices or no colour in the table, and the back of a one-sided
+// surface: the game culls it, so what it shows there lies behind.
+Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b, bool front, mat4x3 place, vec3 p, vec3 dir, float across) {
     Shaded s = Shaded(vec3(0.0), 1.0, 0u, 1.0);
     Leaf rec;
     if (records == uvec2(0u) || shading == uvec2(0u) || !recordOf(records, instance, rec)) {
@@ -157,7 +156,7 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     uint family = (rec.shade >> FAMILY_SHIFT) & FAMILY_MASK;
     uint first = rec.colours & 0xffffu, second = rec.colours >> 16u, modes = (rec.bits >> 16u) & 0xffu;
     if (family == 0u || rec.vertices == uvec2(0u) || f.colours == uvec2(0u) || f.light.w == 0.0 || first == NO_COLOUR
-        || gated && (rec.shade & WATER_SHADES) == 0u || !front && rec.oneSided != 0u) {
+        || !front && rec.oneSided != 0u) {
         return s;
     }
     Surface c = hitSurface(rec, triangle, b);

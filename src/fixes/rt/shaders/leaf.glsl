@@ -57,8 +57,6 @@ const uint UNSHADOWED = 0x10000000u;
 const uint SCROLLS = 0x20000000u;
 // The family's variant that takes no shadow map.
 const uint R_PS = 0x40000000u;
-// The water shades its reflections' hits on this family.
-const uint WATER_SHADES = 0x80000000u;
 
 // The record of the instance with custom index `instance` among `records`;
 // false for the characters' instance, whose index is a flag and no place in
