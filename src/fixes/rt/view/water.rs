@@ -552,6 +552,16 @@ fn after_flush(ctx: &Context, first: bool) {
 /// a nearer surface is not found; a hit on a surface facing up in the world is
 /// water.
 ///
+/// The plane of a sea reaches behind the eye, so its rectangle is the whole
+/// width of the screen however little of it shows: at the camp of
+/// `map/mp1105t2` a strip of sea of 20313 pixels in a gap of the cliffs makes
+/// one of 7680x2160. Two bounds keep that cheap and leave every water pixel as
+/// it is. A surface facing up is seen by a ray going down only, so the
+/// rectangle starts at the horizon's row and no other ray is cast. And a ray
+/// that starts and ends above the top of every water box reaching behind the
+/// eye meets none of those, as over most ground a camera above the sea sees;
+/// a higher water box, a pool on a hill, counts in the pixels it can cover.
+///
 /// From the hit a mirrored ray goes into the traced frame's static scene,
 /// which holds no water, so water never mirrors itself. The mirrored colour is
 /// the scene colour where the ray's hit projects on screen, as that is the
@@ -912,6 +922,26 @@ fn screen_rect(bounds: &[f32; 6], to_clip: &[f64; 16], width: u32, height: u32) 
     Some([clamp(least[0].floor() - 2.0, width), clamp(least[1].floor() - 2.0, height), clamp(most[0].ceil() + 2.0, width), clamp(most[1].ceil() + 2.0, height)])
 }
 
+/// The least rectangle around `all`, if any, and `r`.
+fn union(all: Option<[u32; 4]>, r: [u32; 4]) -> [u32; 4] {
+    all.map_or(r, |a| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])])
+}
+
+/// The first row of a `height` pixels high target that shows anything below
+/// the horizon, 2 rows early against rounding, by `unproject`, the row-vector
+/// inverse projection, and `up`, the world's up in view space.
+fn horizon_row(unproject: &[f64; 16], up: [f64; 3], height: u32) -> u32 {
+    // Up along the direction through a place on screen is linear in it.
+    let [x, y, _, c]: [f64; 4] = std::array::from_fn(|row| (0..3).map(|axis| up[axis] * unproject[4 * row + axis]).sum());
+    let c = c + 0.5 * (0..3).map(|axis| up[axis] * unproject[8 + axis]).sum::<f64>();
+    // Upside down or looking straight up or down: every row.
+    if y <= 1e-6 {
+        return 0;
+    }
+    let highest = (x.abs() - c) / y;
+    ((0.5 - 0.5 * highest) * f64::from(height) - 2.0).clamp(0.0, f64::from(height)) as u32
+}
+
 /// The water shader's push constants.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -939,6 +969,13 @@ pub(super) struct Params {
     /// How much of the way to what the horizon shows now the sea's openness
     /// goes: 0 when no backdrop sea is placed, 1 at a place's first.
     blend: f32,
+    /// [`LEVEL`] above the greatest world height of the main pass's water that
+    /// reaches behind the eye, or `f32::MAX` while a mesh's box is not read
+    /// back yet.
+    top: f32,
+    /// The pixels the main pass's water higher than that can cover: least x
+    /// and y, greatest x and y (exclusive).
+    above: [u16; 4],
 }
 
 // Where water.comp's std430 block places each member, the recall's dispatch
@@ -948,14 +985,14 @@ const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Params, unproject) == 64 && offset_of!(Params, view) == 128 && offset_of!(Params, rect) == 192);
     assert!(offset_of!(Params, show) == 208 && offset_of!(Params, backdrop) == 212 && offset_of!(Params, records) == 224);
-    assert!(offset_of!(Params, shading) == 232 && offset_of!(Params, blend) == 240 && size_of::<Params>() == 244);
+    assert!(offset_of!(Params, shading) == 232 && offset_of!(Params, blend) == 240 && offset_of!(Params, top) == 244 && size_of::<Params>() == 256);
     assert!(RECALL[0].is_multiple_of(8) && RECALL[1].is_multiple_of(8));
     let shader = include_str!("../shaders/water.comp");
     assert!(super::tracer::glsl_uint(shader, "NEAR_WATER = ") == NEAR_WATER as u32 && super::tracer::glsl_uint(shader, "FAR_SEA = ") == FAR_SEA as u32);
     assert!(MAGIC >> 47 != 0 && MAGIC >> 47 != 0x1ffff);
 };
 
-// SAFETY: 61 four-byte values in its 244 bytes, as asserted above.
+// SAFETY: 62 four-byte and 4 two-byte values in its 256 bytes, as asserted above.
 unsafe impl gpu::Plain for Params {}
 
 /// For the test harness, whether the reflected rays leave the leaves out.
@@ -1206,6 +1243,9 @@ impl Water {
         let mut backdrop = [0.0; 2];
         // The pixels the placed water can cover, least and greatest corners.
         let mut covered: Option<[u32; 4]> = None;
+        // The main pass's water: each surface's top and the pixels it can
+        // cover, none when it reaches behind the eye.
+        let mut near = Vec::new();
         // The map's scrolling surfaces that continue its level water or the
         // backdrop's sea: the sea's planes past the stretch that refracts.
         let world_box_of = |draw: &Draw| {
@@ -1244,8 +1284,8 @@ impl Water {
             let world: [f64; 16] = std::array::from_fn(|i| f64::from(draw.matrices[i]));
             let world_view = multiply(&world, &wide_view);
             let to_clip = multiply(&world_view, &std::array::from_fn(|i| f64::from(draw.matrices[32 + i])));
-            let r = mesh.bounds.and_then(|bounds| screen_rect(&bounds, &to_clip, width, height)).unwrap_or([0, 0, width, height]);
-            covered = Some(covered.map_or(r, |c| [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])]));
+            let bounded = mesh.bounds.and_then(|bounds| screen_rect(&bounds, &to_clip, width, height));
+            covered = Some(union(covered, bounded.unwrap_or([0, 0, width, height])));
             let w = world_view.map(|x| x as f32);
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: super::math::instance_transform(&w),
@@ -1257,7 +1297,9 @@ impl Water {
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
             };
             unsafe { out.add(placed as usize).write(instance) };
-            if far {
+            if !far {
+                near.push((mesh.bounds.map_or(f32::MAX, |bounds| (world_box(&bounds, &world)[5] + LEVEL) as f32), bounded));
+            } else {
                 backdrop = [draw.matrices[32 + 10], draw.matrices[32 + 14]];
             }
             placed += 1;
@@ -1273,6 +1315,12 @@ impl Water {
         if left >= right || top >= bottom {
             return Ok(());
         }
+        // Water is seen from above only, so none lies over the horizon. A row
+        // is left of water all over it, as the recall and the sky average
+        // take what the screen shows then too.
+        let top = top.max(horizon_row(&unproject, [8, 9, 10].map(|i| wide_view[i]), height)).min(bottom - 1);
+        let highest = near.iter().filter(|(_, r)| r.is_none()).fold(f32::MIN, |highest, (top, _)| highest.max(*top));
+        let above = near.iter().filter(|(top, _)| *top > highest).filter_map(|(_, r)| *r).fold(None, |all, r| Some(union(all, r)));
         slot.held.extend([colour.clone(), depth.clone()]);
         let dest = unsafe { Surface::of(&colour) }?;
         let depth = unsafe { Surface::of(&depth) }?;
@@ -1389,6 +1437,8 @@ impl Water {
             records: [records as u32, (records >> 32) as u32],
             shading: [shading as u32, (shading >> 32) as u32],
             blend,
+            top: highest,
+            above: above.unwrap_or([0; 4]).map(|x| x as u16),
         };
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
