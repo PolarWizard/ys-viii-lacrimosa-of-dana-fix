@@ -75,7 +75,20 @@
 //! edges of the light the trace takes away, between frames a pixel apart,
 //! is 0.90 levels (3.9 % of edge pixels over 4) against 1.01 (4.5 %) read
 //! at the texel and 0.65 (1.8 %) with the foliage the game's; a still view
-//! changes by more than 8 levels at 0.045 % of its pixels. A leaf turned
+//! changes by more than 8 levels at 0.045 % of its pixels. A texel casts
+//! its leaf's ray at the point the pass before cast one at that lies in it
+//! now, moved with the view, and at its centre where there is none; each
+//! texel's light weighs in the gaussian by where its ray was cast. Cast at
+//! the centres, the rays met other leaf texels in every frame of a turn, a
+//! blade's edge, a gap or the card behind, whose light differs, so the
+//! foliage's edges sparkled: 16 rays a texel took 25 to 30 % off the
+//! picture's change there, 16 rays toward each light from round one leaf
+//! texel 10 to 18 %, and casting every kept ray again or giving the texels
+//! that hold a surface one constant light nothing. Kept to their points,
+//! the rays take 27 to 31 % off it in a turn (2.05 levels to 1.42, 1.76 to
+//! 1.27 and 3.43 to 2.49 at yaws 180, 158 and 202) and 20 to 23 % in a tilt,
+//! for 0.03 ms at 7680 x 2160; only where a ray is cast is kept, every
+//! frame traces what it meets, so no shadow lags its leaf. A leaf turned
 //! from a light is traced as one facing it, the game lighting a card
 //! through it, and no leaf within `LEAF_REACH` of it blocks it. Traced as
 //! the surfaces are (a texel beside a leaf's reading the surface behind,
@@ -737,9 +750,9 @@ impl Mask {
 /// each blocked slot's deviation, then each slot's visibility spread along
 /// both axes and the part the pixels take, with the depth and the share
 /// (`penumbra`), the per-pixel bits, depths and shares the filter reads
-/// (`fine`), and the foliage's own surfaces' bits, depths and slopes
-/// (`leafy`). The sun's alone: the same as its bytes, a word per texel
-/// each, and `leafy` as two words.
+/// (`fine`), and the foliage's own surfaces' bits, depths, slopes and where
+/// their rays were cast (`leafy`). The sun's alone: the same as its bytes, a
+/// word per texel each, and `leafy` as two words.
 const PARTS: [(usize, u32, u8, DXGI_FORMAT, vk::Format); 8] = [
     (0, 10, 1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),
     (0, 11, 0, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),

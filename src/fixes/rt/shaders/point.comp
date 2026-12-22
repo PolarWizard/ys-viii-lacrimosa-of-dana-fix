@@ -33,9 +33,10 @@
 // the block's centre all lie on the plane of the nearest, within a
 // centimetre and a five-hundredth of its distance, with normals alike, the
 // surface is where the block's ray meets that plane, or a character its
-// ray meets before it (one narrower than the samples' spacing); else the eye's ray
-// finds it as EYE does; then the first solid leaf texel before it, from
-// which the lights are traced again into `leafy`. From it, one ray toward
+// ray meets before it (one narrower than the samples' spacing); else the
+// eye's ray finds it as EYE does; then the first solid leaf texel before it
+// on a ray of the texel's own (castPoint()), from which the lights are
+// traced again into `leafy`. From it, one ray toward
 // the centre of each light in a slot that is in range finds whether the
 // static, character or leaf meshes block it within all but
 // tune.w of its length, passing the light's body; on a static facet turned
@@ -141,12 +142,17 @@ layout(binding = 1, rg32ui) uniform writeonly uimage2D mask;
 layout(binding = 2, rgba32ui) uniform uimage2D traced;
 layout(binding = 3, rg32ui) uniform uimage2D fine;
 layout(binding = 4, rgba32ui) uniform uimage2D eyes;
-layout(binding = 5, rgba32ui) uniform writeonly uimage2D soft;
+// The low bytes of its z and w, 2^-15 of them at most, hold where across and
+// down the texel its leaf's ray was cast, met a leaf or not, as castCode()
+// gives it, 0 where none was; the next pass's castPoint() reads them.
+layout(binding = 5, rgba32ui) uniform uimage2D soft;
 // The characters as the frame draws them, from the shadow pass's skinned
 // draws: one skinned instance, its geometries' groups in `posed` below.
 layout(binding = 6) uniform accelerationStructureEXT characters;
 // Per traced texel, the first solid leaf texel the eye's ray meets before
-// the surface: its slot bits, view depth, slope, and 1 (all 0 for none).
+// the surface: its slot bits, view depth, slope as a half float with where
+// in the texel the ray was cast in the high half (castCode()), and 1; for
+// none all 0 but that place.
 layout(binding = 7, rgba32ui) uniform uimage2D leafy;
 // Per traced texel, the sun's share of the shadow map; and the map (any
 // sampled image while the sun is not traced, which is then not read).
@@ -261,12 +267,12 @@ const uint ENCLOSED = 16u;
 const int REACH = 2;
 const float WIDE = 1.5;
 // The gaussian of one texel of `soft`, by offset in texels along an axis;
-// and the leaves' of one and a half texels: a leaf's shadow is that of
-// other cards, which a texel's one ray finds in a pattern of the leaves'
-// own texels, and the foliage reads one value per texel, so it would show
-// in steps of two pixels.
+// and the deviation of the leaves', one and a half texels: a leaf's shadow
+// is that of other cards, which a texel's one ray finds in a pattern of the
+// leaves' own texels, and the foliage reads one value per texel, so it
+// would show in steps of two pixels.
 const float SOFT_WEIGHT[3] = float[3](1.0, 0.60653066, 0.13533528);
-const float LEAF_WEIGHT[3] = float[3](1.0, 0.80073740, 0.41111229);
+const float LEAF_WIDTH = 1.5;
 // How far in view depth, as a part of it plus 0.25 m, a leaf texel of
 // `soft` takes in those round it: a plant's cards lie a metre deep, each
 // texel's light differing with the card it meets.
@@ -351,8 +357,10 @@ shared uvec4 met[PROBE_RAYS];
 // REFINE's work group's traced texels and those within REACH round them:
 // their bits, depth and the parts of `penumbra`, with bit 31 set where
 // the map's share there is under 1 (0 outside the image); and their
-// texels of `leafy`, the bits, depth and slope, 0 for none and where no
-// leaf's own surface is traced, which then leaves them unwritten.
+// texels of `leafy`, the bits, depth and slope: with no leaf the first two
+// are 0 and the slope's high half still holds the ray's place, which `soft`
+// keeps. All 0 where no leaf's own surface is traced, which then leaves them
+// unwritten.
 const int TILE = 8 + 2 * REACH;
 shared uvec3 tile[TILE * TILE];
 shared uvec3 leaves[TILE * TILE];
@@ -1280,22 +1288,78 @@ uvec4 trace(ivec2 px, int record) {
     return uvec4(bits | own, floatBitsToUint(depth), slope, packNormal(n));
 }
 
+// Where in a texel, `off` texels from its centre each way, a leaf's ray is
+// cast, as a byte each way, 128 the centre; and back, from the two bytes.
+uint castCode(vec2 off) {
+    uvec2 c = uvec2(clamp(round(off * 256.0) + 128.0, 1.0, 255.0));
+    return c.x | c.y << 8u;
+}
+
+vec2 castAt(uvec2 bytes) {
+    return (vec2(bytes) - 128.0) / 256.0;
+}
+
+// Where in traced texel px, in texels from its centre, its leaf's ray is
+// cast: at the point the pass before cast one at that lies nearest its
+// centre now, brought here by the move of what the texel held then; at the
+// centre where none lies in the texel, or without HELD. So as the view
+// moves the rays keep to the leaf texels they met, and what `soft` averages
+// changes by what enters and leaves alone: cast at the centres, each frame's
+// meet other leaf texels, whose light differs from texel to texel.
+vec2 castPoint(ivec2 px, vec3 forward) {
+    if (SUN_ALONE || (info.z & HELD) == 0u) {
+        return vec2(0.0);
+    }
+    // A texel that held nothing has its low byte alone, no depth.
+    float z = uintBitsToFloat(imageLoad(soft, px).z);
+    if (!(z > 1.0e-3)) {
+        return vec2(0.0);
+    }
+    vec3 dir = rayAt(vec2(px * SCALE) + 0.5 * float(SCALE));
+    vec4 c = Lights(lights).before * vec4(eye.xyz + dir * (z / max(dot(dir, forward), 1.0e-3)), 1.0);
+    if (c.w <= 0.0) {
+        return vec2(0.0);
+    }
+    vec2 centre = (c.xy / c.w * vec2(0.5, -0.5) + 0.5) * vec2(info.xy) / float(SCALE) - 0.5;
+    ivec2 base = ivec2(floor(centre));
+    ivec2 size = imageSize(soft);
+    vec2 nearest = vec2(0.0);
+    float least = 0.5;
+    for (int k = 0; k < 4; k++) {
+        ivec2 q = base + ivec2(k & 1, k >> 1);
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+            continue;
+        }
+        uvec2 bytes = imageLoad(soft, q).zw & 0xffu;
+        vec2 off = vec2(q) + castAt(bytes) - centre;
+        float d = max(abs(off.x), abs(off.y));
+        if (bytes.x != 0u && d < least) {
+            least = d;
+            nearest = off;
+        }
+    }
+    return nearest;
+}
+
 // The foliage's own surface at traced texel px: the first solid leaf texel
 // before the texel's surface, `depth` deep (0 for none), its slot bits from
-// there, view depth and slope, and 1; 0 where none. Where there is one, its
-// records replace the surface's.
+// there, view depth, slope and where its ray was cast, and 1; 0 but the
+// last where none. Where there is one, its records replace the surface's.
 uvec4 leafTexel(ivec2 px, float depth, int record) {
     if (mode() == 4u || (info.z & (EYE_ONLY | NO_LEAVES)) != 0u || records == uvec2(0u)) {
         return uvec4(0u);
     }
-    vec2 at = vec2(px * SCALE) + 0.5 * float(SCALE);
+    vec3 forward = forwardOf();
+    vec2 off = castPoint(px, forward);
+    uint cast_ = castCode(off) << 16u;
+    vec2 at = (vec2(px) + 0.5 + off) * float(SCALE);
     vec3 dir = rayAt(at);
-    float ahead = max(dot(dir, forwardOf()), 1.0e-3);
+    float ahead = max(dot(dir, forward), 1.0e-3);
     float t;
     uint seen;
     vec3 n;
     if (!leafHit(at, dir, depth > 0.0 ? depth / ahead : reachOf(dir), t, seen, n)) {
-        return uvec4(0u);
+        return uvec4(0u, 0u, cast_, 0u);
     }
     if (record >= 0) {
         header(record, px, seen | LEAF, 0u, t, n);
@@ -1304,7 +1368,7 @@ uvec4 leafTexel(ivec2 px, float depth, int record) {
     // draws only their point lights' slots, which are never the sun's.
     uint want = (info.z & SUN) != 0u ? 0xffffu & ~(1u << SUN_SLOT) : 0xffffu;
     uint bits = shade(eye.xyz + dir * t, t, seen | LEAF, n, noiseAt(px), record, want, false, 0u);
-    return uvec4(bits, floatBitsToUint(t * ahead), floatBitsToUint(abs(dot(dir, n)) / ahead), 1u);
+    return uvec4(bits, floatBitsToUint(t * ahead), packHalf2x16(vec2(abs(dot(dir, n)) / ahead, 0.0)) | cast_, 1u);
 }
 
 // World offsets on the plane through `p` with normal `n` (facing the eye)
@@ -1356,6 +1420,12 @@ uvec2 packed(float open[15]) {
     return words;
 }
 
+// Writes traced texel t's `soft` texel: the fields, the view depth and the
+// slope, and where its leaf's ray was cast from the high half of `cast_`.
+void storeSoft(ivec2 t, uvec2 fields, uint depth, uint slope, uint cast_) {
+    imageStore(soft, t, uvec4(fields, (depth & ~0xffu) | ((cast_ >> 16u) & 0xffu), (slope & ~0xffu) | cast_ >> 24u));
+}
+
 // Writes traced texel t's `soft` texel, at `local` of the work group's
 // tile, from leaf `l`, its own or the one beside it: the bits of the leaf
 // texels round it at l's depth averaged by a gaussian, l's depth and slope.
@@ -1374,7 +1444,9 @@ void softLeaf(ivec2 t, ivec2 local, uvec4 l) {
             if (o.y == 0u || abs(uintBitsToFloat(o.y) - z) > tolerance) {
                 continue;
             }
-            float w = plain ? SOFT_WEIGHT[abs(dx)] * SOFT_WEIGHT[abs(dy)] : LEAF_WEIGHT[abs(dx)] * LEAF_WEIGHT[abs(dy)];
+            // From the texel's centre to where the ray was cast.
+            vec2 d = (vec2(dx, dy) + castAt((o.zz >> uvec2(16u, 24u)) & 0xffu)) / LEAF_WIDTH;
+            float w = plain ? SOFT_WEIGHT[abs(dx)] * SOFT_WEIGHT[abs(dy)] : exp(-0.5 * dot(d, d));
             weight += w;
             for (int s = FIRST; s < 15; s++) {
                 open[s] += w * float((o.x >> uint(s)) & 1u);
@@ -1384,7 +1456,7 @@ void softLeaf(ivec2 t, ivec2 local, uvec4 l) {
     for (int s = FIRST; s < 15; s++) {
         open[s] /= max(weight, 1.0e-6);
     }
-    imageStore(soft, t, uvec4(packed(open), l.yz));
+    storeSoft(t, packed(open), l.y, floatBitsToUint(unpackHalf2x16(l.z).x), leaves[local.y * TILE + local.x].z);
 }
 
 // The visibility `open` of a traced texel's slots blended toward its own
@@ -1474,7 +1546,7 @@ void refine(ivec2 t, ivec2 size) {
     }
     if (z <= 0.0 || vary == 0u || whole()) {
         if (l.w == 0u && writesSoft) {
-            imageStore(soft, t, uvec4(packed(softened(open, pen)), c.yz));
+            storeSoft(t, packed(softened(open, pen)), c.y, c.z, held.z);
         }
         // A pixel's penumbra is its own where no texel round it has a part
         // or a map's share under 1: penumbraAt() would give it visibility 1,
@@ -1521,7 +1593,7 @@ void refine(ivec2 t, ivec2 size) {
         open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : open[s];
     }
     if (l.w == 0u && writesSoft) {
-        imageStore(soft, t, uvec4(packed(softened(open, pen)), c.yz));
+        storeSoft(t, packed(softened(open, pen)), c.y, c.z, held.z);
     }
     vec3 n = unpackNormal(c.w);
     vec3 forward = forwardOf();
@@ -1862,7 +1934,7 @@ void main() {
             tile[i] = inside ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
             if ((info.z & NO_LEAVES) == 0u) {
                 uvec4 l = inside ? leafOf(q) : uvec4(0u);
-                leaves[i] = l.w != 0u ? l.xyz : uvec3(0u);
+                leaves[i] = l.xyz;
             }
         }
         barrier();
