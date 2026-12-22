@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Takes an instance out of the scene about to be built if it is placed as a
+// solid mesh and its colour texture, which this command buffer has just
+// counted, is a cut-out, or as a leaf and it is not: clears the instance's
+// mask, the top byte of its word 12, so no ray meets it.
+layout(local_size_x = 1) in;
+layout(binding = 1) readonly buffer Counts {
+    uint cut[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Instance { uint w[16]; };
+
+layout(push_constant) uniform Params {
+    // The instance's device address.
+    uvec2 instance;
+    // Its texture's counter, and the most see-through texels of a solid one,
+    // with the top bit set for a leaf.
+    uint slot;
+    uint limit;
+};
+
+void main() {
+    if ((cut[slot] > (limit & 0x7fffffffu)) != (limit >> 31 != 0u)) {
+        Instance(instance).w[12] &= 0x00ffffffu;
+    }
+}

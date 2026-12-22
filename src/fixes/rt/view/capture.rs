@@ -153,6 +153,10 @@ pub(super) struct Draw {
     /// and its texture's alpha once it is.
     pub(super) leafy: bool,
     pub(super) leaf: Option<cutout::Leaf>,
+    /// Its texture's counter in the frame that measures it: the draw is in
+    /// the scene unless the GPU finds it is not the leaf, or the solid mesh,
+    /// it is placed as.
+    pub(super) measuring: Option<u32>,
     /// Whether the draw is in the scene only as a leaf: a two-sided one, or
     /// one of the grass shaders.
     pub(super) leaf_only: bool,
@@ -842,6 +846,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             texture,
             leafy,
             leaf: None,
+            measuring: None,
             leaf_only,
             foliage,
             group,
@@ -922,6 +927,7 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
             texture: None,
             leafy: false,
             leaf: None,
+            measuring: None,
             leaf_only: false,
             foliage: false,
             group: None,

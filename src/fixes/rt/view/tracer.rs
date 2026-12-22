@@ -703,6 +703,10 @@ struct Placed {
     count: u32,
     records: Vec<Record>,
     meshes: Vec<u32>,
+    /// The instances the GPU takes out if their textures' measure is not that
+    /// of a leaf, or of a solid mesh, as they are placed: each one's address,
+    /// its texture's counter and whether it is a leaf.
+    unmeasured: Vec<(vk::DeviceAddress, u32, bool)>,
 }
 
 impl Tracer {
@@ -719,8 +723,9 @@ impl Tracer {
         }
         let d = &device;
 
-        // The top level, sized once for the most instances.
-        let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        // The top level, sized once for the most instances. reject.comp
+        // writes the instances too, so their buffer is also a storage buffer.
+        let input = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         let instances = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * 64, input, true)?;
         let tlas = TopLevel::new(d, &accel, &memory, MAX_INSTANCES, "create top level")?;
 
@@ -1016,7 +1021,8 @@ impl Tracer {
     /// those it has not drawn for [`KEEP_MOVING`] of camera motion, those
     /// whose mesh is not cached, all of them after a camera cut or a map
     /// change, and past [`MAX_INSTANCES`] the least recently drawn. A group
-    /// object's draw is dropped unless the frame drew it.
+    /// object's draw, and one whose texture the frame before measured, is
+    /// dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
         let now = Instant::now();
@@ -1069,7 +1075,9 @@ impl Tracer {
             }
             let last = match self.kept.entry(draw.instance()) {
                 Entry::Occupied(mut kept) => {
-                    let (_, last, _, came) = *kept.get();
+                    let (old, last, _, came) = kept.get();
+                    // One the GPU judged may have been taken out, and is new now.
+                    let (last, came) = (*last, if old.measuring.is_some() { frame } else { *came });
                     kept.insert((draw, frame, self.moving, came));
                     Some(last)
                 }
@@ -1090,7 +1098,7 @@ impl Tracer {
             if *last == frame {
                 return true;
             }
-            if moving - *moved > KEEP_MOVING || draw.group.is_some() {
+            if moving - *moved > KEEP_MOVING || draw.group.is_some() || draw.measuring.is_some() {
                 return false;
             }
             match meshes.get(&draw.key()) {
@@ -1438,6 +1446,7 @@ impl Tracer {
         self.came = false;
         let mut records: Vec<Record> = Vec::new();
         let mut meshes: Vec<u32> = Vec::new();
+        let mut unmeasured = Vec::new();
         #[cfg(feature = "autotest")]
         let (mut leaf_records, mut uncoloured) = (0u32, 0u32);
         let casters = lock(&CASTERS);
@@ -1513,6 +1522,7 @@ impl Tracer {
                     grouped.push((w[12] * w[12] + w[13] * w[13] + w[14] * w[14], instance));
                 } else {
                     unsafe { out.add(count as usize).write(instance) };
+                    unmeasured.extend(draw.measuring.map(|slot| (self.instances.address + u64::from(count) * 64, slot, draw.leaf.is_some())));
                     count += 1;
                 }
             }
@@ -1556,7 +1566,7 @@ impl Tracer {
             LAST_LEAVES.store(leaf_records, Relaxed);
             super::LAST_COLOURS[2].store(uncoloured, Relaxed);
         }
-        Ok(Placed { count, records, meshes })
+        Ok(Placed { count, records, meshes, unmeasured })
     }
 
     /// Points the descriptor set at the scene and the image written.
@@ -1615,7 +1625,7 @@ impl Tracer {
         // when no pass writes it, are in GENERAL from here to the frame's
         // last barrier.
         Interop::relayout(&d, cmd, lent, false);
-        self.cutouts.record(&d, cmd, self.sampler)?;
+        self.cutouts.record(&d, cmd, self.sampler, &placed.unmeasured)?;
         stamp(timing::MEASURE);
         if let Some(input) = &staged.input {
             barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);

@@ -11,7 +11,18 @@
 //! the quads the scene would hold whole, which would shade the ground around
 //! them. Each such texture is measured once on the GPU, a count over one of
 //! its small mip levels, and carries the result as D3D11 private data, which
-//! dies with it; until then its draws are left out.
+//! dies with it. The host reads the count a frame later, so in the frame that
+//! counts, a two-sided draw is placed as the leaf (below) a cut-out texture
+//! makes it, any other as the solid mesh a solid one does, and the GPU,
+//! between the count and the top level's build, clears the instance mask of
+//! those the count finds otherwise (`reject.comp`), so no ray meets them: a
+//! sword's shadow, or a tree's, is there from the first scene that holds it,
+//! and no card casts its whole quad. A one-sided card is out of the scene for
+//! that frame. Such a draw is not kept past its frame. Until the host
+//! knows, the next frame's draws are taken as surfaces the scene holds as
+//! they were placed; one the GPU took out, a one-sided card among some
+//! hundred meshes, then reads the shadows of what lies behind it for that
+//! frame.
 //!
 //! A cut-out draw of the `04`, `19` and `23` shaders and their `r` variants
 //! (not their `u` variants, which move the texture coordinates by a constant)
@@ -61,7 +72,7 @@ use ash::vk;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 use windows::core::{GUID, Interface};
 
-use super::super::gpu::{Buffer, Res, compute_pipeline, err, image_view};
+use super::super::gpu::{Buffer, Res, barrier, compute_pipeline, err, image_view};
 use super::capture::{Draw, LEAFY_STRIDE};
 use super::hits_shaded;
 use super::tracer::Surface;
@@ -70,6 +81,7 @@ use crate::utils::{log, log_warn};
 const CUTOUT_SHADER: &[u8] = include_bytes!("../shaders/cutout.spv");
 const ALPHA_SHADER: &[u8] = include_bytes!("../shaders/alpha.spv");
 const COLOUR_SHADER: &[u8] = include_bytes!("../shaders/colour.spv");
+const REJECT_SHADER: &[u8] = include_bytes!("../shaders/reject.spv");
 
 /// The private data each measured texture carries. It goes with the
 /// texture, so a texture freed and another made at its address starts
@@ -94,7 +106,7 @@ struct Mark {
 }
 // Stored whole as the texture's private data, so it has no padding.
 const _: () = assert!(size_of::<Mark>() == 8);
-/// A grass shader's texture, given an entry without a measure.
+/// A texture given an entry before its measure, or without one.
 const UNMEASURED: u16 = 0;
 const SOLID: u16 = 1;
 const CUT_OUT: u16 = 2;
@@ -103,6 +115,8 @@ const REPORTED: u16 = 3;
 /// cannot be read.
 const NO_ENTRY: u16 = u16::MAX;
 const NEVER: u16 = u16::MAX - 1;
+/// For a texture without a mark.
+const UNSEEN: Mark = Mark { state: UNMEASURED, entry: NO_ENTRY, generation: 0 };
 
 /// The most textures measured in one frame; the rest wait for the next.
 const MAX_MEASURED: u32 = 256;
@@ -238,12 +252,22 @@ impl Table {
 /// no entry of a later one.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
-/// A texture being measured, with its counter's texel total and the view
-/// the count reads.
+/// A texture being measured: the alpha below which a texel counts as
+/// see-through, the view and layout the count reads and its grid. Its
+/// counter is its place in the frame's list.
 struct Measuring {
     texture: ID3D11Texture2D,
-    texels: u32,
+    reference: f32,
     view: vk::ImageView,
+    layout: vk::ImageLayout,
+    size: [u32; 2],
+}
+
+impl Measuring {
+    /// The most see-through texels a solid texture has.
+    fn limit(&self) -> u32 {
+        ((self.size[0] * self.size[1]) as f32 * CUT_SHARE) as u32
+    }
 }
 
 /// A texture whose alpha, or colour, this frame copies into `entry` of its
@@ -257,16 +281,15 @@ struct Copying {
 }
 
 pub(super) struct Cutouts {
-    /// The count's, the alpha copy's and the colour copy's.
-    pipelines: [vk::Pipeline; 3],
+    /// The count's, the alpha copy's, the colour copy's and the rejection's.
+    pipelines: [vk::Pipeline; 4],
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     /// One counter per texture measured this frame, host-visible.
     counts: Buffer,
-    /// Textures seen unmeasured this frame, to measure in its command buffer,
-    /// with the alpha below which a texel counts as see-through.
-    queued: Vec<(ID3D11Texture2D, f32)>,
+    /// Textures seen unmeasured this frame, to measure in its command buffer.
+    queued: Vec<Measuring>,
     /// Textures in the frame on the GPU, whose counts are read once it is done.
     measuring: Vec<Measuring>,
     /// The alpha table, 64 MB once a leaf is traced, and the GPU's memory
@@ -370,7 +393,7 @@ impl Cutouts {
         }
         .map_err(err("cut-out pipeline layout"))?;
         let pipeline = |spv| compute_pipeline(d, layout, spv, None, "cut-out pipeline");
-        let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?, pipeline(COLOUR_SHADER)?];
+        let pipelines = [pipeline(CUTOUT_SHADER)?, pipeline(ALPHA_SHADER)?, pipeline(COLOUR_SHADER)?, pipeline(REJECT_SHADER)?];
         let counts = Buffer::new(d, memory, u64::from(MAX_MEASURED) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
         Ok(Cutouts {
             pipelines,
@@ -397,7 +420,8 @@ impl Cutouts {
     /// reference. Of the rest, a draw with a solid texture stays, unless it
     /// is in the scene only as a leaf; one with a cut-out texture becomes a
     /// leaf if it may and the alpha table has room, else it is left out; one
-    /// whose texture is not measured yet is left out, and the texture queued.
+    /// whose texture is not measured yet queues it, and stays for the GPU to
+    /// judge ([`Draw::measuring`]), as a leaf if it can only be one.
     /// The first frame a cut-out texture leaves draws out, this logs how many
     /// and their index total, which shows a texture shared with large solid
     /// geometry.
@@ -414,15 +438,23 @@ impl Cutouts {
                 return draw.foliage || !draw.leaf_only;
             };
             if draw.foliage {
-                draw.leaf = self.leaf(d, texture, measured(texture).unwrap_or(Mark { state: UNMEASURED, entry: NO_ENTRY, generation: 0 }));
+                draw.leaf = self.leaf(d, texture, measured(texture).unwrap_or(UNSEEN));
                 self.left_out += u32::from(draw.leaf.is_none());
                 return draw.leaf.is_some();
             }
             let Some(mark) = measured(texture).filter(|mark| mark.state != UNMEASURED) else {
-                if self.queued.len() < MAX_MEASURED as usize && !self.queued.iter().any(|(t, _)| t.as_raw() == texture.as_raw()) {
-                    self.queued.push((texture.clone(), *reference));
+                let queued = self.queued.iter().position(|m| m.texture.as_raw() == texture.as_raw());
+                if queued.is_none() && self.queued.len() == MAX_MEASURED as usize {
+                    return false;
                 }
-                return false;
+                if queued.is_none() && !self.queue(d, texture, *reference) {
+                    return !draw.leaf_only;
+                }
+                draw.measuring = Some(queued.unwrap_or(self.queued.len() - 1) as u32);
+                if draw.leaf_only {
+                    draw.leaf = self.leaf(d, texture, measured(texture).unwrap_or(UNSEEN));
+                }
+                return !draw.leaf_only || draw.leaf.is_some();
             };
             if mark.state == SOLID {
                 return !draw.leaf_only;
@@ -450,6 +482,27 @@ impl Cutouts {
             }
             // A leaf of the same texture, sorted after its first draw left out, may have given it an entry.
             set_mark(&texture, Mark { state: REPORTED, ..measured(&texture).unwrap_or(old) });
+        }
+    }
+
+    /// Queues `texture` to be measured in this frame's command buffer; false
+    /// for one that cannot be, which is taken as solid.
+    fn queue(&mut self, d: &ash::Device, texture: &ID3D11Texture2D, reference: f32) -> bool {
+        match level_view(d, texture, MEASURED_SIZE) {
+            Ok((view, layout, width, height)) => {
+                self.queued.push(Measuring { texture: texture.clone(), reference, view, layout, size: [width, height] });
+                true
+            }
+            Err(e) => {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Relaxed) {
+                    log_warn(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
+                }
+                // A grass shader's draw may have given it an entry, or found its alpha unreadable.
+                let old = measured(texture).unwrap_or(Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
+                set_mark(texture, Mark { state: SOLID, ..old });
+                false
+            }
         }
     }
 
@@ -578,9 +631,11 @@ impl Cutouts {
 
 
     /// Records into `cmd` a count of each queued texture's see-through
-    /// texels, and the copies of the queued alphas and colours into their
-    /// entries; textures that cannot be measured are taken as solid.
-    pub(super) fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, sampler: vk::Sampler) -> Res<()> {
+    /// texels, the rejection of each of `unmeasured`, the address of an
+    /// instance, its texture's counter and whether it is a leaf, that the
+    /// count finds to be the other kind, and the copies of the queued alphas
+    /// and colours into their entries.
+    pub(super) fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, sampler: vk::Sampler, unmeasured: &[(vk::DeviceAddress, u32, bool)]) -> Res<()> {
         if self.queued.is_empty() && self.copying.is_empty() && self.colour_copies.is_empty() {
             return Ok(());
         }
@@ -604,24 +659,24 @@ impl Cutouts {
         };
         unsafe { std::ptr::write_bytes(self.counts.mapped as *mut u32, 0, self.queued.len()) };
         unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]) };
-        for (texture, reference) in std::mem::take(&mut self.queued) {
-            let (view, layout, width, height) = match level_view(d, &texture, MEASURED_SIZE) {
-                Ok(v) => v,
-                Err(e) => {
-                    static LOGGED: AtomicBool = AtomicBool::new(false);
-                    if !LOGGED.swap(true, Relaxed) {
-                        log_warn(&format!("rt: a colour texture cannot be measured, taken as solid: {e}"));
-                    }
-                    // A grass shader's draw may have given it an entry, or found its alpha unreadable.
-                    let old = measured(&texture).unwrap_or(Mark { state: SOLID, entry: NO_ENTRY, generation: 0 });
-                    set_mark(&texture, Mark { state: SOLID, ..old });
-                    continue;
+        self.measuring = std::mem::take(&mut self.queued);
+        for (slot, m) in self.measuring.iter().enumerate() {
+            bind(m.view, m.layout, Some(self.counts.buffer), &[(slot as u32).to_ne_bytes(), m.reference.to_ne_bytes()].concat())?;
+            unsafe { d.cmd_dispatch(cmd, m.size[0].div_ceil(8), m.size[1].div_ceil(8), 1) };
+        }
+        if !unmeasured.is_empty() {
+            // The counters stay bound from the last count. The top level's
+            // build waits for these writes with all others.
+            barrier(d, cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER);
+            unsafe { d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]) };
+            for &(instance, slot, leaf) in unmeasured {
+                let limit = self.measuring[slot as usize].limit() | u32::from(leaf) << 31;
+                let push = [&instance.to_ne_bytes()[..], &slot.to_ne_bytes(), &limit.to_ne_bytes()].concat();
+                unsafe {
+                    d.cmd_push_constants(cmd, pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+                    d.cmd_dispatch(cmd, 1, 1, 1);
                 }
-            };
-            let slot = self.measuring.len() as u32;
-            bind(view, layout, Some(self.counts.buffer), &[slot.to_ne_bytes(), reference.to_ne_bytes()].concat())?;
-            unsafe { d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1) };
-            self.measuring.push(Measuring { texture, texels: width * height, view });
+            }
         }
         if !self.copying.is_empty() || !self.colour_copies.is_empty() {
             // After the passes that trace the last scene, which read the tables.
@@ -659,7 +714,7 @@ impl Cutouts {
     /// measured and copied; the GPU must be done with them.
     pub(super) unsafe fn release(self, d: &ash::Device) {
         let copying = self.copying.iter().chain(&self.colour_copies).map(|c| c.view);
-        let views = self.measuring.iter().map(|m| m.view).chain(copying).chain(self.copied.iter().map(|c| c.1));
+        let views = self.measuring.iter().chain(&self.queued).map(|m| m.view).chain(copying).chain(self.copied.iter().map(|c| c.1));
         for view in views {
             unsafe { d.destroy_image_view(view, None) };
         }
@@ -679,14 +734,14 @@ impl Cutouts {
         }
         let counts = unsafe { std::slice::from_raw_parts(self.counts.mapped as *const u32, self.measuring.len()) };
         for (m, &cut) in self.measuring.drain(..).zip(counts) {
-            let share = cut as f32 / m.texels as f32;
-            let state = if share > CUT_SHARE { CUT_OUT } else { SOLID };
+            let state = if cut > m.limit() { CUT_OUT } else { SOLID };
             // A grass shader's draw may have given it an entry since.
             let old = measured(&m.texture).unwrap_or(Mark { state, entry: NO_ENTRY, generation: 0 });
             set_mark(&m.texture, Mark { state, ..old });
             if cfg!(feature = "dev-keys") && state == CUT_OUT {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { m.texture.GetDesc(&mut desc) };
+                let share = cut as f32 / (m.size[0] * m.size[1]) as f32;
                 log(&format!("rt: texture {}x{} (format {}) is {:.0}% see-through, a cut-out", desc.Width, desc.Height, desc.Format.0, share * 100.0));
             }
             unsafe { d.destroy_image_view(m.view, None) };

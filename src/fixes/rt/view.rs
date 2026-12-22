@@ -545,9 +545,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             // The CPU time of the frame's tracing, past the tracer's creation.
             let started = Instant::now();
             // Draws cut out by their textures, such as grass clumps, are left
-            // out, as their whole quads would block rays, or become leaves; draws
-            // whose texture is not measured yet, which this frame measures,
-            // are left out.
+            // out, as their whole quads would block rays, or become leaves; of
+            // those whose texture this frame measures, the GPU takes out the
+            // ones placed as the wrong kind.
             tracer.wait()?;
             tracer.cutouts.classify(&tracer.device, &mut draws);
             tracer.cutouts.colours(&tracer.device, &mut draws);
