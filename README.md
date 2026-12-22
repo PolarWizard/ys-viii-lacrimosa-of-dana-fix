@@ -31,7 +31,7 @@
 
 ### Frame rate and performance
 - Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS
-- Blends the camera, characters, effects, weather, sword trails and the HUD between steps for smooth motion up to the display's refresh rate
+- Blends the camera, characters, effects, weather, sword trails, the HUD and the maps between steps for smooth motion up to the display's refresh rate
 - Draws the shadow map depth-only and the minimap only when the game updates, for higher frame rates in busy areas
 - Reads the sun's occlusion queries a frame late instead of stalling every frame
 - Uses a flip-model swap chain; with VSync off and no G-SYNC or FreeSync display this allows tearing

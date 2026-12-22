@@ -4,6 +4,7 @@
 mod camera;
 mod effects;
 mod hud;
+mod maps;
 mod models;
 mod weather;
 
@@ -82,6 +83,7 @@ pub(super) fn begin_frame(active: bool, models: bool, effects: bool, hud: bool, 
     effects::enable(active && effects);
     weather::enable(active && effects);
     hud::enable(active && hud);
+    maps::enable(active && hud);
     w.active = active;
     w.alpha = alpha;
 }
@@ -120,8 +122,8 @@ pub(super) fn at_step_end(cglobal: usize) {
 pub(super) fn take_summary() -> String {
     let s = std::mem::take(&mut lock(&WINDOW).stats);
     let (camera, models, effects) = (camera::take_summary(), models::take_summary(), effects::take_summary());
-    let (hud, weather) = (hud::take_summary(), weather::take_summary());
-    format!("{} frames blended, {} snapped, {camera}, {models}, {effects}, {hud}, {weather}", s.blended, s.snapped)
+    let (hud, weather, maps) = (hud::take_summary(), weather::take_summary(), maps::take_summary());
+    format!("{} frames blended, {} snapped, {camera}, {models}, {effects}, {hud}, {weather}, {maps}", s.blended, s.snapped)
 }
 
 /// A, before the draw (RDI = CGlobal).
@@ -205,9 +207,9 @@ unsafe fn pointers(list_at: usize, count_at: usize, max: i32) -> Vec<usize> {
 /// switches it off and on, and every F8 switch-on turns it on. Its channels
 /// are the field camera (`camera`), the models with their actors
 /// (`models`), the effect elements (`effects`), the popups, the billboard
-/// matrix, debris, damage numbers, bubble tails, the map clock, menu tweens
-/// and the SP and EXP orbs (`hud`), and the rain, snow and spore quads
-/// (`weather`).
+/// matrix, debris, damage numbers, message windows, the map clock, menu
+/// tweens and the SP and EXP orbs (`hud`), the rain, snow and spore quads
+/// (`weather`), and the area map and world map views (`maps`).
 ///
 /// # How it was found
 ///
@@ -293,6 +295,7 @@ pub(super) fn install(module: &ModuleInfo) -> bool {
         Box::new(effects::channel()),
         Box::new(hud),
         Box::new(weather),
+        Box::new(maps::channel()),
     ]);
     hook_at(module, tag, end, at_draw_end) && hook_at(module, tag, start, at_draw_start)
 }
