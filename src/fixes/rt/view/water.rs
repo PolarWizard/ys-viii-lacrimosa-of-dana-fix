@@ -1360,12 +1360,13 @@ impl Water {
         // The shader reads the scene colour itself where it can sample it as
         // the copy's format, else a copy of it.
         let sampled = dest.usage.contains(vk::ImageUsageFlags::SAMPLED) && dest.format == vk::Format::R8G8B8A8_UNORM;
-        let source = if sampled {
+        let (source, copy_of_dest) = if sampled {
             let view = image_view(d, dest.image, dest.format, vk::ImageAspectFlags::COLOR, 0, "water colour view")?;
             slot.views.push(view);
-            view
+            (view, None)
         } else {
-            o.before.view
+            let before = o.before(d)?;
+            (before.view, Some(&before.surface))
         };
 
         let scenes = [tracer.tlas.structure, self.tlas.structure];
@@ -1442,7 +1443,8 @@ impl Water {
         };
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
-        let mut lent = vec![o.before.surface.lent(), o.colour.surface.lent(), dest.lent(), depth.lent()];
+        let mut lent = vec![o.colour.surface.lent(), dest.lent(), depth.lent()];
+        lent.extend(copy_of_dest.map(Surface::lent));
         lent.extend(far.iter().flat_map(|(copies, _)| copies).map(Surface::lent));
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
@@ -1453,8 +1455,8 @@ impl Water {
             // From once the work before it on the queue is done.
             d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
-            if !sampled {
-                d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
+            if let Some(before) = copy_of_dest {
+                d.cmd_copy_image(cmd, dest.image, general, before.image, general, &[copy]);
             }
             d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared.0, cleared.1, 0);

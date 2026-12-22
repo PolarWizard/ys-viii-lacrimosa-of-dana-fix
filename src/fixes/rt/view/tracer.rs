@@ -2,6 +2,7 @@
 //! built each frame from the kept instances, and the debug view's pass over
 //! it.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
@@ -404,18 +405,28 @@ impl Image {
     }
 }
 
-/// The traced images: the colour written over the target, and the target's
-/// colour as the water pass copies it.
+/// The traced images: the colour written over the target, and a copy of the
+/// target's colour, made by the first water pass that cannot sample the
+/// target itself.
 pub(super) struct Output {
     pub(super) colour: Image,
-    pub(super) before: Image,
+    before: OnceCell<Image>,
     pub(super) width: u32,
     pub(super) height: u32,
 }
 
 impl Output {
     fn images(&self) -> impl Iterator<Item = &Image> {
-        [&self.colour, &self.before].into_iter()
+        std::iter::once(&self.colour).chain(self.before.get())
+    }
+
+    /// The image for a copy of the target's colour.
+    pub(super) fn before(&self, d: &ash::Device) -> Res<&Image> {
+        if self.before.get().is_none() {
+            let device = unsafe { self.colour.texture.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
+            let _ = self.before.set(Image::new(d, &device, self.width, self.height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?);
+        }
+        Ok(self.before.get().unwrap())
     }
 }
 
@@ -988,8 +999,8 @@ impl Tracer {
             }
         }
         let device = unsafe { target.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
-        let image = || Image::new(&self.device, &device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM);
-        let output = Output { colour: image()?, before: image()?, width, height };
+        let colour = Image::new(&self.device, &device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
+        let output = Output { colour, before: OnceCell::new(), width, height };
         log(&format!("rt: tracing {width}x{height} into the scene colour"));
         Ok(self.output.insert(output))
     }

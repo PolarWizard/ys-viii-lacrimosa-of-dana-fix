@@ -355,7 +355,7 @@ enum Pass {
     View,
     /// The scene alone, for the light mask ([`point`]) and the water
     /// reflections; HBAO+ runs as the game runs it.
-    // shortcut: with the shadows alone, still allocates the two full-size colour images of the other passes (about 130 MB at 7680x2160); skip them if memory matters.
+    // shortcut: with the shadows alone, still allocates the full-size colour image of the other passes (about 66 MB at 7680x2160); skip it if memory matters.
     Scene,
     /// For the test harness: the scene, then the light census ([`lights`])
     /// over a copy of the scene colour, with the points of `depth`.
