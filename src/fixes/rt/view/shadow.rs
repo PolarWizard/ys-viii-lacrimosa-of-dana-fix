@@ -1320,12 +1320,12 @@ pub fn after_main_pass(renderer: usize) {
 /// between frames a pixel apart is 3.2 levels (25 % of edge pixels over 4)
 /// against 4.5 (37 %) with the pairs in every column, and 3.0 against 2.9 in
 /// a pan of two pixels a frame, which keeps every point's parity; a still
-/// view changes by more than 8 levels at 0.08 % of its pixels. Without the
-/// pairs anywhere it is 2.9, but a penumbra tens of pixels wide (under a
-/// sun of 1 degree's radius) then shows as bands of the nine levels one set
-/// gives. With one row per
-/// pixel row, for a target over six times as wide as tall or over 3686
-/// pixels tall, a pixel's centre lies between two texel rows and the
+/// view differs from the one with the pairs in every column by more than 8
+/// levels at 0.08 % of its pixels. Without the pairs anywhere the first pan's
+/// change is 2.9, but a penumbra tens of pixels wide (under a sun of 1
+/// degree's radius) then shows as bands of the nine levels one set gives.
+/// With one row per pixel row, for a target over six times as wide as tall
+/// or over 3686 pixels tall, a pixel's centre lies between two texel rows and the
 /// diagonal gathers the mask's height over its width of a row above and
 /// below it. On a mask over twice as wide as tall that is under half a row:
 /// the taps cover 4x2 texels weighted 2 3 3 2 across and shared with the

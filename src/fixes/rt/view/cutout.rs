@@ -33,12 +33,13 @@
 //! texture takes the entry no leaf of the last two scenes used, least recently
 //! used first; with none free, its draws are left out. The leaf's vertices and
 //! indices are copied once from DXVK's buffers into blocks of device memory,
-//! freed with the mesh. Each scene's leaf instances carry as custom index
-//! their place in a table of records, each the addresses of the vertices, the
-//! indices and the alpha entry and the alpha's size, which the frame's command
-//! buffer writes, when it differs from the last, before it builds the top
-//! level: the passes submitted before it trace the last top level with the
-//! last records, and those after it the new ones.
+//! freed with the mesh. Each static or leaf instance of a scene carries as
+//! custom index its place in a table of records, each the addresses of the
+//! vertices, the indices and the alpha entry, the alpha's size and what shades
+//! a hit on it, which the frame's command buffer writes, when it differs from
+//! the last, before it builds the top level: the passes submitted before it
+//! trace the last top level with the last records, and those after it the new
+//! ones.
 //!
 //! While a pass colours its rays' hits ([`super::hits_shaded`]), the colour
 //! of each texture such a hit can show is copied the same way into a second

@@ -45,7 +45,7 @@ static VIEW: DevSwitch<false> = DevSwitch::new(VK_PRIOR);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// For the test harness, in the debug view: 1 to 3 paint what each hit's kept
-/// vertices hold, and 4 its colour before any light.
+/// vertices hold, 4 its colour before any light, and 5 what shades it.
 #[cfg(feature = "autotest")]
 pub static SHOW_HITS: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last HBAO command's raw max view depth (f32

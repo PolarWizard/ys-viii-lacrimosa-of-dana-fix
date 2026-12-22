@@ -414,9 +414,10 @@ impl Output {
     }
 }
 
-/// Bottom levels live in 64 MB blocks, and the leaves' vertices and indices
-/// in 16 MB blocks, of one buffer each. Each takes the smallest free range
-/// of a block that fits it, and its range is free again once it is
+/// Bottom levels live in 64 MB blocks, and the kept vertices and indices, of
+/// leaves and of the meshes whose hits are shaded, in 16 MB blocks, of one
+/// buffer each. Each takes the smallest free range of a block that fits it,
+/// and its range is free again once it is
 /// destroyed, joined to any free neighbour. A mesh the game keeps across map
 /// loads then holds only its own bytes, and a map's bottom levels reuse the
 /// ranges of maps unloaded before it. Those of the map it replaces are

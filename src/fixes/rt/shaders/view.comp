@@ -27,7 +27,7 @@ layout(push_constant) uniform Params {
     // `hit.glsl`; 0 for none.
     uvec2 shading;
     // For the test harness: 1 to 3 paint what each hit's kept vertices hold,
-    // 4 its colour before any light.
+    // 4 its colour before any light, 5 what shades it.
     uint show;
 };
 
