@@ -399,10 +399,19 @@ pub(super) unsafe fn shader_name(r: usize, index: usize) -> [u8; 0x20] {
 
 /// What the file name of the shader at `index` of the shader table says of
 /// how a hit on its draws is shaded, read once per shader. For a pixel
-/// shader, `_p` after its family's digits and its variant's letters, the
-/// family byte of [`Material::family`], None for a family not in
-/// [`PS_FAMILIES`]. For a vertex shader, [`R_VS`], [`LIGHT_VS`],
-/// [`GRASS_VS`] and [`SCROLLS`], None for a family not in [`TINTED`].
+/// shader the family, as 1 plus its place in [`PS_FAMILIES`], in bits 0 to
+/// 3, with [`UNSHADOWED`] and [`R_PS`] for the family's `r` variant, which
+/// samples no shadow map; None for a family not in [`PS_FAMILIES`]. For a
+/// vertex shader, [`R_VS`], [`LIGHT_VS`], [`GRASS_VS`] and [`SCROLLS`],
+/// None for a family not in [`TINTED`].
+///
+/// # How it was found
+///
+/// `Cmd05_BindShaderStage` (0x140017ea0) keeps the index of the pixel shader
+/// it last bound at `R+0x1ed8`, as it keeps the vertex shader's at
+/// `R+0x1ec8`, and both index the one shader table [`shader_name`] reads. A
+/// pixel shader's file name is its family's digits, the variant's letters
+/// and `_p`: `00_p`, `23r_p`.
 unsafe fn traits(r: usize, index: i32) -> Option<u8> {
     /// 0 not seen yet, 0x100 None, else 0x200 and the traits.
     static SEEN: [AtomicU16; 0x240] = [const { AtomicU16::new(0) }; 0x240];
@@ -489,26 +498,6 @@ pub(super) unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(I
     }
 }
 
-/// The bound pixel shader's family, as 1 plus its place in [`PS_FAMILIES`],
-/// and whether it is the family's `r` variant, which samples no shadow map.
-/// None for a shader of no such family.
-///
-/// # How it was found
-///
-/// `Cmd05_BindShaderStage` (0x140017ea0) keeps the index of the pixel shader
-/// it last bound at `R+0x1ed8`, as it keeps the vertex shader's at
-/// `R+0x1ec8`, and both index the one shader table [`shader_name`] reads. A
-/// pixel shader's file name is its family's digits, the variant's letters
-/// and `_p`: `00_p`, `23r_p`.
-pub(super) unsafe fn ps_family(r: usize) -> Option<(u8, bool)> {
-    let index = usize::try_from(unsafe { read::<i32>(r + 0x1ed8) }).ok().filter(|&i| i < SHADERS.len())?;
-    let name = unsafe { shader_name(r, index) };
-    let digits = &name[..name.iter().take_while(|c| c.is_ascii_digit()).count()];
-    let letters = &name[digits.len()..name.iter().position(|&c| c == b'_')?];
-    let family = PS_FAMILIES.iter().position(|f| *f == digits)?;
-    Some((family as u8 + 1, letters.contains(&b'r')))
-}
-
 /// The second colour texture the bound pixel shader blends over the first,
 /// None where it has none, and how both textures repeat: two bits per axis,
 /// the first's U then V in bits 0 to 3 and the second's in bits 4 to 7, each
@@ -544,8 +533,8 @@ pub(super) unsafe fn layer(r: usize, context: &ID3D11DeviceContext1) -> (Option<
         };
         mode(desc.AddressU) | mode(desc.AddressV) << 2
     };
-    let slot = match unsafe { ps_family(r) } {
-        Some((family, r_variant)) if LAYERED.contains(&PS_FAMILIES[family as usize - 1]) => 3 - u32::from(r_variant),
+    let slot = match unsafe { traits(r, read::<i32>(r + 0x1ed8)) } {
+        Some(pixel) if LAYERED.contains(&PS_FAMILIES[usize::from(pixel & 15) - 1]) => 3 - u32::from(pixel & R_PS != 0),
         _ => return (None, modes(0)),
     };
     let mut views = [None];
@@ -573,7 +562,7 @@ pub(super) struct Material {
     /// light a surface catches where it turns from the eye, and the
     /// exponent of how far it turns. No colour for the plain shader.
     pub(super) rim: [f32; 4],
-    /// The pixel shader's family as [`ps_family`] numbers it, in bits 0 to
+    /// The pixel shader's family as [`traits`] numbers it, in bits 0 to
     /// 3, and [`UNSHADOWED`], [`SCROLLS`] and [`R_PS`].
     pub(super) family: u8,
 }
