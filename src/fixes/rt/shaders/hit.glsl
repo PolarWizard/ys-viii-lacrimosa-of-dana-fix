@@ -5,10 +5,9 @@
 // The frame's shading block, at the device address the push constants
 // give. Directions and positions are in the traced scene's view space.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Shading {
-    // 1 in all four once a frame gave the block's light; each record's
-    // tint holds its own draw's light colour.
-    vec4 light;
-    // The direction to the light the game's shaders shade by.
+    // The direction to the light the game's shaders shade by, whose colour
+    // each record's tint holds for its own draw; w is 1 once a frame gave
+    // the block one.
     vec4 lightvec;
     // The direction to the sun its shadows are cast along, and the tangent
     // of its radius, 0 for no sun.
@@ -155,7 +154,7 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     s.flags = rec.shade >> FAMILY_SHIFT | (rec.alpha != uvec2(0u) ? HIT_LEAF : 0u);
     uint family = (rec.shade >> FAMILY_SHIFT) & FAMILY_MASK;
     uint first = rec.colours & 0xffffu, second = rec.colours >> 16u, modes = (rec.bits >> 16u) & 0xffu;
-    if (family == 0u || rec.vertices == uvec2(0u) || f.colours == uvec2(0u) || f.light.w == 0.0 || first == NO_COLOUR
+    if (family == 0u || rec.vertices == uvec2(0u) || f.colours == uvec2(0u) || f.lightvec.w == 0.0 || first == NO_COLOUR
         || !front && rec.oneSided != 0u) {
         return s;
     }
@@ -182,7 +181,7 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
         vec4 layer = colourOver(f.colours, second, modes >> 4u, c.uv1 + (scrolls ? add.zw : vec2(0.0)), width);
         tex = mix(tex, layer.rgb, layer.a * c1.w);
     }
-    vec3 lit = tex * c.colour0.rgb * tint * f.light.rgb;
+    vec3 lit = tex * c.colour0.rgb * tint;
 
     vec3 face = normalize(facet(place, corner));
     if ((dot(face, dir) > 0.0) == front) {

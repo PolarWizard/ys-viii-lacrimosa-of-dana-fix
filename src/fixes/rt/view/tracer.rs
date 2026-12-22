@@ -265,8 +265,8 @@ const _: () = {
     assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
     assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48 && offset_of!(Record, rim) == 64 && offset_of!(Record, rim_power) == 68);
     assert!(offset_of!(Params, records) == 64 && offset_of!(Params, shading) == 72 && offset_of!(Params, show) == 80 && size_of::<Params>() == 84);
-    assert!(offset_of!(Shading, fog) == 48 && offset_of!(Shading, height) == 144 && offset_of!(Shading, colours) == 160);
-    assert!(offset_of!(Shading, light_count) == 168 && offset_of!(Shading, lights) == 176 && size_of::<Shading>() == 2224);
+    assert!(offset_of!(Shading, fog) == 32 && offset_of!(Shading, height) == 128 && offset_of!(Shading, colours) == 144);
+    assert!(offset_of!(Shading, light_count) == 152 && offset_of!(Shading, lights) == 160 && size_of::<Shading>() == 2208);
     let leaf = include_str!("../shaders/leaf.glsl");
     assert!(glsl_uint(leaf, "TINT_ONE = ") == TINT_ONE && glsl_uint(leaf, "FAMILY_SHIFT = ") == 24 && glsl_uint(leaf, "FAMILY_MASK = ") == 15);
     assert!(glsl_uint(leaf, "UNSHADOWED = ") == (capture::UNSHADOWED as u32) << 24 && glsl_uint(leaf, "SCROLLS = ") == (capture::SCROLLS as u32) << 24);
@@ -560,13 +560,11 @@ unsafe impl Plain for Params {}
 /// What the frame's passes need to colour their rays' hits, one block for
 /// them all, `Shading` in `hit.glsl`: the game's light and fog, in the
 /// scene's view space, the colour table's device address, 0 for none, and
-/// the point lights. `light` is 1 in all four once a frame gave the rest
-/// with a direction to the light: each record's tint holds its own draw's
-/// light colour.
+/// the point lights. `lightvec` is the direction to the light, whose colour
+/// each record's tint holds for its own draw, then 1 once a frame gave one.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 struct Shading {
-    light: [f32; 4],
     lightvec: [f32; 4],
     sun: [f32; 4],
     fog: [[f32; 4]; 6],
@@ -577,7 +575,7 @@ struct Shading {
     lights: [[f32; 4]; 128],
 }
 
-// SAFETY: 556 four-byte values in its 2224 bytes.
+// SAFETY: 552 four-byte values in its 2208 bytes.
 unsafe impl Plain for Shading {}
 
 impl Shading {
@@ -603,8 +601,7 @@ impl Shading {
         let toward = [lightvecs[0], lightvecs[1], sun.map(|s| s.0)].into_iter().flatten().find(|v| v.iter().map(|x| x * x).sum::<f32>() > 0.0);
         let [x, y, z] = toward.unwrap_or_default();
         // Without a direction to the light the block is not filled.
-        self.light = [1.0, 1.0, 1.0, f32::from(toward.is_some())];
-        self.lightvec = [x, y, z, 0.0];
+        self.lightvec = [x, y, z, f32::from(toward.is_some())];
         self.sun = sun.map_or([0.0; 4], |(d, tangent)| [d[0], d[1], d[2], tangent]);
         if let Some(fog) = &source.fog {
             self.fog = std::array::from_fn(|i| std::array::from_fn(|j| fog[i * 4 + j]));
@@ -1148,7 +1145,7 @@ impl Tracer {
     /// The shading block's device address once a frame has filled it, else
     /// 0, with which no pass colours its rays' hits.
     pub(super) fn shading(&self) -> vk::DeviceAddress {
-        let filled = self.shaded.is_some_and(|s| s.light[3] == 1.0) && self.shading.address.is_multiple_of(16);
+        let filled = self.shaded.is_some_and(|s| s.lightvec[3] == 1.0) && self.shading.address.is_multiple_of(16);
         if filled { self.shading.address } else { 0 }
     }
 
@@ -1629,7 +1626,6 @@ impl Tracer {
         // light stays. A camera cut may be a new map's first frame, whose
         // fog is not the last map's.
         let mut shading = self.shaded.unwrap_or(Shading {
-            light: [0.0; 4],
             lightvec: [0.0; 4],
             sun: [0.0; 4],
             fog: [[0.0; 4]; 6],
