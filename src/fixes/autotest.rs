@@ -145,6 +145,12 @@
 //!   (`_d`). Each `_a` logs how many of its skinned draws the characters'
 //!   trace does not hold, and how many static draws the scene holds
 //!   elsewhere. Gives up after 120 s.
+//! - `moved <name> <frames> <actor> <dx> <dy> <dz> <times> [x y w h]`:
+//!   frozen, the drawn pose of an actor of `actors`' list, and of what is
+//!   attached to it, moved by that much before each of the next `times`
+//!   frames, and a `shot` burst whose frame 0 is the first of them. Each
+//!   frame logs how much of the traced scene lags it, as `swing` does. The
+//!   next step poses the actor where it stands.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -418,6 +424,12 @@ pub fn frame(cglobal: usize) {
     for change in ON_MAIN.lock().unwrap().drain(..) {
         change(cglobal);
     }
+    if let Some(m) = MOVE.lock().unwrap().as_mut()
+        && m.left > 0
+    {
+        m.left -= 1;
+        super::fixed_step::shift(cglobal, m.actor, m.by);
+    }
     if let Some((index, to, speed, since)) = *PINNED.lock().unwrap()
         && let Some(&object) = super::fixed_step::objects(cglobal).get(index)
     {
@@ -507,9 +519,20 @@ pub fn camera_turn() -> [f32; 2] {
     [0, 1].map(|i| start[i] + step[i] * copied)
 }
 
-/// Whether a `swing` is pending, whose shots log the scene's lag.
+/// A pending `moved`: the actor, its move before each frame, and the frames
+/// still to move it before. It stays until its burst is copied.
+struct Move {
+    actor: usize,
+    by: [f32; 3],
+    left: u32,
+}
+
+static MOVE: Mutex<Option<Move>> = Mutex::new(None);
+
+/// Whether a `swing` or a `moved` is pending, whose shots log the scene's
+/// lag.
 pub fn swinging() -> bool {
-    SWING.lock().unwrap().is_some()
+    SWING.lock().unwrap().is_some() || MOVE.lock().unwrap().is_some()
 }
 
 /// Whether the virtual keyboard holds `key` down.
@@ -798,6 +821,21 @@ fn in_shots(shots: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Waits until the pending burst's last frame is copied, and writes it.
+fn write_burst() {
+    for _ in 0..1000 {
+        sleep(20);
+        if BURST.lock().unwrap().is_none() {
+            break;
+        }
+    }
+    for (path, bytes) in WRITTEN.lock().unwrap().drain(..) {
+        if let Err(e) = std::fs::write(&path, bytes) {
+            log_error(&format!("autotest: cannot write {}: {e}", path.display()));
+        }
+    }
+}
+
 fn execute(line: &str, shots: &Path) {
     let mut words = line.split_whitespace();
     let command = words.next().unwrap_or("");
@@ -1016,18 +1054,20 @@ fn execute(line: &str, shots: &Path) {
             let frames = arg(1, 1).clamp(1, 64) as usize;
             let Some(prefix) = in_shots(shots, args.first().copied().unwrap_or("shot")) else { return };
             *BURST.lock().unwrap() = Some(Burst { prefix, frames, region, staged: Vec::new() });
-            // A burst is written once its last frame is copied.
-            for _ in 0..1000 {
-                sleep(20);
-                if BURST.lock().unwrap().is_none() {
-                    break;
-                }
-            }
-            for (path, bytes) in WRITTEN.lock().unwrap().drain(..) {
-                if let Err(e) = std::fs::write(&path, bytes) {
-                    log_error(&format!("autotest: cannot write {}: {e}", path.display()));
-                }
-            }
+            write_burst();
+        }
+        "moved" => {
+            let float = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let region = (args.len() >= 11).then(|| [7, 8, 9, 10].map(|i| arg(i, 0) as u32));
+            let (frames, actor, by, left) = (arg(1, 1).clamp(1, 64) as usize, arg(2, 0) as usize, [3, 4, 5].map(float), arg(6, 1) as u32);
+            let Some(prefix) = in_shots(shots, args.first().copied().unwrap_or("moved")) else { return };
+            // Set between two frames, so the burst starts with the first one moved.
+            on_main(move |_| {
+                *MOVE.lock().unwrap() = Some(Move { actor, by, left });
+                *BURST.lock().unwrap() = Some(Burst { prefix, frames, region, staged: Vec::new() });
+            });
+            write_burst();
+            *MOVE.lock().unwrap() = None;
         }
         "turn" => {
             let at = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
@@ -1334,6 +1374,14 @@ pub fn present(chain: *mut c_void) {
     swing(chain);
     let mut burst = BURST.lock().unwrap();
     let Some(b) = burst.as_mut() else { return };
+    if MOVE.lock().unwrap().is_some() {
+        let [skinned, posed, moved] = super::rt::view::LAST_LAG.each_ref().map(|n| n.load(Relaxed));
+        log(&format!(
+            "autotest: moved {} frame {}: {posed} of {skinned} skinned draws not among the characters traced, {moved} static draws moved",
+            b.prefix.file_name().unwrap_or_default().to_string_lossy(),
+            b.staged.len()
+        ));
+    }
     let result: windows::core::Result<()> = (|| {
         b.staged.push(staged(chain, b.region)?);
         if b.staged.len() < b.frames {

@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use grapnel::Context;
 
 pub(super) use models::objects;
+#[cfg(feature = "autotest")]
+pub(super) use models::shift;
 use super::game_main;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, read};
 

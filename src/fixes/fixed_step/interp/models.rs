@@ -254,6 +254,28 @@ fn actor_list() -> Vec<usize> {
     actors
 }
 
+/// For the test harness, outside the draw window: moves every node and bone
+/// matrix of `actor`'s model, and of the models attached to it, by `by`, at
+/// the last step and the one before, so the draw between them moves whole.
+/// The next step poses them again.
+#[cfg(feature = "autotest")]
+pub(in crate::fixes::fixed_step) fn shift(actor: usize, by: [f32; 3]) {
+    let actors = actor_list();
+    with(|m| {
+        for &a in actors.iter().filter(|&&a| a == actor || unsafe { read::<usize>(a + ACTOR_PARENT) } == actor) {
+            let Some(r) = m.roots.get_mut(&unsafe { read::<usize>(a + MODEL) }) else { continue };
+            for (at, prev) in r.walk.matrices().zip(&mut r.prev) {
+                let mut now = unsafe { read::<Mtx>(at) };
+                for i in 0..3 {
+                    now[12 + i] += by[i];
+                    prev[12 + i] += by[i];
+                }
+                unsafe { write(at, now) };
+            }
+        }
+    });
+}
+
 impl Registry {
     /// The funnel, outside the draw window, for a node without a parent.
     /// `in_step`: a step's own pose, not a yes/no box's.

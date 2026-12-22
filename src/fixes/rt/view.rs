@@ -99,7 +99,7 @@ pub static LAST_LATE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// built, with no pass of the tracer's own.
 #[cfg(feature = "autotest")]
 pub static TEST_HOLD_SCENE: AtomicBool = AtomicBool::new(false);
-/// For the test harness, while a `swing` is pending, the last frame's draws
+/// For the test harness, while a `swing` or a `moved` is pending, the last frame's draws
 /// with its own view against the scene its light mask traced: the skinned
 /// ones, those of them whose mesh and world matrix the characters it traced
 /// do not hold, and the static ones whose mesh the scene holds only at

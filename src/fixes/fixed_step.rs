@@ -36,6 +36,15 @@ pub fn objects(cglobal: usize) -> Vec<usize> {
     interp::objects(cglobal)
 }
 
+/// For the test harness: moves the drawn pose of the object `index` in the
+/// game's list by `by`.
+#[cfg(feature = "autotest")]
+pub fn shift(cglobal: usize, index: usize, by: [f32; 3]) {
+    if let Some(&actor) = objects(cglobal).get(index) {
+        interp::shift(actor, by);
+    }
+}
+
 // CGlobal, which RDI holds through the frame function. The renderer R is CGlobal+0x10.
 const RENDERER: usize = 0x10;
 const INPUT_MODE: usize = 0x30; // R+0x20, the touch update's second argument
