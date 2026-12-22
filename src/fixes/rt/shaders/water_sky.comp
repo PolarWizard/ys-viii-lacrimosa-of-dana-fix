@@ -9,11 +9,24 @@
 // main pass clearing depth after it, and lies below the horizon.
 // With 16 or fewer sky samples the average stays as it was; until the sky is
 // seen after a camera cut it is 0, which the water shader reads as no sky.
+//
+// Then how open the sea is, per sector of azimuth: the share of the horizon
+// around it, as the recall holds it, that shows sky and not land. Land less
+// than 150 m away, foliage and the party with it, says nothing about the sea
+// behind it. Where the screen shows it, the share is blended into the last
+// one, so it changes slowly.
 layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 1) const int RECALL_WIDTH = 2048;
+layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 3) uniform sampler2D before;
 layout(binding = 5) buffer Stats {
     vec4 sky;
+    uint counts[6];
+    float open[256];
+};
+layout(binding = 6) readonly buffer Recall {
+    uvec4 cells[];
 };
 
 // The start of the water shader's block.
@@ -23,9 +36,16 @@ layout(push_constant) uniform Params {
     // The view matrix, row-vector, read as its transpose: view[2].xyz is
     // world up in view space.
     mat4 view;
+    // The water shader's own.
+    uint unused[12];
+    // How much of the way to what the horizon shows now the openness goes; 0
+    // in a pass without the backdrop, whose sky tells no land from open sea.
+    float blend;
 };
 
 shared vec4 sums[256];
+// Per sector, its cells that show the sky, and those that show it or land.
+shared vec2 horizon[256];
 
 void main() {
     ivec2 size = textureSize(before, 0);
@@ -45,4 +65,39 @@ void main() {
             sky = vec4(sky.a == 0.0 ? average : mix(sky.rgb, average, 0.1), 1.0);
         }
     }
+
+    // The recall's row 0.8 degrees above the horizon.
+    int sector = int(gl_LocalInvocationIndex), per = RECALL_WIDTH / 256;
+    vec3 eye = inverse(mat3(view)) * -view[3].xyz;
+    vec2 seen = vec2(0.0);
+    for (int i = 0; i < per; i++) {
+        uvec4 cell = cells[(RECALL_HEIGHT / 2 + 4) * RECALL_WIDTH + sector * per + i];
+        float kind = unpackUnorm4x8(cell.x).a;
+        if (kind > 0.9 ? distance(uintBitsToFloat(cell.yzw), eye) > 150.0 : kind > 0.4) {
+            seen += vec2(kind < 0.6 ? 1.0 : 0.0, 1.0);
+        }
+    }
+    horizon[sector] = seen;
+    barrier();
+    if (blend == 0.0) {
+        return;
+    }
+    // Far off cells count for almost nothing, but stand in where none near is
+    // known: behind a rock close by, or where the camera never looked.
+    vec2 around = vec2(0.0);
+    for (int k = -128; k < 128; k++) {
+        around += horizon[(sector + k + 256) % 256] * (max(13.0 - abs(float(k)), 0.0) + 0.01 / float(1 + k * k));
+    }
+    // Whether the screen shows anything below the horizon this way: its water
+    // goes to a new value over time, while what is off screen takes it at once.
+    bool shown = false;
+    for (int k = 0; k < 9; k++) {
+        vec3 down = recallDir(vec2((float(sector) + 0.5) / 256.0, 0.5 - float(k) / 18.0));
+        vec4 clip = proj * vec4(mat3(view) * down, 0.0);
+        shown = shown || clip.w > 0.0 && all(lessThan(abs(clip.xy), vec2(1.1 * clip.w)));
+    }
+    // 1 more than the share, as 0 is a place just entered. With the horizon
+    // never seen, looking down since then, the sea counts as open.
+    float last = open[sector], now = around.y > 0.0 ? 1.0 + around.x / around.y : last == 0.0 ? 2.0 : last;
+    open[sector] = shown && last != 0.0 ? mix(last, now, blend) : now;
 }

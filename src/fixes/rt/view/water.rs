@@ -7,6 +7,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 #[cfg(feature = "autotest")]
 use std::sync::atomic::AtomicU32;
+use std::time::Instant;
 
 use ash::vk;
 use grapnel::Context;
@@ -58,6 +59,10 @@ const FLAT: f32 = 1.0;
 /// How far below water's lowest height or above its highest, in meters, a
 /// surface that continues it may reach.
 const LEVEL: f64 = 0.1;
+
+/// The seconds in which the sea's openness goes most of the way (all but 1/e)
+/// to what the horizon shows now.
+const OPENNESS_TIME: f32 = 0.5;
 
 /// The first eight bytes of a marker's payload. No pointer, which is what an
 /// HBAO+ command's payload starts with, can be non-canonical like it.
@@ -697,11 +702,51 @@ fn after_flush(ctx: &Context, first: bool) {
 /// backdrop's copy: at the mouth of the cave in `map/mp7411` the wall and the
 /// floor run on and fade into white light in surfaces that leave the depth
 /// buffer at the sky. The reflection fades out as the two colours part, else
-/// the mirrored sky replaces those surfaces. The far sea mirrors as the near
-/// water does, and as the mirrored ray depends only on the eye's ray, the two
-/// join with no seam where the near water ends. The pass unprojects the depth
-/// buffer with the traced frame's projection, which the main pass's draws
-/// share.
+/// the mirrored sky replaces those surfaces. As the
+/// mirrored ray depends only on the eye's ray and the sea's roughness on no
+/// distance, the far sea and the near water join with no seam. The pass
+/// unprojects the depth buffer with the traced frame's projection, which the
+/// main pass's draws share.
+///
+/// A flat mirror's Fresnel is 1 at the horizon, where it shows the sky just
+/// above it, so a flat sea has no horizon and shows none of its waves: at
+/// `map/mp7305` by day and `map/mp1201t2` by night it reads as more sky. Waves
+/// turn the facets the eye sees toward it. The shader takes the mean Fresnel of
+/// facets with normally distributed slopes in the closed form of Bruneton,
+/// Neyret and Holzschuch (2010), `0.02 + 0.98 (1 - cos)^(5 exp(-2.69 s)) / (1 +
+/// 22.7 s^1.5)`. `s` is the slopes' deviation along the view, 0.17 for a wind of
+/// 10 m/s by Cox and Munk's measurements (1954); there the form lies within
+/// 0.02 of the integral over the facets seen, and gives 0.4 at the horizon, so
+/// more than half of the game's own sea stays. The ray keeps the flat mirror's
+/// direction: leaned as the mean facet leans, it goes over the far shore, whose
+/// peaks then hang in the water apart from it.
+///
+/// Only the open sea is rough. Nothing the water is drawn with tells it from a
+/// calm bay: the cove of `map/mp1131`, the ship graveyard and the open cliff of
+/// `map/mp1116` and the bay of `map/mp1201` all draw the same node set
+/// (`HS_dist`, `hstarget`, a plane of type 85) at the same height, and their
+/// drawn waves are as strong. Two things do. Lakes and rivers lie above the
+/// backdrop's sea: water is sea within 0.3 m of the lowest flat backdrop sea's
+/// height and calm past 3 m, so a river's mouth turns from one to the other.
+/// And land across the water shelters it: the grid's row 0.8 degrees above the
+/// horizon knows, per direction, whether the eye saw sky there or land, the
+/// backdrop's by its copied depth (nearer than its sky dome) or the zone's own
+/// past 150 m. The share of sky, weighted over 17 degrees to either side, gives
+/// a value per 1.4 degrees of azimuth, which scales the roughness of the sea
+/// seen that way. As the grid holds what is off screen, it stays when the camera
+/// tilts down to the water.
+///
+/// The value must not jump on water in view. A rock or a wall closer than 150 m
+/// can hide the horizon for more than the window's width, and as the party walks
+/// past it or the camera first turns that way, the share goes from unknown to
+/// known: along the beach of `map/mp1116` from one end to the other in a tenth of
+/// a second. So where the window holds nothing the nearest directions known stand
+/// in, and where the screen shows anything below the horizon the value goes to
+/// the new share over [`OPENNESS_TIME`], timed by the clock, as a blend per pass
+/// would take eight times as long at 30 frames a second as at 240. A direction
+/// off screen takes the share at once, so it is up to date when the camera turns
+/// there. Only the pass that places the backdrop's sea moves it, at most one a
+/// frame, and it is forgotten only in another place, not when the game pauses.
 pub(super) fn install(module: &ModuleInfo) {
     const AFTER_LAYER_1_SIG: &str = "C7 44 24 20 01 00 00 00    45 33 C9    4D 8B C4    49 8B D6    48 8D 8D E0 1C 00 00    \
          E8 ?? ?? ?? ??    41 B8 FF FF FF FF";
@@ -882,7 +927,8 @@ pub(super) struct Params {
     /// Elements 10 and 14 of the backdrop's projection, which turn its depth
     /// into view-space z; 0 when no backdrop sea is placed.
     backdrop: [f32; 2],
-    unused: u32,
+    /// The world height of the backdrop's sea.
+    sea_level: f32,
     /// The device address of the scene's records, at a multiple of 8
     /// bytes as the shader's `uvec2` is; 0 keeps the leaves out of the
     /// reflected rays.
@@ -890,6 +936,9 @@ pub(super) struct Params {
     /// The device address of the frame's shading block; 0 when the
     /// reflections' hits are not shaded.
     shading: [u32; 2],
+    /// How much of the way to what the horizon shows now the sea's openness
+    /// goes: 0 when no backdrop sea is placed, 1 at a place's first.
+    blend: f32,
 }
 
 // Where water.comp's std430 block places each member, the recall's dispatch
@@ -899,14 +948,14 @@ const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Params, unproject) == 64 && offset_of!(Params, view) == 128 && offset_of!(Params, rect) == 192);
     assert!(offset_of!(Params, show) == 208 && offset_of!(Params, backdrop) == 212 && offset_of!(Params, records) == 224);
-    assert!(offset_of!(Params, shading) == 232 && size_of::<Params>() == 240);
+    assert!(offset_of!(Params, shading) == 232 && offset_of!(Params, blend) == 240 && size_of::<Params>() == 244);
     assert!(RECALL[0].is_multiple_of(8) && RECALL[1].is_multiple_of(8));
     let shader = include_str!("../shaders/water.comp");
     assert!(super::tracer::glsl_uint(shader, "NEAR_WATER = ") == NEAR_WATER as u32 && super::tracer::glsl_uint(shader, "FAR_SEA = ") == FAR_SEA as u32);
     assert!(MAGIC >> 47 != 0 && MAGIC >> 47 != 0x1ffff);
 };
 
-// SAFETY: 60 four-byte values in its 240 bytes, as asserted above.
+// SAFETY: 61 four-byte values in its 244 bytes, as asserted above.
 unsafe impl gpu::Plain for Params {}
 
 /// For the test harness, whether the reflected rays leave the leaves out.
@@ -995,6 +1044,14 @@ struct Water {
     /// The tracer's count of camera cuts when the recall and the sky average
     /// were last emptied: past a cut they hold another place.
     recall_cuts: Option<u32>,
+    /// The tracer's count of places when the sea's openness and level were
+    /// last forgotten: a pause keeps them.
+    place: Option<u32>,
+    /// The world height of the backdrop's sea last placed in this place,
+    /// `f32::MAX` before: a frame's second pass places none.
+    sea_level: f32,
+    /// When a pass last placed the backdrop's sea in this place.
+    opened: Option<Instant>,
     logged: bool,
 }
 
@@ -1009,7 +1066,7 @@ impl Water {
         ];
         let tlas = TopLevel::new(d, &t.accel, &t.memory, MAX_WATER, "create water top level")?;
         let transfer = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let stats = Buffer::new(d, &t.memory, 40, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
+        let stats = Buffer::new(d, &t.memory, 40 + 256 * 4, vk::BufferUsageFlags::STORAGE_BUFFER | transfer, false)?;
         let cells = u64::from(RECALL[0]) * u64::from(RECALL[1]);
         let recall = Buffer::new(d, &t.memory, cells * 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         #[cfg(feature = "autotest")]
@@ -1019,8 +1076,8 @@ impl Water {
         ];
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
-        // copied, 4 the colour written, 5 the sky average and counts, 6 the
-        // recall, 7 the backdrop's depth, 8 its colour.
+        // copied, 4 the colour written, 5 the sky average, the counts and how
+        // open the sea is, 6 the recall, 7 the backdrop's depth, 8 its colour.
         use vk::DescriptorType as T;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let types = [
@@ -1099,7 +1156,7 @@ impl Water {
             held: Vec::new(),
             stamps: stamps[i],
         });
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, stats, recall, recall_cuts: None, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, stats, recall, recall_cuts: None, place: None, sea_level: f32::MAX, opened: None, logged: false })
     }
 
     /// Frees the buffers, the water scene and the slots' views; the GPU must
@@ -1155,6 +1212,17 @@ impl Water {
             let bounds = tracer.meshes.get(&draw.key())?.bounds?;
             views_close(&draw.matrices[16..32], &view).then(|| world_box(&bounds, &std::array::from_fn(|i| f64::from(draw.matrices[i]))))
         };
+        // Past a camera cut the recall and the sky average are forgotten, as a
+        // cave is not under the sky of the map before it; the sea's level and
+        // how open it is, only in another place.
+        let forget = self.recall_cuts != Some(tracer.cuts);
+        let elsewhere = self.place != Some(tracer.places);
+        if elsewhere {
+            (self.sea_level, self.opened) = (f32::MAX, None);
+        }
+        // The lowest, as a backdrop's level pools stand above its sea.
+        let seas = batch.far.iter().filter_map(world_box_of).filter(|b| b[5] - b[2] < f64::from(FLAT));
+        self.sea_level = seas.fold(self.sea_level, |level, b| level.min(b[5] as f32));
         let water: Vec<_> = batch.draws.iter().chain(&batch.far).filter_map(world_box_of).filter(|b| b[5] - b[2] < f64::from(FLAT)).collect();
         let continuing = continuing(water, &batch.sea.iter().map(world_box_of).collect::<Vec<_>>());
         let draws = batch.draws.into_iter().map(|d| (d, false, true));
@@ -1274,11 +1342,15 @@ impl Water {
             write(8, T::COMBINED_IMAGE_SAMPLER).image_info(&far_colour),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
-        let forget = self.recall_cuts.replace(tracer.cuts) != Some(tracer.cuts);
-        // The counts start again; the sky average carries over, but not
-        // past a camera cut, as a cave is not under the sky of the map
-        // before it.
-        let cleared = if forget { 0 } else { 16 };
+        (self.recall_cuts, self.place) = (Some(tracer.cuts), Some(tracer.places));
+        // The counts start again; the rest carries over, but not past a cut.
+        let cleared = if elsewhere { (0, vk::WHOLE_SIZE) } else if forget { (0, 40) } else { (16, 24) };
+        let blend = if backdrop[0] == 0.0 {
+            0.0
+        } else {
+            let now = Instant::now();
+            self.opened.replace(now).map_or(1.0, |then| 1.0 - (-(now - then).as_secs_f32() / OPENNESS_TIME).exp())
+        };
 
         // Record: copy the colour, build the water scene, trace, blit back.
         let cmd = slot.cmd;
@@ -1313,9 +1385,10 @@ impl Water {
             rect: [left, top, right - left, bottom - top].map(|x| x as i32),
             show,
             backdrop,
-            unused: 0,
+            sea_level: self.sea_level,
             records: [records as u32, (records >> 32) as u32],
             shading: [shading as u32, (shading >> 32) as u32],
+            blend,
         };
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
@@ -1334,7 +1407,7 @@ impl Water {
                 d.cmd_copy_image(cmd, dest.image, general, o.before.surface.image, general, &[copy]);
             }
             d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
-            d.cmd_fill_buffer(cmd, self.stats.buffer, cleared, 40 - cleared, 0);
+            d.cmd_fill_buffer(cmd, self.stats.buffer, cleared.0, cleared.1, 0);
             if forget {
                 d.cmd_fill_buffer(cmd, self.recall.buffer, 0, vk::WHOLE_SIZE, 0);
             }
@@ -1343,10 +1416,11 @@ impl Water {
             barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[slot.set], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
-            d.cmd_dispatch(cmd, 1, 1, 1);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             d.cmd_dispatch(cmd, RECALL[0] / 8, RECALL[1] / 8, 1);
+            barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
+            d.cmd_dispatch(cmd, 1, 1, 1);
             barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[if shading != 0 { 3 } else { 2 }]);
             d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);

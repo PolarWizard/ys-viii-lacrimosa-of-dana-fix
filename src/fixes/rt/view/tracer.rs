@@ -492,6 +492,9 @@ pub(super) struct Tracer {
     moving: Duration,
     /// How many camera cuts the traced frames have seen.
     pub(super) cuts: u32,
+    /// How many of those moved the camera to another place or map, not a mere
+    /// pause as an open menu is.
+    pub(super) places: u32,
     blocks: Vec<Block>,
     /// The blocks of the meshes' kept vertices and indices.
     leaf_blocks: Vec<Block>,
@@ -809,6 +812,7 @@ impl Tracer {
             projection: [0.0; 16],
             moving: Duration::ZERO,
             cuts: 0,
+            places: 0,
             blocks: Vec::new(),
             leaf_blocks: Vec::new(),
             starved: None,
@@ -1018,12 +1022,11 @@ impl Tracer {
         let now = Instant::now();
         let last = self.camera.replace((*view, now));
         self.projection = *projection;
-        let cut = match (position(view), last.and_then(|(old, then)| Some((position(&old)?, then)))) {
-            (Some(c), Some((old, then))) => {
-                now - then > CUT_GAP || (0..3).map(|i| (c[i] - old[i]).powi(2)).sum::<f64>() > CUT_DISTANCE * CUT_DISTANCE
-            }
+        let moved = match (position(view), last.and_then(|(old, _)| position(&old))) {
+            (Some(c), Some(old)) => (0..3).map(|i| (c[i] - old[i]).powi(2)).sum::<f64>() > CUT_DISTANCE * CUT_DISTANCE,
             _ => true,
         };
+        let cut = moved || last.is_some_and(|(_, then)| now - then > CUT_GAP);
         let new_map = MAP_CHANGED.swap(false, Relaxed);
         #[cfg(feature = "autotest")]
         if new_map {
@@ -1044,6 +1047,7 @@ impl Tracer {
             // the records again before each draw.
             lock(&GROUPS).clear();
             self.cuts = self.cuts.wrapping_add(1);
+            self.places = self.places.wrapping_add(u32::from(moved || new_map));
         } else if let Some((old, then)) = last
             && old != *view
         {

@@ -55,13 +55,15 @@
 // upright things over moving water. The reflection is blended in by Schlick's
 // Fresnel for water (F0 0.02), weak looking down and strong at grazing
 // angles, and fades out as the surface turns steep (rapids, falls), whose
-// white water does not mirror. With the debug view on, water is shown cyan
-// instead. Only water pixels are read and written: the output already holds
-// the scene colour, copied into it, so the rectangle copied back leaves every
-// other pixel as it was. The counts the test harness reads are kept only when
-// COUNT is set. A pipeline shades hits only with SHADES set: without it the
-// compiler drops the shading, whose code slows the pass a little even when
-// no block is given.
+// white water does not mirror. The open sea is rough, which lowers its
+// Fresnel, so it keeps its waves and stays darker than the sky at the horizon;
+// inland water, and the sea toward land that shelters it, are calm.
+// With the debug view on, water is shown cyan instead. Only water pixels are
+// read and written: the output already holds the scene colour, copied into it,
+// so the rectangle copied back leaves every other pixel as it was. The counts
+// the test harness reads are kept only when COUNT is set. A pipeline shades
+// hits only with SHADES set: without it the compiler drops the shading, whose
+// code slows the pass a little even when no block is given.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
 layout(constant_id = 3) const bool SHADES = false;
@@ -82,9 +84,13 @@ layout(binding = 5) buffer Stats {
     uint misses;
     uint shaded;
     uint unshaded;
+    // Per sector of azimuth, 1 plus how open the sea is there, 0 until a pass
+    // in this place had the backdrop's sea.
+    float open[256];
 };
 // What the camera has seen in each world direction, per cell: the colour,
-// alpha 1 where the cell holds a surface and 0.5 where it holds the sky, then
+// alpha 1 where the cell holds a surface, 0.5 where it holds the sky and 0.75
+// where it holds the sky with the backdrop's land in it, then
 // the surface's world position, or the camera's for the sky.
 layout(binding = 6) readonly buffer Recall {
     uvec4 cells[];
@@ -119,6 +125,8 @@ layout(push_constant) uniform Params {
     // is backdropB / (depth - backdropQ); 0 when no backdrop sea is placed.
     float backdropQ;
     float backdropB;
+    // The world height of the backdrop's sea, huge while none was seen.
+    float seaLevel;
     // The device address of the scene's records, one per static or leaf
     // instance at its custom index; zero keeps the leaves out of the
     // reflected rays.
@@ -131,6 +139,10 @@ layout(push_constant) uniform Params {
 // Water pixels, reflections that hit (and of them off screen), misses, and
 // the hits the screen did not wholly colour: those shaded and those not.
 shared uint counts[6];
+
+// The deviation of the open sea's wave slopes along the view, that of a wind
+// of 10 m/s.
+const float SEA_ROUGHNESS = 0.17;
 
 // The water scene's instance mask bits: the main pass's water, the
 // backdrop's sea.
@@ -207,7 +219,7 @@ vec4 recall(vec3 p, float tol) {
     uvec4 kept = cells[cell.y * RECALL_WIDTH + cell.x];
     vec4 colour = unpackUnorm4x8(kept.x);
     float apart = distance(uintBitsToFloat(kept.yzw), toWorld * (p - view[3].xyz));
-    return vec4(colour.rgb, step(0.75, colour.a) * (1.0 - smoothstep(2.0 * tol, 4.0 * tol, apart)));
+    return vec4(colour.rgb, step(0.9, colour.a) * (1.0 - smoothstep(2.0 * tol, 4.0 * tol, apart)));
 }
 
 // The sky the camera last saw in view-space direction d, from the four
@@ -228,11 +240,19 @@ vec4 recallSky(vec3 d) {
         uvec4 kept = cells[cell.y * RECALL_WIDTH + cell.x];
         vec4 colour = unpackUnorm4x8(kept.x);
         vec2 share = mix(1.0 - f, f, vec2(o));
-        float weight = share.x * share.y * step(abs(colour.a - 0.5), 0.1)
+        float weight = share.x * share.y * step(abs(colour.a - 0.6), 0.2)
                      * (1.0 - smoothstep(10.0, 20.0, distance(uintBitsToFloat(kept.yzw), eye)));
         sum += vec4(colour.rgb * weight, weight);
     }
     return sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a) : vec4(0.0);
+}
+
+// How open the sea is toward view-space direction d, 1 while not known.
+float openness(vec3 d) {
+    float at = recallUv(normalize(inverse(mat3(view)) * d)).x * 256.0 - 0.5;
+    int sector = int(floor(at));
+    float a = open[(sector + 256) % 256], b = open[(sector + 1) % 256];
+    return mix(a == 0.0 ? 1.0 : a - 1.0, b == 0.0 ? 1.0 : b - 1.0, at - float(sector));
 }
 
 // 0 at the screen's edges, 1 past a band in units of the height in from
@@ -504,7 +524,12 @@ void main() {
                         vec3 over = abs(texelFetch(before, px, 0).rgb - texelFetch(backdropColour, px, 0).rgb);
                         weight *= 1.0 - smoothstep(0.02, 0.1, max(over.r, max(over.g, over.b)));
                     }
-                    float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0);
+                    // The mean Fresnel of the wave facets the eye sees, which
+                    // face it more than the level does; Schlick's at 0.
+                    // A river's water turns to sea over its last 3 m of height.
+                    float above = far ? 0.0 : abs(dot(dir * t - view[3].xyz, upward) - seaLevel);
+                    float rough = SEA_ROUGHNESS * (1.0 - smoothstep(0.3, 3.0, above)) * openness(dir);
+                    float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(facing, 0.0, 1.0), 5.0 * exp(-2.69 * rough)) / (1.0 + 22.7 * pow(rough, 1.5));
                     c.rgb = SHADES && (show & 4u) != 0u ? own : mix(c.rgb, mirrored, fresnel * weight * level);
                 }
                 imageStore(target, px, c);

@@ -8,15 +8,17 @@
 // and the world position of the surface the screen showed in that direction
 // the last time it was on screen. A cell the screen shows the sky in holds
 // the sky's colour, with the far scenery the depth buffer holds as sky, and
-// where the camera stood. A cell off screen keeps what it holds.
+// where the camera stood, and whether the backdrop's land stands there. A cell
+// off screen keeps what it holds.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 1) const int RECALL_WIDTH = 2048;
 layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
 layout(binding = 2) uniform sampler2D depth;
 layout(binding = 3) uniform sampler2D before;
-// Per cell: the colour, alpha 1 where the cell holds a surface and 0.5 where
-// it holds the sky, then the surface's world position, or the camera's for
-// the sky.
+layout(binding = 7) uniform sampler2D backdropDepth;
+// Per cell: the colour, alpha 1 where the cell holds a surface, 0.5 where it
+// holds the sky and 0.75 where it holds the sky with the backdrop's land in
+// it, then the surface's world position, or the camera's for the sky.
 layout(binding = 6) buffer Recall {
     uvec4 cells[];
 };
@@ -30,7 +32,17 @@ layout(push_constant) uniform Params {
     // steps, shorter than a rotation across the turn axis, so world space is
     // its inverse, not its transpose.
     mat4 view;
+    ivec4 rect;
+    uint show;
+    // As in the water shader: 0 while no backdrop sea is placed.
+    float backdropQ;
+    float backdropB;
 };
+
+// Nearer than this, in meters, the backdrop's depth is land. Its sky domes,
+// some of which write depth, stand 5.4 km from the map's middle, so no nearer
+// than 3.6 km to its coasts.
+const float LAND = 3000.0;
 
 void main() {
     ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
@@ -53,7 +65,16 @@ void main() {
     mat3 toWorld = inverse(mat3(view));
     if (isSky(z)) {
         vec3 eye = toWorld * -view[3].xyz;
-        cells[i] = uvec4(packUnorm4x8(vec4(texelFetch(before, px, 0).rgb, 0.5)), floatBitsToUint(eye));
+        // A pass without the backdrop, as a frame's second is, keeps what the
+        // cell knows.
+        float kind = unpackUnorm4x8(cells[i].x).a;
+        bool land = kind > 0.7 && kind < 0.8;
+        if (backdropQ != 0.0) {
+            float b = texelFetch(backdropDepth, px, 0).r;
+            vec4 ahead = unproject * vec4(ndcOf(px, size), 0.5, 1.0);
+            land = !isSky(b) && backdropB / (b - backdropQ) / normalize(ahead.xyz / ahead.w).z < LAND;
+        }
+        cells[i] = uvec4(packUnorm4x8(vec4(texelFetch(before, px, 0).rgb, land ? 0.75 : 0.5)), floatBitsToUint(eye));
         return;
     }
     vec4 p = unproject * vec4(ndcOf(px, size), z, 1.0);
