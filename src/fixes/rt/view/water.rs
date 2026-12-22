@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
+use super::super::gpu::{self, Buffer, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::Timing;
 use super::super::{INTEROP, Interop};
 use super::capture::{Draw, MeshKey};
@@ -30,10 +30,21 @@ use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, rea
 const WATER_SHADER: &[u8] = include_bytes!("../shaders/water.spv");
 const SKY_SHADER: &[u8] = include_bytes!("../shaders/water_sky.spv");
 const RECALL_SHADER: &[u8] = include_bytes!("../shaders/water_recall.spv");
+const PUT_VERTEX_SHADER: &[u8] = include_bytes!("../shaders/water_put_vert.spv");
+const PUT_FRAGMENT_SHADER: &[u8] = include_bytes!("../shaders/water_put_frag.spv");
 
 /// The recall's grid of world directions, azimuth by elevation: a cell
 /// spans about 0.18 degrees.
 const RECALL: [u32; 2] = [2048, 1024];
+
+/// The pixels across and down a tile the water shader lists; it runs on each
+/// in four groups.
+const TILE: u32 = 16;
+
+/// What the shader's list of tiles starts with: the arguments of the dispatch
+/// over the tiles listed, 64 to a row, those of the draw of the groups
+/// with water, and how many tiles are listed.
+const NO_TILES: [u32; 8] = [4 * 64, 0, 1, 0, 1, 0, 0, 0];
 
 /// Vertex shader families that draw water: 155 the refracting map surfaces,
 /// 156 the ones that blend in the refraction drawn small.
@@ -518,8 +529,9 @@ fn after_flush(ctx: &Context, first: bool) {
 /// # Why it works
 ///
 /// Water draws, captured like the static models but kept apart, form a scene
-/// of their own, placed in view space by the traced frame's camera, with the
-/// meshes the traced frame builds.
+/// of their own with the meshes the traced frame builds, placed in world
+/// space: water stands still there, so the scene is built again only when its
+/// draws change or a mesh it may hold was destroyed.
 ///
 /// In a frame after one that drew water or a backdrop sea, the map's surfaces
 /// drawn with scrolling vertex shaders and depth writes off are kept as well,
@@ -544,13 +556,12 @@ fn after_flush(ctx: &Context, first: bool) {
 /// After each late-pass flush a hook records a command of type 0x14 whose
 /// payload starts with a non-canonical value; at replay the HBAO+ detour sees
 /// that value and runs the water pass in place of HBAO+, right after the water
-/// draws. The pass reads the scene colour (the image itself where it can be
-/// sampled, else a copy) and casts one ray per pixel of the rectangle the
-/// water meshes' boxes cover on screen (the whole screen when one reaches
-/// behind the eye, or its mesh's box is not read back yet) from the eye into
-/// the water scene, no farther than the depth buffer's point, so water behind
-/// a nearer surface is not found; a hit on a surface facing up in the world is
-/// water.
+/// draws. The pass reads the scene colour and casts one ray per pixel of the
+/// rectangle the water meshes' boxes cover on screen (the whole screen when
+/// one reaches behind the eye, or its mesh's box is not read back yet) from
+/// the eye into the water scene, no farther than the depth buffer's point, so
+/// water behind a nearer surface is not found; a hit on a surface facing up in
+/// the world is water.
 ///
 /// The plane of a sea reaches behind the eye, so its rectangle is the whole
 /// width of the screen however little of it shows: at the camp of
@@ -561,6 +572,10 @@ fn after_flush(ctx: &Context, first: bool) {
 /// that starts and ends above the top of every water box reaching behind the
 /// eye meets none of those, as over most ground a camera above the sea sees;
 /// a higher water box, a pool on a hill, counts in the pixels it can cover.
+/// A first dispatch reads the depth buffer by these bounds and lists the tiles
+/// of 16x16 pixels where a ray may be cast; the water shader is dispatched
+/// indirectly over those, so its cost follows the water in view, in the same
+/// frame.
 ///
 /// From the hit a mirrored ray goes into the traced frame's static scene,
 /// which holds no water, so water never mirrors itself. The mirrored colour is
@@ -679,8 +694,9 @@ fn after_flush(ctx: &Context, first: bool) {
 /// with water's reflectance of 0.02 head on, so looking down the water keeps
 /// the game's look and at grazing angles it mirrors, and faded out as the
 /// surface turns steep (rapids, falls), whose white water does not mirror.
-/// Only the water pixels are read and written, into an output holding a copy
-/// of the scene colour's rectangle, which is copied back over the scene
+/// DXVK gives the scene colour no storage usage, so the shader writes to an
+/// image of its own: the groups of 8x8 pixels with water, their other pixels
+/// as the scene colour has them. An indirect draw puts those over the scene
 /// colour, so the effects and post-processing after it draw on top.
 ///
 /// The backdrop's sea is a second water scene in the same structure, under its
@@ -1005,6 +1021,45 @@ pub static TEST_NO_SHADE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TEST_SHOW: AtomicU32 = AtomicU32::new(0);
 
+/// The stages that read the pass's descriptors and push constants.
+const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+);
+
+/// The pipeline of `layout` that draws the groups with water over the scene
+/// colour.
+fn put_pipeline(d: &ash::Device, layout: vk::PipelineLayout) -> Res<vk::Pipeline> {
+    let modules = [gpu::shader_module(d, PUT_VERTEX_SHADER)?, gpu::shader_module(d, PUT_FRAGMENT_SHADER)?];
+    let stage = |stage, module| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+    let stages = [stage(vk::ShaderStageFlags::VERTEX, modules[0]), stage(vk::ShaderStageFlags::FRAGMENT, modules[1])];
+    let inputs = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+    let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let written = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&written);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    let formats = [vk::Format::R8G8B8A8_UNORM];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&inputs)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&samples)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering);
+    let pipeline = unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
+    for module in modules {
+        unsafe { d.destroy_shader_module(module, None) };
+    }
+    Ok(pipeline.map_err(|(_, e)| format!("water draw pipeline: {e:?}"))?[0])
+}
+
 /// What one water pass writes from the host or reads while it runs. A frame
 /// can run two passes, one per late-pass layer, so two of these take turns,
 /// and a pass waits only for the one two runs back, never for the frame's
@@ -1063,13 +1118,18 @@ impl Slot {
 struct Water {
     layout: vk::PipelineLayout,
     /// The sky average's, the recall's, then the water's without and with
-    /// its hits' shading; the last is the one before it in a build that
-    /// cannot turn the shading on.
-    pipelines: [vk::Pipeline; 4],
+    /// its hits' shading; that is the one before it in a build that cannot
+    /// turn the shading on. Then the one that lists the tiles, and the one that
+    /// draws the groups with water.
+    pipelines: [vk::Pipeline; 6],
     slots: [Slot; 2],
     /// The slot the next pass takes.
     next: usize,
     tlas: TopLevel,
+    /// The instances `tlas` was last built from, and [`Tracer::buried`] then.
+    built: (Vec<vk::AccelerationStructureInstanceKHR>, u32),
+    /// The shader's list of tiles, and the width and height it has room for.
+    tiles: Option<(Buffer, [u32; 2])>,
     /// The shader's: the running sky average, then the pass's counts. In
     /// device memory, as the shader's atomics on host memory would each cross
     /// the bus, at a cost that grows with the water on screen.
@@ -1114,9 +1174,10 @@ impl Water {
 
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
         // copied, 4 the colour written, 5 the sky average, the counts and how
-        // open the sea is, 6 the recall, 7 the backdrop's depth, 8 its colour.
+        // open the sea is, 6 the recall, 7 the backdrop's depth, 8 its colour,
+        // 9 the tiles.
         use vk::DescriptorType as T;
-        let stage = vk::ShaderStageFlags::COMPUTE;
+        let stage = STAGES;
         let types = [
             T::ACCELERATION_STRUCTURE_KHR,
             T::ACCELERATION_STRUCTURE_KHR,
@@ -1127,6 +1188,7 @@ impl Water {
             T::STORAGE_BUFFER,
             T::COMBINED_IMAGE_SAMPLER,
             T::COMBINED_IMAGE_SAMPLER,
+            T::STORAGE_BUFFER,
         ];
         let bindings: Vec<_> = (0..)
             .zip(types)
@@ -1147,18 +1209,26 @@ impl Water {
         }
         .map_err(err("water pipeline layout"))?;
         // The water shader counts only for the test harness; then the
-        // recall's grid, and whether the water shader shades its hits.
-        let entries: [_; 4] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: 4 * i as u32, size: 4 });
-        let pipeline = |spv, shades: bool| {
-            let constants = [vk::Bool32::from(cfg!(feature = "autotest")), RECALL[0], RECALL[1], vk::Bool32::from(shades)];
+        // recall's grid, whether the water shader shades its hits, and whether
+        // it lists the tiles.
+        let entries: [_; 5] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: 4 * i as u32, size: 4 });
+        let pipeline = |spv, shades: bool, finds: bool| {
+            let constants = [vk::Bool32::from(cfg!(feature = "autotest")), RECALL[0], RECALL[1], vk::Bool32::from(shades), vk::Bool32::from(finds)];
             let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
             compute_pipeline(d, layout, spv, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "water pipeline")
         };
-        let plain = pipeline(WATER_SHADER, false)?;
+        let plain = pipeline(WATER_SHADER, false, false)?;
         // Only the developer keys and the test harness turn the shading on;
         // any other build has no use for its pipeline and takes the plain one.
-        let shading = if cfg!(any(feature = "dev-keys", feature = "autotest")) { pipeline(WATER_SHADER, true)? } else { plain };
-        let pipelines = [pipeline(SKY_SHADER, false)?, pipeline(RECALL_SHADER, false)?, plain, shading];
+        let shading = if cfg!(any(feature = "dev-keys", feature = "autotest")) { pipeline(WATER_SHADER, true, false)? } else { plain };
+        let pipelines = [
+            pipeline(SKY_SHADER, false, false)?,
+            pipeline(RECALL_SHADER, false, false)?,
+            plain,
+            shading,
+            pipeline(WATER_SHADER, false, true)?,
+            put_pipeline(d, layout)?,
+        ];
 
         let pool = unsafe {
             d.create_command_pool(
@@ -1193,7 +1263,7 @@ impl Water {
             held: Vec::new(),
             stamps: stamps[i],
         });
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, stats, recall, recall_cuts: None, place: None, sea_level: f32::MAX, opened: None, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, built: (Vec::new(), 0), tiles: None, stats, recall, recall_cuts: None, place: None, sea_level: f32::MAX, opened: None, logged: false })
     }
 
     /// Frees the buffers, the water scene and the slots' views; the GPU must
@@ -1202,6 +1272,7 @@ impl Water {
     unsafe fn release(self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device) {
         unsafe { self.tlas.destroy(d, accel) };
         let mut buffers = vec![self.stats, self.recall];
+        buffers.extend(self.tiles.map(|(buffer, _)| buffer));
         for slot in self.slots {
             for view in slot.views {
                 unsafe { d.destroy_image_view(view, None) };
@@ -1223,6 +1294,23 @@ impl Water {
     /// Places `batch`'s water in the water scene and traces it into its scene
     /// colour, after the traced frame's work on the queue.
     fn reflect(&mut self, tracer: &mut Tracer, vk_: &Interop, batch: Batch) -> Res<()> {
+        let (Some(colour), Some(depth), Some((view, _))) = (&batch.colour, &batch.depth, tracer.camera) else { return Ok(()) };
+        let (colour, depth) = (colour.clone(), depth.clone());
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { colour.GetDesc(&mut desc) };
+        let (width, height) = (desc.Width, desc.Height);
+        if self.tiles.as_ref().is_none_or(|(_, size)| *size != [width, height]) {
+            self.settle(&tracer.device)?;
+            if let Some((old, _)) = self.tiles.take() {
+                unsafe { old.destroy(&tracer.device) };
+            }
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let tiles = u64::from(width.div_ceil(TILE)) * u64::from(height.div_ceil(TILE));
+            // Those listed, then the groups with water, four to a tile.
+            let size = size_of_val(&NO_TILES) as u64 + 5 * 4 * tiles;
+            self.tiles = Some((Buffer::new(&tracer.device, &tracer.memory, size, usage, false)?, [width, height]));
+        }
+        let tiles = self.tiles.as_ref().unwrap().0.buffer;
         let slot = &mut self.slots[self.next];
         // Two runs back: at least the frame's other pass, so this does not
         // stall.
@@ -1230,16 +1318,13 @@ impl Water {
         let tracer = &*tracer;
         let d = &tracer.device;
         let total = batch.len();
-        let (Some(colour), Some(depth), Some((view, _))) = (batch.colour, batch.depth, tracer.camera) else { return Ok(()) };
         let projection = tracer.projection;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { colour.GetDesc(&mut desc) };
-        let (width, height) = (desc.Width, desc.Height);
 
-        // One instance per water draw, placed as the traced frame's are.
+        // One instance per water draw, placed in world space, where water
+        // stands still, so the scene is built again only when its draws change.
         let wide_view = view.map(f64::from);
-        let out = slot.instances.mapped as *mut vk::AccelerationStructureInstanceKHR;
-        let (mut placed, mut stale, mut unbuilt) = (0u32, 0u32, 0u32);
+        let mut instances = Vec::new();
+        let (mut stale, mut unbuilt) = (0u32, 0u32);
         let mut backdrop = [0.0; 2];
         // The pixels the placed water can cover, least and greatest corners.
         let mut covered: Option<[u32; 4]> = None;
@@ -1286,24 +1371,22 @@ impl Water {
             let to_clip = multiply(&world_view, &std::array::from_fn(|i| f64::from(draw.matrices[32 + i])));
             let bounded = mesh.bounds.and_then(|bounds| screen_rect(&bounds, &to_clip, width, height));
             covered = Some(union(covered, bounded.unwrap_or([0, 0, width, height])));
-            let w = world_view.map(|x| x as f32);
-            let instance = vk::AccelerationStructureInstanceKHR {
-                transform: super::math::instance_transform(&w),
+            instances.push(vk::AccelerationStructureInstanceKHR {
+                transform: super::math::instance_transform(&world.map(|x| x as f32)),
                 instance_custom_index_and_mask: vk::Packed24_8::new(mesh.index, if far { FAR_SEA } else { NEAR_WATER }),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
                     vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
                 ),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
-            };
-            unsafe { out.add(placed as usize).write(instance) };
+            });
             if !far {
                 near.push((mesh.bounds.map_or(f32::MAX, |bounds| (world_box(&bounds, &world)[5] + LEVEL) as f32), bounded));
             } else {
                 backdrop = [draw.matrices[32 + 10], draw.matrices[32 + 14]];
             }
-            placed += 1;
         }
+        let placed = instances.len() as u32;
         #[cfg(feature = "autotest")]
         {
             RUNNING[1].fetch_add(placed, Relaxed);
@@ -1324,8 +1407,9 @@ impl Water {
         slot.held.extend([colour.clone(), depth.clone()]);
         let dest = unsafe { Surface::of(&colour) }?;
         let depth = unsafe { Surface::of(&depth) }?;
-        if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST) || !depth.usage.contains(vk::ImageUsageFlags::SAMPLED) {
-            return Err("the scene colour cannot be copied, or the depth sampled".into());
+        use vk::ImageUsageFlags as Usage;
+        if dest.format != vk::Format::R8G8B8A8_UNORM || !dest.usage.contains(Usage::SAMPLED | Usage::COLOR_ATTACHMENT) || !depth.usage.contains(Usage::SAMPLED) {
+            return Err("the scene colour cannot be sampled or drawn into, or the depth sampled".into());
         }
         let Some(o) = tracer.output.as_ref().filter(|o| (o.width, o.height) == (width, height)) else {
             return Err(format!("the scene colour is {width}x{height}, the traced images are not"));
@@ -1357,17 +1441,8 @@ impl Water {
                 None
             }
         };
-        // The shader reads the scene colour itself where it can sample it as
-        // the copy's format, else a copy of it.
-        let sampled = dest.usage.contains(vk::ImageUsageFlags::SAMPLED) && dest.format == vk::Format::R8G8B8A8_UNORM;
-        let (source, copy_of_dest) = if sampled {
-            let view = image_view(d, dest.image, dest.format, vk::ImageAspectFlags::COLOR, 0, "water colour view")?;
-            slot.views.push(view);
-            (view, None)
-        } else {
-            let before = o.before(d)?;
-            (before.view, Some(&before.surface))
-        };
+        let source = image_view(d, dest.image, dest.format, vk::ImageAspectFlags::COLOR, 0, "water colour view")?;
+        slot.views.push(source);
 
         let scenes = [tracer.tlas.structure, self.tlas.structure];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&scenes);
@@ -1377,6 +1452,7 @@ impl Water {
         let [far_depth, far_colour] = far.as_ref().map_or([depth_view, source], |(_, views)| *views).map(|view| image(tracer.sampler, view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         let recall = [vk::DescriptorBufferInfo { buffer: self.recall.buffer, offset: 0, range: vk::WHOLE_SIZE }];
+        let list = [vk::DescriptorBufferInfo { buffer: tiles, offset: 0, range: vk::WHOLE_SIZE }];
         use vk::DescriptorType as T;
         let write = |binding, ty| vk::WriteDescriptorSet::default().dst_set(slot.set).dst_binding(binding).descriptor_type(ty);
         let writes = [
@@ -1389,6 +1465,7 @@ impl Water {
             write(6, T::STORAGE_BUFFER).buffer_info(&recall),
             write(7, T::COMBINED_IMAGE_SAMPLER).image_info(&far_depth),
             write(8, T::COMBINED_IMAGE_SAMPLER).image_info(&far_colour),
+            write(9, T::STORAGE_BUFFER).buffer_info(&list),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
         (self.recall_cuts, self.place) = (Some(tracer.cuts), Some(tracer.places));
@@ -1401,23 +1478,17 @@ impl Water {
             self.opened.replace(now).map_or(1.0, |then| 1.0 - (-(now - then).as_secs_f32() / OPENNESS_TIME).exp())
         };
 
-        // Record: copy the colour, build the water scene, trace, blit back.
+        let same = self.built.1 == tracer.buried && bytes(&self.built.0) == bytes(&instances);
+        if !same {
+            unsafe { std::ptr::copy_nonoverlapping(instances.as_ptr(), slot.instances.mapped as *mut _, instances.len()) };
+            self.built = (instances, tracer.buried);
+        }
+
+        // Record: build the water scene, list the tiles where water can be,
+        // trace those, draw the groups with water.
         let cmd = slot.cmd;
         type Stage = vk::PipelineStageFlags;
         let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
-        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let copy = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width, height, depth: 1 }, ..Default::default() };
-        // The rectangle traced: copied into the output, whose water pixels the
-        // shader writes, and back. Copies, like the one into `before`, move
-        // the bits without converting, so the round trip is exact.
-        let offset = vk::Offset3D { x: left as i32, y: top as i32, z: 0 };
-        let traced = vk::ImageCopy {
-            src_subresource: whole,
-            src_offset: offset,
-            dst_subresource: whole,
-            dst_offset: offset,
-            extent: vk::Extent3D { width: right - left, height: bottom - top, depth: 1 },
-        };
         let (records, shading) = (tracer.records.address, tracer.shading());
         #[cfg(feature = "autotest")]
         let records = if TEST_NO_LEAVES.load(Relaxed) { 0 } else { records };
@@ -1444,7 +1515,6 @@ impl Water {
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
         let mut lent = vec![o.colour.surface.lent(), dest.lent(), depth.lent()];
-        lent.extend(copy_of_dest.map(Surface::lent));
         lent.extend(far.iter().flat_map(|(copies, _)| copies).map(Surface::lent));
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
@@ -1455,31 +1525,48 @@ impl Water {
             // From once the work before it on the queue is done.
             d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
-            if let Some(before) = copy_of_dest {
-                d.cmd_copy_image(cmd, dest.image, general, before.image, general, &[copy]);
-            }
-            d.cmd_copy_image(cmd, dest.image, general, o.colour.surface.image, general, &[traced]);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared.0, cleared.1, 0);
             if forget {
                 d.cmd_fill_buffer(cmd, self.recall.buffer, 0, vk::WHOLE_SIZE, 0);
             }
-            barrier(Stage::TRANSFER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER);
-            self.tlas.build(&tracer.accel, cmd, slot.instances.address, placed);
-            barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Stage::COMPUTE_SHADER);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[slot.set], &[]);
-            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
+            d.cmd_update_buffer(cmd, tiles, 0, bytes(&NO_TILES));
+            barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER);
+            // Neither the recall nor the list reads the water scene, so its
+            // build runs beside them.
+            if !same {
+                self.tlas.build(&tracer.accel, cmd, slot.instances.address, placed);
+            }
+            for point in [vk::PipelineBindPoint::COMPUTE, vk::PipelineBindPoint::GRAPHICS] {
+                d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[slot.set], &[]);
+            }
+            d.cmd_push_constants(cmd, self.layout, STAGES, 0, params);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             d.cmd_dispatch(cmd, RECALL[0] / 8, RECALL[1] / 8, 1);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[4]);
+            d.cmd_dispatch(cmd, (right - left).div_ceil(TILE), (bottom - top).div_ceil(TILE), 1);
             barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
             d.cmd_dispatch(cmd, 1, 1, 1);
-            barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
+            barrier(Stage::ACCELERATION_STRUCTURE_BUILD_KHR | Stage::COMPUTE_SHADER, Stage::DRAW_INDIRECT | Stage::COMPUTE_SHADER);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[if shading != 0 { 3 } else { 2 }]);
-            d.cmd_dispatch(cmd, (right - left).div_ceil(8), (bottom - top).div_ceil(8), 1);
-            barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
-            d.cmd_copy_image(cmd, o.colour.surface.image, general, dest.image, general, &[traced]);
+            d.cmd_dispatch_indirect(cmd, tiles, 0);
+            barrier(Stage::COMPUTE_SHADER, Stage::DRAW_INDIRECT | Stage::ALL_GRAPHICS);
+            let rect = vk::Rect2D { offset: vk::Offset2D { x: left as i32, y: top as i32 }, extent: vk::Extent2D { width: right - left, height: bottom - top } };
+            let into = [vk::RenderingAttachmentInfo::default()
+                .image_view(source)
+                .image_layout(general)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&into));
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines[5]);
+            d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: width as f32, height: height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            d.cmd_set_scissor(cmd, 0, &[rect]);
+            // After the three arguments of the dispatch.
+            d.cmd_draw_indirect(cmd, tiles, 12, 1, 0);
+            d.cmd_end_rendering(cmd);
             #[cfg(feature = "autotest")]
             {
+                barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
                 d.cmd_copy_buffer(cmd, self.stats.buffer, slot.counts.buffer, &[vk::BufferCopy { src_offset: 16, dst_offset: 0, size: 24 }]);
                 barrier(Stage::TRANSFER, Stage::HOST);
             }

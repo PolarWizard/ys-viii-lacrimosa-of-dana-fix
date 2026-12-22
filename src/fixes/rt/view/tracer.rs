@@ -2,7 +2,6 @@
 //! built each frame from the kept instances, and the debug view's pass over
 //! it.
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
@@ -405,29 +404,11 @@ impl Image {
     }
 }
 
-/// The traced images: the colour written over the target, and a copy of the
-/// target's colour, made by the first water pass that cannot sample the
-/// target itself.
+/// The traced image: the colour written over the target.
 pub(super) struct Output {
     pub(super) colour: Image,
-    before: OnceCell<Image>,
     pub(super) width: u32,
     pub(super) height: u32,
-}
-
-impl Output {
-    fn images(&self) -> impl Iterator<Item = &Image> {
-        std::iter::once(&self.colour).chain(self.before.get())
-    }
-
-    /// The image for a copy of the target's colour.
-    pub(super) fn before(&self, d: &ash::Device) -> Res<&Image> {
-        if self.before.get().is_none() {
-            let device = unsafe { self.colour.texture.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
-            let _ = self.before.set(Image::new(d, &device, self.width, self.height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?);
-        }
-        Ok(self.before.get().unwrap())
-    }
 }
 
 /// Bottom levels live in 64 MB blocks, and the kept vertices and indices, of
@@ -495,6 +476,9 @@ pub(super) struct Tracer {
     /// its build input once it is done: mesh, host address of the first
     /// vertex, stride and vertex count.
     pending: Vec<(MeshKey, usize, u32, u64)>,
+    /// How many times evicted meshes' bottom levels were destroyed: a top
+    /// level built before the last time may hold one of them.
+    pub(super) buried: u32,
     /// The camera's view matrix at the last traced frame, and when.
     pub(super) camera: Option<([f32; 16], Instant)>,
     /// The last traced frame's projection, the main pass's.
@@ -826,6 +810,7 @@ impl Tracer {
             pending: Vec::new(),
             camera: None,
             projection: [0.0; 16],
+            buried: 0,
             moving: Duration::ZERO,
             cuts: 0,
             places: 0,
@@ -883,7 +868,7 @@ impl Tracer {
             water::release(&d, &self.accel);
             shadow::release();
             super::point::release();
-            for view in self.output.iter().flat_map(Output::images).map(|image| image.view) {
+            for view in self.output.iter().map(|o| o.colour.view) {
                 d.destroy_image_view(view, None);
             }
             let structures = self.meshes.values().map(|mesh| mesh.structure).chain(self.dead.iter().map(|dead| dead.0));
@@ -966,6 +951,7 @@ impl Tracer {
         if std::mem::take(&mut self.dead_untraced) {
             settle_tracing(&self.device)?;
         }
+        self.buried = self.buried.wrapping_add(1);
         for (structure, block, range, leaf) in self.dead.drain(..) {
             unsafe { self.accel.destroy_acceleration_structure(structure, None) };
             self.blocks[block].free.free_range(range);
@@ -994,15 +980,12 @@ impl Tracer {
             water::settle(&self.device)?;
         }
         if let Some(old) = self.output.take() {
-            for image in old.images() {
-                unsafe { self.device.destroy_image_view(image.view, None) };
-            }
+            unsafe { self.device.destroy_image_view(old.colour.view, None) };
         }
         let device = unsafe { target.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
         let colour = Image::new(&self.device, &device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM)?;
-        let output = Output { colour, before: OnceCell::new(), width, height };
         log(&format!("rt: tracing {width}x{height} into the scene colour"));
-        Ok(self.output.insert(output))
+        Ok(self.output.insert(Output { colour, width, height }))
     }
 
     /// Drops the cached meshes whose buffers the game has freed, and the kept
@@ -1212,8 +1195,7 @@ impl Tracer {
         let (view, out_image) = (o.colour.view, o.colour.surface.image);
         // The images of DXVK's that the passes use, the target also when
         // no pass writes it.
-        let mut lent: Vec<_> = o.images().map(|i| i.surface.lent()).collect();
-        lent.push(dest.lent());
+        let mut lent = vec![o.colour.surface.lent(), dest.lent()];
         #[cfg(not(feature = "autotest"))]
         let _ = work;
         #[cfg(feature = "autotest")]

@@ -7,10 +7,13 @@
 #include "leaf.glsl"
 #include "colour.glsl"
 
-// Reflections on water, one invocation per pixel of the rectangle of the
-// scene colour the water's meshes cover. The eye's ray goes into the water
-// scene no farther than the depth buffer's point, so water behind a nearer
-// surface is not found; a hit on a surface facing up is water. Where the
+// Reflections on water, over the rectangle of the scene colour the water's
+// meshes cover, in tiles of 16x16 pixels. A pipeline with FIND set lists the
+// tiles where a pixel's ray could meet water, one invocation per 2x2 pixels;
+// the others then run on those alone, one invocation per pixel. The eye's
+// ray goes into the water scene no farther than the depth buffer's point, so
+// water behind a nearer surface is not found; a hit on a surface facing up is
+// water. Where the
 // depth buffer holds the sky and no such water lies, a second ray looks for
 // the backdrop's sea, which the game draws before the main pass clears the
 // depth buffer, no farther than the backdrop's own depth there, so the sea
@@ -58,15 +61,16 @@
 // white water does not mirror. The open sea is rough, which lowers its
 // Fresnel, so it keeps its waves and stays darker than the sky at the horizon;
 // inland water, and the sea toward land that shelters it, are calm.
-// With the debug view on, water is shown cyan instead. Only water pixels are
-// read and written: the output already holds the scene colour, copied into it,
-// so the rectangle copied back leaves every other pixel as it was. The counts
+// With the debug view on, water is shown cyan instead. The output is an image
+// of its own, whose groups with water are drawn over the scene colour, so the
+// other pixels of a group with water get the scene colour they have. The counts
 // the test harness reads are kept only when COUNT is set. A pipeline shades
 // hits only with SHADES set: without it the compiler drops the shading, whose
 // code slows the pass a little even when no block is given.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool COUNT = false;
 layout(constant_id = 3) const bool SHADES = false;
+layout(constant_id = 4) const bool FIND = false;
 layout(constant_id = 1) const int RECALL_WIDTH = 2048;
 layout(constant_id = 2) const int RECALL_HEIGHT = 1024;
 layout(binding = 0) uniform accelerationStructureEXT scene;
@@ -99,6 +103,17 @@ layout(binding = 6) readonly buffer Recall {
 layout(binding = 7) uniform sampler2D backdropDepth;
 // The scene colour as the backdrop left it.
 layout(binding = 8) uniform sampler2D backdropColour;
+// The arguments of the dispatch over the tiles listed, 64 to a row of four
+// groups each, and of the draw of the groups with water, six vertices each;
+// how many tiles are listed; then where they lie from the rectangle's corner,
+// in tiles, x in the low half; and from a fifth of the array on where the
+// groups with water lie, in groups.
+layout(binding = 9) buffer Tiles {
+    uint groups[3];
+    uint draw[4];
+    uint listed;
+    uint tiles[];
+};
 #include "hit.glsl"
 
 layout(push_constant) uniform Params {
@@ -148,6 +163,8 @@ layout(push_constant) uniform Params {
 // Water pixels, reflections that hit (and of them off screen), misses, and
 // the hits the screen did not wholly colour: those shaded and those not.
 shared uint counts[6];
+// Whether any of the group's pixels could show water, or does.
+shared uint wet;
 
 // The deviation of the open sea's wave slopes along the view, that of a wind
 // of 10 m/s.
@@ -285,16 +302,61 @@ float luma(ivec2 p, ivec2 size) {
     return dot(texelFetch(before, clamp(p, ivec2(0), size - 1), 0).rgb, vec3(0.299, 0.587, 0.114));
 }
 
-void main() {
-    if (COUNT) {
-        if (gl_LocalInvocationIndex < 6u) {
-            counts[gl_LocalInvocationIndex] = 0u;
-        }
-        barrier();
-    }
+// Lists the group's tile if a ray of it could meet water by the bounds
+// main() casts its rays by, or a little more.
+void find() {
     ivec2 size = imageSize(target);
-    ivec2 px = rect.xy + ivec2(gl_GlobalInvocationID.xy);
-    if (all(lessThan(ivec2(gl_GlobalInvocationID.xy), rect.zw))) {
+    ivec2 at = 2 * ivec2(gl_LocalInvocationID.xy);
+    if (gl_LocalInvocationIndex == 0u) {
+        wet = 0u;
+    }
+    barrier();
+    ivec2 base = rect.xy + 16 * ivec2(gl_WorkGroupID.xy) + at;
+    if (all(lessThan(base, rect.xy + rect.zw))) {
+        ivec4 high = ivec4(above.x & 0xffffu, above.x >> 16u, above.y & 0xffffu, above.y >> 16u);
+        bool reaches = all(greaterThan(base + 2, high.xy)) && all(lessThan(base, high.zw));
+        // World height is linear in view space.
+        vec3 up = transpose(inverse(mat3(view)))[2];
+        float eye = -dot(up, view[3].xyz);
+        vec4 z = textureGather(depth, vec2(base + 1) / vec2(size), 0);
+        const ivec2 corner[4] = ivec2[4](ivec2(0, 1), ivec2(1, 1), ivec2(1, 0), ivec2(0, 0));
+        for (int k = 0; k < 4 && !reaches; k++) {
+            vec4 p = unproject * vec4(ndcOf(base + corner[k], size), z[k], 1.0);
+            reaches = isSky(z[k]) || min(eye, eye + dot(up, p.xyz / p.w) * 1.003 - 0.02) < top;
+        }
+        if (reaches) {
+            atomicOr(wet, 1u);
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && wet != 0u) {
+        uint i = atomicAdd(listed, 1u);
+        tiles[i] = gl_WorkGroupID.x | gl_WorkGroupID.y << 16u;
+        atomicMax(groups[1], i / 64u + 1u);
+    }
+}
+
+void main() {
+    if (FIND) {
+        find();
+        return;
+    }
+    uint part = gl_WorkGroupID.x % 4u, place = gl_WorkGroupID.y * 64u + gl_WorkGroupID.x / 4u;
+    if (place >= listed) {
+        return;
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        wet = 0u;
+    }
+    if (COUNT && gl_LocalInvocationIndex < 6u) {
+        counts[gl_LocalInvocationIndex] = 0u;
+    }
+    barrier();
+    ivec2 size = imageSize(target);
+    uint group = 2u * tiles[place] + (part % 2u | part / 2u << 16u);
+    ivec2 px = rect.xy + 8 * ivec2(group & 0xffffu, group >> 16u) + ivec2(gl_LocalInvocationID.xy);
+    bool written = false;
+    if (all(lessThan(px, rect.xy + rect.zw))) {
         vec4 ahead = unproject * vec4(ndcOf(px, size), 0.5, 1.0);
         vec3 dir = normalize(ahead.xyz / ahead.w);
         // The ray stops at the surface the depth buffer holds, so water behind
@@ -320,8 +382,12 @@ void main() {
         bool reaches = min(eye, eye + (toWorld * dir).z * limit) < top || all(greaterThanEqual(px, high.xy)) && all(lessThan(px, high.zw));
         bool found = false;
         rayQueryEXT q;
+        // The water scene is in world space. The ray's direction there keeps
+        // the length the view's matrix gives it, so distances along it are the
+        // view's.
+        vec3 start = toWorld * -view[3].xyz, along = toWorld * dir;
         if (facing > 0.0 && reaches) {
-            rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, NEAR_WATER, vec3(0.0), 0.0, dir, limit);
+            rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, NEAR_WATER, start, 0.0, along, limit);
             while (rayQueryProceedEXT(q)) {}
             found = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         }
@@ -329,7 +395,7 @@ void main() {
         if (far) {
             float z = texelFetch(backdropDepth, px, 0).r;
             limit = isSky(z) ? 1.0e7 : backdropB / (z - backdropQ) / dir.z * 1.003 + 0.01;
-            rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, FAR_SEA, vec3(0.0), 0.0, dir, limit);
+            rayQueryInitializeEXT(q, water, gl_RayFlagsOpaqueEXT, FAR_SEA, start, 0.0, along, limit);
             while (rayQueryProceedEXT(q)) {}
             found = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
         }
@@ -337,8 +403,8 @@ void main() {
         if (found) {
             vec4 c = texelFetch(before, px, 0);
             vec3 v[3];
-            cornersOf(q, water, vec3(0.0), dir, v);
-            vec3 n = normalize(facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), v));
+            cornersOf(q, water, start, along, v);
+            vec3 n = normalize(facet(mat4x3(mat3(view) * mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true))), v));
             if (dot(n, dir) > 0.0) {
                 n = -n;
             }
@@ -555,11 +621,17 @@ void main() {
                     c.rgb = SHADES && (show & 4u) != 0u ? own : mix(c.rgb, mirrored, fresnel * weight * level);
                 }
                 imageStore(target, px, c);
+                written = true;
+                atomicOr(wet, 1u);
             }
         }
     }
-    if (COUNT) {
-        barrier();
+    barrier();
+    if (wet != 0u && !written) {
+        imageStore(target, px, texelFetch(before, px, 0));
+    }
+    if (wet != 0u && gl_LocalInvocationIndex == 0u) {
+        tiles[tiles.length() / 5 + atomicAdd(draw[0], 6u) / 6u] = group;
     }
     if (COUNT && gl_LocalInvocationIndex == 0u && counts[0] > 0u) {
         atomicAdd(pixels, counts[0]);

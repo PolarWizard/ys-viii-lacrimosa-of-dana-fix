@@ -43,6 +43,12 @@ pub fn bytes_of<T: Plain>(v: &T) -> &[u8] {
     bytes(std::slice::from_ref(v))
 }
 
+/// The shader module of the SPIR-V in `spv`.
+pub fn shader_module(d: &ash::Device, spv: &[u8]) -> Res<vk::ShaderModule> {
+    let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
+    unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))
+}
+
 /// Whether the shaders read a hit's corners by a second ray, their
 /// `CORNERS_AT_CANDIDATE`; set from the GPU's vendor before the first
 /// pipeline is made.
@@ -74,8 +80,7 @@ pub static CORNERS_AT_CANDIDATE: AtomicBool = AtomicBool::new(false);
 /// as constant 31, which a shader without it ignores. An error of the
 /// pipeline's creation starts with `what`.
 pub fn compute_pipeline(d: &ash::Device, layout: vk::PipelineLayout, spv: &[u8], special: Option<&vk::SpecializationInfo>, what: &str) -> Res<vk::Pipeline> {
-    let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
-    let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
+    let module = shader_module(d, spv)?;
     let (mut entries, mut data) = special.map_or_else(Default::default, |s| unsafe {
         let entries = std::slice::from_raw_parts(s.p_map_entries, s.map_entry_count as usize);
         (entries.to_vec(), std::slice::from_raw_parts(s.p_data.cast::<u8>(), s.data_size).to_vec())
