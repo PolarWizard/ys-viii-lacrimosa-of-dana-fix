@@ -250,6 +250,43 @@ pub fn stretch_picture_dim(module: &ModuleInfo, w: i32, h: i32, region: (i32, i3
     commands::full_screen_between(module, begin.tag, before, after, renderer, (w, h), region)
 }
 
+/// Stretches the fade to black after a fall, and behind the Game Over menu
+/// that can follow it, across the whole screen.
+///
+/// # How it was found
+///
+/// While GameMain+0x19a9d0 is above 0, `Game_Draw2DPass` (0x14028d8e0) fills
+/// (0, 0) to (1920, 1080) with black at that alpha through
+/// `TexMgr_DrawRect` (`FUN_140006eb0`). RSI holds the game object, whose
+/// +0x28 is the renderer:
+///
+/// ```text
+/// COMISS XMM0,XMM9             ; the alpha against 0
+/// JBE    0x14028e390
+/// ...
+/// MOV    RCX,[RSI+0x38]        <- hook: full-screen viewport  ; 0x14028e352, texture manager
+/// ...                          ; the corners and the colour
+/// CALL   FUN_140006eb0         ; the fill
+/// MOV    RCX,[RSI+0x28]        <- hook: fit-rect viewport     ; 0x14028e390
+/// ```
+///
+/// # Why it works
+///
+/// See [`commands::full_screen_between`]. A flat colour shows no stretch. The
+/// second hook is also where the skip branch lands, so it runs on frames
+/// without a fade too, where recording the fit rect again changes nothing.
+pub fn stretch_fall_fade(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const FILL_SIG: &str = "48 8B 4E 38    41 0F 28 C9    F3 44 0F 11 4C 24 ??";
+    const AFTER_FILL: usize = 0x3e;
+
+    let sig = SignatureHook { tag: "cutscenes (fall fade)", signature: FILL_SIG, offset: 0 };
+    let Some(before) = find(module, &sig) else {
+        return false;
+    };
+    let renderer = |ctx: &Context| commands::game_renderer(ctx.rsi as usize);
+    commands::full_screen_between(module, sig.tag, before, before + AFTER_FILL, renderer, (w, h), region)
+}
+
 /// Stretches the dark band at the top of the screen during fast-forward
 /// across the whole screen.
 ///
