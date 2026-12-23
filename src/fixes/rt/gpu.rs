@@ -2,6 +2,8 @@
 //! memory, top-level acceleration structures, compute pipelines, image views
 //! and the barrier and fence wait between their steps.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use ash::vk;
 
 pub type Res<T> = Result<T, String>;
@@ -41,16 +43,47 @@ pub fn bytes_of<T: Plain>(v: &T) -> &[u8] {
     bytes(std::slice::from_ref(v))
 }
 
+/// Whether the shaders read a hit's corners by a second ray, their
+/// `CORNERS_AT_CANDIDATE`; set from the GPU's vendor before the first
+/// pipeline is made.
+///
+/// # How it was found
+///
+/// On an RDNA 2 GPU with AMD's driver 26.12.1, the first frame that traced
+/// the occlusion over a map's few hundred bottom levels lost the device. A
+/// program that builds the bottom levels of `mp6201m.it3` and runs `ao.comp`
+/// over them loses it too, and `VK_EXT_device_fault` reports an invalid read
+/// past the end of the top level's memory. Building and tracing alone lose
+/// nothing. `rayQueryGetIntersectionTriangleVertexPositionsEXT` on a
+/// committed hit gives corners that are zero or of another triangle for most
+/// pixels there, and the right ones on an NVIDIA GPU; at a candidate, or on a
+/// ray ended at its first hit, the right ones on both.
+///
+/// # Why it works
+///
+/// The faulting addresses lie past the top level's start by less than the
+/// size of the bottom level hit, which fits a driver that adds the hit's
+/// offset in its own bottom level to the address of the structure the
+/// traversal visited last. While a triangle is a candidate that is the
+/// structure it is in, so the second ray stops at the candidate that is the
+/// hit and reads its corners there.
+pub static CORNERS_AT_CANDIDATE: AtomicBool = AtomicBool::new(false);
+
 /// A compute pipeline of `layout` that runs the SPIR-V in `spv`, with
-/// `special` as its specialisation constants. An error of the pipeline's
-/// creation starts with `what`.
+/// `special` as its specialisation constants, and [`CORNERS_AT_CANDIDATE`]
+/// as constant 31, which a shader without it ignores. An error of the
+/// pipeline's creation starts with `what`.
 pub fn compute_pipeline(d: &ash::Device, layout: vk::PipelineLayout, spv: &[u8], special: Option<&vk::SpecializationInfo>, what: &str) -> Res<vk::Pipeline> {
     let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("shader: {e}"))?;
     let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(err("shader module"))?;
-    let mut shader = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-    if let Some(special) = special {
-        shader = shader.specialization_info(special);
-    }
+    let (mut entries, mut data) = special.map_or_else(Default::default, |s| unsafe {
+        let entries = std::slice::from_raw_parts(s.p_map_entries, s.map_entry_count as usize);
+        (entries.to_vec(), std::slice::from_raw_parts(s.p_data.cast::<u8>(), s.data_size).to_vec())
+    });
+    entries.push(vk::SpecializationMapEntry { constant_id: 31, offset: data.len() as u32, size: 4 });
+    data.extend(u32::from(CORNERS_AT_CANDIDATE.load(Relaxed)).to_ne_bytes());
+    let special = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+    let shader = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main").specialization_info(&special);
     let pipeline = unsafe {
         d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(shader).layout(layout)], None)
     };

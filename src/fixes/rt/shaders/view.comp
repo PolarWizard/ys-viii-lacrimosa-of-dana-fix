@@ -4,6 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define OCCLUSION
 #include "common.glsl"
+#include "corners.glsl"
 #include "leaf.glsl"
 
 // One ray per pixel from the eye into the captured scene, which is in view
@@ -35,7 +36,7 @@ void main() {
     vec3 color = vec3(0.10, 0.12, 0.20);
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
         vec3 p[3];
-        rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, p);
+        cornersOf(q, scene, vec3(0.0), dir, p);
         vec3 n = normalize(facet(rayQueryGetIntersectionObjectToWorldEXT(q, true), p));
         if (dot(n, dir) > 0.0) {
             n = -n;

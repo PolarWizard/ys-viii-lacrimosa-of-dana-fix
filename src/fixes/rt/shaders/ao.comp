@@ -4,6 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define OCCLUSION
 #include "common.glsl"
+#include "corners.glsl"
 
 // Ambient occlusion by ray tracing, at half the depth buffer's resolution.
 // Each pixel's point is rebuilt in view
@@ -106,7 +107,7 @@ void main() {
     }
     // The rays leave the eye ray's hit, over the hit triangle's normal.
     vec3 corner[3];
-    rayQueryGetIntersectionTriangleVertexPositionsEXT(eye, true, corner);
+    cornersOf(eye, scene, vec3(0.0), p / distance, corner);
     vec3 n = facet(rayQueryGetIntersectionObjectToWorldEXT(eye, true), corner);
     vec3 surface = p / distance * rayQueryGetIntersectionTEXT(eye, true);
     // A surface without area has no normal, and its point counts as not held.

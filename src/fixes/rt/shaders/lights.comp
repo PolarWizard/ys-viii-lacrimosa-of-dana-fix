@@ -3,6 +3,7 @@
 #extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "corners.glsl"
 #include "leaf.glsl"
 
 // For the test harness: the game's point lights against the traced scene,
@@ -147,7 +148,7 @@ void main() {
         vec3 surface = p;
         if (held) {
             vec3 corner[3];
-            rayQueryGetIntersectionTriangleVertexPositionsEXT(eye, true, corner);
+            cornersOf(eye, scene, vec3(0.0), p / distance, corner);
             n = facet(rayQueryGetIntersectionObjectToWorldEXT(eye, true), corner);
             surface = p / distance * rayQueryGetIntersectionTEXT(eye, true);
         } else {

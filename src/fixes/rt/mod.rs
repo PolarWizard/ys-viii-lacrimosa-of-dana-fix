@@ -272,6 +272,9 @@ pub fn after_device_creation(device: *mut c_void) {
     }
     log(&format!("rt: DXVK device {:#x}, queue family {}", interop.device.as_raw(), interop.queue_family));
     let interop = INTEROP.get_or_init(|| interop);
+    const AMD: u32 = 0x1002;
+    let vendor = unsafe { interop.load_instance().get_physical_device_properties(interop.physical_device) }.vendor_id;
+    gpu::CORNERS_AT_CANDIDATE.store(vendor == AMD, Relaxed);
     // Two hits at distance 1, to within a driver's rounding of the
     // intersection, and two misses, for which the shader writes -1 itself.
     match selftest::run(interop) {
