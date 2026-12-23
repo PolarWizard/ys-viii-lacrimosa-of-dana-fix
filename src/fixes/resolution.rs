@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRect, GetSystemMetrics, SM_CXMAXTRACK, SM_CXSCREEN, SM_CYMAXTRACK, SM_CYSCREEN, WINDOW_STYLE,
+};
 
 use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, inject_hook, log, log_warn, read, write};
 
@@ -149,8 +151,28 @@ fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
     (((screen.0 - size.0) / 2).max(0), ((screen.1 - size.1) / 2).max(0))
 }
 
+/// The settings block's window modes (+0x10).
+const WINDOWED: u8 = 0;
+const BORDERLESS: u8 = 2;
+
+/// The mode and position for a window that nobody has placed: one at `at`,
+/// where the settings loader centres its own 1280x720. Borderless if the
+/// window with its frame, `framed`, is over `limit`, the largest Windows
+/// allows, else centred for its own `size`. None for a window placed anywhere
+/// else.
+fn unplaced(at: (i32, i32), screen: (i32, i32), size: (i32, i32), framed: (i32, i32), limit: (i32, i32)) -> Option<(u8, (i32, i32))> {
+    if at != ((screen.0 - 1280) / 2, (screen.1 - 720) / 2) {
+        None
+    } else if framed.0 > limit.0 || framed.1 > limit.1 {
+        Some((BORDERLESS, at))
+    } else {
+        Some((WINDOWED, centered(screen, size)))
+    }
+}
+
 /// Moves a saved window position that lies on no monitor to the centre of
-/// the primary monitor.
+/// the primary monitor, and opens a window that nobody has placed centred for
+/// its real size, or borderless if it does not fit the screen.
 ///
 /// # How it was found
 ///
@@ -185,6 +207,15 @@ fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
 /// that is no longer connected therefore opens the window where it cannot
 /// be seen.
 ///
+/// The loader's defaults are mode 0 (windowed), 1280x720 and the position
+/// centred for that size. [`force_resolution`] replaces only the size, so
+/// with no settings.ini a window as large as the monitor opens with its
+/// corner near the middle, at 1080,360 on 3440x1440. `FUN_1401b2d60` frames
+/// it with `AdjustWindowRect` (style 0x80cf0000), and Windows shrinks a
+/// framed window over `SM_CXMAXTRACK` x `SM_CYMAXTRACK`. The title screen
+/// (`FUN_140359bd0` case 6, through `FUN_1401b37f0`) then takes the shrunken
+/// client size as the output size.
+///
 /// # Why it works
 ///
 /// Before the block is read, the hook asks `MonitorFromRect` with
@@ -192,8 +223,12 @@ fn centered(screen: (i32, i32), size: (i32, i32)) -> (i32, i32) {
 /// size) touches any monitor. If none, it writes into the block the
 /// position the loader's centring formula gives for the window's size,
 /// raised to 0 when the window is larger than the screen, since a negative
-/// coordinate would keep the creation position. A position on any monitor
-/// is left alone. The write lasts for this start only: on exit
+/// coordinate would keep the creation position. A windowed position that is
+/// exactly the loader's default for 1280x720 was chosen by nobody: there
+/// the hook writes the position centred for the real size, or mode 2 if the
+/// framed window is over the limit, which gives a borderless window over the
+/// whole monitor. Any other position on a monitor is left alone. The write
+/// lasts for this start only: on exit
 /// `FUN_1401b31d0` saves the window's real position from `GetWindowRect`.
 /// The size at +0x8/+0xc is already the one [`force_resolution`] forces:
 /// the graphics init it hooks runs earlier in startup. Exclusive and
@@ -206,11 +241,30 @@ pub fn restore_window_position(module: &ModuleInfo) -> bool {
     inject_hook(module, &sig, |ctx| {
         let block = ctx.rbx as usize;
         let [x, y, w, h] = unsafe { read::<[i32; 4]>(block) };
+        let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        if unsafe { read::<u8>(block + 0x10) } == WINDOWED {
+            let mut frame = RECT { left: 0, top: 0, right: w, bottom: h };
+            let _ = unsafe { AdjustWindowRect(&mut frame, WINDOW_STYLE(0x80cf0000), false) };
+            let framed = (frame.right - frame.left, frame.bottom - frame.top);
+            let limit = unsafe { (GetSystemMetrics(SM_CXMAXTRACK), GetSystemMetrics(SM_CYMAXTRACK)) };
+            match unplaced((x, y), screen, (w, h), framed, limit) {
+                Some((BORDERLESS, _)) => {
+                    unsafe { write(block + 0x10, BORDERLESS) };
+                    log(&format!("resolution (window position): a {w}x{h} window does not fit the screen, starting borderless"));
+                    return;
+                }
+                Some((_, (cx, cy))) if (cx, cy) != (x, y) => {
+                    unsafe { write(block, [cx, cy]) };
+                    log(&format!("resolution (window position): opening the {w}x{h} window at {cx},{cy}"));
+                    return;
+                }
+                _ => {}
+            }
+        }
         let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
         if !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_invalid() {
             return;
         }
-        let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let (cx, cy) = centered(screen, (w, h));
         unsafe { write(block, [cx, cy]) };
         log_warn(&format!("resolution (window position): {x},{y} is on no monitor, opening the window at {cx},{cy}"));

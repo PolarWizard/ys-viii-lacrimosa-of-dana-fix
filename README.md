@@ -55,7 +55,8 @@
 
 ### Window, startup and saves
 - Keeps the game running and audible when its window loses focus
-- Opens the window on the main monitor when its saved position is off-screen, and uses the high-performance GPU on laptops
+- Opens the window on the main monitor when its saved position is off-screen, and starts borderless when a window that was never moved does not fit the screen
+- Uses the high-performance GPU on laptops
 - Falls back to windowed mode instead of crashing, then and at every later start, when a switch to fullscreen or borderless fails
 - Optionally skips the downloadable content check's screen, the logos and the title menu at launch and loads the autosave
 - Keeps settings.ini beside the game's exe when a launcher or shortcut starts the game from another folder
