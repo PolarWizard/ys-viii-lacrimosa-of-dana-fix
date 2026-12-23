@@ -304,9 +304,10 @@ pub fn skip_empty_slots(module: &ModuleInfo) -> bool {
 /// `IDirectInput8::EnumDevices(this, type, callback, context, flags)`.
 type EnumDevicesFn = unsafe extern "system" fn(usize, u32, usize, usize, u32) -> i32;
 
-/// A device enumeration callback that ends the enumeration at once
-/// (`DIENUM_STOP`).
-unsafe extern "system" fn stop_enumeration(_instance: *const c_void, _context: *mut c_void) -> i32 {
+/// A device enumeration callback that sets the `bool` at `found` and ends the
+/// enumeration (`DIENUM_STOP`).
+unsafe extern "system" fn note_device(_instance: *const c_void, found: *mut c_void) -> i32 {
+    unsafe { *found.cast::<bool>() = true };
     0
 }
 
@@ -321,12 +322,12 @@ unsafe extern "system" fn stop_enumeration(_instance: *const c_void, _context: *
 /// none in the thread `FUN_140019800`, both with the same call:
 ///
 /// ```text
-/// MOV  RCX,[RBX+0x7a0]          ; IDirectInput8 (the thread also loads RAX = [RCX])
+/// MOV  RCX,[RBX+0x7a0]          ; IDirectInput8
 /// LEA  R8,[FUN_14001e8a0]       ; sig start, 0x1400280ff and 0x14001987d
 /// MOV  R9,RBX                   ; the input object
 /// MOV  dword ptr [RSP+0x20],1   ; DIEDFL_ATTACHEDONLY
-/// MOV  EDX,4                    ; DI8DEVCLASS_GAMECTRL        <- hook
-/// CALL [RAX+0x20]               ; EnumDevices
+/// MOV  EDX,4                    ; DI8DEVCLASS_GAMECTRL
+/// CALL [RAX+0x20]               ; EnumDevices                <- hook
 /// ```
 ///
 /// The callback `FUN_14001e8a0` calls `CreateDevice(instance GUID,
@@ -336,23 +337,30 @@ unsafe extern "system" fn stop_enumeration(_instance: *const c_void, _context: *
 /// in every slot; a pad that only speaks DirectInput is not read at all when
 /// another controller comes first.
 ///
+/// After the call the game gives the device its data format and cooperative
+/// level (+0x58 and +0x68 of its vtable). In the thread that races the main
+/// thread, whose `FUN_140028010` polls whatever device input+0x7a8 holds
+/// every frame, acquires it when that fails and releases it when it cannot,
+/// as with one that has no data format yet. So the slot must stay empty until
+/// the enumeration that fills it is about to return.
+///
 /// # Why it works
 ///
-/// Before each of the two calls, the hook runs the same enumeration through
-/// the same vtable slot with the game's callback and context, restricted to
-/// `DI8DEVTYPE_GAMEPAD` (0x15). If that left a new device in input+0x7a8,
-/// the hook points R8 at a callback that returns `DIENUM_STOP`, so the
-/// game's own call enumerates one device, opens nothing and returns success
-/// as it does after a successful open. With no gamepad attached the slot is
-/// unchanged and the game's call runs as before over every class of
-/// controller. At the hook RCX, R8, R9 and the fifth argument at [RSP+0x20]
-/// are already set, and the hook restores every register but R8. Nothing
-/// here depends on the aspect ratio.
+/// Before each of the two calls, the hook runs an enumeration of its own
+/// through the same vtable slot, restricted to `DI8DEVTYPE_GAMEPAD` (0x15),
+/// with a callback that only notes that there is one. If so, the hook puts
+/// 0x15 into EDX in place of the class, so the game's own call opens the
+/// first gamepad and stops there. With none attached EDX stays and the call
+/// runs over every class of controller. The device is created only inside the
+/// game's call, which returns right after. The hook sits past the `MOV EDX`,
+/// with every argument set; the thread's site has only the 3-byte `CALL` and
+/// the 2-byte `MOV EDI,EAX` before its test, the startup site a `MOV
+/// RAX,[RCX]` and the `CALL`. Neither refers to its own address, so both run
+/// moved. Nothing here depends on the aspect ratio.
 pub fn open_gamepads_first(module: &ModuleInfo) -> bool {
     const ENUM_SIG: &str = "4C 8D 05 ?? ?? ?? ??    4C 8B CB    C7 44 24 20 01 00 00 00    BA 04 00 00 00";
-    const DEVICE_CLASS_LOAD: usize = 18;
+    const AFTER_DEVICE_CLASS: usize = 23;
     const ENUM_DEVICES: usize = 0x20;
-    const DEVICE: usize = 0x7a8;
     const DI8DEVTYPE_GAMEPAD: u32 = 0x15;
     const DIEDFL_ATTACHEDONLY: u32 = 1;
     const SITES: usize = 2;
@@ -364,17 +372,17 @@ pub fn open_gamepads_first(module: &ModuleInfo) -> bool {
         return false;
     }
     sites.into_iter().all(|site| {
-        hook_at(module, tag, site + DEVICE_CLASS_LOAD, |ctx| {
-            let (direct_input, input) = (ctx.rcx as usize, ctx.r9 as usize);
+        hook_at(module, tag, site + AFTER_DEVICE_CLASS, |ctx| {
+            let direct_input = ctx.rcx as usize;
+            let mut found = false;
             unsafe {
-                let before = read::<usize>(input + DEVICE);
                 let enum_devices: EnumDevicesFn =
                     std::mem::transmute(read::<usize>(read::<usize>(direct_input) + ENUM_DEVICES));
-                enum_devices(direct_input, DI8DEVTYPE_GAMEPAD, ctx.r8 as usize, input, DIEDFL_ATTACHEDONLY);
-                let after = read::<usize>(input + DEVICE);
-                if after != 0 && after != before {
-                    ctx.r8 = stop_enumeration as *const () as u64;
-                }
+                let found = &raw mut found as usize;
+                enum_devices(direct_input, DI8DEVTYPE_GAMEPAD, note_device as *const () as usize, found, DIEDFL_ATTACHEDONLY);
+            }
+            if found {
+                ctx.rdx = u64::from(DI8DEVTYPE_GAMEPAD);
             }
         })
     })
