@@ -1615,7 +1615,10 @@ void loadStrip(int axis, ivec2 size) {
 // so a wide shadow's spread over t does not carry a contact shadow beside
 // it. A slot no texel there occludes skips the gaussians, one every texel
 // there occludes wholly the mean's, and taps four deviations off are left
-// out.
+// out. Where the scene shadows t from the sun, a tap counts as open only by
+// its own share of the game's map: t has no share, so nothing else would
+// hold its light down beside a texel only the map shadows, whose own bit is
+// open, and its side of the edge would come out part lit.
 // SPREAD_X writes the occlusion and the deviation; SPREAD_Y, into
 // `penumbra`, the visibility left, the part the pixels take (0 to 1 as
 // the least deviation over the target's axes goes from half a texel to
@@ -1650,7 +1653,8 @@ void spreadSlots(ivec2 t, int axis) {
     // SPREAD_X's two texels of `spread`, or SPREAD_Y's of `penumbra`.
     uvec4 occlusions = uvec4(0u);
     uvec4 deviations = uvec4(0u);
-    float mapped = axis == 0 ? 1.0 : imageLoad(share, t).x;
+    float mapped = imageLoad(share, t).x;
+    ivec2 toward = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
     uvec4 q = uvec4(0u, 0u, 0u, packHalf2x16(vec2(z, 0.0)) | (mapped <= 1.0 ? uint(round(mapped * 254.0)) : 255u) << 16u);
     for (int s = FIRST; s < 15; s++) {
         float occluded = 0.0;
@@ -1690,7 +1694,11 @@ void spreadSlots(ivec2 t, int axis) {
                         // not known.
                         bool reaches = k == 0 || ((stripSlots[at + k] >> s) & 1u) == 0u || float(abs(k)) <= 4.0 * clamp(devOf(byteOf(stripDeviation[at + k], s)) / along, 0.05, widest);
                         if (zk > 0.0 && abs(zk - z) <= tolerance && reaches) {
-                            sum += vec2(float(byteOf(stripOcclusion[at + k], s)) / 255.0, 1.0) * exp(-0.5 * float(k * k) / (g * g));
+                            float o = float(byteOf(stripOcclusion[at + k], s)) / 255.0;
+                            if (s == int(SUN_SLOT) && mapped > 1.0) {
+                                o = 1.0 - (1.0 - o) * min(imageLoad(share, t + k * toward).x, 1.0);
+                            }
+                            sum += vec2(o, 1.0) * exp(-0.5 * float(k * k) / (g * g));
                         }
                     }
                     occluded = sum.x / sum.y;
