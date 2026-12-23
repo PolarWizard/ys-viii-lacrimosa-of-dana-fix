@@ -107,7 +107,8 @@
 // same way. `soft` takes the texel's own spread the same way.
 // 8 x 8 but in SPREAD_X (64 x 1) and SPREAD_Y (1 x 64).
 layout(local_size_x_id = 2, local_size_y_id = 3) in;
-// The stage a build holds, given as STAGE on the compiler's command line.
+// The stage a build holds, given as STAGE on the compiler's command line. A
+// build without it holds them all, and each pipeline of it picks its own.
 #define TRACE 0
 #define PROBE 1
 #define FILTER 2
@@ -115,6 +116,12 @@ layout(local_size_x_id = 2, local_size_y_id = 3) in;
 #define EYE 4
 #define SPREAD_X 5
 #define SPREAD_Y 6
+#ifdef STAGE
+#define HOLDS(stage) (STAGE == stage)
+#else
+#define HOLDS(stage) 1
+layout(constant_id = 0) const int STAGE = 0;
+#endif
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1, rg32ui) uniform writeonly uimage2D mask;
 layout(binding = 2, rgba32ui) uniform uimage2D traced;
@@ -1740,7 +1747,8 @@ void main() {
     // A ray query for the stages that cast no ray, never run, as no frame has
     // that many lights. NVIDIA's driver 621.47 runs a module that has none
     // far slower on an RTX 5090: the sun's spreads take 1.6 ms instead of
-    // 0.27 at 7680 x 2160, and those of every slot 2.5 instead of 1.04.
+    // 0.27 at 7680 x 2160, and those of every slot 2.5 instead of 1.04. One
+    // that has it, but not the stages that cast, is as slow in some runs.
     if (info.w == 0xffffffffu) {
         rayQueryEXT q;
         rayQueryInitializeEXT(q, scene, 0u, 0xffu, eye.xyz, 0.0, eye.xyz, 1.0);
@@ -1748,44 +1756,61 @@ void main() {
         }
         imageStore(mask, ivec2(0), uvec4(rayQueryGetIntersectionTypeEXT(q, true)));
     }
-#if STAGE == PROBE
-    probe();
-#else
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-#if STAGE == EYE
-    ivec2 size = imageSize(eyes);
-#else
-    ivec2 size = imageSize(traced);
-#endif
-#if STAGE == REFINE
-    // The tile, by every invocation of the group before any returns.
-    ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
-    for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i += 64) {
-        ivec2 q = base + ivec2(i % TILE, i / TILE);
-        tile[i] = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
+#if HOLDS(PROBE)
+    if (STAGE == PROBE) {
+        probe();
+        return;
     }
-    barrier();
-#elif STAGE == SPREAD_X || STAGE == SPREAD_Y
-    loadStrip(STAGE == SPREAD_X ? 0 : 1, size);
+#endif
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = STAGE == EYE ? imageSize(eyes) : imageSize(traced);
+#if HOLDS(REFINE)
+    if (STAGE == REFINE) {
+        // The tile, by every invocation of the group before any returns.
+        ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
+        for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i += 64) {
+            ivec2 q = base + ivec2(i % TILE, i / TILE);
+            tile[i] = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
+        }
+        barrier();
+    }
+#endif
+#if HOLDS(SPREAD_X) || HOLDS(SPREAD_Y)
+    if (STAGE == SPREAD_X || STAGE == SPREAD_Y) {
+        loadStrip(STAGE == SPREAD_X ? 0 : 1, size);
+    }
 #endif
     if (any(greaterThanEqual(px, size))) {
         return;
     }
-#if STAGE == EYE
-    imageStore(eyes, px, whole() ? uvec4(0u) : sample_(px));
-#elif STAGE == TRACE
-    int record = recordAt(px, size);
-    uvec4 c = trace(px, record);
-    imageStore(traced, px, c);
-    imageStore(share, px, vec4(sunShare));
-    storePenumbra(px, SUN_ALONE ? uvec4(0u, ((c.x >> SUN_SLOT) & 1u) << 24u, 0u, blockers.w | packHalf2x16(vec2(uintBitsToFloat(c.y), 0.0))) : blockers);
-    storeLeaf(px, leafTexel(px, uintBitsToFloat(c.y), record));
-#elif STAGE == REFINE
-    refine(px, size);
-#elif STAGE == SPREAD_X || STAGE == SPREAD_Y
-    spreadSlots(px, STAGE == SPREAD_X ? 0 : 1);
-#else
-    filtered(px, imageSize(mask));
+#if HOLDS(EYE)
+    if (STAGE == EYE) {
+        imageStore(eyes, px, whole() ? uvec4(0u) : sample_(px));
+    }
 #endif
+#if HOLDS(TRACE)
+    if (STAGE == TRACE) {
+        int record = recordAt(px, size);
+        uvec4 c = trace(px, record);
+        imageStore(traced, px, c);
+        imageStore(share, px, vec4(sunShare));
+        storePenumbra(px, SUN_ALONE ? uvec4(0u, ((c.x >> SUN_SLOT) & 1u) << 24u, 0u, blockers.w | packHalf2x16(vec2(uintBitsToFloat(c.y), 0.0))) : blockers);
+        storeLeaf(px, leafTexel(px, uintBitsToFloat(c.y), record));
+    }
+#endif
+#if HOLDS(REFINE)
+    if (STAGE == REFINE) {
+        refine(px, size);
+    }
+#endif
+#if HOLDS(SPREAD_X) || HOLDS(SPREAD_Y)
+    if (STAGE == SPREAD_X || STAGE == SPREAD_Y) {
+        spreadSlots(px, STAGE == SPREAD_X ? 0 : 1);
+    }
+#endif
+#if HOLDS(FILTER)
+    if (STAGE == FILTER) {
+        filtered(px, imageSize(mask));
+    }
 #endif
 }

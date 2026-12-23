@@ -265,7 +265,7 @@ use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 /// all of a module before it drops what a specialisation constant rules
 /// out: with the stage as such a constant, AMD's takes 5 to 7 s for each
 /// pipeline, the smallest stage's too, and with a module per stage 0.1 to
-/// 6 s, by the stage's size.
+/// 6 s, by the stage's size. NVIDIA's gets [`ALL_STAGES`].
 const STAGES: [&[u8]; 7] = [
     include_bytes!("../shaders/point0.spv"),
     include_bytes!("../shaders/point1.spv"),
@@ -275,6 +275,13 @@ const STAGES: [&[u8]; 7] = [
     include_bytes!("../shaders/point5.spv"),
     include_bytes!("../shaders/point6.spv"),
 ];
+
+/// `point.comp` built with every stage, picked by constant 0, for NVIDIA's
+/// driver. That one keeps several compiled versions of a pipeline and runs
+/// each start of the game on one of them: with [`STAGES`] on an RTX 5090,
+/// driver 621.47, the sun's spreads take 1.55 ms at 7680 x 2160 in some
+/// starts and 0.28 in others, and with this module 0.25 to 0.32 in all.
+const ALL_STAGES: &[u8] = include_bytes!("../shaders/point.spv");
 
 /// The pixel shaders patched, by the FNV-1 64 hash (offset basis 0) of
 /// their bytecode: the map's 3MAT family without the sun's shadow map,
@@ -974,16 +981,20 @@ impl Masker {
         let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None) }
             .map_err(err("point pipeline layout"))?;
+        let instance = vk_.load_instance();
+        let device = unsafe { instance.get_physical_device_properties(vk_.physical_device) };
+        const NVIDIA: u32 = 0x10de;
         // The sun's spreads run in rows and columns of 64, the rest in 8 x 8.
         let pipeline = |stage: usize, first: u32| {
-            let entries = [1, 2, 3, 4].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: (id - 1) * 4, size: 4 });
+            let entries = [0, 1, 2, 3, 4].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
             let group: [u32; 2] = match stage {
                 5 => [SPREAD_GROUP, 1],
                 6 => [1, SPREAD_GROUP],
                 _ => [8, 8],
             };
-            let data = [TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes(), first.to_le_bytes()].concat();
-            compute_pipeline(d, layout, STAGES[stage], Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
+            let data = [(stage as u32).to_le_bytes(), TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes(), first.to_le_bytes()].concat();
+            let code = if device.vendor_id == NVIDIA { ALL_STAGES } else { STAGES[stage] };
+            compute_pipeline(d, layout, code, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
         // A thread each: the game waits for the slowest instead of their sum.
         let pipeline = &pipeline;
@@ -1004,8 +1015,7 @@ impl Masker {
         let buffer = || Buffer::new(d, memory, (LIGHTS_BYTES + RECORDS * RECORD_WORDS * 16) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true);
         let stamps = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * STAMPS), None) }
             .map_err(err("point timestamps"))?;
-        let instance = vk_.load_instance();
-        let tick_ms = f64::from(unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.timestamp_period) / 1e6;
+        let tick_ms = f64::from(device.limits.timestamp_period) / 1e6;
         let families = unsafe { instance.get_physical_device_queue_family_properties(vk_.physical_device) };
         let bits = families.get(vk_.queue_family as usize).map_or(0, |f| f.timestamp_valid_bits);
         let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
