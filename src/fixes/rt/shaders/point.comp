@@ -1476,7 +1476,10 @@ uvec2 fineAt(ivec2 p) {
 }
 
 // Writes the slots of traced texel t's pixels, filtered and packed four
-// bits each, unless REFINE wrote them.
+// bits each, unless REFINE wrote them. For a pixel the scene shadows from
+// the sun, a neighbour counts as open only by its texel's share of the
+// game's map: beside a facet only the map shadows, whose bit is open, the
+// edge would come out as a thin lit line.
 void filtered(ivec2 t, ivec2 size) {
     if ((fineOf(t * SCALE).x & UNIFORM) != 0u) {
         return;
@@ -1532,7 +1535,11 @@ void filtered(ivec2 t, ivec2 size) {
                     weight += w;
                     for (int s = FIRST; s < 15; s++) {
                         if (((vary >> uint(s)) & 1u) != 0u) {
-                            open[s] += w * float((o.x >> uint(s)) & 1u);
+                            float lit = float((o.x >> uint(s)) & 1u);
+                            if (s == int(SUN_SLOT) && ((self.x >> SUN_SLOT) & 1u) == 0u) {
+                                lit *= min(imageLoad(share, q / SCALE).x, 1.0);
+                            }
+                            open[s] += w * lit;
                         }
                     }
                 }
@@ -1615,10 +1622,10 @@ void loadStrip(int axis, ivec2 size) {
 // so a wide shadow's spread over t does not carry a contact shadow beside
 // it. A slot no texel there occludes skips the gaussians, one every texel
 // there occludes wholly the mean's, and taps four deviations off are left
-// out. Where the scene shadows t from the sun, a tap counts as open only by
-// its own share of the game's map: t has no share, so nothing else would
-// hold its light down beside a texel only the map shadows, whose own bit is
-// open, and its side of the edge would come out part lit.
+// out. Where the scene shadows t from the sun, or the game's map leaves it
+// whole, a tap counts as open only by its own share of the map: nothing
+// else would hold t's light down beside a texel only the map shadows, whose
+// own bit is open, and t's side of the edge would come out part lit.
 // SPREAD_X writes the occlusion and the deviation; SPREAD_Y, into
 // `penumbra`, the visibility left, the part the pixels take (0 to 1 as
 // the least deviation over the target's axes goes from half a texel to
@@ -1695,7 +1702,7 @@ void spreadSlots(ivec2 t, int axis) {
                         bool reaches = k == 0 || ((stripSlots[at + k] >> s) & 1u) == 0u || float(abs(k)) <= 4.0 * clamp(devOf(byteOf(stripDeviation[at + k], s)) / along, 0.05, widest);
                         if (zk > 0.0 && abs(zk - z) <= tolerance && reaches) {
                             float o = float(byteOf(stripOcclusion[at + k], s)) / 255.0;
-                            if (s == int(SUN_SLOT) && mapped > 1.0) {
+                            if (s == int(SUN_SLOT) && mapped >= 1.0) {
                                 o = 1.0 - (1.0 - o) * min(imageLoad(share, t + k * toward).x, 1.0);
                             }
                             sum += vec2(o, 1.0) * exp(-0.5 * float(k * k) / (g * g));
