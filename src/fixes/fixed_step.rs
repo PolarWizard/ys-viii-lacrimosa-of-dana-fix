@@ -59,6 +59,7 @@ const STOP_FLAGS: usize = 0x2ebbb0;
 const STOPFLAG_YESNO: u32 = 0x200;
 const STEP_FACTOR: usize = 0x185740; // f32, the filtered frame factor of the last step
 const PC_MOUSE: usize = 0x68; // in the PC system object
+const MOUSE_EVENTS: usize = 0xa4; // in the PC system object
 const LIMITER_OVERRIDE: usize = 0x208; // f64, one-shot target of the frame limiter
 
 /// Steps run per drawn frame at most; the rest of a long frame is dropped. The
@@ -84,6 +85,62 @@ static FRAME_HOOK: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 /// A 5-byte NOP over a `CALL rel32`.
 const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
+
+/// The press and repeat edges, as (CGlobal offset, length): the pad's buttons,
+/// left and right stick directions and two single buttons, and the keyboard.
+const EDGES: [(usize, usize); 6] = [
+    (PAD_STATE + 0x4, 0x10),
+    (PAD_STATE + 0xbc, 0x10),
+    (PAD_STATE + 0xec, 0x10),
+    (PAD_STATE + 0x118, 1),
+    (PAD_STATE + 0x128, 1),
+    (CPAD + 0x68e, 0x100),
+];
+/// Five counters, one per partner button: 1 on the press, 2 while held.
+const PARTNER_BUTTONS: usize = PAD_STATE + 0x134;
+/// The mouse event bits that last one poll: the presses, two releases and the
+/// wheel. The other three (0x212) are the held buttons.
+const MOUSE_EDGES: u32 = 0x1ed;
+
+/// The edges one poll found, taken from the game's input state.
+struct Presses {
+    edges: Vec<u8>,
+    partner: [i32; 5],
+    mouse: u32,
+}
+
+impl Presses {
+    /// Copies the edges and clears them, so the buttons read as held.
+    /// `mouse` is the address of the mouse event bits.
+    fn take(cglobal: usize, mouse: usize) -> Self {
+        unsafe {
+            let mut edges = Vec::new();
+            for (at, len) in EDGES {
+                let bytes = std::slice::from_raw_parts_mut((cglobal + at) as *mut u8, len);
+                edges.extend_from_slice(bytes);
+                bytes.fill(0);
+            }
+            let partner = read::<[i32; 5]>(cglobal + PARTNER_BUTTONS);
+            write(cglobal + PARTNER_BUTTONS, partner.map(|n| if n == 1 { 2 } else { n }));
+            let events = read::<u32>(mouse);
+            write(mouse, events & !MOUSE_EDGES);
+            Self { edges, partner, mouse: events & MOUSE_EDGES }
+        }
+    }
+
+    fn put_back(self, cglobal: usize, mouse: usize) {
+        unsafe {
+            let mut edges = self.edges.as_slice();
+            for (at, len) in EDGES {
+                let (bytes, rest) = edges.split_at(len);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (cglobal + at) as *mut u8, len);
+                edges = rest;
+            }
+            write(cglobal + PARTNER_BUTTONS, self.partner);
+            write(mouse, read::<u32>(mouse) | self.mouse);
+        }
+    }
+}
 
 /// The loop's bookkeeping.
 ///
@@ -119,6 +176,8 @@ struct State {
     /// R+0x64510 and R+0x64514 as this frame's Present measured them.
     measured: (f32, f32),
     steps_since_draw: u32,
+    /// The frame's press edges, hidden from its catch-up steps.
+    presses: Option<Presses>,
     map_loaded: bool,
     presents_at_p: u32,
     /// R+0x24 at the loop exit, for the next frame's limiter call.
@@ -175,6 +234,7 @@ impl State {
             batch: 0,
             measured: (0.0, 0.0),
             steps_since_draw: 0,
+            presses: None,
             map_loaded: false,
             presents_at_p: 0,
             presents_at_f: None,
@@ -361,6 +421,10 @@ impl Game {
             (self.touch_update)(cglobal + TOUCH, read::<i32>(cglobal + INPUT_MODE), cglobal + PAD_STATE);
             (self.detect_last_device)(read::<usize>(cglobal + CGAME) + LAST_DEVICE);
         }
+    }
+
+    fn mouse_events(&self) -> usize {
+        unsafe { (self.pc_system)() + MOUSE_EVENTS }
     }
 
     /// The PC save or load dialog owns the input: the loop clears the pad
@@ -597,8 +661,9 @@ fn at_step(ctx: &mut Context, game: &Game) {
 }
 
 /// E, after the update slot returns.
-fn at_step_end(ctx: &mut Context) {
+fn at_step_end(ctx: &mut Context, game: &Game) {
     let cglobal = ctx.rdi as usize;
+    let mouse = game.mouse_events();
     let gm = game_main(cglobal);
     let mut s = lock(&STATE);
     if gm != 0 && (!s.on || s.paid_step()) {
@@ -618,9 +683,14 @@ fn at_step_end(ctx: &mut Context) {
             unsafe { write(cglobal + STEP_COUNT, run as i8) };
         }
     }
-    if unsafe { read::<u64>(cglobal + PRESENT_STAMP) } != s.stamp_at_step {
+    let nested = unsafe { read::<u64>(cglobal + PRESENT_STAMP) } != s.stamp_at_step;
+    if nested {
         s.stats.nested += 1;
         interp::jump();
+    }
+    // A nested frame has polled newer edges, which take the place of the first step's.
+    if s.paid > 1 && batch == 0 && (run == 1 || nested) {
+        s.presses = Some(Presses::take(cglobal, mouse));
     }
     if s.interp {
         interp::at_step_end(cglobal);
@@ -628,10 +698,11 @@ fn at_step_end(ctx: &mut Context) {
 }
 
 /// F, the loop exit.
-fn at_loop_exit(ctx: &mut Context) {
+fn at_loop_exit(ctx: &mut Context, game: &Game) {
     draw_side::end_batch();
     interp::at_loop_exit();
     let cglobal = ctx.rdi as usize;
+    let mouse = game.mouse_events();
     let mut s = lock(&STATE);
     if !s.on {
         return;
@@ -640,6 +711,9 @@ fn at_loop_exit(ctx: &mut Context) {
         write(cglobal + FRAME_TIME, s.measured.0);
         write(cglobal + HALF_FRAME_TIME, s.measured.1);
         s.presents_at_f = Some(read::<u32>(cglobal + PRESENT_COUNT));
+    }
+    if let Some(presses) = s.presses.take() {
+        presses.put_back(cglobal, mouse);
     }
     s.owed -= f32::from(s.paid);
     s.stats.frames += 1;
@@ -851,10 +925,24 @@ where
 ///   the paid steps off the accumulator.
 /// - Input: the four producers are NOPed and run at the first D of a frame,
 ///   with R+0x64514 times the steps the frame pays for, so a frame without a
-///   step polls nothing and the pad's hold timers keep wall time. Every later
-///   step and the post slot read the same edges, as in vanilla fast-forward.
-///   The event queue runs only on those, so a poll per step would hide every
-///   press from it on a frame with 2 or more steps. While the save dialog
+///   step polls nothing and the pad's hold timers keep wall time. Outside
+///   fast-forward the game runs one step per poll, so a press edge is there
+///   for one step and the post slot. A catch-up frame keeps that: E takes
+///   the edges away after the first step, so the later ones read the buttons
+///   as held, and F puts them back for the post slot. A second step that
+///   read them would act twice: `FUN_140255340` opens the guard window
+///   (actor+0x38f4 = 7) on the first call and, its cooldown +0x38f8 then
+///   running, writes 0 on the next. The event queue skips the first step, so
+///   it reads a press in the post slot; a poll per step would hide every
+///   press from it on a frame with 2 or more steps. The edges are what
+///   `FUN_1401d2cc0` and `FUN_14002ae30` set from one poll to the next: the
+///   pad state's bytes +0x4..+0x13, +0x118 and +0x128, its stick directions
+///   +0xbc..+0xcb and +0xec..+0xfb, the partner's counters +0x134..+0x147
+///   (`FUN_14023d340` acts on 1), the keyboard's bytes CPad+0x68e and the
+///   mouse event bits 0x1ed. A yes/no box polls in its own frames, so the
+///   edges it leaves after a later step are taken in place of the first
+///   ones. Fast-forward's batches read the edges on every step, as in
+///   vanilla. While the save dialog
 ///   works, P runs the producers in their own place instead, on the frames
 ///   where the dialog iterates: it reads them then, and the steps clear the
 ///   pad anyway.
@@ -982,8 +1070,8 @@ pub fn install(module: &ModuleInfo, on: bool, cap: u32) -> bool {
         && move_calls(module, tag, &[reset], reset, move |ctx| at_reset(ctx, &game))
         && hook_at(module, tag, count, at_count)
         && hook_at(module, tag, step, move |ctx| at_step(ctx, &game))
-        && hook_at(module, tag, step_end, at_step_end)
-        && hook_at(module, tag, loop_exit, at_loop_exit)
+        && hook_at(module, tag, step_end, move |ctx| at_step_end(ctx, &game))
+        && hook_at(module, tag, loop_exit, move |ctx| at_loop_exit(ctx, &game))
         && hook_at(module, tag, post_slot, at_post_slot)
         && hook_at(module, tag, map_load, |_| {
             let mut s = lock(&STATE);
