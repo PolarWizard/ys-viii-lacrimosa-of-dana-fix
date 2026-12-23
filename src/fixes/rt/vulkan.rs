@@ -19,6 +19,7 @@ const EXTENSIONS: [&CStr; 4] = [
 
 static CREATE_DEVICE: OnceLock<vk::PFN_vkCreateDevice> = OnceLock::new();
 static ENUMERATE_EXTENSIONS: OnceLock<vk::PFN_vkEnumerateDeviceExtensionProperties> = OnceLock::new();
+static GET_FEATURES: OnceLock<vk::PFN_vkGetPhysicalDeviceFeatures> = OnceLock::new();
 static GET_INSTANCE_PROC_ADDR: OnceLock<vk::PFN_vkGetInstanceProcAddr> = OnceLock::new();
 
 /// The device created with ray tracing, as its raw handle; 0 for none.
@@ -111,6 +112,16 @@ unsafe extern "system" fn create_device(
     let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
     acceleration.p_next = &mut ray_query as *mut _ as *mut c_void;
     let mut extended = *base;
+    // The shadow passes keep storage images in r8 and rg32ui, two of the
+    // formats Vulkan ties to this feature.
+    let mut core;
+    if let Some(asked) = unsafe { base.p_enabled_features.as_ref() } {
+        let mut has = vk::PhysicalDeviceFeatures::default();
+        unsafe { GET_FEATURES.get().unwrap()(physical_device, &mut has) };
+        core = *asked;
+        core.shader_storage_image_extended_formats |= has.shader_storage_image_extended_formats;
+        extended.p_enabled_features = &core;
+    }
     extended.p_next = &acceleration as *const _ as *const c_void;
     extended.enabled_extension_count = names.len() as u32;
     extended.pp_enabled_extension_names = names.as_ptr();
@@ -147,17 +158,20 @@ fn export<T>(module: windows::Win32::Foundation::HMODULE, name: &CStr) -> Option
 /// `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and
 /// `VK_KHR_ray_tracing_position_fetch` (a hit's triangle read back from the
 /// acceleration structure) added and their features chained in front of
-/// DXVK's, which DXVK does not use and so never notices. DXVK's own buffers
-/// are left as they are. If the GPU lacks an extension, or the device fails
+/// DXVK's, which DXVK does not use and so never notices. DXVK names the core
+/// features in `pEnabledFeatures` and leaves `shaderStorageImageExtendedFormats`
+/// off, so the device is created with a copy of them that has it on where the
+/// GPU supports it. DXVK's own buffers are left as they are. If the GPU lacks an extension, or the device fails
 /// with them, it is created as DXVK asked.
 pub fn install() {
     let Ok(vulkan) = (unsafe { LoadLibraryW(w!("vulkan-1.dll")) }) else {
         log_warn("rt: no vulkan-1.dll, ray tracing off");
         return;
     };
-    let (Some(gipa), Some(enumerate), Some(create)) = (
+    let (Some(gipa), Some(enumerate), Some(features), Some(create)) = (
         export::<vk::PFN_vkGetInstanceProcAddr>(vulkan, c"vkGetInstanceProcAddr"),
         export::<vk::PFN_vkEnumerateDeviceExtensionProperties>(vulkan, c"vkEnumerateDeviceExtensionProperties"),
+        export::<vk::PFN_vkGetPhysicalDeviceFeatures>(vulkan, c"vkGetPhysicalDeviceFeatures"),
         export::<usize>(vulkan, c"vkCreateDevice"),
     ) else {
         log_error("rt: vulkan-1.dll lacks an expected export, ray tracing off");
@@ -165,6 +179,7 @@ pub fn install() {
     };
     let _ = GET_INSTANCE_PROC_ADDR.set(gipa);
     let _ = ENUMERATE_EXTENSIONS.set(enumerate);
+    let _ = GET_FEATURES.set(features);
     let module = ModuleInfo::new(vulkan);
     let Some(original) = detour_at(&module, "rt (vkCreateDevice)", create, create_device as *const u8) else { return };
     let _ = CREATE_DEVICE.set(unsafe { std::mem::transmute::<usize, vk::PFN_vkCreateDevice>(original) });
