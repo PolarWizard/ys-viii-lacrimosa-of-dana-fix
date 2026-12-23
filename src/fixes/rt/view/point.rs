@@ -312,10 +312,11 @@ const STAGES: [&[u8]; 7] = [
 ];
 
 /// `point.comp` built with every stage, picked by constant 0, for NVIDIA's
-/// driver. With [`STAGES`] on an RTX 5090, driver 621.47, the sun's spreads
-/// take 1.55 ms at 7680 x 2160 in some starts and 0.28 in others; with this
-/// module 0.25 to 0.32 in every start seen. A pipeline's times can change
-/// some seconds into a run, as if the driver swapped compiled versions.
+/// driver. A pipeline's times there can change some seconds into a run, as if
+/// the driver swapped compiled versions, and at times stay slow: on an RTX
+/// 5090, driver 621.47, the sun's spreads at 7680 x 2160 then took 1.55 ms
+/// instead of 0.28, with a module per stage whose shared arrays the stage
+/// sized. With this module they stay under 0.35.
 const ALL_STAGES: &[u8] = include_bytes!("../shaders/point.spv");
 
 /// The pixel shaders patched, by the FNV-1 64 hash (offset basis 0) of

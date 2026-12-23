@@ -351,34 +351,43 @@ uvec4 blockers = uvec4(0u);
 uint mapFlags = 0u;
 vec4 mapSeen = vec4(0.0);
 
-// The probe's rays: per ray the instance met plus one (0 none), its custom
-// index, the distance and whether a front face.
-shared uvec4 met[PROBE_RAYS];
-// REFINE's work group's traced texels and those within REACH round them:
-// their bits, depth and the parts of `penumbra`, with bit 31 set where
-// the map's share there is under 1 (0 outside the image); and their
-// texels of `leafy`, the bits, depth and slope: with no leaf the first two
-// are 0 and the slope's high half still holds the ray's place, which `soft`
-// keeps. All 0 where no leaf's own surface is traced, which then leaves them
-// unwritten.
+// What a work group shares, two arrays that each stage takes for its own
+// values. A stage is slower for shared bytes it leaves unused; and with an
+// array each, sized by the stage's constant, one of the versions NVIDIA's
+// driver 621.47 compiles takes the sun's spreads 1.16 ms on an RTX 5090 at
+// 7680 x 2160 instead of 0.24.
+//
+// The probe's, in `wide`: per ray the instance met plus one (0 none), its
+// custom index, the distance and whether a front face.
+//
+// REFINE's, its traced texels and those within REACH round them, a TILE each
+// way: in `wide` their bits, depth and the parts of `penumbra`, with bit 31
+// set where the map's share there is under 1 (0 outside the image); and
+// their texels of `leafy`, the bits in `wide`'s w, the depth and slope in
+// `pair`: with no leaf the first two are 0 and the slope's high half still
+// holds the ray's place, which `soft` keeps. The latter are unwritten where
+// no leaf's own surface is traced.
+//
+// The spreads', a run of GROUP texels along their axis and SPREAD more each
+// way, which is the spread's reach in traced texels, and which a gaussian's
+// deviation is capped at 2/5 of: per texel of that strip its view depth (0
+// for none) in `pair`'s x, each slot's occlusion in `wide` and its deviation
+// STRIP further on, as `spread` holds them, and in `pair`'s y the slots
+// whose occlusion is over 0 (bits 0-14) and under 1 (bits 16-30). In slot
+// 15's place, which no light has, the occlusion is the sun's with what it
+// leaves open taken times the map's share, and bit 15 of the slots is set
+// where that share is under 1.
 const int TILE = 8 + 2 * REACH;
-shared uvec3 tile[TILE * TILE];
-shared uvec3 leaves[TILE * TILE];
-// The spread's reach in traced texels each way, which a gaussian's
-// deviation is capped at 2/5 of; and per work group, a run of GROUP
-// texels along its axis, the strip of texels it spreads: their view depth
-// (0 for none), each slot's occlusion and deviation as `spread` holds
-// them, and the slots whose occlusion is over 0 (bits 0-14) and under 1
-// (bits 16-30). In slot 15's place, which no light has, the occlusion is
-// the sun's with what it leaves open taken times the map's share, and bit
-// 15 of the slots is set where that share is under 1.
 const int SPREAD = 16;
 const int GROUP = 64;
 const int STRIP = GROUP + 2 * SPREAD;
-shared float stripDepth[STRIP];
-shared uvec4 stripOcclusion[STRIP];
-shared uvec4 stripDeviation[STRIP];
-shared uint stripSlots[STRIP];
+shared uvec4 wide[2 * STRIP];
+shared uvec2 pair[TILE * TILE];
+
+// Texel `i` of the tile's texel of `leafy`.
+uvec3 leafAt(int i) {
+    return uvec3(wide[i].w, pair[i]);
+}
 
 uint mode() {
     return info.z & 0xffu;
@@ -470,7 +479,7 @@ void probe() {
     uvec4 hit;
     float t;
     bool hits = blocked(centre, probeRay(k), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, 0.0, false, false, hit, t);
-    met[k] = hits ? uvec4(hit.x + 1u, hit.z, floatBitsToUint(t), hit.w & 1u) : uvec4(0u);
+    wide[k] = hits ? uvec4(hit.x + 1u, hit.z, floatBitsToUint(t), hit.w & 1u) : uvec4(0u);
     barrier();
     if (k != 0u) {
         return;
@@ -479,7 +488,7 @@ void probe() {
     uint fronts = 0u;
     uvec4 nearest = uvec4(0u, 0u, floatBitsToUint(PROBE_LENGTH), 0u);
     for (uint j = 0u; j < PROBE_RAYS; j++) {
-        uvec4 m = met[j];
+        uvec4 m = wide[j];
         if (m.x != 0u) {
             backs += 1u - m.w;
             fronts += m.w;
@@ -1446,7 +1455,7 @@ void softLeaf(ivec2 t, ivec2 local, uvec4 l) {
     float weight = 0.0;
     for (int dy = -REACH; dy <= REACH; dy++) {
         for (int dx = -REACH; dx <= REACH; dx++) {
-            uvec3 o = leaves[(local.y + dy) * TILE + local.x + dx];
+            uvec3 o = leafAt((local.y + dy) * TILE + local.x + dx);
             if (o.y == 0u || abs(uintBitsToFloat(o.y) - z) > tolerance) {
                 continue;
             }
@@ -1462,7 +1471,7 @@ void softLeaf(ivec2 t, ivec2 local, uvec4 l) {
     for (int s = FIRST; s < 15; s++) {
         open[s] /= max(weight, 1.0e-6);
     }
-    storeSoft(t, packed(open), l.y, floatBitsToUint(unpackHalf2x16(l.z).x), leaves[local.y * TILE + local.x].z);
+    storeSoft(t, packed(open), l.y, floatBitsToUint(unpackHalf2x16(l.z).x), leafAt(local.y * TILE + local.x).z);
 }
 
 // The visibility `open` of a traced texel's slots blended toward its own
@@ -1488,7 +1497,7 @@ void refine(ivec2 t, ivec2 size) {
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + REACH;
     uvec4 c = imageLoad(traced, t);
     bool leafed = (info.z & NO_LEAVES) == 0u;
-    uvec3 held = leafed ? leaves[local.y * TILE + local.x] : uvec3(0u);
+    uvec3 held = leafed ? leafAt(local.y * TILE + local.x) : uvec3(0u);
     uvec4 l = uvec4(held, held.y != 0u ? 1u : 0u);
     bool writesSoft = (info.z & NO_SOFT) == 0u;
     // A texel whose ray passes between the solid texels of a leaf beside
@@ -1498,7 +1507,7 @@ void refine(ivec2 t, ivec2 size) {
     // or its own share back, in specks among the leaf's texels.
     if (writesSoft && leafed && l.w == 0u && (info.z & LEAVES_PLAIN) == 0u) {
         for (int k = 0; k < 9; k++) {
-            uvec3 o = k == 4 ? uvec3(0u) : leaves[(local.y + k / 3 - 1) * TILE + local.x + k % 3 - 1];
+            uvec3 o = k == 4 ? uvec3(0u) : leafAt((local.y + k / 3 - 1) * TILE + local.x + k % 3 - 1);
             if (o.y != 0u && (l.w == 0u || uintBitsToFloat(o.y) < uintBitsToFloat(l.y))) {
                 l = uvec4(o, 1u);
             }
@@ -1525,7 +1534,7 @@ void refine(ivec2 t, ivec2 size) {
             if (dx == 0 && dy == 0) {
                 continue;
             }
-            uvec3 o = tile[(local.y + dy) * TILE + local.x + dx];
+            uvec3 o = wide[(local.y + dy) * TILE + local.x + dx].xyz;
             float zo = uintBitsToFloat(o.y);
             bool close = abs(dx) <= 1 && abs(dy) <= 1;
             if (zo > 0.0 && abs(zo - z) <= tolerance) {
@@ -1559,7 +1568,7 @@ void refine(ivec2 t, ivec2 size) {
         // part 0 and share 1.
         bool spread_ = false;
         for (int k = 0; k < 9; k++) {
-            spread_ = spread_ || tile[(local.y + k / 3 - 1) * TILE + local.x + k % 3 - 1].z != 0u;
+            spread_ = spread_ || wide[(local.y + k / 3 - 1) * TILE + local.x + k % 3 - 1].z != 0u;
         }
         spread_ = spread_ && z > 0.0 && !whole();
         for (int k = 0; k < SCALE * SCALE; k++) {
@@ -1583,7 +1592,7 @@ void refine(ivec2 t, ivec2 size) {
     float weight = 1.0;
     for (int dy = -REACH; dy <= REACH; dy++) {
         for (int dx = -REACH; dx <= REACH; dx++) {
-            uvec3 o = tile[(local.y + dy) * TILE + local.x + dx];
+            uvec3 o = wide[(local.y + dy) * TILE + local.x + dx].xyz;
             float zo = uintBitsToFloat(o.y);
             if ((dx == 0 && dy == 0) || !(zo > 0.0 && abs(zo - z) <= tolerance)) {
                 continue;
@@ -1785,10 +1794,9 @@ void loadStrip(int axis, ivec2 size) {
         float mapped = min(imageLoad(share, q).x, 1.0);
         occlusion.w |= (255u - uint(round(float(255u - byteOf(occlusion, int(SUN_SLOT))) * mapped))) << 24u;
         slots |= mapped < 1.0 ? 1u << 15u : 0u;
-        stripDepth[i] = z;
-        stripOcclusion[i] = occlusion;
-        stripDeviation[i] = deviation;
-        stripSlots[i] = slots;
+        pair[i] = uvec2(floatBitsToUint(z), slots);
+        wide[i] = occlusion;
+        wide[STRIP + i] = deviation;
     }
     barrier();
 }
@@ -1816,17 +1824,17 @@ void loadStrip(int axis, ivec2 size) {
 // one), the depth and the map's share.
 void spreadSlots(ivec2 t, int axis) {
     int at = int(gl_LocalInvocationIndex) + SPREAD;
-    float z = stripDepth[at];
+    float z = uintBitsToFloat(pair[at].x);
     float tolerance = 0.03 * z + 0.05;
     // The slots a texel at t's depth occludes, and those one leaves open
     // in part.
     uint occluding = 0u;
     uint open = 0u;
     for (int k = -SPREAD; k <= SPREAD && z > 0.0; k++) {
-        float zk = stripDepth[at + k];
+        float zk = uintBitsToFloat(pair[at + k].x);
         if (zk > 0.0 && abs(zk - z) <= tolerance) {
-            occluding |= stripSlots[at + k] & 0x7fffu;
-            open |= stripSlots[at + k] >> 16u;
+            occluding |= pair[at + k].y & 0x7fffu;
+            open |= pair[at + k].y >> 16u;
         }
     }
     vec2 per = vec2(1.0);
@@ -1854,14 +1862,14 @@ void spreadSlots(ivec2 t, int axis) {
             // peak.
             float reached = 0.0;
             for (int k = -SPREAD; k <= SPREAD; k++) {
-                float zk = stripDepth[at + k];
-                if (((stripSlots[at + k] >> s) & 1u) == 0u || !(zk > 0.0 && abs(zk - z) <= tolerance)) {
+                float zk = uintBitsToFloat(pair[at + k].x);
+                if (((pair[at + k].y >> s) & 1u) == 0u || !(zk > 0.0 && abs(zk - z) <= tolerance)) {
                     continue;
                 }
-                float d = devOf(byteOf(stripDeviation[at + k], s));
+                float d = devOf(byteOf(wide[STRIP + at + k], s));
                 float g = clamp(d / along, 0.05, widest);
                 if (float(abs(k)) <= 4.0 * g) {
-                    float w = float(byteOf(stripOcclusion[at + k], s)) / 255.0 * gauss(float(k), g);
+                    float w = float(byteOf(wide[at + k], s)) / 255.0 * gauss(float(k), g);
                     reached += w;
                     deviation += w * d;
                 }
@@ -1875,17 +1883,17 @@ void spreadSlots(ivec2 t, int axis) {
                 if (((open >> s) & 1u) != 0u) {
                     float g = clamp(deviation / along, 0.05, widest);
                     int range = min(int(ceil(4.0 * g)), SPREAD);
-                    int from = s == int(SUN_SLOT) && (stripSlots[at] & 1u << 15u) == 0u ? 15 : s;
+                    int from = s == int(SUN_SLOT) && (pair[at].y & 1u << 15u) == 0u ? 15 : s;
                     vec2 sum = vec2(0.0);
                     for (int k = -range; k <= range; k++) {
-                        float zk = stripDepth[at + k];
+                        float zk = uintBitsToFloat(pair[at + k].x);
                         // An occluded tap whose own gaussian does not
                         // reach t is left out as one at another depth:
                         // what light the wider shadow leaves there is
                         // not known.
-                        bool reaches = k == 0 || ((stripSlots[at + k] >> s) & 1u) == 0u || float(abs(k)) <= 4.0 * clamp(devOf(byteOf(stripDeviation[at + k], s)) / along, 0.05, widest);
+                        bool reaches = k == 0 || ((pair[at + k].y >> s) & 1u) == 0u || float(abs(k)) <= 4.0 * clamp(devOf(byteOf(wide[STRIP + at + k], s)) / along, 0.05, widest);
                         if (zk > 0.0 && abs(zk - z) <= tolerance && reaches) {
-                            sum += vec2(float(byteOf(stripOcclusion[at + k], from)) / 255.0, 1.0) * exp(-0.5 * float(k * k) / (g * g));
+                            sum += vec2(float(byteOf(wide[at + k], from)) / 255.0, 1.0) * exp(-0.5 * float(k * k) / (g * g));
                         }
                     }
                     occluded = sum.x / sum.y;
@@ -1910,18 +1918,6 @@ void spreadSlots(ivec2 t, int axis) {
 }
 
 void main() {
-    // A ray query for the stages that cast no ray, never run, as no frame has
-    // that many lights. NVIDIA's driver 621.47 runs a module that has none
-    // far slower on an RTX 5090: the sun's spreads take 1.6 ms instead of
-    // 0.27 at 7680 x 2160, and those of every slot 2.5 instead of 1.04. One
-    // that has it, but not the stages that cast, is as slow in some runs.
-    if (info.w == 0xffffffffu) {
-        rayQueryEXT q;
-        rayQueryInitializeEXT(q, scene, 0u, 0xffu, eye.xyz, 0.0, eye.xyz, 1.0);
-        while (rayQueryProceedEXT(q)) {
-        }
-        imageStore(mask, ivec2(0), uvec4(rayQueryGetIntersectionTypeEXT(q, true)));
-    }
 #if HOLDS(PROBE)
     if (STAGE == PROBE) {
         probe();
@@ -1937,10 +1933,11 @@ void main() {
         for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i += 64) {
             ivec2 q = base + ivec2(i % TILE, i / TILE);
             bool inside = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size));
-            tile[i] = inside ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
+            wide[i].xyz = inside ? uvec3(imageLoad(traced, q).xy, shareBit(penumbraOf(q))) : uvec3(0u);
             if ((info.z & NO_LEAVES) == 0u) {
-                uvec4 l = inside ? leafOf(q) : uvec4(0u);
-                leaves[i] = l.xyz;
+                uvec3 l = inside ? leafOf(q).xyz : uvec3(0u);
+                wide[i].w = l.x;
+                pair[i] = l.yz;
             }
         }
         barrier();
