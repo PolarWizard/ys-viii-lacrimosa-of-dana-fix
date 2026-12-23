@@ -2,7 +2,9 @@
 //!
 //! The compute shaders in `shaders/` are embedded compiled. Each
 //! `<name>.spv` is its `<name>.comp` built by glslang 16.7:
-//! `glslang -V --target-env vulkan1.2 <name>.comp -o <name>.spv`.
+//! `glslang -V --target-env vulkan1.2 <name>.comp -o <name>.spv`, but
+//! `point.comp`, whose stages 0 to 6 are a file each:
+//! `glslang -V --target-env vulkan1.2 -DSTAGE=<n> point.comp -o point<n>.spv`.
 //! `common.glsl` and `leaf.glsl` are only included by them. The build
 //! compiles no shader, so a changed `.comp` or include takes effect only
 //! once the `.spv` of every shader it reaches is rebuilt; what the build

@@ -261,7 +261,20 @@ use super::skin::{self, Skins};
 use super::tracer::{Image, MAX_INSTANCES, Surface, glsl_uint};
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 
-const SHADER: &[u8] = include_bytes!("../shaders/point.spv");
+/// `point.comp` built for each value of its `STAGE`. A driver may compile
+/// all of a module before it drops what a specialisation constant rules
+/// out: with the stage as such a constant, AMD's takes 5 to 7 s for each
+/// pipeline, the smallest stage's too, and with a module per stage 0.1 to
+/// 6 s, by the stage's size.
+const STAGES: [&[u8]; 7] = [
+    include_bytes!("../shaders/point0.spv"),
+    include_bytes!("../shaders/point1.spv"),
+    include_bytes!("../shaders/point2.spv"),
+    include_bytes!("../shaders/point3.spv"),
+    include_bytes!("../shaders/point4.spv"),
+    include_bytes!("../shaders/point5.spv"),
+    include_bytes!("../shaders/point6.spv"),
+];
 
 /// The pixel shaders patched, by the FNV-1 64 hash (offset basis 0) of
 /// their bytecode: the map's 3MAT family without the sun's shadow map,
@@ -962,20 +975,25 @@ impl Masker {
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None) }
             .map_err(err("point pipeline layout"))?;
         // The sun's spreads run in rows and columns of 64, the rest in 8 x 8.
-        let pipeline = |stage: i32, first: u32| {
-            let entries = [0, 1, 2, 3, 4].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: id * 4, size: 4 });
+        let pipeline = |stage: usize, first: u32| {
+            let entries = [1, 2, 3, 4].map(|id| vk::SpecializationMapEntry { constant_id: id, offset: (id - 1) * 4, size: 4 });
             let group: [u32; 2] = match stage {
                 5 => [SPREAD_GROUP, 1],
                 6 => [1, SPREAD_GROUP],
                 _ => [8, 8],
             };
-            let data = [stage.to_le_bytes(), TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes(), first.to_le_bytes()].concat();
-            compute_pipeline(d, layout, SHADER, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
+            let data = [TRACE_SCALE.to_le_bytes(), group[0].to_le_bytes(), group[1].to_le_bytes(), first.to_le_bytes()].concat();
+            compute_pipeline(d, layout, STAGES[stage], Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
-        let pipelines = |first| -> Res<[vk::Pipeline; 7]> {
-            Ok([pipeline(0, first)?, pipeline(1, first)?, pipeline(2, first)?, pipeline(3, first)?, pipeline(4, first)?, pipeline(5, first)?, pipeline(6, first)?])
-        };
-        let pipelines = [pipelines(0)?, pipelines(SUN_SLOT)?];
+        // A thread each: the game waits for the slowest instead of their sum.
+        let pipeline = &pipeline;
+        let made = std::thread::scope(|s| {
+            [0, SUN_SLOT].map(|first| std::array::from_fn::<_, 7, _>(|stage| s.spawn(move || pipeline(stage, first)))).map(|threads| threads.map(|t| t.join().unwrap()))
+        });
+        let mut pipelines = [[vk::Pipeline::null(); 7]; 2];
+        for (pipeline, made) in pipelines.as_flattened_mut().iter_mut().zip(made.into_iter().flatten()) {
+            *pipeline = made?;
+        }
         let command_pool = unsafe {
             d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(vk_.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
         }
