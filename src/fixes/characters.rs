@@ -48,8 +48,10 @@ unsafe extern "system" fn forced_fade(actor: usize) -> u64 {
 /// NPCs and ordinary monsters) fades within 1.5 x the character's size of the
 /// eye, `CPlayer::UpdateNearFade` (0x140220c70) also fades a party member
 /// standing between the camera and the leader at any distance, and some large
-/// monsters use 0.35 x size. All of them first call
-/// `Actor_UpdateNearFadeForcedOnly` (0x140220ea0) and return if it does:
+/// monsters use 0.35 x size. Four bosses (B010 0x14004d720, B100 0x14004d7b0,
+/// B101B 0x14004d840, B164 0x14004d8d0) fade by their part boxes. All of them
+/// first call `Actor_UpdateNearFadeForcedOnly` (0x140220ea0) and return if it
+/// does:
 ///
 /// ```text
 /// CMP  byte [RCX+0xf0c],0      ; CWK_FORCECLIP_ON: script fade-out
@@ -66,7 +68,8 @@ unsafe extern "system" fn forced_fade(actor: usize) -> u64 {
 /// ```
 ///
 /// The other 32 overrides (bosses and large monsters) fade only while the eye
-/// is inside one of the body's part boxes, and do not call it.
+/// is in or just outside one of the body's part boxes, and do not call it, so
+/// they still fade.
 ///
 /// # Why it works
 ///

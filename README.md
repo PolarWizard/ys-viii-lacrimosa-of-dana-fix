@@ -17,7 +17,7 @@
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Removes the round blob shadow under characters while the game draws their real shadows (Shadow Casters on)
 - Runs the game's SSAO at the render resolution, up to 2160 pixels high, instead of a fixed 1920x1080
-- Keeps characters, enemies and party members drawn when the camera comes near them, and a party member drawn when it stands between the camera and the leader
+- Keeps characters, most enemies and party members drawn when the camera comes near them (some large monsters and bosses still fade while the camera is in or against their body), and a party member drawn when it stands between the camera and the leader
 
 ### Ray tracing
 - Ray traces ambient occlusion, sun shadows, water reflections and point-light shadows through DXVK (included); each can be switched off in the config
