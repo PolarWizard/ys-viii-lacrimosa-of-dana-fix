@@ -55,8 +55,6 @@ const uint FAMILY_SHIFT = 24u, FAMILY_MASK = 15u, FAMILY_BASIC = 1u;
 const uint UNSHADOWED = 0x10000000u;
 // `add` moves the texture coordinates.
 const uint SCROLLS = 0x20000000u;
-// The family's variant that takes no shadow map.
-const uint R_PS = 0x40000000u;
 
 // The record of the instance with custom index `instance` among `records`;
 // false for the characters' instance, whose index is a flag and no place in

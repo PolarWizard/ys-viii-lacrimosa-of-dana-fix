@@ -275,7 +275,6 @@ const _: () = {
     let leaf = include_str!("../shaders/leaf.glsl");
     assert!(glsl_uint(leaf, "TINT_ONE = ") == TINT_ONE && glsl_uint(leaf, "FAMILY_SHIFT = ") == 24 && glsl_uint(leaf, "FAMILY_MASK = ") == 15);
     assert!(glsl_uint(leaf, "UNSHADOWED = ") == (capture::UNSHADOWED as u32) << 24 && glsl_uint(leaf, "SCROLLS = ") == (capture::SCROLLS as u32) << 24);
-    assert!(glsl_uint(leaf, "R_PS = ") == (capture::R_PS as u32) << 24);
     assert!(capture::PS_FAMILIES.len() <= 15 && glsl_uint(leaf, "FAMILY_BASIC = ") == 1 && capture::PS_FAMILIES[0][0] == b'0');
     let colour = include_str!("../shaders/colour.glsl");
     assert!(glsl_uint(colour, "COLOUR_SIZE = ") == cutout::COLOUR_SIZE && glsl_uint(colour, "NO_COLOUR = ") == cutout::NO_COLOUR as u32);
@@ -502,12 +501,12 @@ pub(super) struct Tracer {
     /// record its mesh's [`Mesh::index`].
     pub(super) records: Buffer,
     pub(super) recorded: Vec<Record>,
+    pub(super) placed_meshes: Vec<u32>,
     /// The shading block, in device memory, what it holds, and the camera
     /// cuts seen when its fog was taken.
     shading: Buffer,
     shaded: Option<Shading>,
     fog_cuts: u32,
-    pub(super) placed_meshes: Vec<u32>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
     /// after its wait for the last one: work submitted before that frame's
