@@ -679,10 +679,10 @@ impl Mask {
 /// slot's occlusion spread along the rows and its deviation (`spread`),
 /// each blocked slot's deviation, then each slot's visibility spread along
 /// both axes and the part the pixels take, with the depth and the share
-/// (`penumbra`), the per-pixel bits and depths the filter reads (`fine`),
-/// and the foliage's own surfaces' bits, depths and slopes (`leafy`). The
-/// sun's alone: the same as its bytes, a word per texel each, and `leafy`
-/// as two words.
+/// (`penumbra`), the per-pixel bits, depths and shares the filter reads
+/// (`fine`), and the foliage's own surfaces' bits, depths and slopes
+/// (`leafy`). The sun's alone: the same as its bytes, a word per texel
+/// each, and `leafy` as two words.
 const PARTS: [(usize, u32, u8, DXGI_FORMAT, vk::Format); 8] = [
     (0, 10, 1, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),
     (0, 11, 0, DXGI_FORMAT_R32G32B32A32_UINT, vk::Format::R32G32B32A32_UINT),

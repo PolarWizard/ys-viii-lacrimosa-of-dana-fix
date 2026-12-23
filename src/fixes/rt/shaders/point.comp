@@ -154,7 +154,8 @@ layout(binding = 12, r32ui) uniform uimage2D spreadSun;
 layout(binding = 13, r32ui) uniform uimage2D penumbraSun;
 // With the sun alone, `fine` as a word per pixel: the depth as a half float
 // (low half), the sun's bit (bit 16), its bit of the slots that vary round
-// the texel (bit 17) and UNIFORM.
+// the texel (bit 17), the map's share as `penumbra` holds it (bits 18-25)
+// and UNIFORM.
 layout(binding = 14, r32ui) uniform uimage2D fineSun;
 // With the sun alone, `leafy` in two words: the view depth with the sun's
 // bit in its sign bit (the depth is over 0 where there is a leaf), and the
@@ -320,7 +321,9 @@ shared uvec3 tile[TILE * TILE];
 // texels along its axis, the strip of texels it spreads: their view depth
 // (0 for none), each slot's occlusion and deviation as `spread` holds
 // them, and the slots whose occlusion is over 0 (bits 0-14) and under 1
-// (bits 16-30).
+// (bits 16-30). In slot 15's place, which no light has, the occlusion is
+// the sun's with what it leaves open taken times the map's share, and bit
+// 15 of the slots is set where that share is under 1.
 const int SPREAD = 16;
 const int GROUP = 64;
 const int STRIP = GROUP + 2 * SPREAD;
@@ -835,22 +838,25 @@ void storeSpread(ivec2 t, uvec4 occlusion, uvec4 deviation, float z) {
     imageStore(spreadSun, t, uvec4(((occlusion.w >> 16u) & 0xffu) | ((deviation.w >> 16u) & 0xffu) << 8u | packHalf2x16(vec2(z, 0.0)) << 16u, 0u, 0u, 0u));
 }
 
-// Pixel p's texel of `fine`, from `fineSun` with the sun alone (the other
-// slots open); and its store.
-uvec2 fineOf(ivec2 p) {
+// Pixel p's bits, depth and its texel's share of the game's map as
+// `penumbra` holds it, from `fine`, whose depth has the share for its low
+// byte, or from `fineSun` with the sun alone (the other slots open); and
+// their store.
+uvec3 fineOf(ivec2 p) {
     if (!SUN_ALONE) {
-        return imageLoad(fine, p).xy;
+        uvec2 v = imageLoad(fine, p).xy;
+        return uvec3(v.x, v.y & ~0xffu, v.y & 0xffu);
     }
     uint v = imageLoad(fineSun, p).x;
-    return uvec2(0xbfffu | ((v >> 16u) & 1u) << SUN_SLOT | ((v >> 17u) & 1u) << (SUN_SLOT + 16u) | (v & UNIFORM), floatBitsToUint(unpackHalf2x16(v).x));
+    return uvec3(0xbfffu | ((v >> 16u) & 1u) << SUN_SLOT | ((v >> 17u) & 1u) << (SUN_SLOT + 16u) | (v & UNIFORM), floatBitsToUint(unpackHalf2x16(v).x), (v >> 18u) & 0xffu);
 }
 
-void storeFine(ivec2 p, uvec2 f) {
+void storeFine(ivec2 p, uvec3 f) {
     if (!SUN_ALONE) {
-        imageStore(fine, p, uvec4(f, 0u, 0u));
+        imageStore(fine, p, uvec4(f.x, (f.y & ~0xffu) | f.z, 0u, 0u));
         return;
     }
-    imageStore(fineSun, p, uvec4(packHalf2x16(vec2(uintBitsToFloat(f.y), 0.0)) | ((f.x >> SUN_SLOT) & 1u) << 16u | ((f.x >> (SUN_SLOT + 16u)) & 1u) << 17u | (f.x & UNIFORM), 0u, 0u, 0u));
+    imageStore(fineSun, p, uvec4(packHalf2x16(vec2(uintBitsToFloat(f.y), 0.0)) | ((f.x >> SUN_SLOT) & 1u) << 16u | ((f.x >> (SUN_SLOT + 16u)) & 1u) << 17u | f.z << 18u | (f.x & UNIFORM), 0u, 0u, 0u));
 }
 
 // Traced texel q's texel of `leafy`, from `leafySun` with the sun alone (the
@@ -1366,6 +1372,7 @@ void refine(ivec2 t, ivec2 size) {
     // The texel's own spread: the slots the spread takes whole, which no
     // pixel traces again.
     uvec4 pen = penumbraOf(t);
+    uint sunByMap = (pen.w >> 16u) & 0xffu;
     uint spreadWhole = 0u;
     for (int s = FIRST; s < 15; s++) {
         spreadWhole |= ((pen.z >> (2 * s)) & 3u) == 3u ? 1u << s : 0u;
@@ -1395,7 +1402,7 @@ void refine(ivec2 t, ivec2 size) {
                 imageStore(mask, p, uvec4(packed(own), 0u, 0u));
             }
         }
-        storeFine(t * SCALE, uvec2(c.x | UNIFORM, c.y));
+        storeFine(t * SCALE, uvec3(c.x | UNIFORM, c.y, sunByMap));
         return;
     }
     // The soft texel: the slots that differ, averaged over the texels at its
@@ -1466,13 +1473,13 @@ void refine(ivec2 t, ivec2 size) {
             bits = hit ? (bits & ~want) | (shade(surface, along, seen, normal, noiseAt(t), -1, want, false) & want) : 0xffffu;
             depth = hit ? floatBitsToUint(along * dot(dir, forward)) : 0u;
         }
-        storeFine(p, uvec2(bits | vary << 16u, depth));
+        storeFine(p, uvec3(bits | vary << 16u, depth, sunByMap));
     }
 }
 
-// Pixel p's bits and depth: its texel's where that is UNIFORM.
-uvec2 fineAt(ivec2 p) {
-    uvec2 head = fineOf((p / SCALE) * SCALE);
+// Pixel p's bits, depth and share: its texel's where that is UNIFORM.
+uvec3 fineAt(ivec2 p) {
+    uvec3 head = fineOf((p / SCALE) * SCALE);
     return (head.x & UNIFORM) != 0u ? head : fineOf(p);
 }
 
@@ -1493,7 +1500,7 @@ void filtered(ivec2 t, ivec2 size) {
         if (any(greaterThanEqual(p, size))) {
             continue;
         }
-        uvec2 self = fineOf(p);
+        uvec3 self = fineOf(p);
         float z = uintBitsToFloat(self.y);
         // The other slots hold the texel's bit all round it; a slot the
         // spread takes whole needs no filter, and with none left the pixel
@@ -1510,6 +1517,8 @@ void filtered(ivec2 t, ivec2 size) {
             open[s] = float((self.x >> uint(s)) & 1u);
         }
         float weight = 1.0;
+        // The sun's weights of the open neighbours, by what the map takes.
+        float taken = 0.0;
         if (z > 0.0 && tune.y > 0.0 && vary != 0u) {
             vec2 at = vec2(p) + 0.5;
             vec3 dir = rayAt(at);
@@ -1526,7 +1535,7 @@ void filtered(ivec2 t, ivec2 size) {
                     if ((dx == 0 && dy == 0) || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
                         continue;
                     }
-                    uvec2 o = fineAt(q);
+                    uvec3 o = fineAt(q);
                     float zo = uintBitsToFloat(o.y);
                     if (!(zo > 0.0 && abs(zo - z) <= tolerance)) {
                         continue;
@@ -1534,18 +1543,16 @@ void filtered(ivec2 t, ivec2 size) {
                     vec2 off = vec2(step_ * ivec2(dx, dy)) / width;
                     float w = exp(-0.5 * dot(off, off));
                     weight += w;
+                    taken += w * float((o.x >> SUN_SLOT) & 1u) * (1.0 - float(min(o.z, 254u)) / 254.0);
                     for (int s = FIRST; s < 15; s++) {
                         if (((vary >> uint(s)) & 1u) != 0u) {
-                            float lit = float((o.x >> uint(s)) & 1u);
-                            if (s == int(SUN_SLOT) && ((self.x >> SUN_SLOT) & 1u) == 0u) {
-                                lit *= min(imageLoad(share, q / SCALE).x, 1.0);
-                            }
-                            open[s] += w * lit;
+                            open[s] += w * float((o.x >> uint(s)) & 1u);
                         }
                     }
                 }
             }
         }
+        open[SUN_SLOT] -= ((self.x >> SUN_SLOT) & 1u) == 0u ? taken : 0.0;
         for (int s = FIRST; s < 15; s++) {
             open[s] = ((vary >> uint(s)) & 1u) != 0u ? open[s] / weight : float((self.x >> uint(s)) & 1u);
         }
@@ -1602,6 +1609,9 @@ void loadStrip(int axis, ivec2 size) {
                 }
             }
         }
+        float mapped = min(imageLoad(share, q).x, 1.0);
+        occlusion.w |= (255u - uint(round(float(255u - byteOf(occlusion, int(SUN_SLOT))) * mapped))) << 24u;
+        slots |= mapped < 1.0 ? 1u << 15u : 0u;
         stripDepth[i] = z;
         stripOcclusion[i] = occlusion;
         stripDeviation[i] = deviation;
@@ -1661,8 +1671,7 @@ void spreadSlots(ivec2 t, int axis) {
     // SPREAD_X's two texels of `spread`, or SPREAD_Y's of `penumbra`.
     uvec4 occlusions = uvec4(0u);
     uvec4 deviations = uvec4(0u);
-    float mapped = imageLoad(share, t).x;
-    ivec2 toward = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    float mapped = axis == 0 ? 1.0 : imageLoad(share, t).x;
     uvec4 q = uvec4(0u, 0u, 0u, packHalf2x16(vec2(z, 0.0)) | (mapped <= 1.0 ? uint(round(mapped * 254.0)) : 255u) << 16u);
     for (int s = FIRST; s < 15; s++) {
         float occluded = 0.0;
@@ -1693,6 +1702,7 @@ void spreadSlots(ivec2 t, int axis) {
                 if (((open >> s) & 1u) != 0u) {
                     float g = clamp(deviation / along, 0.05, widest);
                     int range = min(int(ceil(4.0 * g)), SPREAD);
+                    int from = s == int(SUN_SLOT) && (stripSlots[at] & 1u << 15u) == 0u ? 15 : s;
                     vec2 sum = vec2(0.0);
                     for (int k = -range; k <= range; k++) {
                         float zk = stripDepth[at + k];
@@ -1702,11 +1712,7 @@ void spreadSlots(ivec2 t, int axis) {
                         // not known.
                         bool reaches = k == 0 || ((stripSlots[at + k] >> s) & 1u) == 0u || float(abs(k)) <= 4.0 * clamp(devOf(byteOf(stripDeviation[at + k], s)) / along, 0.05, widest);
                         if (zk > 0.0 && abs(zk - z) <= tolerance && reaches) {
-                            float o = float(byteOf(stripOcclusion[at + k], s)) / 255.0;
-                            if (s == int(SUN_SLOT) && mapped >= 1.0) {
-                                o = 1.0 - (1.0 - o) * min(imageLoad(share, t + k * toward).x, 1.0);
-                            }
-                            sum += vec2(o, 1.0) * exp(-0.5 * float(k * k) / (g * g));
+                            sum += vec2(float(byteOf(stripOcclusion[at + k], from)) / 255.0, 1.0) * exp(-0.5 * float(k * k) / (g * g));
                         }
                     }
                     occluded = sum.x / sum.y;
