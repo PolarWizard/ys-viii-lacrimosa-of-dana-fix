@@ -914,6 +914,7 @@ pub fn capture_scene(module: &ModuleInfo) {
     const DRAW_SIG: &str = "48 89 5C 24 18    48 89 74 24 20    57    48 83 EC 60    48 8B 72 08    48 8B D9    0F B6 4E 04    \
          85 C9    74 ??    83 E9 01    74 ??    83 E9 03    74 ??";
     const UPDATE_HOLDER_SIG: &str = "48 8B 02    48 85 C0    74 15    83 7A 08 00    7E 0F    48 81 C1 A0 40 00 00    48 8B D0    E9";
+    const CASTER_MASK_SIG: &str = "84 C0    B9 00 00 00 40    0F 44 ??";
     fn sig(tag: &'static str, signature: &'static str) -> SignatureHook {
         SignatureHook { tag, signature, offset: 0 }
     }
@@ -956,6 +957,10 @@ pub fn capture_scene(module: &ModuleInfo) {
                 unsafe { record_group(ctx) };
             }
         });
+    }
+    // Without it every mesh stops the sun's rays on every map.
+    if let Some(mask) = find(module, &sig("rt (caster mask)", CASTER_MASK_SIG)) {
+        hook_at(module, "rt (caster mask)", mask, capture::begin_casters);
     }
     // Without the palette hook, static meshes still trace and skinned draws find no palette.
     skin::hook(module);

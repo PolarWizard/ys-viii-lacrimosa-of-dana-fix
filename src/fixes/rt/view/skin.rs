@@ -114,7 +114,7 @@ use windows::Win32::Graphics::Direct3D11::D3D11_BUFFER_DESC;
 use super::super::gpu::{Buffer, Plain, Res, bytes, bytes_of, compute_pipeline, err};
 use super::capture::{Draw, MeshKey};
 use super::math::multiply;
-use super::tracer::{SKINNED_INDEX, SKINNED_MASK, vulkan_buffer};
+use super::tracer::{SKINNED_INDEX, SKINNED_MASK, SUN_SHIFT, vulkan_buffer};
 use super::tracing;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, lock, log};
 
@@ -730,12 +730,12 @@ impl Skins {
 
 /// The top-level instance of a skinned bottom level at `address`: already
 /// in view space, so placed as it is, with the skinned instances' custom
-/// index and mask bit; two-sided, as some skinned meshes, such as cloth,
+/// index and mask bits; two-sided, as some skinned meshes, such as cloth,
 /// show both faces.
 pub(super) fn instance(address: vk::DeviceAddress) -> vk::AccelerationStructureInstanceKHR {
     vk::AccelerationStructureInstanceKHR {
         transform: vk::TransformMatrixKHR { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] },
-        instance_custom_index_and_mask: vk::Packed24_8::new(SKINNED_INDEX, SKINNED_MASK),
+        instance_custom_index_and_mask: vk::Packed24_8::new(SKINNED_INDEX, SKINNED_MASK | SKINNED_MASK << SUN_SHIFT),
         instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8),
         acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: address },
     }

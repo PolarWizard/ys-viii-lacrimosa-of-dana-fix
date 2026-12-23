@@ -752,7 +752,7 @@ float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from,
     vec3 start = from + aside + n * max(-dot(aside, n), 0.0);
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        records != uvec2(0u) ? STATIC_INSTANCES | LEAF_INSTANCES : STATIC_INSTANCES, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
+        (records != uvec2(0u) ? STATIC_INSTANCES | LEAF_INSTANCES : STATIC_INSTANCES) << SUN_SHIFT, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
     while (rayQueryProceedEXT(q)) {}
     uint group;
     float unused;
@@ -763,7 +763,7 @@ float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from,
     }
     if (records != uvec2(0u) && tOcc > margin) {
         rayQueryEXT pushed;
-        rayQueryInitializeEXT(pushed, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, LEAF_INSTANCES,
+        rayQueryInitializeEXT(pushed, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, LEAF_INSTANCES << SUN_SHIFT,
             start, max(tOcc - margin - MAP_PUSH, 0.0), toward, tOcc - margin);
         while (rayQueryProceedEXT(pushed)) {}
         if (rayQueryGetIntersectionTypeEXT(pushed, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -1013,7 +1013,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             bool skip = turned && !character && (!leaf || plain);
             uint mine = skip || (leaf && plain) ? seen & ~LEAF : NONE;
             float tMin = skip ? tune.w : 0.0;
-            uint scenery = (groups() != uvec2(0u) ? STATIC_INSTANCES : SOLID_INSTANCES) | LEAF_INSTANCES;
+            uint scenery = ((groups() != uvec2(0u) ? STATIC_INSTANCES : SOLID_INSTANCES) | LEAF_INSTANCES) << (sun ? SUN_SHIFT : 0u);
             if (length_ > (skip ? 2.0 : 1.0) * tune.w) {
                 shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, scenery, body, mine, leaf && !plain ? d.pixels.w : 0.0, sun, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
                 uint group;

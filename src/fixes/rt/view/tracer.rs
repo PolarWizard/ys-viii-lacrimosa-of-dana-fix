@@ -23,7 +23,7 @@ use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 use super::super::gpu::{self, Buffer, Plain, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent};
-use super::capture::{Draw, GROUPS, Instance, MeshKey};
+use super::capture::{CASTERS, Draw, GROUPS, Instance, MeshKey};
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, reprojection, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
@@ -82,6 +82,8 @@ const MAX_GROUPED: usize = 4096;
 const STATIC_MASK: u8 = 0x01;
 pub(super) const SKINNED_MASK: u8 = 0x02;
 const LEAF_MASK: u8 = 0x04;
+/// How far left an instance's bit is repeated while it stops the sun's rays.
+pub(super) const SUN_SHIFT: u8 = 3;
 /// The custom index bit of the skinned meshes' instance, by which the
 /// occlusion tells its hits; static meshes' indices stay far below it.
 pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
@@ -207,6 +209,7 @@ const _: () = {
     assert!(glsl_uint(common, "layout(offset = ") as usize == offset_of!(Params, records));
     assert!(glsl_uint(common, "STATIC_INSTANCES = ") == STATIC_MASK as u32 && glsl_uint(common, "SKINNED_INSTANCES = ") == SKINNED_MASK as u32);
     assert!(glsl_uint(common, "LEAF_INSTANCES = ") == LEAF_MASK as u32 && glsl_uint(common, "SKINNED_INDEX = ") == SKINNED_INDEX);
+    assert!(glsl_uint(common, "SUN_SHIFT = ") == SUN_SHIFT as u32);
 };
 
 /// A mesh seen for the first time this frame, on its way into the cache.
@@ -1338,6 +1341,7 @@ impl Tracer {
         let wide_view = camera.view.map(|v| v.map(f64::from)).unwrap_or_default();
         let mut records: Vec<LeafRecord> = Vec::new();
         let leaves = leaves_traced();
+        let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
         for (draw, last, _) in self.kept.values() {
@@ -1370,6 +1374,9 @@ impl Tracer {
                 }
                 kept += 1;
             }
+            // The shadow map takes the group objects whatever the caster mask.
+            let casts = draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
+            let mask = if casts { mask | mask << SUN_SHIFT } else { mask };
             // A group object's instances share its leaf record.
             let single = [std::array::from_fn(|i| draw.matrices[i])];
             for world in draw.group.as_deref().unwrap_or(&single) {

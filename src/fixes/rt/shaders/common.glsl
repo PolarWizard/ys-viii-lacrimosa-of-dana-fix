@@ -8,6 +8,8 @@ const uint STATIC_INSTANCES = 0x01u;
 const uint SKINNED_INSTANCES = 0x02u;
 const uint LEAF_INSTANCES = 0x04u;
 const uint SOLID_INSTANCES = STATIC_INSTANCES | SKINNED_INSTANCES;
+// How far left an instance's bit is repeated while it stops the sun's rays.
+const uint SUN_SHIFT = 3u;
 // The custom index bit of the skinned meshes' instance.
 const uint SKINNED_INDEX = 0x800000u;
 

@@ -2,7 +2,7 @@
 //! records them, the draws as it replays them and the group objects'
 //! instance records, sorted by vertex shader into what the scene holds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(feature = "autotest")]
 use std::sync::atomic::AtomicU32;
@@ -75,6 +75,42 @@ static EMPTIED: AtomicBool = AtomicBool::new(false);
 /// The instance records the game last wrote into each instance stream's
 /// vertex buffer since the last camera cut, by the buffer.
 pub(super) static GROUPS: LazyLock<Mutex<HashMap<usize, Vec<u8>>>> = LazyLock::new(Default::default);
+
+/// The meshes the shadow pass draws of a map it takes only the authored
+/// casters of, which alone stop the sun's rays there; None where it takes
+/// every map node, and every mesh stops them.
+///
+/// # How it was found
+///
+/// The shadow pass draws the map through `Map_DrawModels` (0x140284830),
+/// which passes `Node_Draw` (0x14037d060) a mask of the node flags at +0x148
+/// to draw by: all ones where `PcSettings_IsShadowCasters2OnUnlistedMap`
+/// (0x1401b4b60) says so, else 0x40000000, the authored casts-shadow bit:
+///
+/// ```text
+/// 1402848ba  CALL  0x1401b4b60
+/// 1402848bf  TEST  AL,AL                   <- hook
+/// 1402848c1  MOV   ECX,0x40000000
+/// 1402848c6  CMOVZ EBX,ECX                 ; EBX was -1
+/// ```
+///
+/// The function is false with Shadow Casters under 2, and on the maps of a
+/// list it holds, whose roofs and cliffs would shade what the map shows
+/// sunlit.
+///
+/// # Why it works
+///
+/// Only the shadow pass takes that branch, and its draws are recorded after
+/// it and replayed before the scene is built, so the set is whole by then.
+/// The pass culls nothing, so it holds the casters out of view too, and by
+/// its mesh a caster is known at every placement it is kept at.
+pub(super) static CASTERS: Mutex<Option<HashSet<MeshKey>>> = Mutex::new(None);
+
+/// Empties [`CASTERS`] for the frame's shadow pass, by the game's answer in
+/// AL to whether every map node casts.
+pub(super) fn begin_casters(ctx: &mut Context) {
+    *lock(&CASTERS) = (ctx.rax as u8 == 0 && super::point::on()).then(HashSet::new);
+}
 
 /// A model draw, holding its buffers so the game cannot free them before the
 /// view reads them.
@@ -239,7 +275,7 @@ fn check_mapped_read(streamed: &Matrices, at: usize) {
 /// the scene skips, a skinned model, one that draws water, a static model of
 /// the [`LEAFY_FAMILIES`], the two grass shaders the scene takes: `45_vv`
 /// and `45r_vv`, which casts no shadow when a group object draws with it,
-/// and the shadow pass's skinned ones, `shdb_vv` and `shdbu_vv`.
+/// the shadow pass's skinned ones, `shdb_vv` and `shdbu_vv`, and its others.
 const STATIC: u8 = 1;
 const SKIPPED: u8 = 2;
 const SKINNED: u8 = 3;
@@ -248,6 +284,7 @@ const LEAFY: u8 = 5;
 const FOLIAGE: u8 = 6;
 const FOLIAGE_UNLIT: u8 = 7;
 const CASTER: u8 = 8;
+const STATIC_CASTER: u8 = 9;
 
 /// The kind of the bound vertex shader. Logs each shader the first time it is
 /// seen.
@@ -263,6 +300,8 @@ unsafe fn shader_kind(r: usize) -> u8 {
     let variant = &name[digits.len()..];
     let kind = if name.starts_with(b"shdb") {
         CASTER
+    } else if name.starts_with(b"shd") {
+        STATIC_CASTER
     } else if digits == FOLIAGE_FAMILY {
         if variant.starts_with(b"_") {
             FOLIAGE
@@ -292,6 +331,7 @@ unsafe fn shader_kind(r: usize) -> u8 {
         FOLIAGE => "traced as leaves, group objects too",
         FOLIAGE_UNLIT => "traced as leaves",
         CASTER => "skinned, as the shadow pass draws it",
+        STATIC_CASTER => "static, as the shadow pass draws it",
         _ => "skipped",
     };
     log(&format!("rt: vertex shader {} {label}", String::from_utf8_lossy(&name[..end])));
@@ -387,6 +427,12 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         if kind == CASTER {
             if super::point::on() {
                 caster(r, vb, ib, indices, stride);
+            }
+            return;
+        }
+        if kind == STATIC_CASTER {
+            if let Some(casters) = lock(&CASTERS).as_mut() {
+                casters.insert((vb, ib, indices));
             }
             return;
         }
