@@ -216,6 +216,7 @@ fn main(this_module: HMODULE) {
         report("cutscenes (fall fade)", fixes::cutscenes::stretch_fall_fade(&module, w, h, region));
         report("cutscenes (fast-forward band)", fixes::cutscenes::stretch_fast_forward_band(&module, w, h, region));
         report("cutscenes (script fades)", fixes::cutscenes::stretch_script_fades(&module, w, h, region));
+        report("cutscenes (effect tints)", fixes::cutscenes::stretch_effect_tints(&module, w, h, region));
         report("loading (full screen)", fixes::loading::widen_loading_screen(&module, w, h));
     });
 

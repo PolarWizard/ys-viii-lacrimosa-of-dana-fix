@@ -4,11 +4,12 @@
 //! right after it.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use grapnel::Context;
 
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, read, rip_target};
+use crate::utils::{ModuleInfo, SignatureHook, detour_at, find, hook_at, read, rip_target};
 
 /// The renderer of the game manager (GameMain) a cutscene draw runs on:
 /// GameMain+0x1e00 is the game object, whose +0x28 is the renderer.
@@ -466,4 +467,81 @@ pub fn stretch_script_fades(module: &ModuleInfo, w: i32, h: i32, region: (i32, i
     };
     let _ = PORTRAIT_QUAD.set(unsafe { std::mem::transmute::<usize, PortraitQuadFn>(original) });
     true
+}
+
+/// Stretches the flat tints of the effect system across the whole screen: the
+/// one behind an EX skill cut-in, and the blue flash as a monster of the
+/// `mp6301` to `mp6304` scenes appears.
+///
+/// # How it was found
+///
+/// The 2D pass draws effect layer 4 with `libEfxDraw_DrawLayer` (0x1403d53b0)
+/// in the fit rect. A definition with bit 3 of its flags (+0x24) set is in
+/// screen space: its sprite, in effect units, is drawn with identity matrices
+/// on a 480x270 canvas centred on 0. Such sprites (types 1 and 3) come through
+/// one argument block, which ends in the call other sprites share. RBX is the
+/// effect manager, whose +0x700 is the renderer, R15 the definition, and
+/// R14+0x18 the instance:
+///
+/// ```text
+/// MOV   RAX,[RBX+0x700]        <- hook: full-screen viewport for a tint (0x1403d8bef)
+/// LEA   R8,[RBX+0x850]         ; identity view
+/// LEA   R9,[RBX+0x890]         ; identity projection
+/// ...
+/// JMP   <shared call>
+/// ...
+/// CALL  FUN_1400066b0          ; the sprite
+/// NOP                          <- hook: fit-rect viewport after a tint (0x1403d8ebe)
+/// LEA   RCX,[RSP+0x70]
+/// ```
+///
+/// Twelve definitions in the game's `efx` files have the layer, the screen bit
+/// alone, position 0 and a size of at least 480x270, all in one colour on the
+/// `white` texture. Nine are the cut-in tints x991 (`efx_c001` to `c005`,
+/// `c007`, `c008`, `c0e0`, `c0e1`; 484x272), children of the groups x990 that
+/// the EX skills in the `chr/pc/c00*.mtd` motion scripts spawn. One is the
+/// additive flash 105537 of `efx_sys` (2000x2000), under 105530, which those
+/// scenes' scripts start. Two, 82999 and 83049 of `efx_intc` (480x272), have
+/// no parent, and no script or code spawns them. `Efx_SpawnInstance`
+/// (0x1403cd6c0) gives them an identity base matrix (origin mode 0), so the
+/// position stays 0.
+///
+/// # Why it works
+///
+/// See [`commands::full_screen_between`]; a flat colour shows no stretch. The
+/// portraits and streaks of a cut-in are off centre or smaller, and the
+/// hologram of `efx_ev09`, which is patterned, has other flags: they keep the
+/// fit rect. The end hook is shared with every other sprite, in the 3D pass
+/// too, so it acts only after a tint.
+pub fn stretch_effect_tints(module: &ModuleInfo, w: i32, h: i32, region: (i32, i32, i32, i32)) -> bool {
+    const SPRITE_SIG: &str = "48 8B 83 00 07 00 00    4C 8D 83 50 08 00 00    4C 8D 8B 90 08 00 00    8B 40 1C    89 44 24 58";
+    const SPRITE_END_SIG: &str = "90    48 8D 4C 24 70    E8 ?? ?? ?? ??    F3 0F 10 35 ?? ?? ?? ??    F3 44 0F 10 05";
+    static OPEN: AtomicBool = AtomicBool::new(false);
+
+    let begin = SignatureHook { tag: "cutscenes (effect tints)", signature: SPRITE_SIG, offset: 0 };
+    let end = SignatureHook { tag: "cutscenes (effect tints)", signature: SPRITE_END_SIG, offset: 0 };
+    let (Some(before), Some(after)) = (find(module, &begin), find(module, &end)) else {
+        return false;
+    };
+    let renderer = |ctx: &Context| unsafe { read::<usize>(ctx.rbx as usize + 0x700) };
+    let is_tint = |ctx: &Context| unsafe {
+        let definition = ctx.r15 as usize;
+        let instance = read::<usize>(ctx.r14 as usize + 0x18);
+        read::<u8>(definition + 0x9) == 4
+            && read::<u32>(definition + 0x24) == 8
+            && read::<[f32; 2]>(instance + 0x1a0) == [0.0; 2]
+            && read::<f32>(instance + 0x110) >= 480.0
+            && read::<f32>(instance + 0x114) >= 270.0
+    };
+    let (x, y, rw, rh) = region;
+    hook_at(module, end.tag, after, move |ctx| {
+        if OPEN.swap(false, Relaxed) {
+            commands::record_viewport(renderer(ctx), x, y, rw, rh);
+        }
+    }) && hook_at(module, begin.tag, before, move |ctx| {
+        if is_tint(ctx) {
+            OPEN.store(true, Relaxed);
+            commands::record_viewport(renderer(ctx), 0, 0, w, h);
+        }
+    })
 }
