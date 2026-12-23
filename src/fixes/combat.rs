@@ -109,12 +109,13 @@ fn cancel_curses(resists: &mut [i8; 7]) {
     }
 }
 
-/// Lets the Earth Orb stop the Savage Wristband's permanent poison, as it
-/// stops every other status ailment.
+/// Lets the Earth Orb stop the Savage Wristband's permanent poison and the
+/// Bravery Bracelet's blindness, as it stops every other status ailment.
 ///
 /// # How it was found
 ///
-/// The Savage Wristband's curse is a poison resist of -1. The roster record
+/// The Savage Wristband's curse is a poison resist of -1, the Bravery
+/// Bracelet's a blindness resist of -1. The roster record
 /// (`[actor+0x37b8]`) holds the equipment totals as signed bytes: one resist
 /// per ailment at +0x116..0x11b and the "all ailments" resist at +0x11c
 /// (the Earth Orb's 100). `FUN_1402217c0` (`Actor_UpdateAilments`) starts its
@@ -138,10 +139,10 @@ fn cancel_curses(resists: &mut [i8; 7]) {
 ///
 /// The hook runs before that read, every update, and sets every negative one
 /// of the six ailment bytes to 0 while +0x11c is 100 or more. The poison
-/// branch is then skipped and a hit adds 0 + 100, so the Orb blocks poison as
-/// it blocks the other ailments. The totals are rebuilt from the equipment,
-/// so a loaded save is covered at once and taking the Orb off brings the
-/// curse back at the next rebuild. The hook only changes bytes the game
+/// branch is then skipped and a hit adds 0 + 100, so the Orb blocks poison and
+/// blindness as it blocks the other ailments. The totals are rebuilt from the
+/// equipment, so a loaded save is covered at once and taking the Orb off brings
+/// the curse back at the next rebuild. The hook only changes bytes the game
 /// reads in the same function. Nothing here depends on the aspect ratio or
 /// the frame rate.
 pub fn orb_blocks_curses(module: &ModuleInfo) -> bool {
