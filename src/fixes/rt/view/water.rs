@@ -12,7 +12,7 @@ use std::time::Instant;
 use ash::vk;
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Resource, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -234,11 +234,11 @@ fn flat(mesh: &Mesh) -> bool {
     mesh.bounds.is_some_and(|b| b[5] - b[2] < FLAT)
 }
 
-/// Before the backdrop draws mesh `key` with vertex shader `name`, None for
-/// one of no static family: copies its depth when its sea is in it and this
-/// draw is the first of a run of veils, fog cards the sea shows through. A
-/// draw that writes no depth neither starts a run nor ends one.
-pub(super) unsafe fn before_backdrop_draw(name: Option<&[u8]>, key: &MeshKey) {
+/// Before the backdrop draws with vertex shader `name`, None for one of no
+/// static family: copies its depth when its sea is in it and this draw is the
+/// first of a run of veils, fog cards the sea shows through. A draw that
+/// writes no depth neither starts a run nor ends one.
+pub(super) unsafe fn before_backdrop_draw(name: Option<&[u8]>) {
     BACKDROP.with(|b| {
         let mut b = b.borrow_mut();
         let Some((context, _)) = &b.drawn else { return };
@@ -251,7 +251,14 @@ pub(super) unsafe fn before_backdrop_draw(name: Option<&[u8]>, key: &MeshKey) {
                 return;
             }
         }
-        let veil = name.is_some_and(|n| n.starts_with(b"40u") || n.starts_with(b"32u") && not_flat(key));
+        let two_sided = || {
+            unsafe { context.RSGetState() }.is_ok_and(|raster| {
+                let mut desc = D3D11_RASTERIZER_DESC::default();
+                unsafe { raster.GetDesc(&mut desc) };
+                desc.CullMode == D3D11_CULL_NONE
+            })
+        };
+        let veil = name.is_some_and(|n| n.starts_with(b"40u") || n.starts_with(b"32u") && two_sided());
         if veil && !b.veiled {
             b.copy(DEPTH);
         }
@@ -723,12 +730,17 @@ fn after_flush(ctx: &Context, first: bool) {
 /// stay dark between the mirrored water and the sky. `Node_Draw` draws the
 /// backdrop's nodes in the model's order, and the cards come last, after the
 /// land. So the depth is copied before a run of cards, and that copy stands
-/// when the backdrop ends with the run. What the main pass and the late passes
-/// drew over the sea without depth is in the scene colour but not in the
-/// backdrop's copy: at the mouth of the cave in `map/mp7411` the wall and the
-/// floor run on and fade into white light in surfaces that leave the depth
-/// buffer at the sky. The reflection fades out as the two colours part, else
-/// the mirrored sky replaces those surfaces. As the
+/// when the backdrop ends with the run. The seas, pools, rivers and falls
+/// `32ur_vv` also draws are no cards: `BG2_pool` comes before the land at dusk
+/// and night, and a copy before it would stand for nothing. The cards alone
+/// are drawn two-sided: on 17 maps each two-sided `32u` draw that
+/// writes depth had the alpha test 1/255 of a card's node, and each
+/// single-sided one the 15/255 of a node without the chunk `ALTT`.
+/// What the main pass and the late passes drew over the sea without depth is in
+/// the scene colour but not in the backdrop's copy: at the mouth of the cave in
+/// `map/mp7411` the wall and the floor run on and fade into white light in
+/// surfaces that leave the depth buffer at the sky. The reflection fades out as
+/// the two colours part, else the mirrored sky replaces those surfaces. As the
 /// mirrored ray depends only on the eye's ray and the sea's roughness on no
 /// distance, the far sea and the near water join with no seam. The pass
 /// unprojects the depth buffer with the traced frame's projection, which the
