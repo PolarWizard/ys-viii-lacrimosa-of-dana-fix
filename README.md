@@ -25,7 +25,7 @@
 - Characters receive the traced sun shadows too, from the scene and from each other, as they move in that frame
 - Campfires, torches and lamps cast shadows of the map, its foliage and the characters; the game gives them none
 - Water reflects the sea and the sky beyond a zone's own water
-- Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU the game draws its own
+- Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU that DXVK supports (Vulkan 1.4) the game draws its own; if the game does not start, delete `d3d11.dll` and `dxgi.dll`
 - The traced sun shadows, and the point-light shadows on characters, need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
 - The traced shadows' images take about 280 MiB of video memory at 3840x2160 and 470 MiB at 7680x2160, and up to about 470 and 850 MiB while a fire, torch or lamp is near; `point_light_shadows = false` keeps them at the lower figures
 

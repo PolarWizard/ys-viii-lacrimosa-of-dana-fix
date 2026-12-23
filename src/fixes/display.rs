@@ -74,7 +74,8 @@ unsafe extern "system" fn create_device(
 }
 
 /// Creates the device on the high-performance adapter when the caller names
-/// none, else, or if that fails, makes the call unchanged.
+/// none, else, or if that fails, makes the call unchanged. Logs a failure of
+/// that call: the game exits after it without a message.
 #[allow(clippy::too_many_arguments)]
 unsafe fn create_device_on_preferred(
     adapter: *mut c_void,
@@ -104,7 +105,15 @@ unsafe fn create_device_on_preferred(
             Err(why) => log_warn(&format!("display (GPU): {why}, using the default adapter")),
         }
     }
-    unsafe { original(adapter, driver_type, software, flags, levels, num_levels, sdk, device, level, context) }
+    let hr = unsafe { original(adapter, driver_type, software, flags, levels, num_levels, sdk, device, level, context) };
+    if hr.is_err() {
+        log_error(&format!(
+            "display (GPU): no D3D11 device ({:#010x}). DXVK needs a GPU and driver with Vulkan 1.4: \
+             delete d3d11.dll and dxgi.dll beside ys8.exe to run the game without it and without ray tracing",
+            hr.0 as u32
+        ));
+    }
+    hr
 }
 
 /// Creates the D3D11 device on the high-performance GPU, so a laptop with
@@ -147,7 +156,8 @@ unsafe fn create_device_on_preferred(
 /// the list comes from the integrated GPU that drives the panel. If there
 /// is no `IDXGIFactory6` (Windows 10 before 1803), adapter 0 is a software
 /// adapter, or creating the device on it fails, the hook makes the original
-/// call unchanged. The log names the adapter it used.
+/// call unchanged. The log names the adapter it used, and says so if no
+/// adapter gives a device, as with DXVK on a GPU without Vulkan 1.4.
 ///
 /// The same import hook is ray tracing's hook on device creation: before the
 /// call it runs `rt::before_device_creation`, which installs the Vulkan hooks
