@@ -829,7 +829,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
         #[cfg(feature = "autotest")]
         let started = std::time::Instant::now();
-        let (layer, modes) = if texture.is_some() && hits_shaded() { layer(r, context) } else { (None, 0) };
+        let (layer, modes) = if texture.is_some() && (leafy || hits_shaded()) { layer(r, context) } else { (None, 0) };
         #[cfg(feature = "autotest")]
         LAYER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         #[cfg(feature = "autotest")]

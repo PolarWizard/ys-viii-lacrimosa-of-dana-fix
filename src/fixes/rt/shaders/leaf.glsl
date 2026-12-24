@@ -34,7 +34,8 @@ struct Leaf {
     uint shade;
     // Bits 0 to 15 the exponent of the light's falloff across the surface,
     // times 256; bits 16 to 23 how the colour textures repeat, two bits
-    // per axis: 0 repeats, 1 mirrors, 2 clamps.
+    // per axis, the first's, which holds a leaf's alpha, lowest: 0 repeats,
+    // 1 mirrors, 2 clamps.
     uint bits;
     // What the draw adds to the vertices' second colour, or to their
     // texture coordinates where SCROLLS is set.
@@ -134,6 +135,13 @@ const float LEAF_SOLID = 0.9;
 // map, at most, along a ray toward the sun.
 const float MAP_PUSH = 0.2;
 
+// Where in a texture, 0 to 1, its coordinate x along an axis lies whose
+// mode is the low two bits of m, as a record's `bits` hold it.
+float within(float x, uint m) {
+    m &= 3u;
+    return m == 0u ? fract(x) : m == 1u ? 1.0 - abs(2.0 * fract(0.5 * x) - 1.0) : clamp(x, 0.0, 1.0);
+}
+
 // A leaf's alpha, its texture's times its vertex colour's, where a ray
 // crosses `triangle` of the instance with custom index `instance` at
 // barycentrics `b`; `records` is the device address of the scene's
@@ -151,10 +159,11 @@ float leafAlpha(uvec2 records, int instance, int triangle, vec2 b) {
         uv += weight[k] * uintBitsToFloat(uvec2(Words(leaf.vertices).w[at + 12u], Words(leaf.vertices).w[at + 13u]));
         alpha += weight[k] * float(Words(leaf.vertices).w[at + 10u] >> 24u);
     }
-    // The nearest point of the grid, the texture repeating; the clamp also
-    // holds a coordinate that is not a number inside the entry.
+    // The nearest point of the grid; the clamp also holds a coordinate that
+    // is not a number inside the entry.
     ivec2 size = ivec2(leaf.size & 0xffffu, leaf.size >> 16u);
-    ivec2 p = clamp(ivec2(fract(uv) * vec2(size)), ivec2(0), size - 1);
+    uv = vec2(within(uv.x, leaf.bits >> 16u), within(uv.y, leaf.bits >> 18u));
+    ivec2 p = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
     uint word = Words(leaf.alpha).w[p.y * ((size.x + 3) / 4) + p.x / 4];
     return alpha * float((word >> (8 * (p.x & 3))) & 0xffu) / (255.0 * 255.0);
 }
