@@ -1229,18 +1229,25 @@ impl Water {
             let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
             compute_pipeline(d, layout, spv, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "water pipeline")
         };
-        let plain = pipeline(WATER_SHADER, false, false)?;
-        // Only the developer keys and the test harness turn the shading on;
-        // any other build has no use for its pipeline and takes the plain one.
-        let shading = if cfg!(any(feature = "dev-keys", feature = "autotest")) { pipeline(WATER_SHADER, true, false)? } else { plain };
-        let pipelines = [
-            pipeline(SKY_SHADER, false, false)?,
-            pipeline(RECALL_SHADER, false, false)?,
-            plain,
-            shading,
-            pipeline(WATER_SHADER, false, true)?,
-            put_pipeline(d, layout)?,
-        ];
+        // A thread each: the game waits for the slowest instead of their sum.
+        let pipeline = &pipeline;
+        let (made, shading) = std::thread::scope(|s| {
+            let make = |spv, shades, finds| s.spawn(move || pipeline(spv, shades, finds));
+            let made = [
+                make(SKY_SHADER, false, false),
+                make(RECALL_SHADER, false, false),
+                make(WATER_SHADER, false, false),
+                make(WATER_SHADER, false, true),
+            ];
+            // Only the developer keys and the test harness turn the shading
+            // on; any other build has no use for its pipeline and takes the
+            // plain one.
+            let shading = cfg!(any(feature = "dev-keys", feature = "autotest")).then(|| make(WATER_SHADER, true, false));
+            (made.map(|thread| thread.join().unwrap()), shading.map(|thread| thread.join().unwrap()))
+        });
+        let [sky, seen, plain, finds] = made;
+        let plain = plain?;
+        let pipelines = [sky?, seen?, plain, shading.unwrap_or(Ok(plain))?, finds?, put_pipeline(d, layout)?];
 
         let pool = unsafe {
             d.create_command_pool(
