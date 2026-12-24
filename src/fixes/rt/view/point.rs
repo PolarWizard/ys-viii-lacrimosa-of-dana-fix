@@ -635,10 +635,16 @@ pub(super) fn sun_mask(presents: u32, camera: &[u32; 32], target: (u32, u32)) ->
 /// value.
 pub(super) type SunInputs = (ID3D11Texture2D, [f32; 16], f32);
 
-/// The sun's shadow map the last main pass's receivers read; None with the
-/// casters off, or the sun not traced.
-pub(super) fn sun_map() -> Option<ID3D11Texture2D> {
-    WINDOW.with(|w| w.borrow().last.as_ref().map(|(map, ..)| map.clone()))
+/// The sun's shadow map the main pass's receivers read, and the shadow
+/// matrix it is read by, as the frame's mask took them: in the frame whose
+/// HBAO+ command runs, which [`after_main_pass`] has noted. None where that
+/// main pass traced no mask, with the casters off, or the sun not traced.
+pub(super) fn sun_map() -> Option<(ID3D11Texture2D, [f32; 16])> {
+    WINDOW.with(|w| {
+        let w = w.borrow();
+        let (map, shadow, _) = w.sun_inputs.as_ref().filter(|_| sun() && w.camera.is_some_and(|c| Some(c.0) == w.opened))?;
+        Some((map.clone(), *shadow))
+    })
 }
 
 /// Switches the mode and the sun shadows off, after an error: with either

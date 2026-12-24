@@ -650,7 +650,15 @@ fn floats<const N: usize>(bytes: &[u8], at: usize) -> Option<[f32; N]> {
 /// shaders of families 04 and 23, `lightvec` is at +0x120 and the height
 /// fog's `fogparam[2]`, `fogden[2]` and `fogcolor[2]` from +0x130; `04_vv`
 /// takes the dot product of the world-space normal and `lightvec` (`dp3
-/// r0.x, r3, cb0[18]`) for the falloff it hands the plain pixel shader.
+/// r0.x, r3, cb0[18]`) for the falloff it hands the plain pixel shader. After
+/// the height fog come the fog volumes: `numFogLight`, a float, at +0x190 and
+/// `foginfo[64]` from +0x1a0, 48 bytes each: `param`, `color` and `pos`.
+/// `23_vv` loops over them (`ftoi r1.w, cb0[25].x`), `param.y` the radius
+/// round `pos` in the world (`add r8.xyz, r0.xyzx, -cb0[r5.w + 28].xyzx`,
+/// `div_sat r6.w, r6.w, cb0[r5.w + 26].y`), `param.z` the exponent of the
+/// distance's share, `param.w` how the volume counts, and it blends the
+/// fog's colour to `color.rgb` by `color.w` (`mul r6.w, r6.w, cb0[r5.w +
+/// 27].w`).
 ///
 /// Every pixel shader of [`PS_FAMILIES`], `r` variants included, has
 /// `shadowcolor` at cb0 +0x20 and `lightColor` at +0x40, and reads only the
@@ -661,22 +669,28 @@ fn floats<const N: usize>(bytes: &[u8], at: usize) -> Option<[f32; N]> {
 /// squares. They have `rimcolor` at +0x60 and add `(lightColor + P -
 /// lightColor * P) * rimcolor.rgb * sat(1 - N.V) ^ rimcolor.w`, P the
 /// point lights' sum and V the direction to the eye, to the shaded colour
-/// (`23_p` instructions 89-94 and 261-266). The light count is the float at +0x1c and the lights follow from
-/// +0xa0 in the three-material shaders and +0x70 in the plain one, 32 bytes
-/// each. `Mesh_BuildDrawConstants` (0x1403040b0) writes all of them per
+/// (`23_p` instructions 89-94 and 261-266). They have `specColor` at +0x50
+/// and `param` at +0x80: in [`GLEAMING`] the sun's highlight is `lightColor *
+/// specColor.rgb` (`mul r3.xyz, cb0[4].xyzx, cb0[5].xyzx`) times `sat(N.H) ^
+/// specColor.w` (`mul r1.z, r1.z, cb0[5].w`) and the normal map's blue, and
+/// where `param.x` is under 1 the shade scales it toward that (`lt r2.w,
+/// cb0[8].x, l(1.0)`, `mad r1.x, r1.x, r3.x, l(1.0)`, r3.x `param.x - 1`).
+/// The light count is the float at +0x1c and the lights follow from +0xa0 in
+/// the three-material shaders and +0x70 in the plain one, 32 bytes each.
+/// `Mesh_BuildDrawConstants` (0x1403040b0) writes all of them per
 /// draw, `shadowcolor` and `lightColor` from the draw's material: one map
 /// holds several values of each.
 ///
 /// # Why it works
 ///
-/// With the surface's colour, these are all the constants of the game's
-/// formula for a lit map surface short of its normal map and specular
-/// terms: `C = lerp(A, A * shadowcolor, d)` with `A = texture * COLOR0 *
-/// uColor[0] * lightColor` and `d` the larger of the falloff and the
-/// shadow, plus the rim's light. The fog and the light's direction are the same on every draw of
-/// a frame, so one draw gives them: the first of the newest view, as the
-/// draws captured before the main pass's are the late passes of the frame
-/// before.
+/// With the surface's colour and its normal maps' blue, these are the
+/// constants of the game's formula for a lit map surface: `C = lerp(A, A *
+/// shadowcolor, d)` with `A = texture * COLOR0 * uColor[0] * lightColor` and
+/// `d` the larger of the falloff and the shadow, plus the rim's light and
+/// the sun's highlight, then the fog. The fog, its volumes and the light's
+/// direction are the same on every draw of a frame, so one draw gives them:
+/// the first of the newest view, as the draws captured before the main
+/// pass's are the late passes of the frame before.
 unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>, view: &[f32]) -> Result<Material, Unshaded> {
     let vertex = unsafe { traits(r, bound_shader(r)) }.ok_or(Unshaded::Vertex)?;
     let pixel = unsafe { traits(r, read::<i32>(r + 0x1ed8)) }.ok_or(Unshaded::Pixel)?;

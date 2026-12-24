@@ -1503,7 +1503,7 @@ impl Water {
         slot.views.push(depth_view);
         // For the hits' shading; without it the shader reads none, and the
         // depth stands in.
-        let map = tracer.sun_map.as_ref().filter(|_| shades_hits());
+        let map = tracer.sun_map.as_ref().filter(|_| shades_hits()).map(|(map, _)| map);
         slot.held.extend(map.cloned());
         let map = map.map(|map| unsafe { Surface::of(map) }).transpose()?;
         let map_view = map.as_ref().map(depth_view_of).transpose()?;

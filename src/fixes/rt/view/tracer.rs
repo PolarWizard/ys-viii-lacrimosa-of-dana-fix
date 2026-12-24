@@ -512,14 +512,16 @@ pub(super) struct Tracer {
     pub(super) records: Buffer,
     pub(super) recorded: Vec<Record>,
     pub(super) placed_meshes: Vec<u32>,
-    /// The shading block, in device memory, what it holds, and the camera
-    /// cuts seen when its fog was taken.
+    /// The shading block, in device memory, what it holds, the source it is
+    /// from, with the last fog a frame gave, and the camera cuts seen when
+    /// that source was taken.
     shading: Buffer,
     shaded: Option<Shading>,
-    /// The sun's shadow map the frame's receivers read, while the hits are
-    /// shaded.
-    pub(super) sun_map: Option<ID3D11Texture2D>,
+    source: Option<FrameSource>,
     fog_cuts: u32,
+    /// The sun's shadow map the frame's receivers read and its shadow
+    /// matrix, while the hits are shaded.
+    pub(super) sun_map: Option<(ID3D11Texture2D, [f32; 16])>,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
     /// after its wait for the last one: work submitted before that frame's
@@ -581,7 +583,8 @@ unsafe impl Plain for Params {}
 /// them all, `Shading` in `hit.glsl`: the game's light and fog, in the
 /// scene's view space, the colour table's device address, 0 for none, and
 /// the point lights and fog volumes. `lightvec` is the direction to the
-/// light, whose colour each record's tint holds for its own draw, then 1 once a frame gave one.
+/// light, whose colour each record's tint holds for its own draw, then 1
+/// once a frame gave one.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 struct Shading {
@@ -593,8 +596,8 @@ struct Shading {
     light_count: u32,
     has_fog: u32,
     lights: [[f32; 4]; 128],
-    /// The scene's space to the sun's shadow map's, and whether the passes
-    /// bind that map.
+    /// The scene's space to the sun's shadow map's, and whether it is set
+    /// for the frame's map.
     to_shadow: [f32; 16],
     has_map: u32,
     volume_count: u32,
@@ -606,23 +609,24 @@ struct Shading {
 unsafe impl Plain for Shading {}
 
 impl Shading {
-    /// Sets all but the colour table from the frame's `source`, moved into
-    /// the view space of `view`, the scene's. The fog stays as it was when
-    /// the source has none.
+    /// Sets all but the colour table from `source`, moved into the view
+    /// space of `view`, the scene's, and from the shadow matrix `map` of the
+    /// frame's shadow map, if it has one.
     ///
     /// The game's matrices are row-vector, so a point of the source's view
     /// space goes through that view's inverse and then `view`, and a point
     /// of the scene's has its world height in the third column of `view`'s
     /// inverse. The sun's direction is the one the point lights' pass
-    /// traces its sun along: the frame's shadow matrix's.
-    fn light(&mut self, source: &FrameSource, view: &[f32; 16]) {
+    /// traces its sun along: that shadow matrix's, else the one of the
+    /// frame's first receiver.
+    fn light(&mut self, source: &FrameSource, view: &[f32; 16], map: Option<&[f32; 16]>) {
         let scene = view.map(f64::from);
         let (Some(to_world), Some(from_source)) = (invert(&scene), invert(&source.view.map(f64::from))) else { return };
         let to_scene = multiply(&from_source, &scene);
         let moved = |p: &[f32], w: f64, m: &[f64; 16]| -> [f32; 3] {
             std::array::from_fn(|j| ((0..3).map(|i| f64::from(p[i]) * m[i * 4 + j]).sum::<f64>() + w * m[12 + j]) as f32)
         };
-        let sun = shadow::frame_shadow().and_then(|shadow| shadow::toward_sun(&shadow, view));
+        let sun = map.copied().or_else(shadow::frame_shadow).and_then(|shadow| shadow::toward_sun(&shadow, view));
         let lightvecs = [source.lightvec[0].map(|l| moved(&l, 0.0, &to_scene)), source.lightvec[1].map(|l| moved(&l, 0.0, &scene))];
         // A zero vector is no direction: normalized, it is not a number.
         let toward = [lightvecs[0], lightvecs[1], sun.map(|s| s.0)].into_iter().flatten().find(|v| v.iter().map(|x| x * x).sum::<f32>() > 0.0);
@@ -630,17 +634,18 @@ impl Shading {
         // Without a direction to the light the block is not filled.
         self.lightvec = [x, y, z, f32::from(toward.is_some())];
         self.sun = sun.map_or([0.0; 4], |(d, tangent)| [d[0], d[1], d[2], tangent]);
+        self.has_fog = u32::from(source.fog.is_some());
         if let Some(fog) = &source.fog {
             self.fog = std::array::from_fn(|i| std::array::from_fn(|j| fog[i * 4 + j]));
-            self.has_fog = 1;
             self.volume_count = source.volumes.len() as u32;
             for (at, v) in self.volumes.as_chunks_mut::<3>().0.iter_mut().zip(&source.volumes) {
                 let [x, y, z] = moved(&v[8..11], 1.0, &scene);
                 *at = [[v[0], v[1], v[2], v[3]], [v[4], v[5], v[6], v[7]], [x, y, z, 0.0]];
             }
         }
-        if let Some(shadow) = shadow::frame_shadow() {
-            self.to_shadow = multiply(&to_world, &wide(&shadow)).map(|x| x as f32);
+        if let Some(shadow) = map {
+            self.to_shadow = multiply(&to_world, &wide(shadow)).map(|x| x as f32);
+            self.has_map = 1;
         }
         self.height = [2, 6, 10, 14].map(|i| to_world[i] as f32);
         self.light_count = source.lights.len() as u32;
@@ -853,8 +858,9 @@ impl Tracer {
             recorded: Vec::new(),
             shading,
             shaded: None,
-            sun_map: None,
+            source: None,
             fog_cuts: 0,
+            sun_map: None,
             placed_meshes: Vec::new(),
             dead: Vec::new(),
             dead_untraced: false,
@@ -1231,8 +1237,8 @@ impl Tracer {
         let mapped = matches!(work, Pass::View | Pass::HitCheck { .. });
         #[cfg(not(feature = "autotest"))]
         let mapped = matches!(work, Pass::View);
-        let map = self.sun_map.as_ref().filter(|_| mapped).map(|map| unsafe { Surface::of(map) }).transpose()?;
-        self.held.extend(self.sun_map.clone());
+        let map = self.sun_map.as_ref().filter(|_| mapped).map(|(map, _)| unsafe { Surface::of(map) }).transpose()?;
+        self.held.extend(self.sun_map.iter().map(|(map, _)| map.clone()));
         let o = self.ensure_output(target, width, height)?;
         if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
             return Err("the traced image cannot be copied from".into());
@@ -1713,9 +1719,10 @@ impl Tracer {
         // level's barriers let the passes after it read these.
         let rerecord = *records != self.recorded;
         let table = self.cutouts.colour_table();
-        // Without a source, as in a frame with no map draw, the last one's
-        // light stays. A camera cut may be a new map's first frame, whose
-        // fog is not the last map's.
+        // Without a source, as in a frame with no map draw, the last one
+        // stays, as its fog does where the new one has none; both are placed
+        // in each frame's view. A camera cut may be a new map's first frame,
+        // whose fog is not the last map's.
         let mut shading = self.shaded.unwrap_or(Shading {
             lightvec: [0.0; 4],
             sun: [0.0; 4],
@@ -1732,16 +1739,23 @@ impl Tracer {
             volumes: [[0.0; 4]; 192],
         });
         shading.colours = [table as u32, (table >> 32) as u32];
-        shading.has_map = u32::from(self.sun_map.is_some());
+        shading.has_map = 0;
         #[cfg(feature = "autotest")]
         if capture::mats::ARMED.load(Relaxed) {
             capture::mats::FRAMES.fetch_add(1, Relaxed);
         }
-        if let (Some(source), Some(view)) = (capture::FRAME.take(), &camera.view) {
-            if std::mem::replace(&mut self.fog_cuts, self.cuts) != self.cuts {
-                shading.has_fog = 0;
+        if let (Some(mut source), Some(_)) = (capture::FRAME.take(), &camera.view) {
+            let cut = std::mem::replace(&mut self.fog_cuts, self.cuts) != self.cuts;
+            if source.fog.is_none()
+                && !cut
+                && let Some(last) = self.source.take()
+            {
+                (source.fog, source.volumes) = (last.fog, last.volumes);
             }
-            shading.light(&source, view);
+            self.source = Some(source);
+        }
+        if let (Some(source), Some(view)) = (self.source.as_ref().filter(|_| hits_shaded()), &camera.view) {
+            shading.light(source, view, self.sun_map.as_ref().map(|(_, shadow)| shadow));
         }
         let reshade = self.shaded != Some(shading);
         if !leaf_copies.is_empty() || rerecord || reshade {

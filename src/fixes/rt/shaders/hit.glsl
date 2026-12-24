@@ -175,21 +175,20 @@ struct Shaded {
 // colour and the draw's tint and light; darkened to the colour its shadows
 // keep by how far the surface turns from the light, or, on surfaces the
 // game's shadow map darkens, by that map or wholly where a ray to the sun
-// is blocked; with
-// the point lights' light on the texture's colour screened over the lit
-// colour and the shade lessened by their brightness; plus the rim light
-// of the three-material shaders, the sun's highlight and the vertices'
-// second colour; then the fog. Its alpha is the first texture's times the
-// vertices' and the tint's, which the game blends the surface over what is
-// behind it by; a leaf's is 1: the game draws a leaf whole where its alpha
-// passes the test, and the ray met it only where it is solid. The normal is
-// the vertices', placed by the matrix's own rows as the game places it, and
-// not turned to the side the ray met: a grass card's points up on both. The
-// normal maps do not bend it, and the point lights give no highlight. The
-// textures are
-// read over the ray's footprint, `across` wide at p in the scene's units
-// (0 reads them at a point), taken as wide in the second layer's
-// coordinates as in the first's.
+// is blocked; with the point lights' light on the texture's colour screened
+// over the lit colour and the shade lessened by their brightness; plus the
+// rim light of the three-material shaders, the sun's highlight and the
+// vertices' second colour; then the fog. Its alpha is the first texture's
+// times the vertices' and the tint's, which the game blends the surface
+// over what is behind it by; a leaf's is 1: the game draws a leaf whole
+// where its alpha passes the test, and the ray met it only where it is
+// solid. The normal is the vertices', placed by the matrix's own rows as
+// the game places it, and not turned to the side the ray met: a grass
+// card's points up on both. The normal maps do not bend it, and the point
+// lights give no highlight. The textures are read over the ray's
+// footprint, `across` wide at p in the scene's units (0 reads them at a
+// point), taken as wide in the second layer's coordinates as in the
+// first's.
 // HIT_SHADED stays clear for the characters, a record with no material, no
 // kept vertices or no colour in the table, and the back of a one-sided
 // surface: the game culls it, so what it shows there lies behind.
