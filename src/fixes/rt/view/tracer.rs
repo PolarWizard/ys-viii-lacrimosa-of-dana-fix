@@ -370,6 +370,24 @@ impl Surface {
         Lent { surface: self.this.as_raw() as usize, image: self.image, aspects: self.aspects(), layout: self.layout }
     }
 
+    /// The layout a pass of ours samples the image in, and the image as the
+    /// pass borrows it, if that takes a layout change. A layout of DXVK's
+    /// that shaders read is kept: moving the game's shadow map to GENERAL and
+    /// back takes an AMD integrated GPU 8 ms, which LIKELY unpacks the
+    /// compressed depth for it. An image left out of the borrowed ones is in
+    /// its layout all the same, as the settling of any other restores all of
+    /// DXVK's; the pass's own barriers, whose reach is the whole queue, order
+    /// its reads after the writes submitted before them and before the later
+    /// ones.
+    pub(super) fn sampled(&self) -> (vk::ImageLayout, Option<Lent>) {
+        use vk::ImageLayout as L;
+        if [L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, L::GENERAL].contains(&self.layout) {
+            (self.layout, None)
+        } else {
+            (L::GENERAL, Some(self.lent()))
+        }
+    }
+
     /// The image's aspects, for layout changes.
     pub(super) fn aspects(&self) -> vk::ImageAspectFlags {
         use vk::Format as F;

@@ -1508,13 +1508,7 @@ impl Water {
         let map = map.map(|map| unsafe { Surface::of(map) }).transpose()?;
         let map_view = map.as_ref().map(depth_view_of).transpose()?;
         slot.views.extend(map_view);
-        // The map is read in the layout DXVK keeps it in, where a shader can:
-        // a move to GENERAL and back takes an AMD integrated GPU 8 ms, which
-        // LIKELY unpacks the compressed depth for it. Only another layout has
-        // it lent as the other images are.
-        let map_layout = map.as_ref().map(|map| map.layout).filter(|kept| {
-            [vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, general].contains(kept)
-        });
+        let (map_layout, map_lent) = map.as_ref().map_or((general, None), Surface::sampled);
         // The backdrop's depth and colour, copied at its end; while no
         // backdrop sea is placed, or a copy cannot be read, the shader reads
         // neither, the bindings take the depth and the colour, and the near
@@ -1542,7 +1536,7 @@ impl Water {
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, source), image(vk::Sampler::null(), o.colour.view));
-        let map_info = image(tracer.sampler, map_view.unwrap_or(depth_view)).map(|info| info.image_layout(map_layout.unwrap_or(general)));
+        let map_info = image(tracer.sampler, map_view.unwrap_or(depth_view)).map(|info| info.image_layout(map_layout));
         let [far_depth, far_colour] = far.as_ref().map_or([depth_view, source], |(_, views)| *views).map(|view| image(tracer.sampler, view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         let recall = [vk::DescriptorBufferInfo { buffer: self.recall.buffer, offset: 0, range: vk::WHOLE_SIZE }];
@@ -1611,9 +1605,7 @@ impl Water {
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
         let mut lent = vec![o.colour.surface.lent(), dest.lent(), depth.lent()];
-        // The settling of these leaves the map in its kept layout too, and the
-        // barriers around the pass order its reads with the game's draws.
-        lent.extend(far.iter().flat_map(|(copies, _)| copies).chain(map.as_ref().filter(|_| map_layout.is_none())).map(Surface::lent));
+        lent.extend(far.iter().flat_map(|(copies, _)| copies).map(Surface::lent).chain(map_lent));
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))

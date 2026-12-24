@@ -1401,7 +1401,8 @@ impl Masker {
                 if let Some((old, _map)) = self.shadow_views[i].replace((view, texture.clone())) {
                     unsafe { self.device.destroy_image_view(old, None) };
                 }
-                Some((view, surface.lent()))
+                let (layout, lent) = surface.sampled();
+                Some((view, layout, lent))
             }
             None => None,
         };
@@ -1432,7 +1433,8 @@ impl Masker {
         let (image, traced, eyes, soft, share) = (info(mask.image.view), info(mask.traced.view), info(mask.eyes.view), info(mask.soft.view), info(mask.share.view));
         let parts = mask.parts.each_ref().map(|p| info(p.view));
         // Without the sun the map is not read: the share stands in.
-        let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map.map_or(mask.share.view, |m| m.0), image_layout: vk::ImageLayout::GENERAL }];
+        let (map_view, map_layout, map_lent) = map.unwrap_or((mask.share.view, vk::ImageLayout::GENERAL, None));
+        let sampled = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map_view, image_layout: map_layout }];
         let storage = |binding, image_info| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(image_info);
         let mut writes = vec![
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut structures),
@@ -1446,7 +1448,7 @@ impl Masker {
         ];
         writes.extend(PARTS.iter().zip(&parts).map(|(p, image_info)| storage(p.1, image_info)));
         let mut lent: Vec<_> = mask.images().map(|i| i.surface.lent()).collect();
-        lent.extend(map.map(|m| m.1));
+        lent.extend(map_lent);
         let (all, compute) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER);
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
