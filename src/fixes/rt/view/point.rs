@@ -356,6 +356,8 @@ const SLOT: u32 = 8;
 /// in 3MAT and cb0[7] in BASIC.
 const COUNT: usize = 0x1c;
 const LIST: usize = 0xa0;
+/// 3MAT's `rimcolor` in its pixel cb0: a colour and an exponent.
+const RIM: usize = 0x60;
 const BASIC_LIST: usize = 0x70;
 const MAX_LIGHTS: usize = 64;
 /// The bytes of a pixel shader cb0 copy the draws read: to the end of the
@@ -1667,6 +1669,11 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
             WINDOW.with(|w| w.borrow_mut().unheld += 1);
             return Ok(());
         }
+        // After the mask is traced: such a draw may be the frame's first.
+        if at == LIST && glows(ps) {
+            vanilla();
+            return Ok(());
+        }
         let bound = MASKER.with(|m| m.borrow().as_ref().and_then(|m| m.mask.as_ref().map(|mask| (mask.srvs[usize::from(foliage)].clone(), mask.fields[usize::from(foliage)].clone()))));
         let Some((srv, fields)) = bound else { return Ok(()) };
         let mut shader = None;
@@ -1688,6 +1695,36 @@ pub(super) unsafe fn before_draw(r: usize, payload: usize) -> Res<()> {
         });
         Ok(())
     }
+}
+
+/// Whether a 3MAT draw with pixel cb0 `ps` is the glowing globe of a lamp,
+/// which is left the game's light: by its `rimcolor`, a colour over 0.5 with
+/// an exponent under 0.2.
+///
+/// # How it was found
+///
+/// In the Sanctuary Crypt of Dana's era (mp6519m) a lamp's globe, 3.5 m wide
+/// in its cage, showed the cage's bars in the light of a lamp 10 m away. The
+/// 3MAT shaders add `(L + P - L * P) * rimcolor.rgb * sat(1 - N.V) ^
+/// rimcolor.w` to a surface, L the sun's colour and P the point lights' sum
+/// (`23_p` 89-94), and `Mesh_BuildDrawConstants` (0x1403040b0) copies the
+/// material's second constant to `rimcolor` at cb0 +0x60, with no colour
+/// where the material turns the rim off. The globe's is (0.545, 1, 0.727)
+/// with exponent 0.1. Of the 28,596 3MAT materials in the game's models, 57
+/// pass this test, all with that value, on the lamps of 16 of the crypt's
+/// maps: globes 0.7 to 3.5 m wide and tubes of 2.5 m. The nearest others are
+/// the cloth of burning torch heads, (1, 0.45, 0.132) with 0.3, and crystals
+/// of (0.234, 0.234, 0.909) with 0.5; no other colour under 0.2 is over 0.24.
+///
+/// # Why it works
+///
+/// With an exponent that low nearly the whole globe adds P as its glow, not
+/// only its edge, so the mask's shadows would lie on the glow itself. The
+/// cage and the lamp's foot are other materials, and the globe stays in the
+/// traced scene, so what they receive and all of them cast is unchanged.
+fn glows(ps: &[u8]) -> bool {
+    let [r, g, b, exponent] = std::array::from_fn(|i| f32::from_le_bytes(ps[RIM + i * 4..RIM + i * 4 + 4].try_into().unwrap()));
+    exponent < 0.2 && r.max(g).max(b) > 0.5
 }
 
 /// Puts back what [`before_draw`] swapped.
