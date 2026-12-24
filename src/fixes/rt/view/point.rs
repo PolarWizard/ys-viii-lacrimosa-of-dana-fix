@@ -1088,11 +1088,9 @@ impl Masker {
             let code = if device.vendor_id == NVIDIA { ALL_STAGES } else { STAGES[stage] };
             compute_pipeline(d, layout, code, Some(&vk::SpecializationInfo::default().map_entries(&entries).data(&data)), "point pipeline")
         };
-        // A creation that takes seconds is a compile, and the NVIDIA driver
-        // runs the trace and the refinement it has just compiled on a slower
-        // first version for the whole run. One that takes milliseconds is a
-        // load from its cache, which holds either version: only the stages'
-        // times tell which.
+        // A creation that takes seconds is a compile, one that takes
+        // milliseconds a load from the driver's cache. Neither tells how fast
+        // the pipelines run: see [`ALL_STAGES`].
         let started = Instant::now();
         // A thread each: the game waits for the slowest instead of their sum.
         let pipeline = &pipeline;

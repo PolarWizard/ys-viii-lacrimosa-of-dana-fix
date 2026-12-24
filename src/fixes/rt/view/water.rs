@@ -1186,10 +1186,10 @@ impl Water {
             Buffer::new(d, &t.memory, 24, vk::BufferUsageFlags::TRANSFER_DST, true)?,
         ];
 
-        // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the colour
-        // copied, 4 the colour written, 5 the sky average, the counts and how
-        // open the sea is, 6 the recall, 7 the backdrop's depth, 8 its colour,
-        // 9 the tiles.
+        // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the
+        // scene's colour, 4 the reflections' colour written, 5 the sky
+        // average, the counts and how open the sea is, 6 the recall, 7 the
+        // backdrop's depth, 8 its colour, 9 the tiles.
         use vk::DescriptorType as T;
         let stage = STAGES;
         let types = [
