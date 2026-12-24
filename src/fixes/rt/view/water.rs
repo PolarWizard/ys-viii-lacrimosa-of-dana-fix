@@ -23,7 +23,7 @@ use super::super::{INTEROP, Interop};
 use super::capture::{Draw, MeshKey};
 use super::math::{invert, multiply};
 use super::tracer::{Mesh, Surface, Tracer};
-use super::{TRACER, VIEW};
+use super::{HBAO_RAN, TRACER, VIEW};
 use crate::fixes::commands;
 use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
 
@@ -740,11 +740,13 @@ fn after_flush(ctx: &Context, first: bool) {
 /// the scene colour but not in the backdrop's copy: at the mouth of the cave in
 /// `map/mp7411` the wall and the floor run on and fade into white light in
 /// surfaces that leave the depth buffer at the sky. The reflection fades out as
-/// the two colours part, else the mirrored sky replaces those surfaces. As the
-/// mirrored ray depends only on the eye's ray and the sea's roughness on no
-/// distance, the far sea and the near water join with no seam. The pass
-/// unprojects the depth buffer with the traced frame's projection, which the
-/// main pass's draws share.
+/// the two colours part, else the mirrored sky replaces those surfaces. The
+/// game's HBAO+, which runs between the two, darkens even the sky, so after it
+/// the copy counts as darkened alike, by up to a fifth. As the mirrored ray
+/// depends only on the eye's ray and the sea's roughness on no distance, the
+/// far sea and the near water join with no seam. The pass unprojects the depth
+/// buffer with the traced frame's projection, which the main pass's draws
+/// share.
 ///
 /// A flat mirror's Fresnel is 1 at the horizon, where it shows the sky just
 /// above it, so a flat sea has no horizon and shows none of its waves: at
@@ -1027,7 +1029,7 @@ unsafe impl gpu::Plain for Params {}
 #[cfg(feature = "autotest")]
 pub static TEST_NO_LEAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// For the test harness, whether a pass leaves its hits unshaded while
-/// [`SHADE_HITS`] is on, and bits 1 and up of the shader's `show`.
+/// [`SHADE_HITS`] is on, and bits 1 to 3 of the shader's `show`.
 #[cfg(feature = "autotest")]
 pub static TEST_NO_SHADE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
@@ -1515,9 +1517,9 @@ impl Water {
         let records = if TEST_NO_LEAVES.load(Relaxed) { 0 } else { records };
         #[cfg(feature = "autotest")]
         let shading = if TEST_NO_SHADE.load(Relaxed) { 0 } else { shading };
-        let show = u32::from(VIEW.on());
+        let show = u32::from(VIEW.on()) | u32::from(HBAO_RAN.load(Relaxed)) << 4;
         #[cfg(feature = "autotest")]
-        let show = show | TEST_SHOW.load(Relaxed) << 1;
+        let show = show | (TEST_SHOW.load(Relaxed) & 7) << 1;
         let shading = if shades_hits() { shading } else { 0 };
         let params = Params {
             projection,

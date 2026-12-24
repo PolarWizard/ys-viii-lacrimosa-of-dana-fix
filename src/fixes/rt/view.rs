@@ -195,6 +195,9 @@ pub(super) fn switch_on(shadows: bool, reflections: bool, points: bool) {
 /// (the game's default) until then.
 static AO_OPTION: AtomicU32 = AtomicU32::new(2);
 
+/// Whether the game's HBAO+ darkened this frame's scene.
+static HBAO_RAN: AtomicBool = AtomicBool::new(false);
+
 /// A stand-in for the PC settings at `Post_HbaoPlus`'s check of the Ambient
 /// Occlusion option (+0x4c), which is HBAO+ in it. The check reads nothing
 /// else.
@@ -433,7 +436,14 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     #[cfg(feature = "autotest")]
     LAST_MAX_DEPTH.store(unsafe { read::<u32>(payload + 0x9c) }, Relaxed);
     let occluded = !(unsafe { read::<f32>(payload + 0x98) } <= 0.0);
-    let pass = move || if AO_OPTION.load(Relaxed) == 2 && occluded { pass() } else { 0 };
+    HBAO_RAN.store(false, Relaxed);
+    let pass = move || {
+        if AO_OPTION.load(Relaxed) != 2 || !occluded {
+            return 0;
+        }
+        HBAO_RAN.store(true, Relaxed);
+        pass()
+    };
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     let frame = FRAMES.fetch_add(1, Relaxed);
     skin::next_frame();
