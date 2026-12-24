@@ -613,8 +613,8 @@ fn after_flush(ctx: &Context, first: bool) {
 /// round the party; else, or where the camera never looked, the pixel keeps
 /// the water's own colour. Toward the screen's edges the screen's colour gives
 /// way to the grid's, and the weight fades at the depth tolerance, so the
-/// regions have no hard borders. A camera cut, a map change being one, empties
-/// the grid, as it then holds another place.
+/// regions have no hard borders. A jump of the camera or a map change empties
+/// the grid, as it then holds another place; a pause, such as a menu, keeps it.
 ///
 /// While [`SHADE_HITS`] is on, the share of a hit's colour the screen leaves
 /// takes the surface's own, so what the camera never saw is mirrored too,
@@ -693,7 +693,7 @@ fn after_flush(ctx: &Context, first: bool) {
 /// camera moves 10 to 20 m from where it saw them, as that scenery is not
 /// infinitely far; toward the screen's edges the screen gives way to them.
 /// Where neither holds sky, it takes a running average of the sky pixels in
-/// the top of the frame, which a camera cut empties with the grid. Where that
+/// the top of the frame, which a camera cut or a pause empties. Where that
 /// holds none either, in a cave or a room, the pixel keeps the water's own
 /// colour.
 ///
@@ -1150,11 +1150,11 @@ struct Water {
     /// what is off screen: per cell of [`RECALL`], 16 bytes of colour and
     /// world position, written and read by the GPU only.
     recall: Buffer,
-    /// The tracer's count of camera cuts when the recall and the sky average
-    /// were last emptied: past a cut they hold another place.
-    recall_cuts: Option<u32>,
-    /// The tracer's count of places when the sea's openness and level were
-    /// last forgotten: a pause keeps them.
+    /// The tracer's count of camera cuts, a pause among them, when the sky
+    /// average was last emptied.
+    sky_cuts: Option<u32>,
+    /// The tracer's count of places when the recall and the sea's openness
+    /// and level were last forgotten: a pause keeps them.
     place: Option<u32>,
     /// The world height of the backdrop's sea last placed in this place,
     /// `f32::MAX` before: a frame's second pass places none.
@@ -1275,7 +1275,7 @@ impl Water {
             held: Vec::new(),
             stamps: stamps[i],
         });
-        Ok(Water { layout, pipelines, slots, next: 0, tlas, built: (Vec::new(), 0), tiles: None, stats, recall, recall_cuts: None, place: None, sea_level: f32::MAX, opened: None, logged: false })
+        Ok(Water { layout, pipelines, slots, next: 0, tlas, built: (Vec::new(), 0), tiles: None, stats, recall, sky_cuts: None, place: None, sea_level: f32::MAX, opened: None, logged: false })
     }
 
     /// Frees the buffers, the water scene and the slots' views; the GPU must
@@ -1349,10 +1349,11 @@ impl Water {
             let bounds = tracer.meshes.get(&draw.key())?.bounds?;
             views_close(&draw.matrices[16..32], &view).then(|| world_box(&bounds, &std::array::from_fn(|i| f64::from(draw.matrices[i]))))
         };
-        // Past a camera cut the recall and the sky average are forgotten, as a
-        // cave is not under the sky of the map before it; the sea's level and
-        // how open it is, only in another place.
-        let forget = self.recall_cuts != Some(tracer.cuts);
+        // Past a camera cut the sky average is forgotten, as a cave is not
+        // under the sky of the map before it. A pause counts as a cut but
+        // moves nothing, so the recall, which nothing off screen fills again,
+        // the sea's level and how open it is go only in another place.
+        let forget = self.sky_cuts != Some(tracer.cuts);
         let elsewhere = self.place != Some(tracer.places);
         if elsewhere {
             (self.sea_level, self.opened) = (f32::MAX, None);
@@ -1480,8 +1481,9 @@ impl Water {
             write(9, T::STORAGE_BUFFER).buffer_info(&list),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
-        (self.recall_cuts, self.place) = (Some(tracer.cuts), Some(tracer.places));
-        // The counts start again; the rest carries over, but not past a cut.
+        (self.sky_cuts, self.place) = (Some(tracer.cuts), Some(tracer.places));
+        // The counts start again; the sky average carries over but past a
+        // cut, and how open the sea is but into another place.
         let cleared = if elsewhere { (0, vk::WHOLE_SIZE) } else if forget { (0, 40) } else { (16, 24) };
         let blend = if backdrop[0] == 0.0 {
             0.0
@@ -1538,7 +1540,7 @@ impl Water {
             d.cmd_reset_query_pool(cmd, slot.stamps, 0, 2);
             d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, slot.stamps, 0);
             d.cmd_fill_buffer(cmd, self.stats.buffer, cleared.0, cleared.1, 0);
-            if forget {
+            if elsewhere {
                 d.cmd_fill_buffer(cmd, self.recall.buffer, 0, vk::WHOLE_SIZE, 0);
             }
             d.cmd_update_buffer(cmd, tiles, 0, bytes(&NO_TILES));
