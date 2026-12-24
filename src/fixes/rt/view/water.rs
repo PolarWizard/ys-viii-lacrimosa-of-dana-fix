@@ -409,6 +409,58 @@ fn record_marker(ctx: &Context, kind: i32) -> bool {
     on
 }
 
+/// Whether the shown map lays a sea of its own over the backdrop's, so its
+/// reflection is left out.
+///
+/// # How it was found
+///
+/// `map/mp6115/mp6115.it3` holds `BG_water_alpha`, a sheet of render type 85
+/// about 2.9 km across whose top lies 10 m below `BG2_sea_wat`, the sea of its
+/// backdrop `map/bg0002/bg0002.it3`. The main pass draws it with `23ur_vv`, two-sided
+/// and with depth writes on, and as it draws over the backdrop, the sheet
+/// hides the higher sea up to its own edge. Not drawn, that edge is gone from the
+/// picture. `warter_alpha` of mp5104m and `mp1116_BG_sea` of mp1201v1 draw the
+/// same edges, within 3 m of their backdrops' seas. Of the map files
+/// (`map/mp*/*.it3`), 34 hold nodes whose names start like one of these three:
+/// each is a sea or river laid round the map, none a cloud, fog or lava. 27 of them
+/// have a backdrop with a sea that is mirrored: mp1201v1, mp5104, mp5104m,
+/// mp6101, mp6101m, mp6103, mp6104, mp6109, mp6113m, mp6114m, mp6115, and
+/// mp6201 to mp6204 with their variants m, m1 and m2. The sheets of the coasts, such as
+/// `HS_water_alpha` of mp1120, lie under refracting water, which is mirrored
+/// as the sea past it is.
+///
+/// `Map_DrawModels` (0x140284830) takes the shown map's index from
+/// GameMain+0x1df4 and its model's root node from +0x2f0 of its slot, 0x1ce0
+/// bytes each. `Node_FindByPrefix_Nth` (0x14037fe40) reads a node's name at
+/// +0xc0, its number of children at +0x134 and their pointers at +0x4b0.
+///
+/// # Why it works
+///
+/// The sheet is opaque and refracts nothing, so it is no water draw and
+/// keeps the game's own colour. The sea past its edge mirrored alone turns
+/// that edge into a straight line across the sea; with neither mirrored the
+/// two meet as the game draws them. The answer comes from the map's model, not
+/// from what a frame draws, so it holds however the camera turns.
+unsafe fn lays_own_sea(ctx: &Context) -> bool {
+    const SHEETS: [&[u8]; 3] = [b"BG_water", b"warter_alpha", b"mp1116_BG_sea"];
+    const AREA_INDEX: usize = 0x1df4;
+    const MODELS: usize = 0x2f0;
+    const SLOT: usize = 0x1ce0;
+
+    unsafe fn holds(node: usize) -> bool {
+        node != 0
+            && unsafe {
+                let name = read::<[u8; 16]>(node + 0xc0);
+                SHEETS.iter().any(|sheet| name.starts_with(sheet))
+                    || (0..read::<i32>(node + 0x134).max(0) as usize).any(|i| holds(read(read::<usize>(node + 0x4b0) + 8 * i)))
+            }
+    }
+    unsafe {
+        let game_main = read::<usize>(ctx.rdi as usize + commands::GAME_MAIN);
+        holds(read(game_main + MODELS + read::<i32>(game_main + AREA_INDEX) as usize * SLOT))
+    }
+}
+
 /// In builds with developer keys, Numpad 4 switches the reflections and
 /// Numpad 6 the shading of their hits.
 #[cfg(feature = "dev-keys")]
@@ -708,7 +760,8 @@ fn after_flush(ctx: &Context, first: bool) {
 ///
 /// The backdrop's sea is a second water scene in the same structure, under its
 /// own instance mask. Hooks before and after the backdrop's call record
-/// markers, commands of type 0x14 like the pass's own. Between them, a draw
+/// markers, commands of type 0x14 like the pass's own, but on a map that lays
+/// its own sea over the backdrop's ([`lays_own_sea`]). Between them, a draw
 /// whose vertex shader is one of [`SEA_SHADERS`] is kept for a water pass, not
 /// the scene, and the pass places those whose mesh is flat within a meter; one
 /// whose mesh is already built and not flat is dropped at once. The sea goes
@@ -824,7 +877,9 @@ pub(super) fn install(module: &ModuleInfo) {
         if BACKDROP_RECORDED.swap(false, Relaxed) {
             record(ctx, BACKDROP_END);
         }
-    }) && hook_at(module, "rt (water, backdrop start)", backdrop, |ctx| BACKDROP_RECORDED.store(record_marker(ctx, BACKDROP_START), Relaxed))
+    }) && hook_at(module, "rt (water, backdrop start)", backdrop, |ctx| {
+        BACKDROP_RECORDED.store(!unsafe { lays_own_sea(ctx) } && record_marker(ctx, BACKDROP_START), Relaxed);
+    })
     {
         log("rt: the backdrop's sea reflects too");
     }
