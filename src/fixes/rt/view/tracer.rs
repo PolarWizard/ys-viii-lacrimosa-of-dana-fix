@@ -60,11 +60,13 @@ pub(super) const MAX_INSTANCES: u32 = 16384;
 /// the instance leaves the scene: while the camera holds still nothing kept
 /// is seen again, so a still camera ages nothing.
 const KEEP_MOVING: Duration = Duration::from_secs(60);
-/// A camera move between traced frames longer than this, in meters, or a
-/// pause in them longer than [`CUT_GAP`], empties the kept instances: past
-/// either the game has moved to another place or map. The gap is a loading
-/// screen's, longer than the hitches of shader compiles and autosaves.
+/// A camera move between traced frames longer than this, in meters, empties
+/// the kept instances, as the game has moved to another place.
 const CUT_DISTANCE: f64 = 50.0;
+/// A pause in the traced frames longer than this counts as a camera cut, but
+/// keeps the instances: an open menu pauses them too and moves nothing, and
+/// what is off screen is not drawn again until the camera turns to it. Longer
+/// than the hitches of shader compiles and autosaves.
 const CUT_GAP: Duration = Duration::from_secs(2);
 
 /// The most group-object instances one frame's scene holds, the nearest the
@@ -1056,8 +1058,8 @@ impl Tracer {
     /// with a part inside the view that the game did not draw, the old poses
     /// of a mesh the game drew close by this frame and not the one before,
     /// those it has not drawn for [`KEEP_MOVING`] of camera motion, those
-    /// whose mesh is not cached, all of them after a camera cut or a map
-    /// change, and past [`MAX_INSTANCES`] the least recently drawn. A group
+    /// whose mesh is not cached, all of them after a jump of the camera or a
+    /// map change, and past [`MAX_INSTANCES`] the least recently drawn. A group
     /// object's draw, and one whose texture the frame before measured, is
     /// dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
@@ -1082,15 +1084,17 @@ impl Tracer {
         let cut = cut || new_map;
         #[cfg(feature = "autotest")]
         let mut hidden = lock(&TEST_HIDDEN);
-        if cut {
+        if moved || new_map {
             #[cfg(feature = "autotest")]
             hidden.clear();
             self.kept.clear();
+            self.places = self.places.wrapping_add(1);
+        }
+        if cut {
             // A map change frees the group objects' buffers; the game writes
             // the records again before each draw.
             lock(&GROUPS).clear();
             self.cuts = self.cuts.wrapping_add(1);
-            self.places = self.places.wrapping_add(u32::from(moved || new_map));
         } else if let Some((old, then)) = last
             && old != *view
         {

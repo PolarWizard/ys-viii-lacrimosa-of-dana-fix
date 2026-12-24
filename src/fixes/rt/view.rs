@@ -133,11 +133,10 @@ pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
 /// # Why it works
 ///
 /// An instance whose buffers the game does not free at the load stays kept
-/// unless the load is long or the camera lands far away. The path differs
-/// between any two maps, so its change empties the kept instances however
-/// short the load. In each load measured, the first traced frame to see the
-/// new path came after `Map_Load` had freed the old map's buffers, as the
-/// counts above show.
+/// unless the camera lands far away. The path differs between any two maps,
+/// so its change empties the kept instances however short or long the load.
+/// In each load measured, the first traced frame to see the new path came
+/// after `Map_Load` had freed the old map's buffers, as the counts above show.
 static MAP_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// What the debug view paints, the test harness's `SHOW_HITS`, 0 in other
@@ -664,11 +663,13 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 /// minute in all since its last draw, as a still camera sees nothing kept
 /// again; when its mesh leaves the cache, which holds each mesh's buffers, so
 /// their addresses stay its own, and lets the mesh go once the game has
-/// released them; and, all of them, when the camera jumps 50 m, the traced
-/// frames pause for two seconds or the map changes. Past the top level's 16384
-/// instances the least recently drawn go first. Skinned meshes, such as
-/// characters, join the scene from their bone palettes (see [`skin`]), never
-/// kept past the frame that drew them.
+/// released them; and, all of them, when the camera jumps 50 m or the map
+/// changes. A pause in the traced frames, such as an open menu, drops none:
+/// in a throne room with 126 of its 170 instances behind the camera, a scene
+/// without those leaves the picture 6 levels of 255 lighter. Past the top
+/// level's 16384 instances the least recently drawn go first. Skinned meshes,
+/// such as characters, join the scene from their bone palettes (see
+/// [`skin`]), never kept past the frame that drew them.
 ///
 /// The scene takes the static, skinned and grass shaders' draws; shadow and 2D
 /// shaders, and instanced shaders other than the grass ones (below), are
