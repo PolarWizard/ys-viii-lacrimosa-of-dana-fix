@@ -125,6 +125,48 @@ unsafe extern "system" fn soft_rect(
     }
 }
 
+/// Writes `aspect()` over the aspect of both of the world map's perspectives,
+/// at the two sites [`widen`] describes.
+fn set_aspect(module: &ModuleInfo, tag: &str, aspect: impl Fn() -> f32 + Copy + Send + 'static) -> bool {
+    const ASPECT_SIG: &str =
+        "66 0F 6E 15 ?? ?? ?? ??    0F 5B D2    66 0F 6E 05 ?? ?? ?? ??    0F 5B C0    F3 0F 5E D0    F3 0F 10 0D";
+    const AFTER_DIVIDE: usize = 26;
+
+    let sites = pattern_scan_all(module.address, ASPECT_SIG);
+    if sites.len() != 2 {
+        log_error(&format!("{tag}: expected 2 perspective sites, found {}", sites.len()));
+        return false;
+    }
+    sites.iter().all(|&at| hook_at(module, tag, at + AFTER_DIVIDE, move |ctx| ctx.xmm2.f32()[0] = aspect()))
+}
+
+/// Shows the world map's area page in its right proportions on a screen
+/// narrower than 16:9.
+///
+/// # How it was found
+///
+/// The area page (`FUN_1403169d0`) divides the output width by the output
+/// height for its perspective (`DAT_14068d034 / DAT_14068d038`, at
+/// 0x140316d21), but the menu is drawn with the fit-rect viewport, which
+/// `FUN_1401b3690` makes 16:9 on every output: `(int)(w * 0.5625)` tall and
+/// centred on one narrower than 16:9. A 16:10 view in it is stretched by
+/// (16/9) / (16/10) = 1.11 across, a 4:3 one by 1.33. The world view's site
+/// (0x14030f463) divides the internal render size, which `FUN_1401b5910`
+/// brings to 16:9 only when it is under 1.7678 or over 1.7878, so it is at
+/// most 0.6% off.
+///
+/// # Why it works
+///
+/// Both sites get 16/9, the aspect of the rect the map is drawn in. The page
+/// builds its projection once per draw and draws the picture, the grid, the
+/// icons and the party's arrow through it. The reticle, the icon's name
+/// bubble (through `FUN_1401ccbc0`) and the mouse pick (`FUN_14031c810`,
+/// which inverts it) read the same matrix at menu+0x5e8, so they follow; the
+/// canvas they count in already spans the fit rect.
+pub fn keep_proportions(module: &ModuleInfo) -> bool {
+    set_aspect(module, "menus (world map proportions)", || 16.0 / 9.0)
+}
+
 /// Shows the world map's 3D map across the whole screen, so that a wider
 /// screen sees more of the island at the sides, and keeps its panels, text
 /// and buttons in the fit rect. A screen wider than 4.3:1 shows the map in
@@ -249,9 +291,6 @@ unsafe extern "system" fn soft_rect(
 /// Each close goes in before its open, and the scope opens only once every
 /// hook is in.
 pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
-    const ASPECT_SIG: &str =
-        "66 0F 6E 15 ?? ?? ?? ??    0F 5B D2    66 0F 6E 05 ?? ?? ?? ??    0F 5B C0    F3 0F 5E D0    F3 0F 10 0D";
-    const AFTER_DIVIDE: usize = 26;
     const BODIES_SIG: &str = "41 8B 87 B0 73 2C 00    48 8B CF    89 45 A4    E8 ?? ?? ?? ??    48 8B CF    \
          E8 ?? ?? ?? ??    45 33 C9    C7 44 24 20 00 00 00 00    49 8B CE";
     const BODIES_CLOSE: usize = 29;
@@ -274,16 +313,7 @@ pub fn widen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     let _ = LAYOUT.set(layout);
     let aspect = layout.view.2 as f32 / h as f32;
     let site = |signature, offset| find(module, &SignatureHook { tag, signature, offset });
-    let aspects = pattern_scan_all(module.address, ASPECT_SIG);
-    if aspects.len() != 2 {
-        log_error(&format!("{tag}: expected 2 perspective sites, found {}", aspects.len()));
-        return false;
-    }
-    if !aspects.iter().all(|&at| {
-        hook_at(module, tag, at + AFTER_DIVIDE, move |ctx| {
-            ctx.xmm2.f32()[0] = if wide() { aspect } else { 16.0 / 9.0 };
-        })
-    }) {
+    if !set_aspect(module, tag, move || if wide() { aspect } else { 16.0 / 9.0 }) {
         return false;
     }
     let (Some(bodies), Some(project), Some(reticle), Some(pick), Some(draw_at), Some(soft_rect_at)) = (

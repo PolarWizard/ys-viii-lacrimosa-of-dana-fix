@@ -154,9 +154,12 @@ fn main(this_module: HMODULE) {
         report("ssao (render size)", fixes::ssao::match_render_size(&module));
         report("swap chain (flip model)", fixes::swap_chain::use_flip_model(&module));
 
-        // At 16:9 and narrower the game's own layout is already right.
+        // At 16:9 and narrower the game's own layout is already right, the world map's aspect aside.
         let (w, h) = (w as i32, h as i32);
         if w * 9 <= h * 16 {
+            if w * 9 < h * 16 {
+                report("menus (world map proportions)", fixes::warp_menu::keep_proportions(&module));
+            }
             log(&format!("main: {w}x{h} is not wider than 16:9, the widescreen fixes are not needed"));
             return;
         }
