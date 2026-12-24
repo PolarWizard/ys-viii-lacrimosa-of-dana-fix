@@ -114,6 +114,8 @@ layout(binding = 9) buffer Tiles {
     uint listed;
     uint tiles[];
 };
+// The sun's shadow map while the shading block has one, else the depth.
+layout(binding = 10) uniform sampler2D shadowMap;
 #include "hit.glsl"
 
 layout(push_constant) uniform Params {

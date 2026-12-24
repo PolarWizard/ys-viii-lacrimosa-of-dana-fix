@@ -556,17 +556,18 @@ impl Cutouts {
         self.alphas.hold(leaf.entry, leaf.generation, self.frame).then(|| self.alphas.address(leaf.entry))?
     }
 
-    /// Gives the colour textures of each of this frame's `draws` with the
-    /// 88-byte vertex, the first and the second layer's, their entries of the
-    /// colour table, while a pass colours its rays' hits. Called after
-    /// [`Self::classify`], which starts the frame.
+    /// Gives the colour textures and the normal maps of each of this frame's
+    /// `draws` with the 88-byte vertex their entries of the colour table,
+    /// while a pass colours its rays' hits. Called after [`Self::classify`],
+    /// which starts the frame.
     pub(super) fn colours(&mut self, d: &ash::Device, draws: &mut [Draw]) {
         if !hits_shaded() {
             return;
         }
         for draw in draws.iter_mut().filter(|draw| draw.stride == LEAFY_STRIDE) {
             let first = draw.texture.as_ref().map(|(texture, _)| texture);
-            draw.colours = [first, draw.layer.as_ref()].map(|texture| self.colour(d, texture?));
+            let [second, normal, over] = draw.layers.each_ref().map(Option::as_ref);
+            draw.colours = [first, second, normal, over].map(|texture| self.colour(d, texture?));
         }
     }
 

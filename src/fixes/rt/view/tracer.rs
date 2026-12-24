@@ -168,14 +168,19 @@ pub(super) struct Record {
     shade: u32,
     /// Bits 0 to 15: the exponent of the light's falloff across the
     /// surface, times 256. Bits 16 to 23: how the colour textures repeat.
+    /// Bits 24 to 31: how bright its highlight is, a byte of 0 to 1.
     bits: u32,
     /// What the draw adds to the vertices' second colour or to their
     /// texture coordinates.
     add: [f32; 4],
     /// Bytes 0 to 2: the colour of the light the surface's rim catches, 0
-    /// to 1 each. Then the exponent of how far it reaches in from the rim.
+    /// to 1 each. Byte 3: the exponent of its highlight.
     rim: u32,
-    rim_power: f32,
+    /// Bits 0 to 5: the exponent of how far the rim's light reaches in,
+    /// times 4. Bits 6 to 9: the share of the highlight a shadow leaves,
+    /// times 15. Then the normal maps' places in the table of the colour
+    /// textures, eleven bits each; [`NO_GLEAM`] is none.
+    gloss: u32,
 }
 
 // SAFETY: the fields fill its 72 bytes.
@@ -198,7 +203,7 @@ impl Record {
             bits: 0x200,
             add: [0.0; 4],
             rim: 0,
-            rim_power: 1.0,
+            gloss: 4 | NO_GLEAM << 10 | NO_GLEAM << 21,
         }
     }
 
@@ -217,15 +222,18 @@ impl Record {
         let shade_of = |c: &[f32]| (0..3).map(|i| part(c[i], 1.0, 255.0) << (8 * i)).sum::<u32>();
         self.tint = part(m.tint[3], 1.0, 255.0) << 24 | tint(0) | tint(1) | tint(2);
         self.shade = u32::from(m.family) << 24 | shade_of(&m.shade);
-        self.bits = self.bits & !0xffff | part(m.k, 255.0, 256.0);
+        let bright = 0.299 * m.spec[0] + 0.587 * m.spec[1] + 0.114 * m.spec[2];
+        self.bits = self.bits & 0xff_0000 | part(m.k, 255.0, 256.0) | part(bright, 1.0, 255.0) << 24;
         self.add = m.add;
-        self.rim = shade_of(&m.rim);
-        self.rim_power = m.rim[3];
+        self.rim = shade_of(&m.rim) | part(m.spec[3], 255.0, 1.0) << 24;
+        self.gloss = self.gloss & !0x3ff | part(m.rim[3], 15.75, 4.0) | part(m.spec_kept, 1.0, 15.0) << 6;
     }
 }
 
 /// The byte that holds a tint of 1 in a record.
 const TINT_ONE: u32 = 128;
+/// In a record's `gloss`, in place of an entry: no normal map.
+const NO_GLEAM: u32 = 0x7ff;
 
 /// The number after the first `key` in a shader's source, hexadecimal after
 /// `0x` and else decimal, so a constant both sides hold is compared when
@@ -268,12 +276,14 @@ pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
 const _: () = {
     assert!(size_of::<Record>() == 72 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
     assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
-    assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48 && offset_of!(Record, rim) == 64 && offset_of!(Record, rim_power) == 68);
+    assert!(offset_of!(Record, bits) == 44 && offset_of!(Record, add) == 48 && offset_of!(Record, rim) == 64 && offset_of!(Record, gloss) == 68);
     assert!(offset_of!(Params, records) == 64 && offset_of!(Params, shading) == 72 && offset_of!(Params, show) == 80 && size_of::<Params>() == 84);
     assert!(offset_of!(Shading, fog) == 32 && offset_of!(Shading, height) == 128 && offset_of!(Shading, colours) == 144);
-    assert!(offset_of!(Shading, light_count) == 152 && offset_of!(Shading, lights) == 160 && size_of::<Shading>() == 2208);
+    assert!(offset_of!(Shading, light_count) == 152 && offset_of!(Shading, lights) == 160);
+    assert!(offset_of!(Shading, to_shadow) == 2208 && offset_of!(Shading, has_map) == 2272 && offset_of!(Shading, volumes) == 2288 && size_of::<Shading>() == 5360);
     let leaf = include_str!("../shaders/leaf.glsl");
-    assert!(glsl_uint(leaf, "TINT_ONE = ") == TINT_ONE && glsl_uint(leaf, "FAMILY_SHIFT = ") == 24 && glsl_uint(leaf, "FAMILY_MASK = ") == 15);
+    assert!(glsl_uint(leaf, "TINT_ONE = ") == TINT_ONE && glsl_uint(leaf, "NO_GLEAM = ") == NO_GLEAM);
+    assert!(glsl_uint(leaf, "FAMILY_SHIFT = ") == 24 && glsl_uint(leaf, "FAMILY_MASK = ") == 15);
     assert!(glsl_uint(leaf, "UNSHADOWED = ") == (capture::UNSHADOWED as u32) << 24 && glsl_uint(leaf, "SCROLLS = ") == (capture::SCROLLS as u32) << 24);
     assert!(capture::PS_FAMILIES.len() <= 15 && glsl_uint(leaf, "FAMILY_BASIC = ") == 1 && capture::PS_FAMILIES[0][0] == b'0');
     let colour = include_str!("../shaders/colour.glsl");
@@ -506,6 +516,9 @@ pub(super) struct Tracer {
     /// cuts seen when its fog was taken.
     shading: Buffer,
     shaded: Option<Shading>,
+    /// The sun's shadow map the frame's receivers read, while the hits are
+    /// shaded.
+    pub(super) sun_map: Option<ID3D11Texture2D>,
     fog_cuts: u32,
     /// The bottom levels of the meshes evicted, with their block and range
     /// and their leaf block and range, destroyed at the next traced frame,
@@ -527,6 +540,8 @@ pub(super) struct Tracer {
     fence: vk::Fence,
     in_flight: bool,
     temp: Vec<Buffer>,
+    /// The frame's views of D3D11 images, which can be freed after it.
+    views: Vec<vk::ImageView>,
     /// The game's textures the frame in flight reads and writes, let go
     /// once it is done. DXVK frees a texture's image once the game has
     /// released it and DXVK's own work with it is done, and does not see
@@ -565,8 +580,8 @@ unsafe impl Plain for Params {}
 /// What the frame's passes need to colour their rays' hits, one block for
 /// them all, `Shading` in `hit.glsl`: the game's light and fog, in the
 /// scene's view space, the colour table's device address, 0 for none, and
-/// the point lights. `lightvec` is the direction to the light, whose colour
-/// each record's tint holds for its own draw, then 1 once a frame gave one.
+/// the point lights and fog volumes. `lightvec` is the direction to the
+/// light, whose colour each record's tint holds for its own draw, then 1 once a frame gave one.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 struct Shading {
@@ -578,9 +593,16 @@ struct Shading {
     light_count: u32,
     has_fog: u32,
     lights: [[f32; 4]; 128],
+    /// The scene's space to the sun's shadow map's, and whether the passes
+    /// bind that map.
+    to_shadow: [f32; 16],
+    has_map: u32,
+    volume_count: u32,
+    pad: [u32; 2],
+    volumes: [[f32; 4]; 192],
 }
 
-// SAFETY: 552 four-byte values in its 2208 bytes.
+// SAFETY: 1340 four-byte values in its 5360 bytes.
 unsafe impl Plain for Shading {}
 
 impl Shading {
@@ -611,6 +633,14 @@ impl Shading {
         if let Some(fog) = &source.fog {
             self.fog = std::array::from_fn(|i| std::array::from_fn(|j| fog[i * 4 + j]));
             self.has_fog = 1;
+            self.volume_count = source.volumes.len() as u32;
+            for (at, v) in self.volumes.as_chunks_mut::<3>().0.iter_mut().zip(&source.volumes) {
+                let [x, y, z] = moved(&v[8..11], 1.0, &scene);
+                *at = [[v[0], v[1], v[2], v[3]], [v[4], v[5], v[6], v[7]], [x, y, z, 0.0]];
+            }
+        }
+        if let Some(shadow) = shadow::frame_shadow() {
+            self.to_shadow = multiply(&to_world, &wide(&shadow)).map(|x| x as f32);
         }
         self.height = [2, 6, 10, 14].map(|i| to_world[i] as f32);
         self.light_count = source.lights.len() as u32;
@@ -628,7 +658,9 @@ impl Shading {
             let sun_at = sun.map(|s| s.0);
             let up = [self.height[0], self.height[1], self.height[2]];
             *lock(&capture::mats::BLOCK) = format!(
-                "shading block: lightvec {:?} (pixel {:?}, vertex {:?}), sun {:?}, height {:?}, fog {} {:?}, {} lights, the first {:?} {:?}; degrees: pixel to vertex {:?}, pixel to sun {:?}, vertex to sun {:?}, sun to up {:?}, lightvec to up {:?}",
+                "shading block: {} volumes {:?}, lightvec {:?} (pixel {:?}, vertex {:?}), sun {:?}, height {:?}, fog {} {:?}, {} lights, the first {:?} {:?}; degrees: pixel to vertex {:?}, pixel to sun {:?}, vertex to sun {:?}, sun to up {:?}, lightvec to up {:?}",
+                self.volume_count,
+                &self.volumes[..3 * self.volume_count as usize],
                 self.lightvec,
                 lightvecs[0],
                 lightvecs[1],
@@ -680,6 +712,8 @@ struct Targets {
     /// depth and the normals.
     #[cfg(feature = "autotest")]
     inputs: Vec<Surface>,
+    /// The sun's shadow map, for a pass that shades its hits.
+    map: Option<Surface>,
     /// The scene colour's size in pixels.
     width: u32,
     height: u32,
@@ -723,11 +757,10 @@ impl Tracer {
         let instances = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * 64, input, true)?;
         let tlas = TopLevel::new(d, &accel, &memory, MAX_INSTANCES, "create top level")?;
 
-        // The debug view's pipeline: binding 0 the scene, 1 the image written;
-        // for the light census and the hit shading's check, 2 the depth, and
-        // for the check 3 the normals target.
+        // The debug view's pipeline: binding 0 the scene, 1 the image written,
+        // 4 the sun's shadow map; for the light census and the hit shading's
+        // check, 2 the depth, and for the check 3 the normals target.
         let stage = vk::ShaderStageFlags::COMPUTE;
-        #[cfg(feature = "autotest")]
         let sampled = |binding| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
@@ -746,6 +779,7 @@ impl Tracer {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(stage),
+            sampled(4),
             #[cfg(feature = "autotest")]
             sampled(2),
             #[cfg(feature = "autotest")]
@@ -756,8 +790,7 @@ impl Tracer {
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
-            #[cfg(feature = "autotest")]
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
@@ -820,6 +853,7 @@ impl Tracer {
             recorded: Vec::new(),
             shading,
             shaded: None,
+            sun_map: None,
             fog_cuts: 0,
             placed_meshes: Vec::new(),
             dead: Vec::new(),
@@ -834,6 +868,7 @@ impl Tracer {
             fence,
             in_flight: false,
             temp: Vec::new(),
+            views: Vec::new(),
             held: Vec::new(),
             output: None,
             cutouts,
@@ -867,7 +902,7 @@ impl Tracer {
             water::release(&d, &self.accel);
             shadow::release();
             super::point::release();
-            for view in self.output.iter().map(|o| o.colour.view) {
+            for view in self.views.drain(..).chain(self.output.iter().map(|o| o.colour.view)) {
                 d.destroy_image_view(view, None);
             }
             let structures = self.meshes.values().map(|mesh| mesh.structure).chain(self.dead.iter().map(|dead| dead.0));
@@ -885,7 +920,7 @@ impl Tracer {
     }
 
     /// Waits for the last frame's work, then takes its texture measures and
-    /// frees its build inputs.
+    /// frees its build inputs and views.
     pub(super) fn wait(&mut self) -> Res<()> {
         if self.in_flight {
             let waited = Instant::now();
@@ -929,6 +964,9 @@ impl Tracer {
         for b in self.temp.drain(..) {
             unsafe { b.destroy(&self.device) };
         }
+        for v in self.views.drain(..) {
+            unsafe { self.device.destroy_image_view(v, None) };
+        }
         self.held.clear();
         // The mask and water passes that are done let go of theirs too, as
         // a slot is otherwise settled only by its next pass.
@@ -969,7 +1007,7 @@ impl Tracer {
         Ok(())
     }
 
-    /// The traced images for a target of `width` x `height`, made again
+    /// The traced image for a target of `width` x `height`, made again
     /// when the size changes.
     fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32) -> Res<&Output> {
         if self.output.as_ref().is_some_and(|o| (o.width, o.height) == (width, height)) {
@@ -1143,7 +1181,7 @@ impl Tracer {
             None => self.kept.clear(),
         }
         let placed = self.place(camera, skinned)?;
-        self.bind(&targets);
+        self.bind(&targets)?;
         self.record(camera, work, &targets, &staged, &leaf_copies, &placed)?;
 
         // DXVK submits its pending work first, with every image in its
@@ -1187,6 +1225,14 @@ impl Tracer {
         }
         self.held.push(target.clone());
         let (width, height) = (desc.Width, desc.Height);
+        self.sun_map = if hits_shaded() { super::point::sun_map() } else { None };
+        // Only the debug view and the harness's check read it here.
+        #[cfg(feature = "autotest")]
+        let mapped = matches!(work, Pass::View | Pass::HitCheck { .. });
+        #[cfg(not(feature = "autotest"))]
+        let mapped = matches!(work, Pass::View);
+        let map = self.sun_map.as_ref().filter(|_| mapped).map(|map| unsafe { Surface::of(map) }).transpose()?;
+        self.held.extend(self.sun_map.clone());
         let o = self.ensure_output(target, width, height)?;
         if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
             return Err("the traced image cannot be copied from".into());
@@ -1195,8 +1241,7 @@ impl Tracer {
         // The images of DXVK's that the passes use, the target also when
         // no pass writes it.
         let mut lent = vec![o.colour.surface.lent(), dest.lent()];
-        #[cfg(not(feature = "autotest"))]
-        let _ = work;
+        lent.extend(map.iter().map(Surface::lent));
         #[cfg(feature = "autotest")]
         let inputs = {
             let read = match work {
@@ -1213,6 +1258,7 @@ impl Tracer {
             dest,
             #[cfg(feature = "autotest")]
             inputs,
+            map,
             width,
             height,
             view,
@@ -1478,7 +1524,9 @@ impl Tracer {
             self.came |= new;
             let mask = if new { mask | NEW_MASK } else { mask };
             let record = &mut records[index as usize];
-            record.colours = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
+            let [first, second, normal, over] = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
+            record.colours = [first, second];
+            record.gloss = record.gloss & 0x3ff | u32::from(normal).min(NO_GLEAM) << 10 | u32::from(over).min(NO_GLEAM) << 21;
             record.bits |= u32::from(draw.modes) << 16;
             if let Some(material) = &draw.material {
                 record.shade_by(material);
@@ -1561,11 +1609,23 @@ impl Tracer {
         Ok(Placed { count, records, meshes, unmeasured })
     }
 
-    /// Points the descriptor set at the scene and the image written.
-    fn bind(&self, targets: &Targets) {
+    /// Points the descriptor set at the scene, the image written and the
+    /// sun's shadow map.
+    fn bind(&mut self, targets: &Targets) -> Res<()> {
         let tlases = [self.tlas.structure];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
-        let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: targets.view, image_layout: vk::ImageLayout::GENERAL }];
+        let general = vk::ImageLayout::GENERAL;
+        let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: targets.view, image_layout: general }];
+        // Without the map no shader reads it, and a valid image stands in.
+        let map_view = match &targets.map {
+            Some(map) => {
+                let view = image_view(&self.device, map.image, map.format, vk::ImageAspectFlags::DEPTH, 0, "shadow map view")?;
+                self.views.push(view);
+                view
+            }
+            None => targets.view,
+        };
+        let map_info = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: map_view, image_layout: general }];
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
@@ -1574,8 +1634,10 @@ impl Tracer {
                 .descriptor_count(1)
                 .push_next(&mut scene),
             vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
+            vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(4).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&map_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        Ok(())
     }
 
     /// Records the frame's commands: the new meshes' copies and builds, the
@@ -1663,8 +1725,14 @@ impl Tracer {
             light_count: 0,
             has_fog: 0,
             lights: [[0.0; 4]; 128],
+            to_shadow: [0.0; 16],
+            has_map: 0,
+            volume_count: 0,
+            pad: [0; 2],
+            volumes: [[0.0; 4]; 192],
         });
         shading.colours = [table as u32, (table >> 32) as u32];
+        shading.has_map = u32::from(self.sun_map.is_some());
         #[cfg(feature = "autotest")]
         if capture::mats::ARMED.load(Relaxed) {
             capture::mats::FRAMES.fetch_add(1, Relaxed);

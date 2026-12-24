@@ -16,6 +16,7 @@
 // paints the comparison over the scene, for the harness's shots.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 4) uniform sampler2D shadowMap;
 #include "hit.glsl"
 // The scene's colour, painted over.
 layout(binding = 1, rgba8) uniform image2D result;

@@ -13,7 +13,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BLEND_DESC, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, ID3D11Buffer, ID3D11DeviceContext1, ID3D11Texture2D,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, ID3D11Buffer, ID3D11DeviceContext1,
+    ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
 use windows::core::Interface;
@@ -49,6 +50,8 @@ pub(super) const SKINNED_FAMILIES: [&[u8]; 5] = [b"00", b"15", b"17", b"35", b"1
 pub(super) const PS_FAMILIES: [&[u8]; 9] = [b"00", b"23", b"120", b"125", b"130", b"135", b"140", b"145", b"150"];
 /// Those of them that blend a second colour texture over the first.
 const LAYERED: [&[u8]; 4] = [b"23", b"125", b"135", b"145"];
+/// Those of them with the sun's highlight, by the blue of their normal maps.
+const GLEAMING: [&[u8]; 4] = [b"23", b"140", b"145", b"150"];
 /// The vertex shader families whose surfaces a ray's hit is shaded as: those
 /// that draw with the pixel shaders of [`PS_FAMILIES`].
 const TINTED: [&[u8]; 3] = [b"04", b"23", b"45"];
@@ -174,11 +177,12 @@ pub(super) struct Draw {
     pub(super) front_ccw: bool,
     /// Whether the draw's rasterizer state culls no face.
     pub(super) two_sided: bool,
-    /// The second colour texture its pixel shader blends over the first, how
-    /// both repeat ([`layer`]), and the two's colour table entries.
-    pub(super) layer: Option<ID3D11Texture2D>,
+    /// The second colour texture its pixel shader blends over the first and
+    /// the two's normal maps, how the colours repeat ([`layers`]), and the
+    /// colour table entries of the first and these.
+    pub(super) layers: [Option<ID3D11Texture2D>; 3],
     pub(super) modes: u8,
-    pub(super) colours: [Option<cutout::Colour>; 2],
+    pub(super) colours: [Option<cutout::Colour>; 4],
     /// What a ray's hit on it is shaded by ([`material`]); None for a draw
     /// no hit is shaded as.
     pub(super) material: Option<Material>,
@@ -503,9 +507,11 @@ pub(super) unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(I
 }
 
 /// The second colour texture the bound pixel shader blends over the first,
-/// None where it has none, and how both textures repeat: two bits per axis,
-/// the first's U then V in bits 0 to 3 and the second's in bits 4 to 7, each
-/// 0 to repeat, 1 to mirror, 2 to clamp.
+/// then, where hits are shaded and it has a highlight, the first's normal map
+/// and the second's, each None where it has none; and how the two colour
+/// textures repeat: two bits per axis, the first's U then V in bits 0 to 3
+/// and the second's in bits 4 to 7, each 0 to repeat, 1 to mirror, 2 to
+/// clamp.
 ///
 /// # How it was found
 ///
@@ -522,8 +528,11 @@ pub(super) unsafe fn colour_texture(context: &ID3D11DeviceContext1) -> Option<(I
 ///
 /// The shader mixes `tex2` in by its alpha times the second vertex colour's,
 /// so its colour and alpha, read at the second texture coordinates, are all
-/// a hit needs of it. No family has another texture that feeds the colour.
-pub(super) unsafe fn layer(r: usize, context: &ID3D11DeviceContext1) -> (Option<ID3D11Texture2D>, u8) {
+/// a hit needs of it. The normal maps, at the register after the shadow
+/// map's and at the one after `tex2`'s, hold in their blue the share of the
+/// highlight each point keeps, blended as the colours are (`23_p`: `mad r1.y,
+/// r3.w, r1.y, r3.z`); no other texture feeds the colour.
+pub(super) unsafe fn layers(r: usize, context: &ID3D11DeviceContext1) -> ([Option<ID3D11Texture2D>; 3], u8) {
     let modes = |slot: u32| {
         let mut samplers = [None];
         unsafe { context.PSGetSamplers(slot, Some(&mut samplers)) };
@@ -537,14 +546,22 @@ pub(super) unsafe fn layer(r: usize, context: &ID3D11DeviceContext1) -> (Option<
         };
         mode(desc.AddressU) | mode(desc.AddressV) << 2
     };
-    let slot = match unsafe { traits(r, read::<i32>(r + 0x1ed8)) } {
-        Some(pixel) if LAYERED.contains(&PS_FAMILIES[usize::from(pixel & 15) - 1]) => 3 - u32::from(pixel & R_PS != 0),
-        _ => return (None, modes(0)),
-    };
-    let mut views = [None];
-    unsafe { context.PSGetShaderResources(slot, Some(&mut views)) };
-    let texture = views[0].as_ref().and_then(|view| unsafe { view.GetResource() }.ok()?.cast().ok());
-    (texture, modes(0) | modes(slot) << 4)
+    let Some(pixel) = (unsafe { traits(r, read::<i32>(r + 0x1ed8)) }) else { return ([None, None, None], modes(0)) };
+    let family = PS_FAMILIES[usize::from(pixel & 15) - 1];
+    let (layered, gleaming) = (LAYERED.contains(&family), hits_shaded() && GLEAMING.contains(&family));
+    if !layered && !gleaming {
+        return ([None, None, None], modes(0));
+    }
+    let normal = 2 - u32::from(pixel & R_PS != 0);
+    let mut views = [None, None, None];
+    unsafe { context.PSGetShaderResources(normal, Some(&mut views)) };
+    let [first, second, over] = views;
+    let texture =
+        |view: Option<ID3D11ShaderResourceView>, bound: bool| view.filter(|_| bound).and_then(|view| unsafe { view.GetResource() }.ok()?.cast().ok());
+    (
+        [texture(second, layered), texture(first, gleaming), texture(over, layered && gleaming)],
+        modes(0) | if layered { modes(normal + 1) << 4 } else { 0 },
+    )
 }
 
 /// What shades a draw's surface where a ray hits it.
@@ -566,6 +583,11 @@ pub(super) struct Material {
     /// light a surface catches where it turns from the eye, and the
     /// exponent of how far it turns. No colour for the plain shader.
     pub(super) rim: [f32; 4],
+    /// `specColor` of a three-material pixel shader's cb0, the colour of the
+    /// sun's highlight and its exponent, and the share of it a shadow
+    /// leaves. No colour for the plain shader.
+    pub(super) spec: [f32; 4],
+    pub(super) spec_kept: f32,
     /// The pixel shader's family as [`traits`] numbers it, in bits 0 to
     /// 3, and [`UNSHADOWED`], [`SCROLLS`] and [`R_PS`].
     pub(super) family: u8,
@@ -594,6 +616,9 @@ pub(super) struct FrameSource {
     /// `fogparam[0..1]`, `fogden[0..1]` and `fogcolor[0..1]` of a vertex
     /// shader's cb0.
     pub(super) fog: Option<[f32; 24]>,
+    /// The fog volumes after them, at most 64, in the world: `param`, `color`
+    /// and `pos` each.
+    pub(super) volumes: Vec<[f32; 12]>,
     /// The pixel cb0's point lights, at most 64, in `view`'s space:
     /// position, radius, colour, falloff exponent.
     pub(super) lights: Vec<[f32; 8]>,
@@ -668,6 +693,8 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
             light: [light[0], light[1], light[2]],
             k: lightvec.map_or(2.0, |l| l[3]),
             rim: if basic { [0.0, 0.0, 0.0, 1.0] } else { floats::<4>(ps, 0x60)? },
+            spec: if basic { [0.0; 4] } else { floats::<4>(ps, 0x50)? },
+            spec_kept: if basic { 1.0 } else { floats::<1>(ps, 0x80)?[0] },
             family: pixel | (vertex & SCROLLS) | if shade[3] < 0.0 { UNSHADOWED } else { 0 },
         };
         let lights = if renew {
@@ -683,14 +710,18 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
         if renew {
-            *f = Some(FrameSource { view: view.try_into().unwrap(), lightvec: [None; 2], fog: None, lights });
+            *f = Some(FrameSource { view: view.try_into().unwrap(), lightvec: [None; 2], fog: None, volumes: Vec::new(), lights });
         }
         let Some(source) = f.as_mut() else { return };
         source.lightvec[0] = source.lightvec[0].or(lightvec);
         let world = vertex & LIGHT_VS != 0 && source.lightvec[1].is_none();
         if plain && vertex & GRASS_VS == 0 && (source.fog.is_none() || world) {
             shadow::bound_copy(context, false, |vs| {
-                source.fog = source.fog.or(floats(vs, 0x130));
+                if source.fog.is_none() {
+                    source.fog = floats(vs, 0x130);
+                    let count = floats::<1>(vs, 0x190).map_or(0, |n| (n[0] as usize).min(64));
+                    source.volumes = (0..count).map_while(|i| floats(vs, 0x1a0 + i * 48)).collect();
+                }
                 if world {
                     source.lightvec[1] = floats(vs, 0x120);
                 }
@@ -700,7 +731,7 @@ unsafe fn material(r: usize, context: &ID3D11DeviceContext1, tail: Option<&Tail>
     Ok(material)
 }
 
-/// For the test harness: the nanoseconds [`layer`] has taken so far.
+/// For the test harness: the nanoseconds [`layers`] has taken so far.
 #[cfg(feature = "autotest")]
 pub(super) static LAYER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -829,7 +860,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         let texture = if skinned || is_water || far || sea { None } else { colour_texture(context) };
         #[cfg(feature = "autotest")]
         let started = std::time::Instant::now();
-        let (layer, modes) = if texture.is_some() && (leafy || hits_shaded()) { layer(r, context) } else { (None, 0) };
+        let (layers, modes) = if texture.is_some() && (leafy || hits_shaded()) { layers(r, context) } else { ([None, None, None], 0) };
         #[cfg(feature = "autotest")]
         LAYER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         #[cfg(feature = "autotest")]
@@ -853,9 +884,9 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             bones,
             front_ccw,
             two_sided,
-            layer,
+            layers,
             modes,
-            colours: [None; 2],
+            colours: [None; 4],
             material: material.and_then(Result::ok),
             #[cfg(feature = "autotest")]
             ps: read::<i32>(r + 0x1ed8),
@@ -934,9 +965,9 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
             bones: Some(bones),
             front_ccw: false,
             two_sided: true,
-            layer: None,
+            layers: [None, None, None],
             modes: 0,
-            colours: [None; 2],
+            colours: [None; 4],
             material: None,
             #[cfg(feature = "autotest")]
             ps: -1,

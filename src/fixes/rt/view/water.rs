@@ -1244,7 +1244,8 @@ impl Water {
         // Bindings: 0 the static scene, 1 the water, 2 the depth, 3 the
         // scene's colour, 4 the reflections' colour written, 5 the sky
         // average, the counts and how open the sea is, 6 the recall, 7 the
-        // backdrop's depth, 8 its colour, 9 the tiles.
+        // backdrop's depth, 8 its colour, 9 the tiles, 10 the sun's shadow
+        // map.
         use vk::DescriptorType as T;
         let stage = STAGES;
         let types = [
@@ -1258,6 +1259,7 @@ impl Water {
             T::COMBINED_IMAGE_SAMPLER,
             T::COMBINED_IMAGE_SAMPLER,
             T::STORAGE_BUFFER,
+            T::COMBINED_IMAGE_SAMPLER,
         ];
         let bindings: Vec<_> = (0..)
             .zip(types)
@@ -1499,6 +1501,13 @@ impl Water {
         let depth_view_of = |surface: &Surface| image_view(d, surface.image, surface.format, vk::ImageAspectFlags::DEPTH, 0, "water depth view");
         let depth_view = depth_view_of(&depth)?;
         slot.views.push(depth_view);
+        // For the hits' shading; without it the shader reads none, and the
+        // depth stands in.
+        let map = tracer.sun_map.as_ref().filter(|_| shades_hits());
+        slot.held.extend(map.cloned());
+        let map = map.map(|map| unsafe { Surface::of(map) }).transpose()?;
+        let map_view = map.as_ref().map(depth_view_of).transpose()?;
+        slot.views.extend(map_view);
         // The backdrop's depth and colour, copied at its end; while no
         // backdrop sea is placed, or a copy cannot be read, the shader reads
         // neither, the bindings take the depth and the colour, and the near
@@ -1526,6 +1535,7 @@ impl Water {
         let image = |sampler, image_view| [vk::DescriptorImageInfo { sampler, image_view, image_layout: general }];
         let (depth_info, before_info, colour_info) =
             (image(tracer.sampler, depth_view), image(tracer.sampler, source), image(vk::Sampler::null(), o.colour.view));
+        let map_info = image(tracer.sampler, map_view.unwrap_or(depth_view));
         let [far_depth, far_colour] = far.as_ref().map_or([depth_view, source], |(_, views)| *views).map(|view| image(tracer.sampler, view));
         let stats = [vk::DescriptorBufferInfo { buffer: self.stats.buffer, offset: 0, range: vk::WHOLE_SIZE }];
         let recall = [vk::DescriptorBufferInfo { buffer: self.recall.buffer, offset: 0, range: vk::WHOLE_SIZE }];
@@ -1543,6 +1553,7 @@ impl Water {
             write(7, T::COMBINED_IMAGE_SAMPLER).image_info(&far_depth),
             write(8, T::COMBINED_IMAGE_SAMPLER).image_info(&far_colour),
             write(9, T::STORAGE_BUFFER).buffer_info(&list),
+            write(10, T::COMBINED_IMAGE_SAMPLER).image_info(&map_info),
         ];
         unsafe { d.update_descriptor_sets(&writes, &[]) };
         (self.sky_cuts, self.place) = (Some(tracer.cuts), Some(tracer.places));
@@ -1593,7 +1604,7 @@ impl Water {
         let params = bytes_of(&params);
         let all = Stage::ALL_COMMANDS;
         let mut lent = vec![o.colour.surface.lent(), dest.lent(), depth.lent()];
-        lent.extend(far.iter().flat_map(|(copies, _)| copies).map(Surface::lent));
+        lent.extend(far.iter().flat_map(|(copies, _)| copies).chain(&map).map(Surface::lent));
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))

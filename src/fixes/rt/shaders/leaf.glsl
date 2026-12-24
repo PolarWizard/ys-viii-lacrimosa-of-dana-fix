@@ -11,9 +11,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Wor
 struct Leaf {
     // The mesh's kept vertices, 22 words each, and its indices; zero where
     // the mesh has no copy. A vertex holds its position at words 0 to 2,
-    // its normal at word 8 (four signed bytes), two colours at words 10 and
-    // 11 (four bytes each, red first) and two pairs of texture coordinates
-    // at words 12 and 13 and at 16 and 17.
+    // what its normal is scaled by at word 3, that normal at word 8 (four
+    // signed bytes), two colours at words 10 and 11 (four bytes each, red
+    // first) and two pairs of texture coordinates at words 12 and 13 and at
+    // 16 and 17.
     uvec2 vertices;
     uvec2 indices;
     // A leaf's texture's alpha: a byte per point of a grid, four to a word,
@@ -35,18 +36,25 @@ struct Leaf {
     // Bits 0 to 15 the exponent of the light's falloff across the surface,
     // times 256; bits 16 to 23 how the colour textures repeat, two bits
     // per axis, the first's, which holds a leaf's alpha, lowest: 0 repeats,
-    // 1 mirrors, 2 clamps.
+    // 1 mirrors, 2 clamps; bits 24 to 31 how bright its highlight is, a byte
+    // of 0 to 1.
     uint bits;
     // What the draw adds to the vertices' second colour, or to their
     // texture coordinates where SCROLLS is set.
     vec2 add[2];
-    // The colour of the light its rim catches, three bytes of 0 to 1, and
-    // the exponent of how far it reaches in from the rim.
+    // The colour of the light its rim catches, three bytes of 0 to 1, then
+    // the exponent of its highlight.
     uint rim;
-    float rimPower;
+    // Bits 0 to 5 the exponent of how far the rim's light reaches in, times
+    // 4; bits 6 to 9 the share of the highlight a shadow leaves, times 15;
+    // then the two normal maps' places in the colour table, eleven bits
+    // each, NO_GLEAM for none.
+    uint gloss;
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Leaves { Leaf l[]; };
 
+// In `gloss`, in place of an entry: no normal map.
+const uint NO_GLEAM = 0x7ffu;
 // The byte that holds 1 in a tint's first three.
 const uint TINT_ONE = 128u;
 // Byte 3 of `shade`. The family of the draw's pixel shader: 0 none that a
@@ -118,7 +126,7 @@ Surface hitSurface(Leaf rec, int triangle, vec2 b) {
     Surface s = Surface(vec2(0.0), vec2(0.0), vec4(0.0), vec4(0.0), vec3(0.0));
     for (int k = 0; k < 3; k++) {
         uint a = at[k];
-        s.normal += weight[k] * unpackSnorm4x8(v.w[a + 8u]).xyz;
+        s.normal += weight[k] * uintBitsToFloat(v.w[a + 3u]) * unpackSnorm4x8(v.w[a + 8u]).xyz;
         s.colour0 += weight[k] * unpackUnorm4x8(v.w[a + 10u]);
         s.colour1 += weight[k] * unpackUnorm4x8(v.w[a + 11u]);
         s.uv0 += weight[k] * uintBitsToFloat(uvec2(v.w[a + 12u], v.w[a + 13u]));

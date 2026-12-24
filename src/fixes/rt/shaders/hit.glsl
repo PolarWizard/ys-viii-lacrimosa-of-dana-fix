@@ -25,13 +25,28 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sh
     // Per point light, its position and radius, then its colour and
     // falloff exponent.
     vec4 lights[128];
+    // The scene's space to the sun's shadow map's UV and depth.
+    mat4 toShadow;
+    // 1 if `shadowMap` holds the map.
+    uint hasMap;
+    // How many of `volumes` are set.
+    uint volumeCount;
+    uint pad0;
+    uint pad1;
+    // The game's fog volumes, three per volume: the density it leads to, its
+    // radius, the exponent of the distance's share of it and how it counts;
+    // its colour and that one's share; and its centre.
+    vec4 volumes[192];
 };
 
 // A colour as the eye sees it through the game's fog, and the share of it
 // kept: two fogs, each growing with the view depth viewZ, blended by the
-// world height worldZ, as the game's vertex shaders do it. Its fog volumes
-// and the glow it adds to bright colours are left out.
-vec3 fogged(Shading f, vec3 c, float viewZ, float worldZ, out float kept) {
+// world height worldZ, then the fog volumes p lies in, each of which scales
+// the share lost toward its centre (w 0), or adds to it there (w 1) or away
+// from it; and the glow the pixel shaders add to a colour brighter than half
+// the fog's, all as the game does it.
+vec3 fogged(Shading f, vec3 c, vec3 p, out float kept) {
+    float viewZ = p.z, worldZ = dot(f.height.xyz, p) + f.height.w;
     kept = 1.0;
     if (f.hasFog == 0u || f.fog[0].w == 0.0) {
         return c;
@@ -44,8 +59,39 @@ vec3 fogged(Shading f, vec3 c, float viewZ, float worldZ, out float kept) {
     // One fog where the two heights are not apart.
     float span = f.fog[3].z - f.fog[2].z;
     float h = span > 0.001 ? clamp((worldZ - f.fog[2].z) / span, 0.0, 1.0) : 0.0;
-    kept = mix(through.x, through.y, h);
-    return c * kept + (1.0 - kept) * mix(f.fog[4].rgb, f.fog[5].rgb, h);
+    float lost = 1.0 - mix(through.x, through.y, h);
+    vec3 tone = mix(f.fog[4].rgb, f.fog[5].rgb, h);
+    for (uint i = 0u; i < min(f.volumeCount, 64u); i++) {
+        vec4 v = f.volumes[3u * i], colour = f.volumes[3u * i + 1u];
+        float d = pow(max(clamp(distance(p, f.volumes[3u * i + 2u].xyz) / max(v.y, 1.0e-6), 0.0, 1.0), 1.0e-6), v.z);
+        float share = v.w == 0.0 || v.w == 1.0 ? 1.0 - d : d;
+        lost = v.w == 0.0 ? lost * mix(1.0, v.x, share) : min(lost + v.x * share, 1.0);
+        tone = mix(tone, colour.rgb, share * colour.w);
+    }
+    kept = 1.0 - lost;
+    vec3 fog = lost * tone;
+    const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+    vec3 glow = c * max(dot(c, LUMA) - 0.5 * dot(fog, LUMA), 0.0) * lost * mix(f.fog[2].w, f.fog[3].w, h);
+    vec3 seen = c * kept + fog;
+    return seen + glow - seen * glow;
+}
+
+// The share of the sun the game's shadow map takes from p: of its four
+// texels round p those at or nearer the sun than p, faded out toward the
+// map's edges, as the pixel shaders read it with their least filter. It
+// holds casters the scene has none of, as the scene holds a mesh only once
+// a view has shown it. The shader that includes this declares `shadowMap`.
+float mapShadow(Shading f, vec3 p) {
+    if (f.hasMap == 0u) {
+        return 0.0;
+    }
+    vec4 at = f.toShadow * vec4(p, 1.0);
+    vec3 s = at.xyz / at.w;
+    vec2 fade = clamp(10.0 * (0.5 - abs(s.xy - 0.5)), 0.0, 0.5);
+    if (!(fade.x * fade.y > 0.0)) {
+        return 0.0;
+    }
+    return dot(vec4(greaterThanEqual(vec4(s.z - 0.0005), textureGather(shadowMap, s.xy, 0))), vec4(1.0)) * fade.x * fade.y;
 }
 
 // Whether a light `far` from p along `toward` reaches it past the scene's
@@ -127,17 +173,20 @@ struct Shaded {
 // front; all in the scene's view space. The texture's colour, with the
 // second layer's by its alpha and the vertices' mask, times the vertices'
 // colour and the draw's tint and light; darkened to the colour its shadows
-// keep by how far the surface turns from the light, or wholly where a ray
-// to the sun is blocked, on surfaces the game's shadow map darkens; with
+// keep by how far the surface turns from the light, or, on surfaces the
+// game's shadow map darkens, by that map or wholly where a ray to the sun
+// is blocked; with
 // the point lights' light on the texture's colour screened over the lit
 // colour and the shade lessened by their brightness; plus the rim light
-// of the three-material shaders and the vertices' second colour; then the
-// fog. Its alpha is the first texture's times the
+// of the three-material shaders, the sun's highlight and the vertices'
+// second colour; then the fog. Its alpha is the first texture's times the
 // vertices' and the tint's, which the game blends the surface over what is
 // behind it by; a leaf's is 1: the game draws a leaf whole where its alpha
 // passes the test, and the ray met it only where it is solid. The normal is
-// the vertices', placed by the matrix's own rows as the game places it, on
-// the winding's front side. No highlights or normal maps. The textures are
+// the vertices', placed by the matrix's own rows as the game places it, and
+// not turned to the side the ray met: a grass card's points up on both. The
+// normal maps do not bend it, and the point lights give no highlight. The
+// textures are
 // read over the ray's footprint, `across` wide at p in the scene's units
 // (0 reads them at a point), taken as wide in the second layer's
 // coordinates as in the first's.
@@ -177,9 +226,18 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     vec4 texel = colourOver(f.colours, first, modes, c.uv0 + (scrolls ? add.xy : vec2(0.0)), width);
     vec3 tex = texel.rgb;
     s.alpha = rec.alpha != uvec2(0u) ? 1.0 : texel.a * c.colour0.a * float(rec.tint >> 24u) / 255.0;
+    // The share of the highlight each point keeps, which the normal maps
+    // hold in their blue.
+    uint gleam = (rec.gloss >> 10u) & NO_GLEAM, secondGleam = rec.gloss >> 21u;
+    float highlight = gleam != NO_GLEAM ? float(rec.bits >> 24u) / 255.0 : 0.0;
+    float mask = highlight > 0.0 ? colourOver(f.colours, gleam, modes, c.uv0 + (scrolls ? add.xy : vec2(0.0)), width).b : 0.0;
     if (second != NO_COLOUR) {
-        vec4 layer = colourOver(f.colours, second, modes >> 4u, c.uv1 + (scrolls ? add.zw : vec2(0.0)), width);
+        vec2 uv1 = c.uv1 + (scrolls ? add.zw : vec2(0.0));
+        vec4 layer = colourOver(f.colours, second, modes >> 4u, uv1, width);
         tex = mix(tex, layer.rgb, layer.a * c1.w);
+        if (highlight > 0.0 && secondGleam != NO_GLEAM) {
+            mask = mix(mask, colourOver(f.colours, secondGleam, modes >> 4u, uv1, width).b, layer.a * c1.w);
+        }
     }
     vec3 lit = tex * c.colour0.rgb * tint;
 
@@ -189,9 +247,6 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     }
     vec3 n = mat3(place) * c.normal;
     n = dot(n, n) > 0.0 ? normalize(n) : face;
-    if (dot(n, face) < 0.0) {
-        n = -n;
-    }
     // How far the shade wraps round: the plain family squares it, the
     // others raise it to their material's exponent.
     float away = 1.0 - dot(n, normalize(f.lightvec.xyz));
@@ -202,10 +257,13 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     // as the game's shadow map does there.
     vec3 met = front ? face : -face;
     vec3 from = p + met * (0.02 + 0.002 * length(p));
-    if ((rec.shade & UNSHADOWED) == 0u && f.sun.w > 0.0 && shade < 0.999 && dot(met, f.sun.xyz) >= 0.1
-            && !reaches(records, (SOLID_INSTANCES | LEAF_INSTANCES) << SUN_SHIFT, from, f.sun.xyz, 1.0e4)) {
-        shade = 1.0;
-        s.flags |= HIT_SUN_BLOCKED;
+    if ((rec.shade & UNSHADOWED) == 0u && shade < 0.999) {
+        shade = max(shade, mapShadow(f, p));
+        if (shade < 0.999 && f.sun.w > 0.0 && dot(met, f.sun.xyz) >= 0.1
+                && !reaches(records, (SOLID_INSTANCES | LEAF_INSTANCES) << SUN_SHIFT, from, f.sun.xyz, 1.0e4)) {
+            shade = 1.0;
+        }
+        s.flags |= shade >= 0.999 ? HIT_SUN_BLOCKED : 0u;
     }
     // The point lights' share is screened over the light's and takes the
     // shade off by its brightness.
@@ -218,9 +276,15 @@ Shaded shadeHit(uvec2 records, uvec2 shading, int instance, int triangle, vec2 b
     // lights'; no shade darkens it. The tint stands for the light's colour.
     // The base stays over 0: 0 to the power 0 is undefined.
     vec3 rim = family == FAMILY_BASIC ? vec3(0.0)
-        : (tint + points - tint * points) * unpackUnorm4x8(rec.rim).rgb * pow(max(clamp(1.0 + dot(n, dir), 0.0, 1.0), 1.0e-6), rec.rimPower);
+        : (tint + points - tint * points) * unpackUnorm4x8(rec.rim).rgb * pow(max(clamp(1.0 + dot(n, dir), 0.0, 1.0), 1.0e-6), float(rec.gloss & 63u) / 4.0);
+    // The sun's highlight, in the light's colour, of which the shade leaves
+    // the material's share.
+    if (highlight > 0.0) {
+        float facing = clamp(dot(normalize(normalize(f.lightvec.xyz) - dir), n), 0.0, 1.0);
+        rim += tint * (highlight * mask * pow(max(facing, 1.0e-6), float(rec.rim >> 24u)) * mix(1.0, float((rec.gloss >> 6u) & 15u) / 15.0, shade));
+    }
     vec3 colour = min(mix(lit, lit * unpackUnorm4x8(rec.shade).rgb, shade) + rim + c1.rgb, 1.0);
-    s.colour = fogged(f, colour, p.z, dot(f.height.xyz, p) + f.height.w, s.fog);
+    s.colour = fogged(f, colour, p, s.fog);
     s.flags |= HIT_SHADED;
     return s;
 }

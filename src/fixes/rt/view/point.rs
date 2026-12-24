@@ -635,6 +635,12 @@ pub(super) fn sun_mask(presents: u32, camera: &[u32; 32], target: (u32, u32)) ->
 /// value.
 pub(super) type SunInputs = (ID3D11Texture2D, [f32; 16], f32);
 
+/// The sun's shadow map the last main pass's receivers read; None with the
+/// casters off, or the sun not traced.
+pub(super) fn sun_map() -> Option<ID3D11Texture2D> {
+    WINDOW.with(|w| w.borrow().last.as_ref().map(|(map, ..)| map.clone()))
+}
+
 /// Switches the mode and the sun shadows off, after an error: with either
 /// on, [`on`] holds and every draw would run the failed pass again.
 pub(super) fn off() {
