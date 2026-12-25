@@ -211,6 +211,13 @@ fn tracing() -> bool {
     VIEW.on() || water::reflecting() || point::on()
 }
 
+/// Whether the HBAO+ command is recorded whatever the game's option and the
+/// area's strength: while anything traces and, in builds with developer keys,
+/// always, as most of the ray tracing's keys are read at that command.
+fn records_hbao() -> bool {
+    cfg!(feature = "dev-keys") || tracing()
+}
+
 /// Whether a pass reads the surface at its rays' hits: the debug view, and
 /// the water where it shades its reflections' hits. Only then are the
 /// static meshes' vertices kept.
@@ -326,7 +333,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
                     "rt: this area's ambient occlusion strength is above 0"
                 });
             }
-            if tracing() {
+            if records_hbao() {
                 ctx.rflags |= CF;
             }
         });
@@ -340,7 +347,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
                 let name = ["off", "SSAO", "HBAO+"].get(option as usize).unwrap_or(&"unknown");
                 log(&format!("rt: the game's Ambient Occlusion option is {name}"));
             }
-            if tracing() {
+            if records_hbao() {
                 ctx.rax = HBAO_SETTINGS.as_ptr() as u64;
             }
         });
