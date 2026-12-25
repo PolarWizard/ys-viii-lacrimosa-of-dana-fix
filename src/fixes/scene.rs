@@ -8,15 +8,16 @@
 //! blur/heat-haze copy and the title backdrop. With `[hud] enable = false`,
 //! [`crate::fixes::hud::fill_fit_rect`] replaces 3, and [`fix_title_aspect`]
 //! covers the title camera. [`capture_full_screen`] widens the crossfade,
-//! loading-screen and full-screen map captures, and [`fix_full_map`] draws the
-//! map's backdrop across the screen, with [`crate::fixes::full_map`] widening
-//! the map itself.
+//! loading-screen, talk-scene and full-screen map captures, and
+//! [`fix_full_map`] draws the map's backdrop across the screen, with
+//! [`crate::fixes::full_map`] widening the map itself.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use grapnel::Context;
 
 use crate::fixes::commands::{self, GM_CGAME, MAP_MODE, R_CGAME};
+use crate::fixes::cutscenes::{PORTRAIT_ENTRY, PORTRAIT_MANAGER, PORTRAIT_SLOTS};
 use crate::fixes::full_map;
 use crate::utils::{
     ModuleInfo, SignatureHook, find, hook_at, inject_hook, log, log_error, pattern_scan_all, read, write_code,
@@ -231,8 +232,8 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
     })
 }
 
-/// Makes the crossfade, loading-screen and full-screen map captures sample the
-/// whole screen.
+/// Makes the crossfade, loading-screen, talk-scene and full-screen map
+/// captures sample the whole screen.
 ///
 /// # How it was found
 ///
@@ -243,7 +244,11 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 /// zeroed by `FUN_140026920` when the load ends). The full-screen map's
 /// backdrop is the texture "mencap", read back from the menu capture buffer at
 /// R+0x172180 (`FUN_140279c40`, when the map opens; the renderer R is
-/// CGlobal+0x10). `FUN_140016d00` replays the readback: it copies the screen
+/// CGlobal+0x10). The still scene behind the character in some talk scenes is
+/// the texture "PRSS", which the script command `Portrait_SS` puts in a
+/// portrait slot (`FUN_140351770`): the slot's first field holds the buffer,
+/// and `FUN_14034f450`, which draws the portraits of a layer, requests its
+/// readback. The slot's unload zeroes the field. `FUN_140016d00` replays the readback: it copies the screen
 /// texture to a staging texture and point-samples the fit rect into the
 /// destination's width x height (request +0x10/+0x14):
 ///
@@ -264,9 +269,11 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 /// `(0, 0, w, h)` for these destinations captures the whole screen 1:1,
 /// which [`crate::fixes::cutscenes::widen_crossfade`],
 /// [`crate::fixes::loading::widen_loading_screen`] and [`fix_full_map`] draw
-/// back full-screen. The menu capture buffer also serves menu backgrounds and
-/// save thumbnails, which keep the fit rect: only a readback made while the map
-/// flag (CGame+0x2c7100, CGame = `[R+0x172168]`) is set is widened.
+/// back full-screen. The scripts draw "PRSS" over the full canvas in portrait
+/// layer 0, which the 3D pass draws under its full-screen viewport. The menu
+/// capture buffer also serves menu backgrounds and save thumbnails, which keep
+/// the fit rect: only a readback made while the map flag (CGame+0x2c7100, CGame
+/// = `[R+0x172168]`) is set is widened.
 pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
     const READBACK_CROP_SIG: &str = "8B 58 24    8B 68 28    44 8B 70 1C    44 8B 78 20";
     const AFTER_CROP: usize = 14;
@@ -280,7 +287,14 @@ pub fn capture_full_screen(module: &ModuleInfo, w: i32, h: i32) -> bool {
         let buffer = |offset: usize| unsafe { read::<usize>(ctx.r13 as usize + offset) };
         let map_open = || unsafe { read::<i32>(buffer(R_CGAME) + MAP_MODE) } == 1;
         let map_backdrop = destination == buffer(MENU_BUFFER) && WIDE_MAP.load(Relaxed) && map_open();
-        if destination == buffer(CROSSFADE_BUFFER) || destination == buffer(LOADING_BUFFER) || map_backdrop {
+        let portraits = buffer(R_CGAME) + PORTRAIT_MANAGER;
+        let talk_backdrop =
+            || (0..PORTRAIT_SLOTS).any(|slot| unsafe { read::<usize>(portraits + slot * PORTRAIT_ENTRY) } == destination);
+        if destination == buffer(CROSSFADE_BUFFER)
+            || destination == buffer(LOADING_BUFFER)
+            || map_backdrop
+            || talk_backdrop()
+        {
             ctx.rbx = 0;
             ctx.rbp = 0;
             ctx.r14 = w as u64;

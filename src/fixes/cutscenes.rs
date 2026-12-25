@@ -346,10 +346,12 @@ static SCRIPT_FADES: OnceLock<ScriptFades> = OnceLock::new();
 
 /// The portrait manager's offset in the game object, whose +0x28 is the
 /// renderer and +0x38 the texture manager.
-const PORTRAIT_MANAGER: usize = 0x2e92c0;
+pub const PORTRAIT_MANAGER: usize = 0x2e92c0;
+/// The number of portrait slots in the manager.
+pub const PORTRAIT_SLOTS: usize = 32;
 /// A portrait slot's layer, in its entry in the manager, and the entry size.
 const PORTRAIT_LAYER: usize = 0x44;
-const PORTRAIT_ENTRY: usize = 0x90;
+pub const PORTRAIT_ENTRY: usize = 0x90;
 
 #[allow(clippy::too_many_arguments)] // Mirrors the game function it replaces.
 unsafe extern "system" fn portrait_quad(
