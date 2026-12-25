@@ -46,10 +46,8 @@
 //!   ambient occlusion strength in memory, written again every frame and
 //!   after every map change; without a value it stops and puts back the
 //!   area's own.
-//! - `aoshow 0|1|2|3|4|5`: the scene, the occlusion alone, the frames
-//!   averaged, the points held, HBAO+ alone, the normals target's blue.
 //! - `lights <show> [name]`: the point lights per pixel, from the frame's
-//!   upload list against the traced scene, while the traced occlusion runs:
+//!   upload list against the traced scene, while anything traces:
 //!   `show` 0 paints nothing, 1 the lights in range, 2 those facing, 3
 //!   those a traced ray reaches, 4 the facing ones blocked near the light
 //!   (red), reached (green) and blocked elsewhere (blue), 5 the scene in
@@ -59,7 +57,6 @@
 //!   file (`rt::view::lights`).
 //!   `pscensus <name>`: the samples each pixel shader draws in the next
 //!   main pass, per draw, into that file.
-//!   `aofull 0|1`: 1 casts every occlusion ray at every point.
 //!   `plight 0|1|2|3|4`: the point lights' traced shadows: off, traced,
 //!   traced with the fills untraced, only the light the trace takes away,
 //!   every light whole (`rt::view::point`). `ptune [size] [soft] [reach]
@@ -917,7 +914,6 @@ fn execute(line: &str, shots: &Path) {
                 _ => log_error("autotest: grass mode|filter|push|recv <value>"),
             }
         }
-        "aoshow" => super::rt::view::SHOW_OCCLUSION.store(arg(0, 1) as u32, Relaxed),
         "lights" => {
             use super::rt::view::lights;
             lights::SHOW.store(arg(0, 0) as u32, Relaxed);
@@ -931,7 +927,7 @@ fn execute(line: &str, shots: &Path) {
                 }
             }
             lights::DUMP.lock().unwrap().take();
-            log_error("autotest: lights: no traced occlusion frame took the dump");
+            log_error("autotest: lights: no traced frame took the dump");
         }
         "pscensus" => {
             use super::rt::view::lights;
@@ -957,7 +953,6 @@ fn execute(line: &str, shots: &Path) {
                 None => log_error("autotest: mats: no static draw while armed"),
             }
         }
-        "aofull" => super::rt::view::FULL_RAYS.store(arg(0, 1) as u32, Relaxed),
         "plight" => super::rt::view::point::MODE.store(arg(0, 0).clamp(0, 4) as u8, Relaxed),
         "ptune" => {
             for (i, test) in super::rt::view::point::TEST_TUNE.iter().enumerate() {
@@ -1113,9 +1108,9 @@ fn execute(line: &str, shots: &Path) {
                 );
                 let [late, only, back, soon] = super::rt::view::LAST_LATE.each_ref().map(|n| n.load(Relaxed));
                 line += &format!(", {late} late static draws ({only} late only), {back} instances dropped in view drawn again ({soon} within 120 frames)");
-                let [measure, blas, tlas, ao, filter, composite, save, cpu, sync, wait] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
+                let [measure, blas, tlas, view, cpu, sync, wait] = super::rt::timing::LAST_MS.each_ref().map(|t| f32::from_bits(t.load(Relaxed)));
                 line += &format!(
-                    ", rt gpu ms: measure {measure:.3} blas {blas:.3} tlas {tlas:.3} ao {ao:.3} filter {filter:.3} composite {composite:.3} save {save:.3}, rt cpu {cpu:.3} ms (GPU wait {wait:.3}, DXVK sync {sync:.3})"
+                    ", rt gpu ms: measure {measure:.3} blas {blas:.3} tlas {tlas:.3} view {view:.3}, rt cpu {cpu:.3} ms (GPU wait {wait:.3}, DXVK sync {sync:.3})"
                 );
                 use super::rt::view::skin;
                 line += &format!(

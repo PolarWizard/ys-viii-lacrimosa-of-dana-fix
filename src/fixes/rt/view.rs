@@ -1,20 +1,17 @@
 //! Ray tracing over the triangles the game draws. Each frame's model draws
-//! are captured into a traced scene, which the ambient occlusion traced here
-//! in place of the game's SSAO or HBAO+, the point-light shadows
-//! ([`point`]), which trace the sun for the sun shadows ([`shadow`]) too,
-//! and the water reflections ([`water`]) trace. The `[ray_tracing]` config
-//! switches each of the four; builds with developer keys also have a key
-//! for each, a debug view of the scene and a switch that keeps HBAO+.
+//! are captured into a traced scene, which the point-light shadows ([`point`]),
+//! which trace the sun for the sun shadows ([`shadow`]) too, and the water
+//! reflections ([`water`]) trace. The `[ray_tracing]` config switches each of
+//! the three; builds with developer keys also have a key for each and a debug
+//! view of the scene.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_PRIOR};
-use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_PRIOR;
 
 #[cfg(feature = "autotest")]
 use self::capture::Instance;
@@ -43,24 +40,8 @@ pub mod water;
 /// The debug view ([`Pass::View`]), switched with Page Up; it exists only in
 /// builds with developer keys.
 static VIEW: DevSwitch<false> = DevSwitch::new(VK_PRIOR);
-/// Ray-traced ambient occlusion in place of the game's SSAO or HBAO+: on
-/// from the config, switched with Page Down in builds with developer keys.
-static AO: AtomicBool = AtomicBool::new(false);
-/// Whether HBAO+ still runs, under the ray-traced occlusion, for the points
-/// the traced scene does not hold: a debug switch on Delete, only in builds
-/// with developer keys.
-static HBAO_KEPT: DevSwitch<false> = DevSwitch::new(VK_DELETE);
 /// Whether the draw and constant hooks are in, so ray tracing can run.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-/// For the test harness: 1 shows the occlusion alone, in grey, 2 how many
-/// frames it averages, 3 the points the traced scene holds, 4 HBAO+'s
-/// occlusion alone, and 5 the normals target's blue.
-#[cfg(feature = "autotest")]
-pub static SHOW_OCCLUSION: AtomicU32 = AtomicU32::new(0);
-/// For the test harness: bit 0 casts all four occlusion rays at every point,
-/// settled or not.
-#[cfg(feature = "autotest")]
-pub static FULL_RAYS: AtomicU32 = AtomicU32::new(0);
 /// For the test harness: the last HBAO command's raw max view depth (f32
 /// bits) and the last traced frame's instance count.
 #[cfg(feature = "autotest")]
@@ -145,14 +126,6 @@ pub static TEST_LOG_LATE: AtomicBool = AtomicBool::new(false);
 /// counts above show.
 static MAP_CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// The test harness's `SHOW_OCCLUSION` and `FULL_RAYS`, 0 in other builds.
-fn harness_views() -> (u32, u32) {
-    #[cfg(feature = "autotest")]
-    return (SHOW_OCCLUSION.load(Relaxed), FULL_RAYS.load(Relaxed));
-    #[cfg(not(feature = "autotest"))]
-    (0, 0)
-}
-
 /// Whether the group objects' draws are captured: while the game draws them
 /// into the shadow map, as only then do they cast shadows at all.
 fn groups_traced() -> bool {
@@ -177,33 +150,18 @@ thread_local! {
     static TRACER: ManuallyDrop<RefCell<Option<Tracer>>> = const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
-/// In builds with developer keys, switches the effects and the debug
-/// switches on their keys. A switch drops the draws captured so far.
+/// In builds with developer keys, switches the debug view on its key. A
+/// switch drops the draws captured so far.
 #[cfg(feature = "dev-keys")]
 fn poll_keys() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_NEXT;
-
-    use crate::fixes::window::DevKey;
-
-    static AO_KEY: DevKey = DevKey::new(VK_NEXT);
-    let switched = |name: &str, on: bool| {
-        DRAWS.with(|d| d.borrow_mut().clear());
-        log(&format!("rt: {name} {}", if on { "on" } else { "off" }));
-    };
-    if AO_KEY.pressed() {
-        switched("ray-traced ambient occlusion (Page Down)", !AO.fetch_xor(true, Relaxed));
-    }
     if let Some(on) = VIEW.poll() {
-        switched("debug view (Page Up)", on);
-    }
-    if let Some(on) = HBAO_KEPT.poll() {
-        switched("HBAO+ for points the traced scene does not hold (Delete)", on);
+        DRAWS.with(|d| d.borrow_mut().clear());
+        log(&format!("rt: debug view (Page Up) {}", if on { "on" } else { "off" }));
     }
 }
 
 /// Turns on each requested effect; each runs once its hooks are in.
-pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool, points: bool) {
-    AO.store(occlusion, Relaxed);
+pub(super) fn switch_on(shadows: bool, reflections: bool, points: bool) {
     shadow::TRACED.store(shadows, Relaxed);
     water::REFLECT.store(reflections, Relaxed);
     point::switch_on(points);
@@ -214,92 +172,33 @@ pub(super) fn switch_on(occlusion: bool, shadows: bool, reflections: bool, point
 /// (the game's default) until then.
 static AO_OPTION: AtomicU32 = AtomicU32::new(2);
 
-/// Stand-ins for the PC settings at the Ambient Occlusion option's checks:
-/// in entry n the option (+0x4c) is n. The checks read nothing else.
-static AO_STAND_INS: [[u32; 20]; 3] = {
-    let mut blocks = [[0; 20]; 3];
-    blocks[1][0x4c / 4] = 1;
-    blocks[2][0x4c / 4] = 2;
-    blocks
+/// A stand-in for the PC settings at `Post_HbaoPlus`'s check of the Ambient
+/// Occlusion option (+0x4c), which is HBAO+ in it. The check reads nothing
+/// else.
+static HBAO_SETTINGS: [u32; 20] = {
+    let mut settings = [0; 20];
+    settings[0x4c / 4] = 2;
+    settings
 };
 
 /// Whether a ray-traced pass is on, so the draws are captured.
 fn tracing() -> bool {
-    VIEW.on() || AO.load(Relaxed) || water::reflecting() || point::on()
+    VIEW.on() || water::reflecting() || point::on()
 }
 
 /// Whether a pass whose rays test the leaves is on: the point lights' (and
 /// the sun's on their path), the water's reflected ones and the debug
-/// view's. The occlusion's rays pass the
-/// leaves, so with it alone no leaf is captured, copied or built.
+/// view's.
 fn leaves_traced() -> bool {
     VIEW.on() || water::reflecting() || point::on()
-}
-
-/// Whether the hook that puts the fog into the normals target is in.
-static FOG_HOOKED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the model pixel shaders write the fog's share into the normals
-/// target's blue: while the traced occlusion runs without HBAO+, the
-/// target's one reader, which takes it as normals.
-fn fog_in_normals() -> bool {
-    FOG_HOOKED.load(Relaxed) && AO.load(Relaxed) && !HBAO_KEPT.on()
-}
-
-/// Makes the model pixel shaders write the fog into the normals target while
-/// [`fog_in_normals`], for the composite to scale the occlusion by.
-///
-/// # How it was found
-///
-/// The model pixel shaders (`pcshader/usershd/*_p.shd`, DXBC) end their colour
-/// with the fog: `colour * f + fogColour * (1 - f)`, where `f`, the share of
-/// the lit colour the fog leaves, is the vertex shader's `TEXCOORD8.w`, with
-/// the distance fog, the height fog and the fog volumes in it (04_vv:
-/// `o5.w = 1 - fog`). So the colour HBAO+ and the traced occlusion darken is
-/// already fogged. Their second target, the normals, takes
-/// `(N.xy * 0.5 + 0.5, f, 1)` where `zwrite` (pixel cb0 +0x18) is above 0 and
-/// `(N * 0.5 + 0.5, 1)` where it is 8; with 0 they write zero, which the
-/// target's blend by its own alpha keeps out of its colour. `zwrite` has no
-/// other use but a test against 0 for the near fade. The toon shaders (15_p,
-/// 17_p, 166_p), 40_p and 155_p write 0 in place of `f`.
-/// `Mesh_BuildDrawConstants` (0x1403040b0) sets `zwrite` to 1 when the draw
-/// tests and writes depth, and to 8 when the PC settings' ambient occlusion
-/// (+0x4c) is 2, HBAO+: `CMP dword [RAX+0x4c],2` at 0x1403042a4
-/// (`ys8.exe+0x3042a4`, RAX the settings from `PcSystem_GetSettings`), then
-/// `JNZ` past `MOV dword [R14+0x18],8.0`. The game's own SSAO (setting 1)
-/// reads that blue as `f` (custom/ssao_p: no occlusion where it is 0, the
-/// darkening scaled by it), and HBAO+ (`Post_HbaoPlus` 0x140282720, payload
-/// +8) is the target's only reader at setting 2.
-///
-/// # Why it works
-///
-/// Pointing RAX at a block whose setting is 1 makes the check fail, so
-/// `zwrite` stays 1 and the normals target holds `f` by the time HBAO+'s
-/// command runs; RAX is not read again before the next call. The
-/// constants are recorded after the check, so the recorded ones are the
-/// ones changed. HBAO+ is skipped while the traced occlusion replaces it,
-/// and kept by the debug key only with the switch off, so it does not read
-/// `f` as a normal. With the traced occlusion off, the check reads the
-/// player's option, so the normals target holds what that option's reader
-/// expects.
-fn fog_into_normals(module: &ModuleInfo) {
-    const SETTINGS_CHECK_SIG: &str = "83 78 4C 02    75 08    41 C7 46 18 00 00 00 41";
-    let tag = "rt (fog into the normals)";
-    let Some(at) = find(module, &SignatureHook { tag, signature: SETTINGS_CHECK_SIG, offset: 0 }) else { return };
-    let hooked = hook_at(module, tag, at, |ctx| {
-        if fog_in_normals() {
-            ctx.rax = AO_STAND_INS[1].as_ptr() as u64;
-        }
-    });
-    FOG_HOOKED.store(hooked, Relaxed);
 }
 
 /// Makes the `[ray_tracing]` switches, not the game's Ambient Occlusion
 /// option or the area's occlusion strength, decide whether the traced passes
 /// run. While any of them traces, the HBAO+ command they run from is
-/// recorded whatever the option and the strength; while the traced
-/// occlusion is on, the game's SSAO stays off. HBAO+ itself runs only where
-/// the game would run it ([`around_hbao`]).
+/// recorded whatever the option and the strength. HBAO+ itself runs only
+/// where the game would run it ([`around_hbao`]), and the game's SSAO is left
+/// alone.
 ///
 /// # How it was found
 ///
@@ -319,15 +218,16 @@ fn fog_into_normals(module: &ModuleInfo) {
 ///   only at 2 (check at 0x140282759, `ys8.exe+0x282759`).
 /// * `Pass_CompositeSSAO` (0x140286cd0) darkens the scene by the SSAO
 ///   buffer, only at 1 (check at 0x140286ce9, `ys8.exe+0x286ce9`).
-/// * `Mesh_BuildDrawConstants` (0x1403040b0), which [`fog_into_normals`]
-///   handles.
+/// * `Mesh_BuildDrawConstants` (0x1403040b0) has the model pixel shaders
+///   write what the option's reader expects into the normals target: normals
+///   at 2 (check at 0x1403042a4, `ys8.exe+0x3042a4`), else the share of the
+///   colour the fog leaves in its blue.
 ///
 /// `Game_Draw3DPass` (0x14028e4b0) calls generate, filter and
 /// `Post_HbaoPlus` in that order under the profiler marker `DRAWSSAOBUF`,
-/// and the composite later under `DRAWSSAO`. After each check, on either
-/// path, RAX is written before it is read again, or the function returns.
-/// The three SSAO checks match the same six bytes; the instruction after the
-/// `JNZ` tells them apart.
+/// and the composite later under `DRAWSSAO`. After the check in
+/// `Post_HbaoPlus`, on either path, RAX is written before it is read again, or
+/// the function returns.
 ///
 /// Past their option checks, the SSAO generate, filter and composite and
 /// `Post_HbaoPlus` also return where the current area's occlusion strength
@@ -349,29 +249,23 @@ fn fog_into_normals(module: &ModuleInfo) {
 ///
 /// # Why it works
 ///
-/// The hooks sit on the checks and point RAX at a stand-in holding the
-/// option wanted, so the player's value is never written, and settings.ini
-/// and the Options menu keep it. While anything traces, `Post_HbaoPlus`
-/// sees 2. While the traced occlusion is on, the SSAO checks see 0, so the
-/// scene is darkened once whatever the option. With it off they see the
-/// player's option, and so does `Mesh_BuildDrawConstants`: SSAO gets the
-/// fog's share it reads from the normals target. The hook in
-/// `Post_HbaoPlus` keeps the player's option in [`AO_OPTION`] and logs each
-/// change. It runs every 3D frame before the command is recorded, so the
-/// command replays later in the frame under the option it was recorded
-/// with. The four hooks change the option only once all four are in: with
-/// the one in `Post_HbaoPlus` alone, the SSAO option would darken the scene
-/// twice under the traced occlusion, and with the SSAO ones alone it would
-/// darken nothing, as no command would be recorded to trace from.
+/// The option's hook sits on the check in `Post_HbaoPlus` and, while anything
+/// traces, points RAX at a stand-in whose option is 2, so the player's value
+/// is never written, and settings.ini and the Options menu keep it. The other
+/// four checks read the player's option, so the normals target holds what
+/// that option's reader expects and SSAO runs only when chosen. The hook
+/// keeps the player's option in [`AO_OPTION`], by which [`around_hbao`] skips
+/// HBAO+ where it was not chosen, and logs each change. It runs every 3D
+/// frame before the command is recorded, so the command replays later in the
+/// frame under the option it was recorded with.
 ///
 /// While anything traces, the hook on the strength's `JNC` sets the carry
 /// flag, as `COMISS` does when the strength is above 0, so the command is
 /// recorded there too. XMM7 keeps the area's strength, so the payload
-/// carries it, and [`around_hbao`] neither traces the occlusion nor runs
-/// HBAO+ where it is 0 or below: the area stays as undarkened as the game
-/// leaves it, while the shadows and the water reflections trace. The
-/// SSAO passes keep their own strength checks. The hook logs each time the
-/// strength crosses 0.
+/// carries it, and [`around_hbao`] does not run HBAO+ where it is 0 or
+/// below: the area stays as undarkened as the game leaves it, while the
+/// shadows and the water reflections trace. The SSAO passes keep their own
+/// strength checks. The hook logs each time the strength crosses 0.
 ///
 /// As it runs once per 3D frame with GameMain in RSI, the strength hook
 /// also compares the map path at GameMain+0x22920 with the one it last read
@@ -387,14 +281,10 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
     /// Whether the area's occlusion strength, as the hook last read it, is 0
     /// or below.
     static NO_STRENGTH: AtomicBool = AtomicBool::new(false);
-    /// Whether all four option checks are hooked.
-    static OPTION_HOOKED: AtomicBool = AtomicBool::new(false);
-    // shortcut: unless all four option checks are hooked, none changes the
-    // option, so at SSAO or Off no HBAO+ command runs: the shadows stay the
-    // game's and the water reflects the last traced scene. The strength
-    // hook is on its own, with the same result in an area of strength 0
-    // when it is missing. Gate tracing() on both if a game update breaks
-    // one.
+    // shortcut: without the option's hook no HBAO+ command runs at SSAO or
+    // Off: the shadows stay the game's and the water reflects the last traced
+    // scene. Without the strength's the same holds in an area of strength 0.
+    // Gate tracing() on both if a game update breaks one.
     let tag = "rt (HBAO+ strength check)";
     // The JNC, after the MOVSS and the COMISS.
     if let Some(at) = find(module, &SignatureHook { tag, signature: STRENGTH_CHECK_SIG, offset: 11 }) {
@@ -406,7 +296,7 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
             let none = ctx.xmm7.f32()[0] <= 0.0;
             if NO_STRENGTH.swap(none, Relaxed) != none {
                 log(if none {
-                    "rt: this area's ambient occlusion strength is 0, so it gets no occlusion, traced or not"
+                    "rt: this area's ambient occlusion strength is 0, so the game darkens nothing here"
                 } else {
                     "rt: this area's ambient occlusion strength is above 0"
                 });
@@ -416,33 +306,20 @@ fn follow_switches_over_ao_option(module: &ModuleInfo) {
             }
         });
     }
-    let sites = [
-        ("rt (HBAO+ option check)", "83 78 4C 02    0F 85 ?? ?? ?? ??    F3 44 0F 10 05"),
-        ("rt (SSAO generate option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    49 63 87 F4 1D 00 00"),
-        ("rt (SSAO filter option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    48 63 83 F4 1D 00 00"),
-        ("rt (SSAO composite option check)", "83 78 4C 01    0F 85 ?? ?? ?? ??    E8"),
-    ]
-    .map(|(tag, signature)| (tag, find(module, &SignatureHook { tag, signature, offset: 0 })));
-    let [(tag, Some(hbao)), (tag1, Some(at1)), (tag2, Some(at2)), (tag3, Some(at3))] = sites else { return };
-    let mut hooked = hook_at(module, tag, hbao, |ctx| {
-        let option = unsafe { read::<u32>(ctx.rax as usize + 0x4c) };
-        if AO_OPTION.swap(option, Relaxed) != option {
-            let name = ["off", "SSAO", "HBAO+"].get(option as usize).unwrap_or(&"unknown");
-            let traced = if AO.load(Relaxed) { "; the traced occlusion replaces it" } else { "" };
-            log(&format!("rt: the game's Ambient Occlusion option is {name}{traced}"));
-        }
-        if OPTION_HOOKED.load(Relaxed) && tracing() {
-            ctx.rax = AO_STAND_INS[2].as_ptr() as u64;
-        }
-    });
-    for (tag, at) in [(tag1, at1), (tag2, at2), (tag3, at3)] {
-        hooked &= hook_at(module, tag, at, |ctx| {
-            if OPTION_HOOKED.load(Relaxed) && AO.load(Relaxed) {
-                ctx.rax = AO_STAND_INS[0].as_ptr() as u64;
+    let tag = "rt (HBAO+ option check)";
+    const OPTION_CHECK_SIG: &str = "83 78 4C 02    0F 85 ?? ?? ?? ??    F3 44 0F 10 05";
+    if let Some(at) = find(module, &SignatureHook { tag, signature: OPTION_CHECK_SIG, offset: 0 }) {
+        hook_at(module, tag, at, |ctx| {
+            let option = unsafe { read::<u32>(ctx.rax as usize + 0x4c) };
+            if AO_OPTION.swap(option, Relaxed) != option {
+                let name = ["off", "SSAO", "HBAO+"].get(option as usize).unwrap_or(&"unknown");
+                log(&format!("rt: the game's Ambient Occlusion option is {name}"));
+            }
+            if tracing() {
+                ctx.rax = HBAO_SETTINGS.as_ptr() as u64;
             }
         });
     }
-    OPTION_HOOKED.store(hooked, Relaxed);
 }
 
 /// What a traced frame draws.
@@ -453,167 +330,26 @@ enum Pass {
     /// the scene's format, so the late effects, post-processing and HUD still
     /// draw on top.
     View,
-    /// Ambient occlusion from the `depth` texture, multiplied into the target
-    /// in place of HBAO+'s, with HBAO+'s `strength`, by the share of the
-    /// colour the fog leaves, from the `normals` target.
-    ///
-    /// # How it was found
-    ///
-    /// The skinned vertex shaders write the view-space vertex normal for the
-    /// pixel shaders: in `15b_vv`, TEXCOORD3 is the skinned normal turned by
-    /// the world matrix (cb0 rows 0-2), normalized, turned by the view matrix
-    /// (rows 4-6), normalized again. The view rows are the ones that take the
-    /// world position to the point the projection (rows 8-11) places, so the
-    /// normal is in the space the depth buffer's points are rebuilt in. The
-    /// character pixel shaders (`15_p`, `17_p`, `166_p`, `00_p`, `32_p`) write
-    /// it to the normals target as `(N.xy * 0.5 + 0.5, ..., 1)` where `zwrite`
-    /// is above 0, and `(N * 0.5 + 0.5, 1)` where it is 8. Characters are
-    /// coarse meshes that those normals shade smooth. In the harness, a
-    /// character stood by a wall, barrels and a ship's deck. Traced over the
-    /// hit triangle's normal, the occlusion showed each triangle of the arms,
-    /// legs and face as a flat patch. Traced over the drawn normal, it showed
-    /// smooth gradients with the same mean darkening.
-    ///
-    /// The frame is bound by the GPU with the occlusion on (the GPU's frame
-    /// time is the frame time), and the occlusion's trace is the largest part
-    /// of the traced work. Timed with GPU timestamps at 7680x2160, the
-    /// occlusion at 3840x1080, in a field with rocks, trees and a river: the
-    /// trace takes 1.87 ms, 0.05 ms of it without any ray, 0.33 ms for the
-    /// eye's ray and 1.50 ms for the four occlusion rays; with two occlusion
-    /// rays it takes 1.12 ms, with one 0.75 ms. So each ray a pixel casts
-    /// costs about 0.37 ms a frame, and the number of rays is what the trace's
-    /// time follows: a top level built for a fast build instead of a fast
-    /// trace makes the trace slower (1.88 to 2.39 ms), and leaving the undrawn
-    /// instances out of it saves 0.01 ms. One ray where a point's average is
-    /// merely old doubles the flicker in creases, and an average over more
-    /// frames darkens whatever sways.
-    ///
-    /// # Why it works
-    ///
-    /// HBAO+ does not run, unless the debug switch on Delete, of builds with
-    /// developer keys, keeps it for the points the traced scene does not hold: then a Vulkan submission of its
-    /// own first copies the target's colour, and HBAO+ darkens the target as
-    /// usual.
-    ///
-    /// At half resolution the occlusion rebuilds each pixel's view-space point
-    /// from the depth buffer and the same projection, and looks for the traced
-    /// surface there, along the eye's ray within 1 cm plus 0.3% of the
-    /// distance of the point: nearer, the scene holds back faces and
-    /// near-clipped parts the depth buffer never got, and the depth buffer
-    /// holds plants the scene leaves out, whose points a hand above the ground
-    /// are not the ground's (rays cast from them would start in the air, hit
-    /// the ground at once and darken a ring round every plant). In the harness
-    /// the points of the surfaces the scene holds lay within 2 mm plus 0.05%
-    /// of the distance of them. A held point is shaded from the ray's hit,
-    /// with the hit triangle's normal, or on a skinned mesh with the normal
-    /// the game drew there, read from the normals target's red and green, so a
-    /// character shades smooth as it is drawn. Of the two z that complete that
-    /// normal, it takes the one pointing away from the eye along the view axis
-    /// where that normal faces the eye's ray and the hit triangle's normal
-    /// points away too, else the one toward the eye: off the middle of a wide
-    /// view, a surface that faces the eye's ray can have its normal point away
-    /// along the axis.
-    ///
-    /// Each point casts four short rays weighted by their nearest hit's
-    /// distance, each 4x4 block of pixels covering 64 directions, which turn
-    /// each frame. A point casts fewer of the four where the last frame's
-    /// average at it, found as the filter pass finds it, holds eight frames or
-    /// more, has no skinned mesh near and is open: one ray from 0.98 open and
-    /// two from 0.92, the next of the four each frame. Rays seldom hit there,
-    /// so one ray's answer differs little from four rays' mean, and the same
-    /// average over the block's sixteen pixels and 32 frames settles on the
-    /// same value; a crease, a point near a character and a point new to the
-    /// view cast all four.
-    ///
-    /// A filter pass averages each block over the pixels at its depth and
-    /// blends that into the last frame's average at the same point, found
-    /// through both frames' view and projection matrices and read from the
-    /// four nearest pixels at its depth, keeping at most four frames where a
-    /// point or ray of the block meets a skinned mesh (its instance's custom
-    /// index bit), so a moving character leaves no trail. The skinned instance
-    /// has its own instance mask bit, and the rays from a point the eye's ray
-    /// finds on it trace only the static instances, so a character is darkened
-    /// by the world but not by its own limbs, its hair cards (traced as whole
-    /// quads) or another character. The occlusion's rays, its eye's ray
-    /// included, pass the leaves ([`cutout`]). HBAO+ sees only the depth
-    /// buffer, so it has no occluder the eye does not see; the rays find those
-    /// in the traced scene.
-    ///
-    /// At full resolution the target's colour times the open share, with
-    /// HBAO+'s scale and power, is blitted back over the target, so the passes
-    /// after it see it as they saw HBAO+'s. The colour is already fogged, so
-    /// the darkening is scaled by the share of it the fog leaves, which
-    /// [`fog_into_normals`] has the pixel shaders write into the normals
-    /// target (a pixel whose shader writes none there takes the whole
-    /// darkening); that takes the place of HBAO+'s depth threshold
-    /// ([`occlusion`]). With HBAO+ kept, the copied colour times the open
-    /// share is mixed with the colour HBAO+ darkened by the share of the four
-    /// nearest points at the pixel's depth that the traced scene holds.
-    Occlusion { depth: ID3D11Texture2D, normals: ID3D11Texture2D, strength: f32 },
     /// The scene alone, for the light mask ([`point`]) and the water
     /// reflections; HBAO+ runs as the game runs it.
     // shortcut: with the shadows alone, still allocates the two full-size colour images of the other passes (about 130 MB at 7680x2160); skip them if memory matters.
     Scene,
-}
-
-/// HBAO+'s inputs in its command's payload: the depth texture, the normals
-/// target, the target it multiplies its occlusion into, and its strength.
-///
-/// # How it was found
-///
-/// Command 0x14 (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is
-/// drawn; ray tracing detours it ([`super::detour_hbao`]) and traces from that
-/// detour through [`around_hbao`]. Its payload holds the views of the depth
-/// texture (+0), the normals target (+8) and the target HBAO+ multiplies its
-/// occlusion into (+0x10; the game's leftover F7 debug key makes it
-/// overwrite), the frame's projection at +0x18 (row-major), which it copies
-/// into HBAO+'s depth input, the occlusion scale (+0x98) and a view depth
-/// (+0x9c). `Post_HbaoPlus` (0x140282720) records the projection from the
-/// scene's +0x1e18 and gives HBAO+ an identity world-to-view matrix (+0x58),
-/// as the normals are in view space; it takes the scale from the area's
-/// occlusion strength, and the depth from the area's active fog sets, the
-/// least of their distances, or 2000 where none is active. `Cmd14_HBAO` sets a
-/// radius of 2.0, at one meter per view-space unit, and a power of 1.5. With
-/// the depth below 1000 (84 in the field) it turns on HBAO+'s depth threshold
-/// at that depth with a sharpness of 1.0 (the `DepthThreshold` of
-/// `GFSDK_SSAO_Parameters`: enable 1, the depth, 1.0; otherwise disabled).
-/// HBAO+'s threshold pixel shaders then scale the occlusion by (1 - z / depth)
-/// times the sharpness, clamped to 0..1 (`mad`, `mul_sat`, `dp2`, `add_sat` at
-/// the end of their DXBC in `GFSDK_SSAO_D3D11.win64.dll`): by 1 - z / 84 in
-/// the field, 0.88 at 10 m, a half at 42 m and nothing from 84 m.
-///
-/// # Why it works
-///
-/// The traced occlusion takes the scale but not that depth: in its place, the
-/// composite scales the darkening by the share of the colour the fog leaves
-/// ([`Pass::Occlusion`]), as the colour it darkens is already fogged.
-unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
-    let [depth, normals, target] = unsafe { read::<[usize; 3]>(payload) }.map(|p| p as *mut c_void);
-    let depth = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&depth) }?;
-    let normals = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&normals) }?;
-    let target = unsafe { ID3D11RenderTargetView::from_raw_borrowed(&target) }?;
-    let depth = unsafe { depth.GetResource() }.ok()?.cast().ok()?;
-    let normals = unsafe { normals.GetResource() }.ok()?.cast().ok()?;
-    let target = unsafe { target.GetResource() }.ok()?.cast().ok()?;
-    let strength = unsafe { read::<f32>(payload + 0x98) };
+    /// For the test harness: the scene, then the light census ([`lights`])
+    /// over a copy of the scene colour, with the points of `depth`.
     #[cfg(feature = "autotest")]
-    LAST_MAX_DEPTH.store(unsafe { read::<u32>(payload + 0x9c) }, Relaxed);
-    Some((target, Pass::Occlusion { depth, normals, strength }))
+    Lights { depth: ID3D11Texture2D },
 }
 
 /// Runs `pass`, the game's HBAO pass for command `entry`, with ray tracing:
 /// with the debug view on, the frame's model draws are traced over the scene
-/// colour after it; with ray-traced occlusion on, that occlusion replaces it.
-/// With only the shadows (the point lights' or the sun's) or the water
-/// reflections on, the scene is built for them and `pass` runs as the game
-/// runs it. A command 0x14 that is one of
-/// the water pass's markers runs that pass instead. Ray tracing's detour of
-/// `Cmd14_HBAO` ([`super::detour_hbao`]) calls this around the original. While
-/// anything traces, the command is recorded whatever the game's Ambient
-/// Occlusion option and the area's occlusion strength
+/// colour after it; with only the shadows (the point lights' or the sun's) or
+/// the water reflections on, the scene is built for them after it. A command
+/// 0x14 that is one of the water pass's markers runs that pass instead. Ray
+/// tracing's detour of `Cmd14_HBAO` ([`super::detour_hbao`]) calls this around
+/// the original. While anything traces, the command is recorded whatever the
+/// game's Ambient Occlusion option and the area's occlusion strength
 /// ([`follow_switches_over_ao_option`]), so `pass` runs only while that option
-/// is HBAO+ and the strength is above 0, and the occlusion is traced only
-/// while the strength is above 0.
+/// is HBAO+ and the strength is above 0, as in the game.
 ///
 /// The scene is built from the model draws recorded since the last HBAO
 /// command. Those the late passes drew after it carry the view of the frame
@@ -624,11 +360,20 @@ unsafe fn occlusion(payload: usize) -> Option<(ID3D11Texture2D, Pass)> {
 ///
 /// # How it was found
 ///
+/// Command 0x14 (`Cmd14_HBAO`, 0x1400175e0) runs HBAO+ once the main pass is
+/// drawn. Its payload holds the views of the depth texture (+0), the normals
+/// target (+8) and the target HBAO+ multiplies its occlusion into (+0x10),
+/// the frame's projection at +0x18 (row-major), the occlusion scale (+0x98)
+/// and a view depth (+0x9c). `Post_HbaoPlus` (0x140282720) records the
+/// projection from the scene's +0x1e18, the scale from the area's occlusion
+/// strength, and the depth from the area's active fog sets, the least of
+/// their distances, or 2000 where none is active; below 1000 HBAO+ fades its
+/// occlusion out linearly up to that depth.
+///
 /// The warp crystal at Nostalgia Cape (two draws, of 504 and 204 indices) and
 /// three leaf draws there are drawn only in the late passes. With every draw
 /// recorded with another view left out, they left the scene on each frame
-/// the camera moved and came back when it stood still, and the crystal's
-/// occlusion on the ground went and came with them: over a few slow pans 86
+/// the camera moved and came back when it stood still: over a few slow pans 86
 /// instances dropped as undrawn were drawn again at the same pose, 79 of
 /// them within 120 frames.
 ///
@@ -657,6 +402,8 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
         lights::at_hbao(renderer)
     };
     let payload = unsafe { read::<usize>(entry + 8) };
+    #[cfg(feature = "autotest")]
+    LAST_MAX_DEPTH.store(unsafe { read::<u32>(payload + 0x9c) }, Relaxed);
     let occluded = !(unsafe { read::<f32>(payload + 0x98) } <= 0.0);
     let pass = move || if AO_OPTION.load(Relaxed) == 2 && occluded { pass() } else { 0 };
     static FRAMES: AtomicU32 = AtomicU32::new(0);
@@ -666,16 +413,19 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
     poll_keys();
     shadow::after_main_pass(renderer);
     point::after_main_pass(renderer);
-    let scene = SCENE.with(|s| s.borrow_mut().take());
-    let work = if VIEW.on() {
-        scene.map(|target| (target, Pass::View))
-    } else if AO.load(Relaxed) && occluded {
-        unsafe { occlusion(payload) }
-    } else if water::reflecting() || point::on() {
-        scene.map(|target| (target, Pass::Scene))
-    } else {
-        None
-    };
+    let work = SCENE.with(|s| s.borrow_mut().take()).and_then(|target| {
+        if VIEW.on() {
+            return Some((target, Pass::View));
+        }
+        if !water::reflecting() && !point::on() {
+            return None;
+        }
+        #[cfg(feature = "autotest")]
+        if let Some(depth) = unsafe { lights::wanted_depth(payload) } {
+            return Some((target, Pass::Lights { depth }));
+        }
+        Some((target, Pass::Scene))
+    });
     #[cfg(feature = "autotest")]
     {
         DRAWS.with(|d| {
@@ -720,11 +470,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
         return pass();
     };
     let projection = unsafe { read::<[f32; 16]>(payload + 0x18) };
-    let mut pass = Some(pass);
-    let mut result = 0;
-    if matches!(work, Pass::View | Pass::Scene) {
-        result = pass.take().map_or(0, |pass| pass());
-    }
+    let result = pass();
     let mut draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     // The next frame records about as many, so its list grows once, not from empty.
     DRAWS.with(|d| d.borrow_mut().reserve(draws.len()));
@@ -764,27 +510,19 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
                 *slot = Some(Tracer::new(interop)?);
             }
             let tracer = slot.as_mut().unwrap();
-            // The CPU time of the frame's tracing, past the tracer's creation and without HBAO+.
-            let (started, mut hbao_time) = (Instant::now(), Duration::ZERO);
+            // The CPU time of the frame's tracing, past the tracer's creation.
+            let started = Instant::now();
             // Draws cut out by their textures, such as grass clumps, are left
-            // out, as their whole quads would occlude, or become leaves; draws
+            // out, as their whole quads would block rays, or become leaves; draws
             // whose texture is not measured yet, which this frame measures,
             // are left out.
             tracer.wait()?;
             tracer.cutouts.classify(&tracer.device, &mut draws);
             #[cfg(feature = "autotest")]
             LAST_CUT_OUT.store(tracer.cutouts.left_out, Relaxed);
-            // HBAO+ still darkens the target, for the points the traced scene
-            // does not hold; the colour before it is kept for those it does.
-            if let (Pass::Occlusion { .. }, true, Some(hbao)) = (&work, HBAO_KEPT.on(), pass.take()) {
-                tracer.save_colour(interop, &target)?;
-                let hbao_started = Instant::now();
-                result = hbao();
-                hbao_time = hbao_started.elapsed();
-            }
             tracer.frame(interop, &Camera { frame, view, projection }, draws, &target, &work)?;
             if let Some(timing) = &mut tracer.timing {
-                timing.cpu(started.elapsed().saturating_sub(hbao_time));
+                timing.cpu(started.elapsed());
             }
             Ok(())
         })();
@@ -792,7 +530,6 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
             log_error(&format!("rt: ray tracing off: {e}"));
             #[cfg(feature = "dev-keys")]
             VIEW.set(false);
-            AO.store(false, Relaxed);
             point::off();
             water::REFLECT.store(false, Relaxed);
             if let (Some(tracer), Some(interop)) = (slot.take(), INTEROP.get()) {
@@ -808,9 +545,9 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 /// constants as the game records them, the draws as it replays them, and the
 /// instance records of the grass shaders' group objects. Then installs the
 /// other hooks the traced effects need: the bone palettes ([`skin`]), the
-/// water ([`water`]), the fog in the normals target ([`fog_into_normals`]),
-/// the game's occlusion option ([`follow_switches_over_ao_option`]) and the
-/// draws of the sun shadows and the point-light shadows ([`shadow`]).
+/// water ([`water`]), the game's occlusion option
+/// ([`follow_switches_over_ao_option`]) and the draws of the sun shadows
+/// and the point-light shadows ([`shadow`]).
 ///
 /// # How it was found
 ///
@@ -864,8 +601,8 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 /// another lies where its world matrix puts it all the same, and a skinned
 /// one, holding the pose of the frame before, is left out. The game draws only
 /// what its view frustum holds, so the instances, by mesh and world matrix,
-/// are kept after their last draw and placed by the current view: an occluder
-/// just outside the view still darkens the points near it as the camera turns.
+/// are kept after their last draw and placed by the current view: a mesh just
+/// outside the view still blocks rays as the camera turns.
 /// The host reads each new mesh's vertex bounds from the build input once the
 /// build is done. A kept instance is dropped when its bounds do not lie wholly
 /// outside the frustum and the game did not draw it, as the game's frustum
@@ -888,8 +625,7 @@ pub fn around_hbao(renderer: usize, entry: usize, pass: impl FnOnce() -> usize) 
 /// ([`water`]). Other draws that write no depth, and two-sided static ones
 /// that are not leaves, are left out (a character's two-sided parts, cloth and
 /// some skin, are in it), and so are draws whose colour texture cuts their
-/// surface away and that are not leaves ([`cutout`]): points on them, as on
-/// grass, get no traced occlusion, only HBAO+'s where it is kept.
+/// surface away and that are not leaves ([`cutout`]).
 ///
 /// The grass shaders always draw instanced: a map node with the one-instance
 /// identity stream ([`grass_shadows::identity_buffer`]), which is one leaf,
@@ -945,7 +681,7 @@ pub fn capture_scene(module: &ModuleInfo) {
     if !hooked {
         // The constant hook may be in without the draw hook: with every
         // effect off it copies nothing.
-        switch_on(false, false, false, false);
+        switch_on(false, false, false);
         return not_applied();
     }
     // Without both, the grass shaders' draws stay out of the scene.
@@ -965,7 +701,6 @@ pub fn capture_scene(module: &ModuleInfo) {
     // Without the palette hook, static meshes still trace and skinned draws find no palette.
     skin::hook(module);
     water::install(module);
-    fog_into_normals(module);
     follow_switches_over_ao_option(module);
     shadow::install(module);
     log("rt: scene capture applied");

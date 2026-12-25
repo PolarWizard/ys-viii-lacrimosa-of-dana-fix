@@ -7,9 +7,9 @@
 #include "leaf.glsl"
 
 // For the test harness: the game's point lights against the traced scene,
-// at full resolution after the occlusion's composite. Each pixel's point is
-// rebuilt from the depth buffer and found in the traced scene as the
-// occlusion finds it. For each light of the frame's upload list it counts
+// at full resolution over a copy of the scene colour. Each pixel's point is
+// rebuilt from the depth buffer and found in the traced scene along the eye's
+// ray, within 1 cm plus 0.3 % of its distance. For each light of the frame's upload list it counts
 // whether the point is within the light's radius (the cut the game's pixel
 // shaders make), whether it faces the light, whether the light's diffuse
 // there reaches 2/255, and whether a ray from the point to the light reaches
@@ -29,7 +29,7 @@ layout(push_constant) uniform Params {
     uvec2 data;
     // The device address of the scene's leaf records.
     uvec2 records;
-    // 0 the scene as composited; 1 the lights in range, 2 those the point
+    // 0 the scene as drawn; 1 the lights in range, 2 those the point
     // faces, 3 those a ray reaches, each over the scene in grey; 4 the share
     // of the facing lights blocked near the light in red, blocked elsewhere
     // in blue, reached in green; 5 the scene in grey; each with the lights

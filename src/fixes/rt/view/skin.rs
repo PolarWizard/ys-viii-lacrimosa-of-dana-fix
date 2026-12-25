@@ -68,9 +68,9 @@
 //! holds only the frame's skinned draws, one geometry each, so a character
 //! that moves or leaves the view is never kept in an old pose, and two
 //! characters sharing a mesh are two geometries. The instance's custom index
-//! carries [`super::tracer::SKINNED_INDEX`], so the occlusion knows its hits
-//! move, and its own mask bit, [`super::tracer::SKINNED_MASK`], so the
-//! occlusion's rays from a point on a skinned mesh can pass it by. The copies
+//! carries [`super::tracer::SKINNED_INDEX`], which tells its hits, and
+//! its own mask bit, [`super::tracer::SKINNED_MASK`], so a ray can pass it
+//! by. The copies
 //! of the game's buffers are held until the frame that reads them is done.
 //!
 //! Each geometry has a group, the character it is part of, in a table the
@@ -84,8 +84,8 @@
 //! order, with the same meshes at the same places in the input buffer, the
 //! bottom level is updated in place from the new positions instead of built
 //! anew, and the rest meshes are not copied again. In the harness a fresh
-//! build took 0.5 ms of GPU time a frame, the update 0.12 ms, with the
-//! occlusion trace as fast and the same occlusion. The copies the last build
+//! build took 0.5 ms of GPU time a frame, the update 0.12 ms, and rays traced
+//! the updated one as fast, with the same hits. The copies the last build
 //! made are still where the jobs read them, as the list has not changed since;
 //! the last frame's draws held the game's buffers until this frame's draws
 //! took them over, so no mesh key can name a freed and reused buffer. The
@@ -742,9 +742,8 @@ pub(super) fn instance(address: vk::DeviceAddress) -> vk::AccelerationStructureI
 }
 
 /// The skinned bottom level's build: built anew, fast to trace, its hit
-/// triangles' positions readable by the rays that hit it (the occlusion's
-/// eye ray takes the hit triangle's normal from them),
-/// updatable in place.
+/// triangles' positions readable by the rays that hit it, updatable
+/// in place.
 fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     type F = vk::BuildAccelerationStructureFlagsKHR;
     vk::AccelerationStructureBuildGeometryInfoKHR::default()

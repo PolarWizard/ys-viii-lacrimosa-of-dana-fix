@@ -20,7 +20,7 @@
 - Keeps characters, most enemies and party members drawn when the camera comes near them (some large monsters and bosses still fade while the camera is in or against their body), and a party member drawn when it stands between the camera and the leader
 
 ### Ray tracing
-- Ray traces ambient occlusion, sun shadows, water reflections and point-light shadows through DXVK (included); each can be switched off in the config
+- Ray traces sun shadows, water reflections and point-light shadows through DXVK (included); each can be switched off in the config
 - Sun shadows soften the farther their caster is and stay sharp where it touches; grass, bushes and leaves cast them through their cut-outs
 - Characters receive the traced sun shadows too, from the scene and from each other, as they move in that frame
 - Campfires, torches and lamps cast shadows of the map, its foliage and the characters; the game gives them none

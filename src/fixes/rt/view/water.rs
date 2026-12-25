@@ -352,8 +352,8 @@ fn after_flush(ctx: &Context, first: bool) {
 }
 
 /// Reflects the static scene in the water the game draws, while [`REFLECT`]
-/// is on: the traced frame builds the scene with or without the occlusion
-/// and the shadows.
+/// is on: the traced frame builds the scene with or without the
+/// shadows.
 ///
 /// # How it was found
 ///

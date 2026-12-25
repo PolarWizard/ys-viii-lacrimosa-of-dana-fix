@@ -1,6 +1,6 @@
 //! The traced scene on the GPU: the meshes' bottom levels, the top level
-//! built each frame from the kept instances, and the debug view's and the
-//! ambient occlusion's passes over it.
+//! built each frame from the kept instances, and the debug view's pass over
+//! it.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -17,27 +17,20 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Buffer,
     ID3D11Device, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
 
 use super::super::gpu::{self, Buffer, Plain, Res, TopLevel, bytes, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::timing::{self, Timing};
 use super::super::{Interop, Lent};
 use super::capture::{CASTERS, Draw, GROUPS, Instance, MeshKey};
-use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, reprojection, wide};
+use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
-use super::{HBAO_KEPT, MAP_CHANGED, Pass, cutout, fog_in_normals, harness_views, leaves_traced, shadow, skin, water};
+use super::{MAP_CHANGED, Pass, cutout, leaves_traced, shadow, skin, water};
 use crate::utils::{lock, log, log_error, log_warn, read};
 
 const VIEW_SHADER: &[u8] = include_bytes!("../shaders/view.spv");
-const AO_SHADER: &[u8] = include_bytes!("../shaders/ao.spv");
-const FILTER_SHADER: &[u8] = include_bytes!("../shaders/filter.spv");
-const COMPOSITE_SHADER: &[u8] = include_bytes!("../shaders/composite.spv");
-
-/// HBAO+'s radius as `Cmd14_HBAO` sets it, in view-space units (one meter
-/// per unit): how far an occluder darkens a point.
-const AO_RADIUS: f32 = 2.0;
 
 /// DXVK's Vulkan handles behind a D3D11 buffer and behind a D3D11 texture,
 /// with their methods in vtable order.
@@ -77,15 +70,14 @@ const CUT_GAP: Duration = Duration::from_secs(2);
 /// eye: each costs the sun's rays and the top level's build.
 const MAX_GROUPED: usize = 4096;
 /// The scene's instance mask bits: the static meshes, the skinned meshes'
-/// instance and the leaves. The occlusion's rays from a point on a skinned
-/// mesh trace only the static bit; a ray that tests leaves adds theirs.
+/// instance and the leaves. A ray that tests leaves adds their bit.
 const STATIC_MASK: u8 = 0x01;
 pub(super) const SKINNED_MASK: u8 = 0x02;
 const LEAF_MASK: u8 = 0x04;
 /// How far left an instance's bit is repeated while it stops the sun's rays.
 pub(super) const SUN_SHIFT: u8 = 3;
-/// The custom index bit of the skinned meshes' instance, by which the
-/// occlusion tells its hits; static meshes' indices stay far below it.
+/// The custom index bit of the skinned meshes' instance, by which a hit on it
+/// is told; static meshes' indices stay far below it.
 pub(super) const SKINNED_INDEX: u32 = 0x80_0000;
 /// For the test harness: the instances dropped as undrawn in view, and the
 /// frame that dropped each.
@@ -123,8 +115,8 @@ pub(super) struct Mesh {
     /// Its static and water instances' custom index, which the debug view
     /// reads as a tint: how many meshes the cache held when this one
     /// entered it, so two meshes can share one once others were evicted.
-    /// Below [`SKINNED_INDEX`], the bit by which the occlusion tells
-    /// the skinned instance's hits.
+    /// Below [`SKINNED_INDEX`], the bit that tells the skinned
+    /// instance's hits.
     pub(super) index: u32,
     structure: vk::AccelerationStructureKHR,
     /// The block its bottom level is in, and the bytes of it the bottom
@@ -197,16 +189,14 @@ pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
     panic!("the shader's source does not hold the constant");
 }
 
-// The shaders read these by fixed offsets: `leaf.glsl`'s `Leaf`; the push
-// constants, whose `records` `common.glsl` places by a `layout(offset)`;
-// and the 64-byte instances the instance buffers are sized by. They hold
-// the instance masks and the skinned index bit under their own names.
+// The shaders read these by fixed offsets: `leaf.glsl`'s `Leaf`; the debug
+// view's push constants; and the 64-byte instances the instance buffers are
+// sized by. They hold the instance masks and the skinned index bit under their own names.
 const _: () = {
     assert!(size_of::<LeafRecord>() == 32 && offset_of!(LeafRecord, alpha) == 16 && offset_of!(LeafRecord, size) == 24 && offset_of!(LeafRecord, one_sided) == 28);
-    assert!(offset_of!(Params, reproject) == 128 && offset_of!(Params, radius) == 192 && offset_of!(Params, fog) == 224 && size_of::<Params>() == 240);
+    assert!(offset_of!(Params, records) == 64 && size_of::<Params>() == 72);
     assert!(size_of::<vk::AccelerationStructureInstanceKHR>() == 64);
     let common = include_str!("../shaders/common.glsl");
-    assert!(glsl_uint(common, "layout(offset = ") as usize == offset_of!(Params, records));
     assert!(glsl_uint(common, "STATIC_INSTANCES = ") == STATIC_MASK as u32 && glsl_uint(common, "SKINNED_INSTANCES = ") == SKINNED_MASK as u32);
     assert!(glsl_uint(common, "LEAF_INSTANCES = ") == LEAF_MASK as u32 && glsl_uint(common, "SKINNED_INDEX = ") == SKINNED_INDEX);
     assert!(glsl_uint(common, "SUN_SHIFT = ") == SUN_SHIFT as u32);
@@ -330,25 +320,18 @@ impl Image {
     }
 }
 
-/// The traced images: the colour written over the target, the target's
-/// colour before HBAO+, and at one [`SCALE`]th of its resolution the occlusion
-/// traced and its running average, one per frame parity, as each frame reads
-/// the last one's. Those of the occlusion are made by the first frame that
-/// traces it.
+/// The traced images: the colour written over the target, and the target's
+/// colour as the water pass copies it.
 pub(super) struct Output {
     pub(super) colour: Image,
     pub(super) before: Image,
-    occlusion: Option<(Image, [Image; 2])>,
     pub(super) width: u32,
     pub(super) height: u32,
 }
 
-/// How many of the target's pixels each occlusion pixel spans, each way.
-const SCALE: u32 = 2;
-
 impl Output {
     fn images(&self) -> impl Iterator<Item = &Image> {
-        [&self.colour, &self.before].into_iter().chain(self.occlusion.iter().flat_map(|(traced, history)| std::iter::once(traced).chain(history)))
+        [&self.colour, &self.before].into_iter()
     }
 }
 
@@ -407,8 +390,8 @@ pub(super) struct Tracer {
     pub(super) meshes: HashMap<MeshKey, Mesh>,
     /// The instances traced, with the frame each was last drawn in and
     /// [`Tracer::moving`] then: the frame's draws and the ones drawn before
-    /// that are not known to be gone, so occluders the game culls outside the
-    /// view still cast occlusion.
+    /// that are not known to be gone, so meshes the game culls outside the
+    /// view still block rays.
     pub(super) kept: HashMap<Instance, (Draw, u32, Duration)>,
     /// The meshes built by the frame in flight, whose bounds are read from
     /// its build input once it is done: mesh, host address of the first
@@ -446,27 +429,19 @@ pub(super) struct Tracer {
     instances: Buffer,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    /// The debug view's, null in builds without developer keys, and the
-    /// occlusion's trace, filter and composite.
-    pipelines: [vk::Pipeline; 4],
+    /// The debug view's, null in builds without developer keys.
+    pipeline: vk::Pipeline,
     pub(super) sampler: vk::Sampler,
     cmd: vk::CommandBuffer,
-    /// Copies the target's colour before HBAO+; done once `fence` is, as it
-    /// is submitted ahead of `cmd` on the same queue.
-    before_cmd: vk::CommandBuffer,
     fence: vk::Fence,
     in_flight: bool,
     temp: Vec<Buffer>,
-    /// The frame's views of D3D11 images, which can be freed after it.
-    views: Vec<vk::ImageView>,
     /// The game's textures the frame in flight reads and writes, let go
     /// once it is done. DXVK frees a texture's image once the game has
     /// released it and DXVK's own work with it is done, and does not see
     /// this work.
     held: Vec<ID3D11Texture2D>,
     pub(super) output: Option<Output>,
-    /// The last occlusion frame's number, view and projection.
-    previous: Option<(u32, [f32; 16], [f32; 16])>,
     pub(super) cutouts: cutout::Cutouts,
     pub(super) timing: Option<Timing>,
     pub(super) skins: skin::Skins,
@@ -476,32 +451,18 @@ pub(super) struct Tracer {
     lights: Option<super::lights::Lights>,
 }
 
-/// The shaders' push constants, `Params` in `common.glsl`; the debug view
-/// reads only the projection's inverse and the leaf records' device address.
+/// The debug view's push constants, `Params` in `view.comp`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Params {
-    projection: [f32; 16],
     /// The projection's inverse, worked out in f64.
     unproject: [f32; 16],
-    reproject: [f32; 16],
-    radius: f32,
-    strength: f32,
-    history: u32,
-    show: u32,
-    frame: u32,
-    hbao: u32,
-    full: u32,
-    scale: u32,
-    fog: u32,
-    /// Keeps `records` at a multiple of 8 bytes.
-    unused: u32,
+    /// The leaf records' device address.
     records: [u32; 2],
 }
 
-// SAFETY: 60 four-byte values in its 240 bytes.
+// SAFETY: 18 four-byte values in its 72 bytes, as asserted above.
 unsafe impl Plain for Params {}
-const _: () = assert!(size_of::<Params>() == 240);
 
 /// What a frame builds for the meshes it sees for the first time.
 struct MeshBuild {
@@ -530,22 +491,15 @@ pub(super) struct Camera {
 struct Targets {
     /// The scene colour.
     dest: Surface,
-    /// For the occlusion, the depth and the normals.
-    inputs: Option<(Surface, Surface)>,
+    /// For the light census, the depth.
+    #[cfg(feature = "autotest")]
+    depth: Option<Surface>,
     /// The scene colour's size in pixels.
     width: u32,
     height: u32,
     /// The [`Output`]'s colour: its view and its image.
     view: vk::ImageView,
     out_image: vk::Image,
-    /// The [`Output`]'s colour before HBAO+.
-    before: vk::ImageView,
-    /// The occlusion's traced image; null when no occlusion is traced.
-    traced: vk::ImageView,
-    /// The occlusion's average of the last frame and of this one; null when
-    /// no occlusion is traced.
-    last: vk::ImageView,
-    accumulated: vk::ImageView,
     /// Every image of DXVK's the frame's passes use.
     lent: Vec<Lent>,
 }
@@ -566,7 +520,7 @@ impl Tracer {
         let memory = unsafe { instance.get_physical_device_memory_properties(vk_.physical_device) };
         // The largest block of the passes that trace this scene.
         let limit = unsafe { instance.get_physical_device_properties(vk_.physical_device) }.limits.max_push_constants_size;
-        if (limit as usize) < size_of::<Params>().max(size_of::<water::Params>()) {
+        if (limit as usize) < size_of::<water::Params>() {
             return Err(format!("the GPU takes only {limit} bytes of push constants"));
         }
         let d = &device;
@@ -576,25 +530,9 @@ impl Tracer {
         let instances = Buffer::new(d, &memory, u64::from(MAX_INSTANCES) * 64, input, true)?;
         let tlas = TopLevel::new(d, &accel, &memory, MAX_INSTANCES, "create top level")?;
 
-        // The compute pipelines: binding 0 the scene, 1 the image written, and
-        // for the occlusion 2 the depth, 3 the colour it darkens, 4 and 5 the
-        // occlusion traced, 6 the last frame's average, 7 and 8 this one's,
-        // 9 the colour before HBAO+ and 10 the normals target.
+        // The debug view's pipeline: binding 0 the scene, 1 the image written;
+        // for the light census, 2 the depth.
         let stage = vk::ShaderStageFlags::COMPUTE;
-        let sampled = |binding| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(stage)
-        };
-        let storage = |binding| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(stage)
-        };
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -606,36 +544,35 @@ impl Tracer {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(stage),
-            sampled(2),
-            sampled(3),
-            storage(4),
-            sampled(5),
-            sampled(6),
-            storage(7),
-            sampled(8),
-            sampled(9),
-            sampled(10),
+            #[cfg(feature = "autotest")]
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(stage),
         ];
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
             .map_err(err("descriptor set layout"))?;
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 1 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 3 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 7 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 },
+            #[cfg(feature = "autotest")]
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 1 },
         ];
         let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None) }
             .map_err(err("descriptor pool"))?;
         let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])) }
             .map_err(err("descriptor set"))?[0];
-        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: size_of::<Params>() as u32 }];
+        let push_size = size_of::<Params>();
+        #[cfg(feature = "autotest")]
+        let push_size = push_size.max(size_of::<super::lights::Params>());
+        let push = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: push_size as u32 }];
         let layout = unsafe {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)
         }
         .map_err(err("pipeline layout"))?;
-        let pipeline = |spv| compute_pipeline(d, layout, spv, None, "compute pipeline");
         // The debug view exists only in builds with developer keys.
-        let view = if cfg!(feature = "dev-keys") { pipeline(VIEW_SHADER)? } else { vk::Pipeline::null() };
-        let pipelines = [view, pipeline(AO_SHADER)?, pipeline(FILTER_SHADER)?, pipeline(COMPOSITE_SHADER)?];
+        let pipeline = if cfg!(feature = "dev-keys") { compute_pipeline(d, layout, VIEW_SHADER, None, "compute pipeline")? } else { vk::Pipeline::null() };
         let sampler = unsafe { d.create_sampler(&vk::SamplerCreateInfo::default(), None) }.map_err(err("sampler"))?;
 
         let command_pool = unsafe {
@@ -647,12 +584,10 @@ impl Tracer {
             )
         }
         .map_err(err("command pool"))?;
-        let [cmd, before_cmd] = unsafe {
-            d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(2))
+        let cmd = unsafe {
+            d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool).command_buffer_count(1))
         }
-        .map_err(err("command buffer"))?[..] else {
-            return Err("two command buffers asked, other count given".into());
-        };
+        .map_err(err("command buffer"))?[0];
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(err("fence"))?;
         let cutouts = cutout::Cutouts::new(d, &memory)?;
         let record_usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
@@ -681,17 +616,14 @@ impl Tracer {
             instances,
             set,
             layout,
-            pipelines,
+            pipeline,
             sampler,
             cmd,
-            before_cmd,
             fence,
             in_flight: false,
             temp: Vec::new(),
-            views: Vec::new(),
             held: Vec::new(),
             output: None,
-            previous: None,
             cutouts,
             timing,
             skins,
@@ -721,7 +653,7 @@ impl Tracer {
             water::release(&d, &self.accel);
             shadow::release();
             super::point::release();
-            for view in self.views.drain(..).chain(self.output.iter().flat_map(Output::images).map(|image| image.view)) {
+            for view in self.output.iter().flat_map(Output::images).map(|image| image.view) {
                 d.destroy_image_view(view, None);
             }
             let structures = self.meshes.values().map(|mesh| mesh.structure).chain(self.dead.iter().map(|dead| dead.0));
@@ -739,7 +671,7 @@ impl Tracer {
     }
 
     /// Waits for the last frame's work, then takes its texture measures and
-    /// frees its build inputs and views.
+    /// frees its build inputs.
     pub(super) fn wait(&mut self) -> Res<()> {
         if self.in_flight {
             let waited = Instant::now();
@@ -750,7 +682,7 @@ impl Tracer {
             self.cutouts.read(&self.device);
             #[cfg(feature = "autotest")]
             if let Some(lights) = &mut self.lights {
-                lights.collect();
+                lights.collect(&self.device);
             }
             if let Some(timing) = &mut self.timing {
                 timing.read(&self.device);
@@ -777,9 +709,6 @@ impl Tracer {
         for b in self.temp.drain(..) {
             unsafe { b.destroy(&self.device) };
         }
-        for v in self.views.drain(..) {
-            unsafe { self.device.destroy_image_view(v, None) };
-        }
         self.held.clear();
         // The mask and water passes that are done let go of theirs too, as
         // a slot is otherwise settled only by its next pass.
@@ -787,13 +716,6 @@ impl Tracer {
         shadow::settle_done();
         super::point::settle_done();
         Ok(())
-    }
-
-    /// A view of one aspect of `surface`'s image for this frame.
-    fn view_of(&mut self, surface: &Surface, aspect: vk::ImageAspectFlags) -> Res<vk::ImageView> {
-        let view = image_view(&self.device, surface.image, surface.format, aspect, 0, "image view")?;
-        self.views.push(view);
-        Ok(view)
     }
 
     /// Destroys the bottom levels of the meshes evicted before this frame,
@@ -827,75 +749,24 @@ impl Tracer {
     }
 
     /// The traced images for a target of `width` x `height`, made again
-    /// when the size changes, with the occlusion's once `occluded`.
-    fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32, occluded: bool) -> Res<&Output> {
-        let same = self.output.as_ref().is_some_and(|o| (o.width, o.height) == (width, height));
-        if same && self.output.as_ref().is_some_and(|o| o.occlusion.is_some() || !occluded) {
+    /// when the size changes.
+    fn ensure_output(&mut self, target: &ID3D11Texture2D, width: u32, height: u32) -> Res<&Output> {
+        if self.output.as_ref().is_some_and(|o| (o.width, o.height) == (width, height)) {
             return Ok(self.output.as_ref().unwrap());
         }
-        // The new images hold no average of the last frame.
-        self.previous = None;
-        if !same && self.output.is_some() {
+        if self.output.is_some() {
             water::settle(&self.device)?;
         }
-        if let Some(old) = self.output.take_if(|_| !same) {
+        if let Some(old) = self.output.take() {
             for image in old.images() {
                 unsafe { self.device.destroy_image_view(image.view, None) };
             }
         }
         let device = unsafe { target.GetDevice() }.map_err(|e| format!("GetDevice: {e}"))?;
-        let image = |width, height, format, vk_format| Image::new(&self.device, &device, width, height, format, vk_format);
-        let (small_width, small_height) = (width.div_ceil(SCALE), height.div_ceil(SCALE));
-        let small = || image(small_width, small_height, DXGI_FORMAT_R16G16B16A16_FLOAT, vk::Format::R16G16B16A16_SFLOAT);
-        let occlusion = if occluded { Some((small()?, [small()?, small()?])) } else { None };
-        let full = || image(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM);
-        let output = match self.output.take() {
-            Some(output) => Output { occlusion, ..output },
-            None => Output { colour: full()?, before: full()?, occlusion, width, height },
-        };
-        let traced = if occluded { format!(", occlusion at {small_width}x{small_height}") } else { String::new() };
-        log(&format!("rt: tracing {width}x{height} into the scene colour{traced}"));
+        let image = || Image::new(&self.device, &device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM);
+        let output = Output { colour: image()?, before: image()?, width, height };
+        log(&format!("rt: tracing {width}x{height} into the scene colour"));
         Ok(self.output.insert(output))
-    }
-
-    /// Copies `target`'s colour before HBAO+ darkens it, in a submission of
-    /// its own ahead of HBAO+'s work.
-    pub(super) fn save_colour(&mut self, vk_: &Interop, target: &ID3D11Texture2D) -> Res<()> {
-        self.wait()?;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { target.GetDesc(&mut desc) };
-        let dest = unsafe { Surface::of(target) }?;
-        let (before, image) = {
-            let o = self.ensure_output(target, desc.Width, desc.Height, true)?;
-            (o.before.surface.lent(), o.before.surface.image)
-        };
-        let (d, cmd, general) = (&self.device, self.before_cmd, vk::ImageLayout::GENERAL);
-        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let region = vk::ImageCopy { src_subresource: whole, dst_subresource: whole, extent: vk::Extent3D { width: desc.Width, height: desc.Height, depth: 1 }, ..Default::default() };
-        let all = vk::PipelineStageFlags::ALL_COMMANDS;
-        let lent = [dest.lent(), before];
-        unsafe {
-            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(err("reset"))?;
-            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                .map_err(err("begin"))?;
-            if let Some(timing) = &mut self.timing {
-                timing.begin_save(d, cmd);
-            }
-            gpu::barrier(d, cmd, all, all);
-            Interop::relayout(d, cmd, &lent, false);
-            d.cmd_copy_image(cmd, dest.image, general, image, general, &[region]);
-            Interop::relayout(d, cmd, &lent, true);
-            gpu::barrier(d, cmd, all, all);
-            if let Some(timing) = &self.timing {
-                timing.stamp(d, cmd, timing::SAVE_END);
-            }
-            d.end_command_buffer(cmd).map_err(err("end"))?;
-        }
-        let (submitted, synced) = vk_.submit_after_dxvk(d, cmd, vk::Fence::null(), &lent);
-        if let Some(timing) = &mut self.timing {
-            timing.sync(synced);
-        }
-        submitted.map_err(err("submit"))
     }
 
     /// Drops the cached meshes whose buffers the game has freed, and the kept
@@ -1027,7 +898,7 @@ impl Tracer {
         self.bury()?;
         // After the wait: the last frame's build copies read the buffers.
         self.evict_freed();
-        let targets = self.targets(camera.frame, target, work)?;
+        let targets = self.targets(target, work)?;
         // Skinned draws are skinned and built anew each frame, and never kept.
         let (skinned, draws): (Vec<Draw>, Vec<Draw>) = draws.into_iter().partition(|d| d.bones.is_some());
         // The meshes seen for the first time are built, the water's too,
@@ -1041,7 +912,7 @@ impl Tracer {
             None => self.kept.clear(),
         }
         let placed = self.place(camera, skinned)?;
-        self.bind(&targets)?;
+        self.bind(&targets);
         self.record(camera, work, &targets, &staged, &leaf_copies, &placed)?;
 
         // DXVK submits its pending work first, with every image in its
@@ -1065,7 +936,7 @@ impl Tracer {
 
     /// Checks `target` and the images `work` reads, holds them until the
     /// frame is done, and makes the traced images for them.
-    fn targets(&mut self, frame: u32, target: &ID3D11Texture2D, work: &Pass) -> Res<Targets> {
+    fn targets(&mut self, target: &ID3D11Texture2D, work: &Pass) -> Res<Targets> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { target.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
@@ -1075,58 +946,39 @@ impl Tracer {
         if !dest.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
             return Err("the target's image cannot be copied into".into());
         }
-        // The occlusion reads the depth buffer, the normals target and the
-        // colour it darkens.
-        let inputs = match work {
-            Pass::View | Pass::Scene => None,
-            Pass::Occlusion { depth: texture, normals, .. } => {
-                let depth = unsafe { Surface::of(texture) }?;
-                let normals = unsafe { Surface::of(normals) }?;
-                if !(dest.usage & depth.usage & normals.usage).contains(vk::ImageUsageFlags::SAMPLED) {
-                    return Err("the target, depth or normals image cannot be sampled".into());
-                }
-                static LOGGED: AtomicBool = AtomicBool::new(false);
-                if !LOGGED.swap(true, Relaxed) {
-                    let mut size = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { texture.GetDesc(&mut size) };
-                    log(&format!(
-                        "rt: occlusion into a {}x{} target (Vulkan format {}), depth {}x{} (format {})",
-                        desc.Width,
-                        desc.Height,
-                        dest.format.as_raw(),
-                        size.Width,
-                        size.Height,
-                        depth.format.as_raw()
-                    ));
-                }
-                Some((depth, normals))
-            }
-        };
         self.held.push(target.clone());
-        if let Pass::Occlusion { depth, normals, .. } = work {
-            self.held.extend([depth.clone(), normals.clone()]);
-        }
         let (width, height) = (desc.Width, desc.Height);
-        let parity = (frame & 1) as usize;
-        let (view, out_image, before, traced, last, accumulated, ours) = {
-            let o = self.ensure_output(target, width, height, matches!(work, Pass::Occlusion { .. }))?;
-            if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
-                return Err("the traced image cannot be copied from".into());
-            }
-            let ours: Vec<_> = o.images().map(|i| i.surface.lent()).collect();
-            // Only the occlusion binds its images.
-            let [traced, last, accumulated] =
-                o.occlusion.as_ref().map_or([vk::ImageView::null(); 3], |(traced, history)| [traced.view, history[parity ^ 1].view, history[parity].view]);
-            (o.colour.view, o.colour.surface.image, o.before.view, traced, last, accumulated, ours)
-        };
+        let o = self.ensure_output(target, width, height)?;
+        if !o.colour.surface.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            return Err("the traced image cannot be copied from".into());
+        }
+        let (view, out_image) = (o.colour.view, o.colour.surface.image);
         // The images of DXVK's that the passes use, the target also when
         // no pass writes it.
-        let mut lent = ours;
+        let mut lent: Vec<_> = o.images().map(|i| i.surface.lent()).collect();
         lent.push(dest.lent());
-        if let Some((depth, normals)) = &inputs {
-            lent.extend([depth.lent(), normals.lent()]);
-        }
-        Ok(Targets { dest, inputs, width, height, view, out_image, before, traced, last, accumulated, lent })
+        #[cfg(not(feature = "autotest"))]
+        let _ = work;
+        #[cfg(feature = "autotest")]
+        let depth = match work {
+            Pass::Lights { depth } => {
+                self.held.push(depth.clone());
+                Some(unsafe { Surface::of(depth) }?)
+            }
+            Pass::View | Pass::Scene => None,
+        };
+        #[cfg(feature = "autotest")]
+        lent.extend(depth.iter().map(Surface::lent));
+        Ok(Targets {
+            dest,
+            #[cfg(feature = "autotest")]
+            depth,
+            width,
+            height,
+            view,
+            out_image,
+            lent,
+        })
     }
 
     /// Makes a bottom level, and the copy its build reads, for each mesh of
@@ -1436,37 +1288,12 @@ impl Tracer {
         Ok(Placed { count, records })
     }
 
-    /// Points the descriptor set at the scene and the frame's images.
-    fn bind(&mut self, targets: &Targets) -> Res<()> {
-        let Targets { dest, inputs, view, before, traced, last, accumulated, .. } = targets;
-        let (view, before, traced, last, accumulated) = (*view, *before, *traced, *last, *accumulated);
+    /// Points the descriptor set at the scene and the image written.
+    fn bind(&self, targets: &Targets) {
         let tlases = [self.tlas.structure];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlases);
-        let general = vk::ImageLayout::GENERAL;
-        let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: general }];
-        let mut sampled = Vec::new();
-        if let Some((depth, normals)) = inputs {
-            let depth_view = self.view_of(depth, vk::ImageAspectFlags::DEPTH)?;
-            let normals_view = self.view_of(normals, vk::ImageAspectFlags::COLOR)?;
-            let colour_view = self.view_of(dest, vk::ImageAspectFlags::COLOR)?;
-            use vk::DescriptorType as T;
-            let read = T::COMBINED_IMAGE_SAMPLER;
-            // Bindings 2 to 10, in order.
-            for (ty, image_view) in [
-                (read, depth_view),
-                (read, colour_view),
-                (T::STORAGE_IMAGE, traced),
-                (read, traced),
-                (read, last),
-                (T::STORAGE_IMAGE, accumulated),
-                (read, accumulated),
-                (read, before),
-                (read, normals_view),
-            ] {
-                sampled.push((ty, [vk::DescriptorImageInfo { sampler: self.sampler, image_view, image_layout: general }]));
-            }
-        }
-        let mut writes = vec![
+        let image = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: targets.view, image_layout: vk::ImageLayout::GENERAL }];
+        let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
                 .dst_binding(0)
@@ -1475,17 +1302,12 @@ impl Tracer {
                 .push_next(&mut scene),
             vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&image),
         ];
-        for (binding, (ty, info)) in (2..).zip(&sampled) {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).descriptor_type(*ty).image_info(info));
-        }
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
-
-        Ok(())
     }
 
     /// Records the frame's commands: the new meshes' copies and builds, the
     /// leaves' copies and records, the top level's build over `placed`, and
-    /// `work`'s passes into the target.
+    /// `work`'s pass into the target.
     fn record(
         &mut self,
         camera: &Camera,
@@ -1496,8 +1318,6 @@ impl Tracer {
         placed: &Placed,
     ) -> Res<()> {
         let (d, accel) = (self.device.clone(), self.accel.clone());
-        let Camera { frame, view: camera_view, projection } = camera;
-        let (frame, camera_view) = (*frame, *camera_view);
         let Targets { dest, lent, width, height, .. } = targets;
         let (width, height) = (*width, *height);
         let (fresh, records, count) = (&staged.fresh, &placed.records, placed.count);
@@ -1575,92 +1395,46 @@ impl Tracer {
         self.tlas.build(&accel, cmd, self.instances.address, count);
         barrier(Stage::ALL_COMMANDS, Stage::COMPUTE_SHADER);
         stamp(timing::TLAS);
-        let (strength, reproject) = match work {
-            Pass::View | Pass::Scene => (0.0, None),
-            Pass::Occlusion { strength, .. } => {
-                // The last frame's average is only of use if it is of the frame just before.
-                let now = camera_view.map(|view| (frame, view, *projection));
-                let reproject = match (now, std::mem::replace(&mut self.previous, now)) {
-                    (Some((_, view, projection)), Some((then, old_view, old_projection))) if then.wrapping_add(1) == frame => {
-                        reprojection(&view, &projection, &old_view, &old_projection)
-                    }
-                    _ => None,
-                };
-                (*strength, reproject)
-            }
-        };
-        let unproject = invert(&projection.map(f64::from)).unwrap_or_default().map(|x| x as f32);
-        let params = Params {
-            projection: *projection,
-            unproject,
-            reproject: reproject.unwrap_or_default(),
-            radius: AO_RADIUS,
-            strength,
-            history: u32::from(reproject.is_some()),
-            show: harness_views().0,
-            frame,
-            hbao: u32::from(HBAO_KEPT.on()),
-            full: harness_views().1,
-            scale: SCALE,
-            fog: u32::from(fog_in_normals()),
-            unused: 0,
-            records: [self.records.address as u32, (self.records.address >> 32) as u32],
-        };
-        let params = bytes_of(&params);
-        let dispatch = |pipeline, width: u32, height: u32| unsafe {
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
-            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, params);
-            d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
-        };
-        // The debug view's trace counts as ao; its filter and composite are empty.
+        let unproject = invert(&camera.projection.map(f64::from)).unwrap_or_default().map(|x| x as f32);
+        let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
+        let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
         match work {
             Pass::View => {
-                dispatch(self.pipelines[0], width, height);
-                stamp(timing::AO);
-                stamp(timing::FILTER);
-            }
-            Pass::Occlusion { .. } => {
-                let (small_width, small_height) = (width.div_ceil(SCALE), height.div_ceil(SCALE));
-                dispatch(self.pipelines[1], small_width, small_height);
-                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
-                stamp(timing::AO);
-                dispatch(self.pipelines[2], small_width, small_height);
-                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
-                stamp(timing::FILTER);
-                dispatch(self.pipelines[3], width, height);
-            }
-            Pass::Scene => {
-                // No occlusion: its stamps mark nothing, so the frame's are all written.
-                stamp(timing::AO);
-                stamp(timing::FILTER);
-            }
-        }
-        #[cfg(feature = "autotest")]
-        if matches!(work, Pass::Occlusion { .. }) && super::lights::Lights::wanted() {
-            if self.lights.is_none() {
-                match super::lights::Lights::new(&d, &self.memory, self.layout) {
-                    Ok(lights) => self.lights = Some(lights),
-                    Err(e) => log_error(&format!("rt: lights pass: {e}")),
+                let params = Params { unproject, records: [self.records.address as u32, (self.records.address >> 32) as u32] };
+                unsafe {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes_of(&params));
+                    d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
                 }
             }
-            if let Some(lights) = &mut self.lights {
-                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
-                lights.record(&d, cmd, (self.layout, self.set), unproject, self.records.address, (width, height));
-                barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER | Stage::HOST);
+            Pass::Scene => {}
+            #[cfg(feature = "autotest")]
+            Pass::Lights { .. } => {
+                if self.lights.is_none() {
+                    match super::lights::Lights::new(&d, &self.memory, self.layout) {
+                        Ok(lights) => self.lights = Some(lights),
+                        Err(e) => log_error(&format!("rt: lights pass: {e}")),
+                    }
+                }
+                barrier(Stage::ALL_COMMANDS, Stage::TRANSFER);
+                unsafe { d.cmd_blit_image(cmd, dest.image, general, targets.out_image, general, &[blit], vk::Filter::NEAREST) };
+                barrier(Stage::TRANSFER, Stage::COMPUTE_SHADER);
+                if let (Some(lights), Some(depth)) = (&mut self.lights, &targets.depth) {
+                    lights.record(&d, cmd, (self.layout, self.set), (self.sampler, depth), unproject, self.records.address, (width, height))?;
+                    barrier(Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER | Stage::HOST);
+                }
             }
         }
         // A blit, unlike a copy, converts to the target's format.
         if !matches!(work, Pass::Scene) {
             barrier(Stage::COMPUTE_SHADER, Stage::TRANSFER);
-            let whole = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-            let corners = [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
-            let blit = vk::ImageBlit { src_subresource: whole, src_offsets: corners, dst_subresource: whole, dst_offsets: corners };
             unsafe { d.cmd_blit_image(cmd, targets.out_image, general, dest.image, general, &[blit], vk::Filter::NEAREST) };
         }
         Interop::relayout(&d, cmd, lent, true);
         barrier(Stage::TRANSFER, Stage::ALL_COMMANDS);
-        stamp(timing::COMPOSITE);
+        stamp(timing::VIEW);
         unsafe { d.end_command_buffer(cmd) }.map_err(err("end"))?;
         Ok(())
     }

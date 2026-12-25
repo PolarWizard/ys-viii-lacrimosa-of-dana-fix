@@ -50,9 +50,9 @@ pub fn bytes_of<T: Plain>(v: &T) -> &[u8] {
 /// # How it was found
 ///
 /// On an RDNA 2 GPU with AMD's driver 26.12.1, the first frame that traced
-/// the occlusion over a map's few hundred bottom levels lost the device. A
-/// program that builds the bottom levels of `mp6201m.it3` and runs `ao.comp`
-/// over them loses it too, and `VK_EXT_device_fault` reports an invalid read
+/// a map's few hundred bottom levels and read its hits' corners lost the
+/// device. A program that builds the bottom levels of `mp6201m.it3` and does
+/// the same over them loses it too, and `VK_EXT_device_fault` reports an invalid read
 /// past the end of the top level's memory. Building and tracing alone lose
 /// nothing. `rayQueryGetIntersectionTriangleVertexPositionsEXT` on a
 /// committed hit gives corners that are zero or of another triangle for most

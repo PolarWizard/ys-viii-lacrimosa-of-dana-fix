@@ -2,13 +2,11 @@
 //!
 //! The tracer's frame command buffer writes Vulkan timestamps at the start
 //! and after each part: the cut-out texture measure, the bottom-level builds
-//! (with their input copies), the top-level build, the trace (the occlusion,
-//! or the debug view of builds with developer keys), the filter and the
-//! composite (with the blit over the target). The colour copy before HBAO+,
-//! when those builds' debug switch on Delete keeps HBAO+, has two of its own. Each
-//! timestamp waits for all earlier work on the queue (`BOTTOM_OF_PIPE`), and
-//! the parts are separated by barriers, so the difference of two neighbours
-//! is the part between them. The tracer waits for its frame's fence before
+//! (with their input copies), the top-level build, and the debug view of
+//! builds with developer keys with the blit over the target, empty while it
+//! is off. Each timestamp waits for all earlier work on the queue
+//! (`BOTTOM_OF_PIPE`), and the parts are separated by barriers, so the
+//! difference of two neighbours is the part between them. The tracer waits for its frame's fence before
 //! recording the next one, so the results are read then, without waiting.
 //!
 //! Every summary period the means go in one `rt gpu:` line, with the CPU time
@@ -33,18 +31,13 @@ use ash::vk;
 use crate::utils::{SUMMARY_PERIOD, log, log_warn};
 
 /// The frame command buffer's timestamps: start, then one after each part.
-const PARTS: [&str; 6] = ["measure", "blas", "tlas", "ao", "filter", "composite"];
+const PARTS: [&str; 4] = ["measure", "blas", "tlas", "view"];
 const FRAME_STAMPS: u32 = PARTS.len() as u32 + 1;
-/// The colour copy's start and end.
-pub const SAVE_START: u32 = FRAME_STAMPS;
-pub const SAVE_END: u32 = FRAME_STAMPS + 1;
 // The frame's stamps after each part, by the part they end.
 pub const MEASURE: u32 = 1;
 pub const BLAS: u32 = 2;
 pub const TLAS: u32 = 3;
-pub const AO: u32 = 4;
-pub const FILTER: u32 = 5;
-pub const COMPOSITE: u32 = 6;
+pub const VIEW: u32 = 4;
 
 /// For the test harness: the current summary window's mean water pass in ms,
 /// as f32 bits.
@@ -56,23 +49,19 @@ pub static LAST_WATER_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 const GAP: Duration = Duration::from_secs(1);
 
 /// For the test harness: the current summary window's means in ms, as f32
-/// bits: the parts, the colour copy, the CPU time, its DXVK hand-over and
-/// its fence wait.
+/// bits: the parts, the CPU time, its DXVK hand-over and its fence wait.
 #[cfg(feature = "autotest")]
-pub static LAST_MS: [std::sync::atomic::AtomicU32; PARTS.len() + 4] = [const { std::sync::atomic::AtomicU32::new(0) }; PARTS.len() + 4];
+pub static LAST_MS: [std::sync::atomic::AtomicU32; PARTS.len() + 3] = [const { std::sync::atomic::AtomicU32::new(0) }; PARTS.len() + 3];
 
 pub struct Timing {
     pool: vk::QueryPool,
     /// Milliseconds per tick, and the mask of a timestamp's valid bits.
     tick_ms: f64,
     mask: u64,
-    /// Whether the colour copy wrote its timestamps since the last read.
-    saved: bool,
-    /// Sums over the window: the parts, the colour copy, the CPU time, its
-    /// DXVK hand-over, its fence wait.
-    sums: [f64; PARTS.len() + 4],
+    /// Sums over the window: the parts, the CPU time, its DXVK hand-over, its
+    /// fence wait.
+    sums: [f64; PARTS.len() + 3],
     frames: u32,
-    saves: u32,
     cpu_frames: u32,
     /// The water passes' GPU time over the window, and how many.
     water_ms: f64,
@@ -98,7 +87,7 @@ impl Timing {
             log_warn("rt gpu: the queue has no timestamps, the passes go untimed");
             return None;
         }
-        let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(SAVE_END + 1);
+        let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(FRAME_STAMPS);
         let pool = match unsafe { d.create_query_pool(&info, None) } {
             Ok(pool) => pool,
             Err(e) => {
@@ -111,10 +100,8 @@ impl Timing {
             pool,
             tick_ms: f64::from(period) / 1e6,
             mask: if bits >= 64 { u64::MAX } else { (1 << bits) - 1 },
-            saved: false,
             sums: Default::default(),
             frames: 0,
-            saves: 0,
             cpu_frames: 0,
             water_ms: 0.0,
             water_passes: 0,
@@ -129,13 +116,6 @@ impl Timing {
         self.stamp(d, cmd, 0);
     }
 
-    /// Starts the colour copy's timestamps.
-    pub fn begin_save(&mut self, d: &ash::Device, cmd: vk::CommandBuffer) {
-        unsafe { d.cmd_reset_query_pool(cmd, self.pool, SAVE_START, 2) };
-        self.stamp(d, cmd, SAVE_START);
-        self.saved = true;
-    }
-
     /// A timestamp once all earlier work is done.
     pub fn stamp(&self, d: &ash::Device, cmd: vk::CommandBuffer, query: u32) {
         unsafe { d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, query) };
@@ -143,19 +123,19 @@ impl Timing {
 
     /// Adds the CPU time of one traced frame.
     pub fn cpu(&mut self, time: Duration) {
-        self.sums[PARTS.len() + 1] += time.as_secs_f64() * 1e3;
+        self.sums[PARTS.len()] += time.as_secs_f64() * 1e3;
         self.cpu_frames += 1;
     }
 
     /// Adds the CPU time of one hand-over to DXVK: its flush, the queue lock
     /// and the submit.
     pub fn sync(&mut self, time: Duration) {
-        self.sums[PARTS.len() + 2] += time.as_secs_f64() * 1e3;
+        self.sums[PARTS.len() + 1] += time.as_secs_f64() * 1e3;
     }
 
     /// Adds the CPU time of one wait for the last frame's fence.
     pub fn wait(&mut self, time: Duration) {
-        self.sums[PARTS.len() + 3] += time.as_secs_f64() * 1e3;
+        self.sums[PARTS.len() + 2] += time.as_secs_f64() * 1e3;
     }
 
     /// Adds one water pass, from its start and end timestamps.
@@ -176,7 +156,7 @@ impl Timing {
         let now = Instant::now();
         if now - self.last > GAP {
             self.sums = Default::default();
-            (self.frames, self.saves, self.cpu_frames, self.since) = (0, 0, 0, now);
+            (self.frames, self.cpu_frames, self.since) = (0, 0, now);
             (self.water_ms, self.water_passes) = (0.0, 0);
         }
         self.last = now;
@@ -187,16 +167,9 @@ impl Timing {
             }
             self.frames += 1;
         }
-        let mut save = [0u64; 2];
-        if std::mem::take(&mut self.saved)
-            && unsafe { d.get_query_pool_results(self.pool, SAVE_START, &mut save, vk::QueryResultFlags::TYPE_64) }.is_ok()
-        {
-            self.sums[PARTS.len()] += self.ms(save[0], save[1]);
-            self.saves += 1;
-        }
-        // The parts are per frame read, the colour copy per copy, the CPU times per frame traced.
+        // The parts are per frame read, the CPU times per frame traced.
         let mean = |i: usize| {
-            let n = if i < PARTS.len() { self.frames } else if i == PARTS.len() { self.saves } else { self.cpu_frames };
+            let n = if i < PARTS.len() { self.frames } else { self.cpu_frames };
             if n == 0 { 0.0 } else { self.sums[i] / f64::from(n) }
         };
         #[cfg(feature = "autotest")]
@@ -208,23 +181,22 @@ impl Timing {
         }
         let parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
         let sum: f64 = (0..PARTS.len()).map(mean).sum();
-        let save = if !cfg!(feature = "dev-keys") || self.saves == 0 { String::new() } else { format!(", HBAO+ colour save {:.3} ms ({} frames)", mean(PARTS.len()), self.saves) };
         let water = if self.water_passes == 0 {
             String::new()
         } else {
             format!("; water {:.3} ms per pass ({} passes)", self.water_ms / f64::from(self.water_passes), self.water_passes)
         };
         log(&format!(
-            "rt gpu: {} ms ({} frames), frame sum {sum:.3} ms{save}{water}; cpu {:.3} ms per frame, of which GPU wait {:.3}, DXVK sync {:.3} ms ({} frames)",
+            "rt gpu: {} ms ({} frames), frame sum {sum:.3} ms{water}; cpu {:.3} ms per frame, of which GPU wait {:.3}, DXVK sync {:.3} ms ({} frames)",
             parts.join(", "),
             self.frames,
-            mean(PARTS.len() + 1),
-            mean(PARTS.len() + 3),
+            mean(PARTS.len()),
             mean(PARTS.len() + 2),
+            mean(PARTS.len() + 1),
             self.cpu_frames
         ));
         self.sums = Default::default();
-        (self.frames, self.saves, self.cpu_frames, self.since) = (0, 0, 0, now);
+        (self.frames, self.cpu_frames, self.since) = (0, 0, now);
         (self.water_ms, self.water_passes) = (0.0, 0);
     }
 }

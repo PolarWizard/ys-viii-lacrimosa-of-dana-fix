@@ -51,9 +51,9 @@ pub(super) fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
 /// # How it was found
 ///
 /// In the Castaway Village rest cave the rock round the exit arch carried
-/// black straight-edged wedges that the debug key for the occlusion removed
-/// and the harness's switch that leaves the undrawn instances out removed
-/// too (237 of 1169 instances there). The cave is a node group of the
+/// black straight-edged wedges of traced occlusion, which the harness's
+/// switch that leaves the undrawn instances out removed (237 of 1169
+/// instances there). The cave is a node group of the
 /// village's own map: the entry script hides the outdoor group and shows the
 /// cave's, with no map change and no camera jump, so the outdoor terrain
 /// stayed in the scene, crossing the cave's walls. Those pieces are large and
@@ -162,13 +162,4 @@ pub(super) fn shared_view(draws: &[Draw]) -> Option<[f32; 16]> {
         counts.into_iter().max_by_key(|(_, n)| *n).map(|(bits, _)| bits.map(f32::from_bits))
     };
     most(false).or_else(|| most(true))
-}
-
-/// The matrix taking a point's clip position (NDC and depth) in this frame to
-/// its clip position in the previous one, from both frames' view and
-/// projection matrices. It is worked out in f64, as the world's points are
-/// far from its origin.
-pub(super) fn reprojection(view: &[f32; 16], projection: &[f32; 16], old_view: &[f32; 16], old_projection: &[f32; 16]) -> Option<[f32; 16]> {
-    let back = multiply(&invert(&wide(projection))?, &invert(&wide(view))?);
-    Some(multiply(&multiply(&back, &wide(old_view)), &wide(old_projection)).map(|x| x as f32))
 }

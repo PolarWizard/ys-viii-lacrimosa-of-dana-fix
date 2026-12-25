@@ -108,8 +108,8 @@ fn main(this_module: HMODULE) {
         report("resolution (render size cap)", fixes::resolution::cap_render_size(&module));
         report("resolution (window position)", fixes::resolution::restore_window_position(&module));
         let rt = &config.ray_tracing;
-        if rt.ambient_occlusion || rt.sun_shadows || rt.water_reflections || rt.point_light_shadows {
-            fixes::rt::enable(rt.ambient_occlusion, rt.sun_shadows, rt.water_reflections, rt.point_light_shadows);
+        if rt.sun_shadows || rt.water_reflections || rt.point_light_shadows {
+            fixes::rt::enable(rt.sun_shadows, rt.water_reflections, rt.point_light_shadows);
         }
         report("display (GPU)", fixes::display::prefer_high_performance_gpu(&module));
         report("display (windowed fallback)", fixes::display::fall_back_to_windowed(&module));

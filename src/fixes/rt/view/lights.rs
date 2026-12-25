@@ -33,11 +33,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use ash::vk;
-use windows::Win32::Graphics::Direct3D11::{D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION, ID3D11DeviceContext1, ID3D11Query};
+use windows::Win32::Graphics::Direct3D11::{D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION, ID3D11DeviceContext1, ID3D11Query, ID3D11ShaderResourceView, ID3D11Texture2D};
 use windows::core::Interface;
 
-use super::super::gpu::{Buffer, Plain, Res, bytes_of, compute_pipeline};
+use super::super::gpu::{Buffer, Plain, Res, bytes_of, compute_pipeline, image_view};
 use super::capture::shader_name;
+use super::tracer::Surface;
 use crate::fixes::commands::{GAME_MAIN, R_CGAME};
 use crate::utils::{log, log_error, read};
 
@@ -161,7 +162,7 @@ pub(super) unsafe fn at_hbao(r: usize) {
 /// `Params` in `lights.comp`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Params {
+pub(super) struct Params {
     unproject: [f32; 16],
     data: [u32; 2],
     records: [u32; 2],
@@ -179,24 +180,35 @@ pub(super) struct Lights {
     /// The size of the target the frame in flight counted over, if it ran,
     /// and the inverse of the projection it rebuilt points with.
     ran: Option<(u32, u32, [f32; 16])>,
+    /// That frame's view of the depth.
+    depth: Option<vk::ImageView>,
+}
+
+/// The main pass's depth texture, the first view in the HBAO+ command's
+/// `payload`, if the pass is asked for.
+pub(super) unsafe fn wanted_depth(payload: usize) -> Option<ID3D11Texture2D> {
+    if SHOW.load(Relaxed) == 0 && DUMP.lock().unwrap().is_none() {
+        return None;
+    }
+    let depth = unsafe { read::<usize>(payload) } as *mut c_void;
+    let depth = unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&depth) }?;
+    unsafe { depth.GetResource() }.ok()?.cast().ok()
 }
 
 impl Lights {
-    /// Whether the pass is asked for.
-    pub(super) fn wanted() -> bool {
-        SHOW.load(Relaxed) != 0 || DUMP.lock().unwrap().is_some()
-    }
-
     pub(super) fn new(d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, layout: vk::PipelineLayout) -> Res<Self> {
         let pipeline = compute_pipeline(d, layout, SHADER, None, "lights pipeline")?;
         let data = Buffer::new(d, memory, (GRID + MAX_BLOCKS * 32) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-        Ok(Lights { pipeline, data, ran: None })
+        Ok(Lights { pipeline, data, ran: None, depth: None })
     }
 
     /// Once the frame that ran the pass is done: writes its buffer, up to the
     /// grid's last block, then the projection's inverse, where a dump
     /// waits, and logs its totals.
-    pub(super) fn collect(&mut self) {
+    pub(super) fn collect(&mut self, d: &ash::Device) {
+        if let Some(view) = self.depth.take() {
+            unsafe { d.destroy_image_view(view, None) };
+        }
         let Some((width, height, unproject)) = self.ran.take() else { return };
         let Some(path) = DUMP.lock().unwrap().take() else { return };
         let blocks = width.div_ceil(8) as usize * height.div_ceil(8) as usize;
@@ -224,14 +236,21 @@ impl Lights {
         }
     }
 
-    /// Records the pass over the `width` x `height` composite in binding 1,
-    /// after it: copies the upload list and empties the counts first.
-    pub(super) fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, (layout, set): (vk::PipelineLayout, vk::DescriptorSet), unproject: [f32; 16], records: u64, (width, height): (u32, u32)) {
+    /// Records the pass over the `width` x `height` copy of the scene colour
+    /// in binding 1, with `depth` in binding 2: copies the upload list and
+    /// empties the counts first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, (layout, set): (vk::PipelineLayout, vk::DescriptorSet), (sampler, depth): (vk::Sampler, &Surface), unproject: [f32; 16], records: u64, (width, height): (u32, u32)) -> Res<()> {
         let gm = GAME_MAIN_AT.load(Relaxed);
         let blocks = width.div_ceil(8) as usize * height.div_ceil(8) as usize;
         if gm == 0 || blocks > MAX_BLOCKS {
-            return;
+            return Ok(());
         }
+        let view = image_view(d, depth.image, depth.format, vk::ImageAspectFlags::DEPTH, 0, "lights depth view")?;
+        self.depth = Some(view);
+        let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+        let write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info);
+        unsafe { d.update_descriptor_sets(&[write], &[]) };
         let at = self.data.mapped;
         unsafe {
             let count = read::<i32>(gm + LIGHT_COUNT).clamp(0, MAX_LIGHTS as i32) as usize;
@@ -252,5 +271,6 @@ impl Lights {
             d.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
         self.ran = Some((width, height, unproject));
+        Ok(())
     }
 }

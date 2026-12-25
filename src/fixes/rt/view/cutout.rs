@@ -8,7 +8,7 @@
 //! texels are see-through, below half alpha if the draw blends and below the
 //! alpha-test reference if it does not
 //! ([`super::capture::colour_texture`]), and it is not a leaf: its alpha cuts
-//! the quads the scene would hold whole, which would darken the ground around
+//! the quads the scene would hold whole, which would shade the ground around
 //! them. Each such texture is measured once on the GPU, a count over one of
 //! its small mip levels, and carries the result as D3D11 private data, which
 //! dies with it; until then its draws are left out.
@@ -22,10 +22,7 @@
 //! triangles as a candidate, and its shader decides by the texture's alpha
 //! there whether the triangle blocks it. The point pass's rays
 //! ([`super::point`]), the sun's among them, the reflections'
-//! ([`super::water`]) and the debug view's do; the occlusion's rays, its
-//! eye's ray included, have mask 0x03 and pass the leaves, as leaves that
-//! occlude darken the ground round every plant (0.3 to 0.6 ms more at
-//! 7680x2160 besides).
+//! ([`super::water`]) and the debug view's do.
 //!
 //! A ray's shader never reads the game's textures or buffers. The alpha of a
 //! leaf's texture is copied once, from its first mip level no larger than 512,

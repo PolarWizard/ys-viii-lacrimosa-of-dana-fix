@@ -488,7 +488,7 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
         // those of the leafy shaders are in the scene only as leaves, the rest
         // not at all. Skinned ones are a character's cloth and some of its
         // skin (4 of a party of three's 31 draws), solid like the rest of it;
-        // left out, the occlusion would not hold those parts.
+        // left out, the scene would not hold those parts.
         let (mut front_ccw, mut two_sided) = (false, false);
         let mut leaf_only = foliage;
         if let Ok(raster) = context.RSGetState() {

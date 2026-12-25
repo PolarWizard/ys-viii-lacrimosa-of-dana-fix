@@ -112,9 +112,6 @@ pub struct QuickStartConfig {
 #[derive(Deserialize, Debug)]
 #[serde(default)]
 pub struct RayTracingConfig {
-    /// Traced ambient occlusion in place of the game's SSAO or HBAO+,
-    /// whatever its Ambient Occlusion option.
-    pub ambient_occlusion: bool,
     /// Traced sun shadows in place of the game's shadow map on the static
     /// scenery the traced scene holds and on the characters the shadow pass
     /// draws; instanced, two-sided, see-through and cut-out draws keep the
@@ -130,7 +127,7 @@ pub struct RayTracingConfig {
 
 impl Default for RayTracingConfig {
     fn default() -> Self {
-        Self { ambient_occlusion: true, sun_shadows: true, water_reflections: true, point_light_shadows: true }
+        Self { sun_shadows: true, water_reflections: true, point_light_shadows: true }
     }
 }
 

@@ -208,15 +208,14 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Called from main with the config's `[ray_tracing]` switches, before the
 /// device-creation hook goes in. Enables ray tracing on DXVK's device and
-/// turns on each requested effect (occlusion, sun shadows, water
-/// reflections, point-light shadows) from the first frame it can run.
-pub fn enable(occlusion: bool, shadows: bool, reflections: bool, points: bool) {
+/// turns on each requested effect (sun shadows, water reflections,
+/// point-light shadows) from the first frame it can run.
+pub fn enable(shadows: bool, reflections: bool, points: bool) {
     ENABLED.store(true, Relaxed);
-    view::switch_on(occlusion, shadows, reflections, points);
+    view::switch_on(shadows, reflections, points);
     let on = |b: bool| if b { "on" } else { "off" };
     log(&format!(
-        "rt: occlusion {}, sun shadows {}, water reflections {}, point-light shadows {} ([ray_tracing] in the config)",
-        on(occlusion),
+        "rt: sun shadows {}, water reflections {}, point-light shadows {} ([ray_tracing] in the config)",
         on(shadows),
         on(reflections),
         on(points)
@@ -248,7 +247,7 @@ pub fn after_device_creation(device: *mut c_void) {
     if !vulkan::ray_tracing_enabled() {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if ENABLED.load(Relaxed) && !WARNED.swap(true, Relaxed) {
-            log_warn("rt: the D3D11 device is not DXVK's with ray tracing, so the game draws its own occlusion, shadows and water");
+            log_warn("rt: the D3D11 device is not DXVK's with ray tracing, so the game draws its own shadows and water");
         }
         return;
     }

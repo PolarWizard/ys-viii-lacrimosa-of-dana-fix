@@ -1,4 +1,4 @@
-// What the shaders that trace the scene and the occlusion's passes share.
+// What the shaders that trace the scene share.
 // Included, not compiled alone.
 
 // The scene's instance mask bits: the static meshes, the skinned meshes'
@@ -45,75 +45,3 @@ vec3 recallDir(vec2 uv) {
     vec2 angle = uv * vec2(6.2831853, 3.1415927) - vec2(0.0, 1.5707963);
     return vec3(cos(angle.y) * vec2(cos(angle.x), sin(angle.x)), sin(angle.y));
 }
-
-#ifdef OCCLUSION
-// The push constants of the occlusion's passes and the debug view.
-layout(push_constant) uniform Params {
-    // The game's projection, row-vector, which GLSL's column-major mat4
-    // reads as its transpose, so clip = proj * view position here; and its
-    // inverse, read the same way.
-    mat4 proj;
-    mat4 unproject;
-    // Current clip position (NDC and depth) to the previous frame's clip
-    // position.
-    mat4 reproject;
-    // How far an occluder counts, in view-space units.
-    float radius;
-    // HBAO+'s occlusion scale.
-    float strength;
-    // 1 if the previous frame's average is of the frame just before.
-    uint history;
-    // For the test harness: 1 shows the occlusion alone, 2 how many frames
-    // it averages, 3 the points the traced scene holds, 4 HBAO+'s occlusion
-    // alone, 5 the normals target's blue.
-    uint show;
-    // The frame's number, which turns the rays' directions.
-    uint frame;
-    // 1 if HBAO+ ran on the target, for the points the traced scene does not
-    // hold; 0 if the target is as before it.
-    uint hbao;
-    // For the test harness: bit 0 casts all four rays at every point.
-    uint full;
-    // How many of the depth buffer's pixels each occlusion pixel spans, each
-    // way: 2.
-    uint scale;
-    // 1 if the normals target's blue holds the fog's share.
-    uint fog;
-    // The device address of the scene's leaf records.
-    layout(offset = 232) uvec2 records;
-};
-
-// A point's average in the previous frame, from `previous`, the filter
-// pass's output then: the open share and the frames it holds, each times
-// the weight kept, and that weight; `wasMoving` is 1 if a skinned mesh was
-// on or near any pixel kept. The point, at the depth buffer's pixel dp of
-// dsize with depth z and view depth viewDepth, is moved into that frame's
-// view; of the four pixels around it there, those at its depth are kept,
-// within `slope`, the surface's change in view depth over one of them, as
-// the point falls between them. The point goes in at w = 1, so the previous
-// clip w is its view depth then over its view depth now.
-vec3 lastAverage(sampler2D previous, ivec2 dp, ivec2 dsize, float z, float viewDepth, float slope, out float wasMoving) {
-    vec4 then = reproject * vec4(ndcOf(dp, dsize), z, 1.0);
-    vec2 uv = then.xy / then.w * vec2(0.5, -0.5) + 0.5;
-    // The previous frame's pixel q holds the depth buffer's pixel scale * q.
-    vec2 at = (uv * vec2(dsize) - 0.5) / float(scale);
-    ivec2 base = ivec2(floor(at));
-    vec2 f = at - vec2(base);
-    ivec2 size = textureSize(previous, 0);
-    vec3 kept = vec3(0.0);
-    wasMoving = 0.0;
-    for (int k = 0; k < 4; k++) {
-        ivec2 q = base + ivec2(k & 1, k >> 1);
-        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
-            continue;
-        }
-        vec4 old = texelFetch(previous, q, 0);
-        if (then.w > 0.0 && old.b > 0.0 && abs(old.g - then.w * viewDepth) < 0.03 * old.g + 0.05 + slope) {
-            float w = ((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y);
-            kept += vec3(old.r, old.b, 1.0) * w;
-            wasMoving = max(wasMoving, old.a);
-        }
-    }
-    return kept;
-}
-#endif
