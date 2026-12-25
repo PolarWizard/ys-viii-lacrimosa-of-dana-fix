@@ -19,7 +19,7 @@ use windows::core::Interface;
 
 use super::math::vanishing;
 use super::tracer::MAX_INSTANCES;
-use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, leaves_traced, shadow, skin, tracing, water};
+use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, shadow, skin, tracing, water};
 use crate::fixes::grass_shadows;
 use crate::utils::{lock, log, log_warn, read};
 
@@ -503,9 +503,6 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             }
             front_ccw = desc.FrontCounterClockwise.as_bool();
         }
-        if leaf_only && !leaves_traced() {
-            return;
-        }
         if !far && (SCENE_VIEW.get() != colour.as_raw() as usize || SCENE.with(|s| s.borrow().is_none())) {
             SCENE_VIEW.set(colour.as_raw() as usize);
             let target = colour.GetResource().ok().and_then(|r| r.cast().ok());
@@ -637,7 +634,7 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
 pub(super) unsafe fn record_group(ctx: &Context) {
     let holder = ctx.rdx as usize;
     let (buffer, size) = (unsafe { read::<usize>(holder) }, ctx.r9 as u32 as usize);
-    if !leaves_traced() || buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
+    if buffer == 0 || unsafe { read::<i32>(holder + 8) } <= 0 || size == 0 || !size.is_multiple_of(GROUP_RECORD) {
         return;
     }
     let records = unsafe { std::slice::from_raw_parts(ctx.r8 as *const u8, size) };

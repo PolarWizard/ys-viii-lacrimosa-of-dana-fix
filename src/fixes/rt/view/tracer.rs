@@ -27,7 +27,7 @@ use super::capture::{CASTERS, Draw, GROUPS, Instance, MeshKey};
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
-use super::{MAP_CHANGED, Pass, cutout, leaves_traced, shadow, skin, water};
+use super::{MAP_CHANGED, Pass, cutout, shadow, skin, water};
 use crate::utils::{lock, log, log_error, log_warn, read};
 
 const VIEW_SHADER: &[u8] = include_bytes!("../shaders/view.spv");
@@ -1192,7 +1192,6 @@ impl Tracer {
         let mut kept = 0u32;
         let wide_view = camera.view.map(|v| v.map(f64::from)).unwrap_or_default();
         let mut records: Vec<LeafRecord> = Vec::new();
-        let leaves = leaves_traced();
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
@@ -1208,8 +1207,6 @@ impl Tracer {
             let facing = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE;
             let (index, mask, flags) = match (&draw.leaf, mesh.leaf.clone()) {
                 (None, _) => (mesh.index, STATIC_MASK, vk::GeometryInstanceFlagsKHR::empty()),
-                // A leaf kept from before the last pass that traces leaves went off.
-                (Some(_), _) if !leaves => continue,
                 (Some(leaf), Some((_, _, vertices, indices))) => {
                     // Its alpha entry went to another texture: it waits for its next draw.
                     let Some(alpha) = self.cutouts.alpha(leaf) else { continue };

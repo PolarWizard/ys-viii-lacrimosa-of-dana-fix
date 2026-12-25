@@ -186,13 +186,6 @@ fn tracing() -> bool {
     VIEW.on() || water::reflecting() || point::on()
 }
 
-/// Whether a pass whose rays test the leaves is on: the point lights' (and
-/// the sun's on their path), the water's reflected ones and the debug
-/// view's.
-fn leaves_traced() -> bool {
-    VIEW.on() || water::reflecting() || point::on()
-}
-
 /// Makes the `[ray_tracing]` switches, not the game's Ambient Occlusion
 /// option or the area's occlusion strength, decide whether the traced passes
 /// run. While any of them traces, the HBAO+ command they run from is
