@@ -54,6 +54,7 @@
 ### Gameplay and audio
 - Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch and an event queue overflow
 - Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison and the Bravery Bracelet's blindness
+- Fixes the original game's button prompts vanishing too fast to follow on the first try at the Ancient Abyss, which made that fish impossible to catch until the second
 - Resumes a voiced party chatter line where it stopped after a menu or a loading screen, instead of showing the rest of it in silence
 
 ### Window, startup and saves

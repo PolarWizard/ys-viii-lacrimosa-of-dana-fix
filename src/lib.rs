@@ -138,6 +138,7 @@ fn main(this_module: HMODULE) {
         report("combat (re-hit eviction)", fixes::combat::evict_oldest_rehit(&module));
         report("ai (flee heading)", fixes::ai::flee_straight_away(&module));
         report("combat (Earth Orb curses)", fixes::combat::orb_blocks_curses(&module));
+        report("fishing (prompt time)", fixes::fishing::hold_prompts(&module));
         report("events (pending map entry)", fixes::events::reset_entry_on_load(&module));
         report("loading (thread stop)", fixes::loading::wait_for_loading_thread(&module));
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));

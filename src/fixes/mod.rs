@@ -53,6 +53,7 @@ pub mod cutscenes;
 pub mod diagnostics;
 pub mod display;
 pub mod events;
+pub mod fishing;
 pub mod fixed_step;
 pub mod full_map;
 pub mod gpu;
