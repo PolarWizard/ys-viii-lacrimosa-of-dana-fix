@@ -485,11 +485,12 @@ fn room(
     Ok((blocks.len() - 1, range))
 }
 
-/// Notes, once, that the GPU refused the memory for a new mesh.
+/// Notes, once, that the GPU refused the memory for a new mesh or for the
+/// copy of its vertices.
 pub(super) fn log_starved(e: &str) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Relaxed) {
-        log_warn(&format!("rt: no memory for a new mesh ({e}); such meshes stay out of the scene until there is"));
+        log_warn(&format!("rt: no memory for a new mesh or its vertices ({e}); until there is, shadows and reflections may lack some"));
     }
 }
 
