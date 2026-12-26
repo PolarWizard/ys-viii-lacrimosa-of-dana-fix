@@ -95,6 +95,32 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 ## Configuration
 - Edit `<game folder>/scripts/ys_viii_lacrimosa_of_dana_fix.toml`
 
+## Screenshots
+| Ultrawide |
+| :---: |
+| ![Ultrawide demo](images/ys-viii-lacrimosa-of-dana-fix-1.gif) |
+| Fix disabled → Fix enabled |
+
+| Sun shadows |
+| :---: |
+| ![Sun shadows demo](images/ys-viii-lacrimosa-of-dana-fix-2.gif) |
+| The game's → Ray traced |
+
+| Water reflections |
+| :---: |
+| ![Water reflections demo](images/ys-viii-lacrimosa-of-dana-fix-3.gif) |
+| Off → Ray traced |
+
+| Campfire shadows |
+| :---: |
+| ![Campfire shadows demo](images/ys-viii-lacrimosa-of-dana-fix-4.gif) |
+| Off → Ray traced |
+
+| Castaway Village at night |
+| :---: |
+| ![Castaway Village at night in 32:9](images/ys-viii-lacrimosa-of-dana-fix-5.jpg) |
+| 32:9 with the fix |
+
 ## License
 Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`. The release's `LICENSES` also holds the licenses of DXVK (zlib), the libraries built into DXVK's DLLs (MIT, with a BSD-3-Clause part in winpthreads) and Ultimate ASI Loader (MIT, with MinHook under BSD-2-Clause and miniz under MIT built in), which ship in its zip.
 
