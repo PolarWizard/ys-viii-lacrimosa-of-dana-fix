@@ -27,6 +27,7 @@
 - Water reflects the scenery and the sky; so does the sea beyond a zone's own water, except on maps that cover it with a sea of their own
 - Reflections show the scenery that is off the screen too, in its own colours and light
 - Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU that DXVK supports (Vulkan 1.4) the game draws its own; if the game does not start, delete `d3d11.dll` and `dxgi.dll`
+- DXVK 3 can run slowly on Radeon RX 5000 and 6000 cards on Windows; if the game does, delete `d3d11.dll` and `dxgi.dll`. On integrated graphics, switch the ray tracing off in the config if the game is slow
 - The traced sun shadows, and the point-light shadows on characters, need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
 - The traced shadows' images take about 280 MiB of video memory at 3840x2160 and 470 MiB at 7680x2160, and up to about 470 and 850 MiB while a fire, torch or lamp is near; `point_light_shadows = false` keeps them at the lower figures
 - The water reflections take about 125 MiB of video memory and, once a far sea has been in view, about 70 MiB more at 3840x2160 and 145 MiB more at 7680x2160
@@ -66,9 +67,13 @@
 - Fixes the original game's crash a few seconds after launch
 - Logs the engine's warnings and writes fuller crash dumps
 
+## Download
+- Get the zip from [Releases](https://github.com/PolarWizard/ys-viii-lacrimosa-of-dana-fix/releases/latest) and follow its `README.txt`
+
 ## Build and Install
 Requires:
-- [Rust](https://www.rust-lang.org/tools/install) (cargo)
+- [Git](https://git-scm.com/downloads/win)
+- [Rust](https://www.rust-lang.org/tools/install) (cargo), with the Visual Studio C++ build tools its installer offers
 - [Python 3](https://www.python.org/downloads/)
 
 1. Clone:
