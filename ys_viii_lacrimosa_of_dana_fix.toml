@@ -43,7 +43,10 @@ enable = false
 # sun_shadows - traced sun shadows in place of the game's. They need the
 # game's shadow casters on (ShadowCasters above 0 in settings.ini), and the
 # map's terrain and buildings cast them even with UseMapShadow=false there
-# water_reflections - traced reflections of the scene on water
+# water_reflections - traced reflections of the scene on water, with what is
+# off the screen in its own colours. They take about 64 MiB of video memory
+# and, once a far sea has been in view, about 64 MiB more at 3840x2160 and
+# 130 MiB more at 7680x2160
 # point_light_shadows - traced shadows from fires, torches and lamps, which
 # cast none in the game. Characters receive them only with the game's shadow
 # casters on. While such a light is near they take up to about 190 MiB more

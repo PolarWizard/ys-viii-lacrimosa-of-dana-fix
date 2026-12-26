@@ -25,7 +25,7 @@ use super::math::{invert, multiply};
 use super::tracer::{Mesh, Surface, Tracer};
 use super::{HBAO_RAN, TRACER, VIEW};
 use crate::fixes::commands;
-use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, read};
+use crate::utils::{ModuleInfo, SignatureHook, find, hook_at, log, log_error, log_warn, read};
 
 const WATER_SHADER: &[u8] = include_bytes!("../shaders/water.spv");
 const SKY_SHADER: &[u8] = include_bytes!("../shaders/water_sky.spv");
@@ -180,9 +180,10 @@ pub(super) fn reflecting() -> bool {
 }
 
 /// Whether the reflections' hits are shaded from the surface they meet, not
-/// only from the screen's pixels: off, but for the test harness and, in
-/// builds with developer keys, Numpad 6.
-pub static SHADE_HITS: AtomicBool = AtomicBool::new(false);
+/// only from the screen's pixels: on, unless the pipeline that shades them
+/// cannot be made; switched by the test harness and, in builds with developer
+/// keys, Numpad 6.
+pub static SHADE_HITS: AtomicBool = AtomicBool::new(true);
 
 pub(super) fn shades_hits() -> bool {
     reflecting() && SHADE_HITS.load(Relaxed)
@@ -1187,9 +1188,9 @@ impl Slot {
 struct Water {
     layout: vk::PipelineLayout,
     /// The sky average's, the recall's, then the water's without and with
-    /// its hits' shading; that is the one before it in a build that cannot
-    /// turn the shading on. Then the one that lists the tiles, and the one that
-    /// draws the groups with water.
+    /// its hits' shading; that is the one before it if it could not be made.
+    /// Then the one that lists the tiles, and the one that draws the groups
+    /// with water.
     pipelines: [vk::Pipeline; 6],
     slots: [Slot; 2],
     /// The slot the next pass takes.
@@ -1290,23 +1291,24 @@ impl Water {
         };
         // A thread each: the game waits for the slowest instead of their sum.
         let pipeline = &pipeline;
-        let (made, shading) = std::thread::scope(|s| {
+        let [sky, seen, plain, shading, finds] = std::thread::scope(|s| {
             let make = |spv, shades, finds| s.spawn(move || pipeline(spv, shades, finds));
             let made = [
                 make(SKY_SHADER, false, false),
                 make(RECALL_SHADER, false, false),
                 make(WATER_SHADER, false, false),
+                make(WATER_SHADER, true, false),
                 make(WATER_SHADER, false, true),
             ];
-            // Only the developer keys and the test harness turn the shading
-            // on; any other build has no use for its pipeline and takes the
-            // plain one.
-            let shading = cfg!(any(feature = "dev-keys", feature = "autotest")).then(|| make(WATER_SHADER, true, false));
-            (made.map(|thread| thread.join().unwrap()), shading.map(|thread| thread.join().unwrap()))
+            made.map(|thread| thread.join().unwrap())
         });
-        let [sky, seen, plain, finds] = made;
         let plain = plain?;
-        let pipelines = [sky?, seen?, plain, shading.unwrap_or(Ok(plain))?, finds?, put_pipeline(d, layout)?];
+        let shading = shading.unwrap_or_else(|e| {
+            log_warn(&format!("rt: reflections take only the screen's colours: {e}"));
+            SHADE_HITS.store(false, Relaxed);
+            plain
+        });
+        let pipelines = [sky?, seen?, plain, shading, finds?, put_pipeline(d, layout)?];
 
         let pool = unsafe {
             d.create_command_pool(
