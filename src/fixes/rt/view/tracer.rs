@@ -456,9 +456,9 @@ struct Block {
 }
 
 /// Room for `size` bytes in `blocks`, whose buffers are made for `usage`
-/// with at least `least` bytes: the block and the range of it. Every range's
-/// length is a nonzero multiple of 256 and every block starts at 0, so every
-/// offset is aligned as a bottom level's must be.
+/// with at least `least` bytes, a new one only if `grow`: the block and the
+/// range of it. Every range's length is a nonzero multiple of 256 and every
+/// block starts at 0, so every offset is aligned as a bottom level's must be.
 fn room(
     blocks: &mut Vec<Block>,
     d: &ash::Device,
@@ -466,12 +466,16 @@ fn room(
     size: u64,
     usage: vk::BufferUsageFlags,
     least: u64,
+    grow: bool,
 ) -> Res<(usize, Range<u64>)> {
     let size = size.max(1).next_multiple_of(256);
     for (i, block) in blocks.iter_mut().enumerate() {
         if let Ok(range) = block.free.allocate_range(size) {
             return Ok((i, range));
         }
+    }
+    if !grow {
+        return Err("no room in the blocks".into());
     }
     let block_size = size.max(least);
     let buffer = Buffer::new(d, memory, block_size, usage, false)?;
@@ -527,6 +531,9 @@ pub(super) struct Tracer {
     /// draw; none is tried for a second after a refusal, as each try
     /// allocates the frame's whole build input first.
     starved: Option<Instant>,
+    /// When it last refused a block for the kept vertices, tried again
+    /// after a second too. It holds up no mesh.
+    copies_starved: Option<Instant>,
     /// The scene's records, in device memory, what it holds, and per
     /// record its mesh's [`Mesh::index`].
     pub(super) records: Buffer,
@@ -874,6 +881,7 @@ impl Tracer {
             blocks: Vec::new(),
             leaf_blocks: Vec::new(),
             starved: None,
+            copies_starved: None,
             records,
             recorded: Vec::new(),
             shading,
@@ -1201,9 +1209,9 @@ impl Tracer {
         // The meshes seen for the first time are built, the water's too,
         // which the water pass places, never this scene.
         let water_draws = water::to_build();
-        let starved = self.starved.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        let [starved, copies_starved] = [self.starved, self.copies_starved].map(|at| at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)));
         let staged = self.stage_meshes(&draws, &water_draws, starved);
-        let leaf_copies = self.stage_copies(&draws, starved);
+        let leaf_copies = self.stage_copies(&draws, copies_starved);
         match &camera.view {
             Some(view) => self.keep(camera.frame, draws, view, &camera.projection),
             None => self.kept.clear(),
@@ -1362,7 +1370,7 @@ impl Tracer {
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[f.key.2 / 3], &mut sizes) };
             let storage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
-            let (block, range) = match room(&mut self.blocks, &d, &self.memory, sizes.acceleration_structure_size, storage, 64 << 20) {
+            let (block, range) = match room(&mut self.blocks, &d, &self.memory, sizes.acceleration_structure_size, storage, 64 << 20, true) {
                 Ok(room) => room,
                 Err(e) => {
                     log_starved(&e);
@@ -1444,6 +1452,8 @@ impl Tracer {
         // shortcut: the whole 88-byte vertices, three cache lines per triangle read; copy the coordinates and alpha alone if the trace's time needs it.
         let mut leaf_copies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> = Vec::new();
         let shaded = hits_shaded();
+        // After a refused block the frame asks for no other: the rest take what room is left.
+        let mut grow = true;
         for draw in draws.iter().filter(|d| (d.leaf.is_some() || shaded && d.stride == LEAFY_STRIDE) && !starved) {
             let Some(mesh) = self.meshes.get_mut(&draw.key()).filter(|m| m.copy.is_none()) else { continue };
             let (Some((vb, vb_offset)), Some((ib, ib_offset))) = (unsafe { vulkan_buffer(&draw.vb) }, unsafe { vulkan_buffer(&draw.ib) }) else {
@@ -1456,8 +1466,9 @@ impl Tracer {
             let ib_size = u64::from(draw.indices) * 4;
             let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
             // Without its copy a leaf is left out, and tried again at a later draw.
-            let Ok((block, range)) = room(&mut self.leaf_blocks, &d, &self.memory, ib_at + ib_size, usage, 16 << 20).map_err(|e| log_starved(&e)) else {
-                self.starved = Some(Instant::now());
+            let Ok((block, range)) = room(&mut self.leaf_blocks, &d, &self.memory, ib_at + ib_size, usage, 16 << 20, grow).map_err(|e| log_starved(&e)) else {
+                self.copies_starved = Some(Instant::now());
+                grow = false;
                 continue;
             };
             let (to, offset) = (&self.leaf_blocks[block].buffer, range.start);
