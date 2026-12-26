@@ -6,8 +6,9 @@
 //! builds with developer keys with the blit over the target, empty while it
 //! is off. Each timestamp waits for all earlier work on the queue
 //! (`BOTTOM_OF_PIPE`), and the parts are separated by barriers, so the
-//! difference of two neighbours is the part between them. The tracer waits for its frame's fence before
-//! recording the next one, so the results are read then, without waiting.
+//! difference of two neighbours is the part between them. The tracer waits
+//! for its frame's fence before recording the next one, so the results are
+//! read then, without waiting.
 //!
 //! Every summary period the means go in one `rt gpu:` line, with the CPU time
 //! `around_hbao` spends on the tracer's build, record and submit. Two shares
@@ -179,7 +180,9 @@ impl Timing {
         if now - self.since < SUMMARY_PERIOD || self.frames == 0 {
             return;
         }
-        let parts: Vec<_> = PARTS.iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
+        // The debug view exists only in builds with developer keys.
+        let shown = if cfg!(feature = "dev-keys") { PARTS.len() } else { TLAS as usize };
+        let parts: Vec<_> = PARTS[..shown].iter().enumerate().map(|(i, name)| format!("{name} {:.3}", mean(i))).collect();
         let sum: f64 = (0..PARTS.len()).map(mean).sum();
         let water = if self.water_passes == 0 {
             String::new()

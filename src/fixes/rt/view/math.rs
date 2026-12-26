@@ -50,14 +50,14 @@ pub(super) fn invert(m: &[f64; 16]) -> Option<[f64; 16]> {
 ///
 /// # How it was found
 ///
-/// In the Castaway Village rest cave the rock round the exit arch carried
-/// black straight-edged wedges of traced occlusion, which the harness's
-/// switch that leaves the undrawn instances out removed (237 of 1169
-/// instances there). The cave is a node group of the
-/// village's own map: the entry script hides the outdoor group and shows the
-/// cave's, with no map change and no camera jump, so the outdoor terrain
-/// stayed in the scene, crossing the cave's walls. Those pieces are large and
-/// lay across the view's edge, never wholly inside it.
+/// In the Castaway Village rest cave, rays from the rock round the exit arch
+/// met meshes the game did not draw, along straight-edged wedges; the
+/// harness's switch that leaves the undrawn instances out (237 of 1169
+/// there) removed them. The cave is a node group of the village's own map:
+/// the entry script hides the outdoor group and shows the cave's, with no map
+/// change and no camera jump, so the outdoor terrain stayed in the scene,
+/// crossing the cave's walls. Those pieces are large and lay across the
+/// view's edge, never wholly inside it.
 ///
 /// # Why it works
 ///

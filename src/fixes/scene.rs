@@ -248,9 +248,10 @@ pub fn fix_screen_copy_uv(module: &ModuleInfo, w: i32, h: i32) -> bool {
 /// the texture "PRSS", which the script command `Portrait_SS` puts in a
 /// portrait slot (`FUN_140351770`): the slot's first field holds the buffer,
 /// and `FUN_14034f450`, which draws the portraits of a layer, requests its
-/// readback. The slot's unload zeroes the field. `FUN_140016d00` replays the readback: it copies the screen
-/// texture to a staging texture and point-samples the fit rect into the
-/// destination's width x height (request +0x10/+0x14):
+/// readback. The slot's unload zeroes the field. `FUN_140016d00` replays the
+/// readback: it copies the screen texture to a staging texture and
+/// point-samples the fit rect into the destination's width x height (request
+/// +0x10/+0x14):
 ///
 /// ```text
 /// CALL <PC-system getter>

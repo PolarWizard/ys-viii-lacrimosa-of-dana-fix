@@ -55,15 +55,15 @@
 //! While a pass colours its rays' hits ([`super::hits_shaded`]), the colour
 //! of each texture such a hit can show is copied the same way into a second
 //! table, of 64 MiB: the first texture of every draw with the 88-byte
-//! vertex, and the second layer's of the shaders that blend one in
-//! ([`super::capture::layer`]), each once, from its first mip level no
-//! larger than 128, into an entry of 128 x 128 words of red, green, blue and
-//! alpha. A texture carries its entry under a second private-data key, so a
-//! leaf's texture holds an alpha entry and a colour entry at once; an entry
-//! goes, as the alpha's do, to the next texture once no draw of the last two
-//! scenes used it. A texture the game renders into gets none, as its copy
-//! would go stale. At most 128 are copied a frame; the rest ask again at
-//! their next draw, and until then their records name no entry.
+//! vertex, the second layer's of the shaders that blend one in, and the normal
+//! maps of those with a highlight ([`super::capture::layers`]), each once, from
+//! its first mip level no larger than 128, into an entry of 128 x 128 words of
+//! red, green, blue and alpha. A texture carries its entry under a second
+//! private-data key, so a leaf's texture holds an alpha entry and a colour
+//! entry at once; an entry goes, as the alpha's do, to the next texture once no
+//! draw of the last two scenes used it. A texture the game renders into gets
+//! none, as its copy would go stale. At most 128 are copied a frame; the rest
+//! ask again at their next draw, and until then their records name no entry.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};

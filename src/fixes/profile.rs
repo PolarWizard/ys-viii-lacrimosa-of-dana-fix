@@ -893,14 +893,15 @@ unsafe extern "system" fn pending_bind(a: usize, b: usize, c: usize, d: usize) -
 
 /// Runs `command`, the replay of an HBAO+ command, between two GPU
 /// timestamps of the HBAO+ bucket; called by ray tracing's detour of
-/// `FUN_1400175e0`, where the ray-traced passes run after HBAO+. The timestamps bracket the whole command: the tracer submits
-/// its Vulkan work between DXVK's flush of the work before it and the work
-/// after, on the same queue, so the bucket holds the traced passes too. It
-/// is an upper bound on them: the closing mark runs only once DXVK submits
-/// its next work, at its own next flush or at Present, so any GPU idle after
-/// the traced passes counts here, and so does the idle while the game thread
-/// records HBAO+ and the tracer's frame. The `rt gpu:`
-/// line holds the passes alone; the two agree when the verdict is gpu.
+/// `FUN_1400175e0`, where the ray-traced passes run after HBAO+. The
+/// timestamps bracket the whole command: the tracer submits its Vulkan work
+/// between DXVK's flush of the work before it and the work after, on the same
+/// queue, so the bucket holds the traced passes too. It is an upper bound on
+/// them: the closing mark runs only once DXVK submits its next work, at its
+/// own next flush or at Present, so any GPU idle after the traced passes
+/// counts here, and so does the idle while the game thread records HBAO+ and
+/// the tracer's frame. The `rt gpu:` line holds the passes alone; the two
+/// agree when the verdict is gpu.
 pub fn time_hbao(command: impl FnOnce() -> usize) -> usize {
     let on = ON.load(Relaxed);
     if on {

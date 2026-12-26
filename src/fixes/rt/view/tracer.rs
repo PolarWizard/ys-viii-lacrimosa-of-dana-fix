@@ -274,7 +274,8 @@ pub(super) const fn glsl_uint(source: &str, key: &str) -> u32 {
 
 // The shaders read these by fixed offsets: `leaf.glsl`'s `Leaf`; the debug
 // view's push constants; and the 64-byte instances the instance buffers are
-// sized by. They hold the instance masks and the skinned index bit under their own names.
+// sized by. They hold the instance masks and the skinned index bit under
+// their own names.
 const _: () = {
     assert!(size_of::<Record>() == 72 && offset_of!(Record, alpha) == 16 && offset_of!(Record, size) == 24 && offset_of!(Record, one_sided) == 28);
     assert!(offset_of!(Record, colours) == 32 && offset_of!(Record, tint) == 36 && offset_of!(Record, shade) == 40);
@@ -373,12 +374,11 @@ impl Surface {
     /// The layout a pass of ours samples the image in, and the image as the
     /// pass borrows it, if that takes a layout change. A layout of DXVK's
     /// that shaders read is kept: moving the game's shadow map to GENERAL and
-    /// back takes an AMD integrated GPU 8 ms, which LIKELY unpacks the
-    /// compressed depth for it. An image left out of the borrowed ones is in
-    /// its layout all the same, as the settling of any other restores all of
-    /// DXVK's; the pass's own barriers, whose reach is the whole queue, order
-    /// its reads after the writes submitted before them and before the later
-    /// ones.
+    /// back takes an AMD integrated GPU 8 ms. An image left out of the borrowed
+    /// ones is in its layout all the same, as the settling of any other
+    /// restores all of DXVK's; the pass's own barriers, whose reach is the
+    /// whole queue, order its reads after the writes submitted before them and
+    /// before the later ones.
     pub(super) fn sampled(&self) -> (vk::ImageLayout, Option<Lent>) {
         use vk::ImageLayout as L;
         if [L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, L::GENERAL].contains(&self.layout) {

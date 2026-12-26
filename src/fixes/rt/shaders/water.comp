@@ -23,8 +23,8 @@
 // reflected ray goes into the static scene. A hit is mirrored only where the
 // screen shows it: it lies on screen, the depth buffer there is at its
 // distance, and it is clear of the screen's edges; it takes the scene colour
-// there. Hidden behind a nearer surface (such as foliage, which the static
-// scene leaves out), it takes the pixels around that show a surface at its
+// there. Hidden behind a nearer surface, such as foliage or a trunk before a
+// cliff, it takes the pixels around that show a surface at its
 // distance, the hidden surface seen past the nearer one; what that leaves
 // unsure takes, at half weight, the blurred screen around the hit, so the
 // hidden region is not outlined in the water's own lighter colour. A hit off

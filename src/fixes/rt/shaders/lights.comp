@@ -9,11 +9,12 @@
 // For the test harness: the game's point lights against the traced scene,
 // at full resolution over a copy of the scene colour. Each pixel's point is
 // rebuilt from the depth buffer and found in the traced scene along the eye's
-// ray, within 1 cm plus 0.3 % of its distance. For each light of the frame's upload list it counts
-// whether the point is within the light's radius (the cut the game's pixel
-// shaders make), whether it faces the light, whether the light's diffuse
-// there reaches 2/255, and whether a ray from the point to the light reaches
-// it past the static and skinned meshes and the leaves the scene holds.
+// ray, within 1 cm plus 0.3 % of its distance. For each light of the frame's
+// upload list it counts whether the point is within the light's radius (the
+// cut the game's pixel shaders make), whether it faces the light, whether the
+// light's diffuse there reaches 2/255, and whether a ray from the point to
+// the light reaches it past the static and skinned meshes and the leaves the
+// scene holds.
 // Counts go into a buffer the host reads: per 8x8 block (one workgroup),
 // totals, histograms, per light; workgroup (0, 0) also casts 64 rays out of
 // each light to find meshes around it. `show` paints one count over the

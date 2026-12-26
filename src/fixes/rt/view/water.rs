@@ -643,14 +643,14 @@ fn after_flush(ctx: &Context, first: bool) {
 /// buffer there lies at the hit's distance, and the point is clear of the
 /// screen's edges.
 ///
-/// A hit off screen, behind the eye or behind a nearer surface (foliage, which
-/// the traced scene leaves out, or a trunk before a cliff) has no colour on
-/// screen; the edge pixel or the nearer surface taken for it stretches that
-/// colour over the water in streaks and patches. A hidden hit takes instead
-/// the pixels around its own that show a surface at its distance, the hidden
-/// surface seen past leaves or a trunk; what that leaves unsure takes the
-/// blurred screen around the hit at half weight, as the water's own colour
-/// there would outline the occluder in light streaks.
+/// A hit off screen, behind the eye or behind a nearer surface (foliage, or a
+/// trunk before a cliff) has no colour on screen; the edge pixel or the nearer
+/// surface taken for it stretches that colour over the water in streaks and
+/// patches. A hidden hit takes instead the pixels around its own that show a
+/// surface at its distance, the hidden surface seen past leaves or a trunk;
+/// what that leaves unsure takes the blurred screen around the hit at half
+/// weight, as the water's own colour there would outline the occluder in light
+/// streaks.
 ///
 /// Off screen or behind the eye, the hit takes what the camera last saw in its
 /// direction: each pass first stores, for every cell of a grid of world
@@ -698,8 +698,8 @@ fn after_flush(ctx: &Context, first: bool) {
 /// `rimcolor.rgb` times the light's colour screened with the point lights'
 /// sum, times `saturate(1 - N.V)` to the power `rimcolor.w` (`23_p` 89-94,
 /// 261-266), is added unshaded, with the ray's origin for the eye.
-/// Highlights, normal maps and the fog's volumes are left out. The colour
-/// table holds each texture at one size, where the game's sampler takes a
+/// Normal maps are left out, and the point lights give no highlight. The
+/// colour table holds each texture at one size, where the game's sampler takes a
 /// smaller level of a distant surface's, so the hit reads its textures over
 /// its ray's footprint, the mean of 4 x 4 places across it. The footprint is
 /// how far the rays of two pixels side by side lie apart at the hit: a

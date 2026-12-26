@@ -85,17 +85,17 @@
 //! bottom level is updated in place from the new positions instead of built
 //! anew, and the rest meshes are not copied again. In the harness a fresh
 //! build took 0.5 ms of GPU time a frame, the update 0.12 ms, and rays traced
-//! the updated one as fast, with the same hits. The copies the last build
-//! made are still where the jobs read them, as the list has not changed since;
-//! the last frame's draws held the game's buffers until this frame's draws
-//! took them over, so no mesh key can name a freed and reused buffer. The
-//! rest vertices are taken to stay as they are while a buffer is drawn: every
-//! skinned vertex buffer seen has usage `DEFAULT` with no CPU access, so the
-//! CPU cannot map it, and a rewrite through the device context would go
-//! unseen for at most [`REBUILD_FRAMES`] frames. An update refits the boxes to
-//! the new positions but keeps the tree's shape, which suits the poses less
-//! as they drift from the last build, so it is built anew every
-//! [`REBUILD_FRAMES`] frames, and whenever the list or a buffer changes.
+//! the updated one as fast. The copies the last build made are still where
+//! the jobs read them, as the list has not changed since; the last frame's
+//! draws held the game's buffers until this frame's draws took them over, so
+//! no mesh key can name a freed and reused buffer. The rest vertices are taken
+//! to stay as they are while a buffer is drawn: every skinned vertex buffer
+//! seen has usage `DEFAULT` with no CPU access, so the CPU cannot map it, and a
+//! rewrite through the device context would go unseen for at most
+//! [`REBUILD_FRAMES`] frames. An update refits the boxes to the new positions
+//! but keeps the tree's shape, which suits the poses less as they drift from
+//! the last build, so it is built anew every [`REBUILD_FRAMES`] frames, and
+//! whenever the list or a buffer changes.
 //!
 //! shortcut: the positions are in the frame's view space, so a camera move
 //! moves every vertex and the updated boxes loosen faster than the poses
