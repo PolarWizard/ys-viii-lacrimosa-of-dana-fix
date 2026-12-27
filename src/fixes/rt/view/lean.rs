@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 #[cfg(feature = "autotest")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -72,6 +73,8 @@ pub(super) struct Leans {
     /// The frame's positions, written by the host.
     positions: Option<Grown>,
     scratch: Option<Grown>,
+    /// When the GPU last refused it memory; it asks again a second later.
+    starved: Option<Instant>,
 }
 
 impl Lean {
@@ -155,9 +158,11 @@ impl Leans {
         #[cfg(feature = "autotest")]
         let now = if TEST_UPRIGHT.load(Relaxed) { Vec::new() } else { now };
         if !now.is_empty()
+            && self.starved.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
             && let Err(e) = self.lay_out(d, accel, memory, blocks, &mut last, now)
         {
             log_starved(&e);
+            self.starved = Some(Instant::now());
             last.extend(self.meshes.drain());
         }
         dead.extend(last.into_values().map(Lean::dead));
