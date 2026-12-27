@@ -212,6 +212,9 @@ struct Meshes {
     known: HashMap<u32, (State, Instant)>,
     /// When the frame began.
     now: Instant,
+    /// When the first frame after a pause began, until the meshes not drawn
+    /// since are forgotten.
+    resumed: Option<Instant>,
     /// [`TAGGED`] as of its change `tags`.
     tagged: HashSet<usize>,
     tags: u32,
@@ -223,21 +226,27 @@ struct Meshes {
 thread_local! {
     /// The main thread's; never dropped, as at exit the D3D11 objects may
     /// outlive DXVK's device.
-    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), now: Instant::now(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
+    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), now: Instant::now(), resumed: None, tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
     /// The frame's leaning meshes, for the traced scene to take.
     static LEANING_NOW: RefCell<Vec<Leaning>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Starts a frame, before its draws: forgets the meshes that are no longer
-/// drawn. `changed` is whether the map may be another than the last frame's. A
-/// mesh that both maps draw is read anew.
-pub(super) fn begin(now: Instant, changed: bool) {
+/// drawn. `changed` is whether the map is another than the last frame's: a mesh
+/// that both maps draw is read anew. `paused` is whether frames were missing
+/// before this one, as while the same map loads again: the meshes that are
+/// still drawn stay.
+pub(super) fn begin(now: Instant, changed: bool, paused: bool) {
     let keep = if changed { KEEP_AT_CHANGE } else { KEEP };
     MESHES.with(|meshes| {
         let meshes = &mut *meshes.borrow_mut();
         meshes.now = now;
+        if paused {
+            meshes.resumed = Some(now);
+        }
+        let resumed = meshes.resumed.take_if(|at| now.duration_since(*at) > KEEP_AT_CHANGE);
         meshes.known.retain(|&key, (_, seen)| {
-            let kept = now.duration_since(*seen) < keep;
+            let kept = now.duration_since(*seen) < keep && resumed.is_none_or(|at| *seen >= at);
             if !kept && let Some(surveyor) = &meshes.surveyor {
                 let _ = surveyor.send(News::Gone(key));
             }

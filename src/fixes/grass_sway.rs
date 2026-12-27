@@ -395,7 +395,7 @@ pub fn frame(cglobal: usize) {
     let game_main = if cgame == 0 { 0 } else { unsafe { read::<usize>(cgame + GAME_MAIN) } };
     let map = if game_main == 0 { [0; 32] } else { unsafe { read::<[u8; 32]>(game_main + MAP_PATH) } };
     // No frame comes here during a load, which may be of the same map again.
-    plants::begin(now, std::mem::replace(&mut field.map, map) != map || since > plants::KEEP_AT_CHANGE);
+    plants::begin(now, std::mem::replace(&mut field.map, map) != map, since > plants::KEEP_AT_CHANGE);
     #[cfg(feature = "autotest")]
     if TEST_HOLD.load(Relaxed) {
         return;
