@@ -65,7 +65,8 @@ const TREMBLE_FADE: f32 = 0.3;
 const TREMBLE_RISE: f32 = 0.05;
 const TREMBLE_SPEED: f32 = 25.0;
 const TREMBLE_SIZE: f32 = 0.12;
-/// The most trembles at once.
+/// The strength of a landing that starts one, and the most of them at once.
+const HEAVY: f32 = 0.8;
 const TREMBLES: usize = 6;
 
 /// One cell: which it is, the height of what moved it, its lean and the
@@ -86,7 +87,7 @@ struct Ring {
     strength: f32,
 }
 
-/// What an attack leaves in the leaves around it.
+/// What an attack or a heavy landing leaves in the leaves around it.
 struct Tremble {
     centre: [f32; 3],
     strength: f32,
@@ -174,6 +175,7 @@ impl Field {
         const POSITION: usize = 0x400;
         const GROUNDED: usize = 0xef4;
 
+        let mut heavy = Vec::new();
         self.bodies.clear();
         for &object in objects {
             if unsafe { read::<u32>(object + KIND) } & CHARACTER == 0 {
@@ -198,6 +200,9 @@ impl Field {
                 if body.air > AIR[0] {
                     let strength = ((body.air - AIR[0]) / (AIR[1] - AIR[0])).clamp(0.35, 1.0);
                     self.rings.push(Ring { centre: at, radius: 0.0, strength });
+                    if strength >= HEAVY {
+                        heavy.push((at, 0.7 * strength));
+                    }
                     #[cfg(feature = "dev-keys")]
                     COUNTS[1].fetch_add(1, Relaxed);
                 }
@@ -207,6 +212,7 @@ impl Field {
                 body.air += dt;
             }
         }
+        heavy.into_iter().for_each(|(at, strength)| self.tremble(at, strength));
         self.known.retain(|_, body| now.duration_since(body.seen).as_secs_f32() < 1.0);
     }
 
