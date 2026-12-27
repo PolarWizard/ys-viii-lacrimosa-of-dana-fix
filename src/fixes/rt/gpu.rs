@@ -26,6 +26,7 @@ pub unsafe trait Plain: Copy {}
 
 // SAFETY: numbers have no padding, nor has an array of a type without.
 unsafe impl Plain for f32 {}
+unsafe impl Plain for i32 {}
 unsafe impl Plain for u32 {}
 unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
 // SAFETY: 12 floats, two 32-bit words and a 64-bit reference, 64 bytes.

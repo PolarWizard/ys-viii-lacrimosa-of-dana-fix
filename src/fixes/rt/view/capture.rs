@@ -21,7 +21,7 @@ use windows::core::Interface;
 
 use super::math::vanishing;
 use super::tracer::MAX_INSTANCES;
-use super::{DRAWS, SCENE, SCENE_VIEW, cutout, groups_traced, hits_shaded, shadow, skin, tracing, water};
+use super::{DRAWS, SCENE, SCENE_VIEW, TRACER, cutout, groups_traced, hits_shaded, shadow, skin, tracing, water};
 use crate::fixes::grass_shadows;
 use crate::utils::{lock, log, log_warn, read};
 
@@ -776,6 +776,9 @@ pub(super) unsafe fn capture(r: usize, entry: usize) {
             if let Some(casters) = lock(&CASTERS).as_mut() {
                 casters.insert((vb, ib, indices));
             }
+            if super::point::on() {
+                rigid_caster(r, (vb, ib, indices));
+            }
             return;
         }
         let is_water = kind == WATER && water::reflecting();
@@ -987,6 +990,19 @@ unsafe fn caster(r: usize, vb: usize, ib: usize, indices: u32, stride: u32) {
             ps: -1,
         };
         super::point::cast(r, draw);
+    }
+}
+
+/// Hands the pose of a shadow pass's draw of `mesh`, a rigid one that has
+/// moved, to the point lights' pass, which traces it there.
+unsafe fn rigid_caster(r: usize, mesh: MeshKey) {
+    if !TRACER.with(|t| t.try_borrow().is_ok_and(|t| t.as_ref().is_some_and(|t| t.movers.contains_key(&mesh)))) {
+        return;
+    }
+    let raw = unsafe { read::<usize>(r + 0x1cd8) } as *mut c_void;
+    let Some(context) = (unsafe { ID3D11DeviceContext1::from_raw_borrowed(&raw) }) else { return };
+    if let Some((matrices, _)) = unsafe { matrices(context) } {
+        super::point::cast_rigid(r, (mesh, std::array::from_fn(|i| matrices[i].to_bits())));
     }
 }
 

@@ -70,8 +70,8 @@
 //! characters sharing a mesh are two geometries. The instance's custom index
 //! carries [`super::tracer::SKINNED_INDEX`], which tells its hits, and
 //! its own mask bit, [`super::tracer::SKINNED_MASK`], so a ray can pass it
-//! by. The copies
-//! of the game's buffers are held until the frame that reads them is done.
+//! by, and with it the rigid meshes that move ([`super::tracer::Tracer::moved`]).
+//! The copies of the game's buffers are held until the frame that reads them is done.
 //!
 //! Each geometry has a group, the character it is part of, in a table the
 //! point pass's rays ([`super::point`]), the sun's among them, read by the

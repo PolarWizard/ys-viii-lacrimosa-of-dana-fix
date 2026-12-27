@@ -167,11 +167,9 @@
 //! meshes stand where they stood too, and a ray is still cast at those
 //! alone that moved or came since, which the scene marks: without it such a
 //! mesh's shadow misses three texels in four on its first pass, for a mesh
-//! that moves by more than its width a frame on every one. Those rays take
-//! 0.03 ms in Castaway Village, where two rigid parts of the leader's model
-//! move every frame, and none while nothing moves. The characters' ray is
-//! cast at every texel, at their posed meshes or, with none posed, at the
-//! scene's skinned instance. With the scene held the trace takes 1.31 ms
+//! that moves by more than its width a frame on every one. The characters'
+//! ray is cast at every texel, at their posed meshes and the rigid ones
+//! that move, such as a weapon, or, with none posed, at the scene's. With the scene held the trace takes 1.31 ms
 //! against 1.44 at that camp, 0.54 against 0.76 among the Chamber of
 //! Stone's nine torches and 1.03 against 1.53 in Castaway Village at night.
 //! Each slot's penumbra comes from the light's 5 cm radius: each
@@ -289,11 +287,11 @@ use windows::core::Interface;
 use super::super::gpu::{self, Buffer, Res, TopLevel, bytes_of, compute_pipeline, err, image_view, wait};
 use super::super::{INTEROP, Interop};
 use super::TRACER;
-use super::capture::{Draw, MeshKey, SKINNED_FAMILIES, shader_name};
+use super::capture::{Draw, Instance, MeshKey, SKINNED_FAMILIES, shader_name};
 use super::math::{invert, multiply, wide};
 use super::shadow::PRESENTS;
 use super::skin::{self, Skins};
-use super::tracer::{Image, MAX_INSTANCES, NEW_MASK, Surface, glsl_uint};
+use super::tracer::{Image, MAX_INSTANCES, MAX_MOVERS, NEW_MASK, SKINNED_MASK, Surface, glsl_uint};
 use crate::utils::{SUMMARY_PERIOD, log, log_error, read, readable};
 
 /// `point.comp` built for each value of its `STAGE`. A driver may compile
@@ -937,7 +935,8 @@ const _: () = assert!(1 << glsl_uint(POINT_COMP, "NO_SOFT = 1u << ") == NO_SOFT 
 const _: () = assert!(glsl_uint(POINT_COMP, "NEW_INSTANCES = ") == NEW_MASK as u32);
 #[cfg(feature = "autotest")]
 const _: () = assert!(1 << glsl_uint(POINT_COMP, "RECORDS = 1u << ") == RECORDS_FLAG);
-const _: () = assert!(MAX_INSTANCES <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
+const MOVERS: u32 = glsl_uint(POINT_COMP, "MOVERS = ");
+const _: () = assert!(MAX_INSTANCES <= MOVERS && MOVERS + MAX_MOVERS as u32 <= glsl_uint(POINT_COMP, "CHARACTER = ") && MAX_INSTANCES <= glsl_uint(POINT_COMP, "LEAF = "));
 // The sun's distance, and the `Lights` members after `slots`, whose sizes
 // `POSED`, `SHADOW` and `LIGHTS_BYTES` add: `glsl_uint` stops the build
 // where a key is missing.
@@ -965,6 +964,27 @@ thread_local! {
     /// The shadow pass's skinned draws, for the passes of the frame whose
     /// Present count they hold.
     static CASTERS: ManuallyDrop<RefCell<(u32, Vec<Draw>)>> = const { ManuallyDrop::new(RefCell::new((0, Vec::new()))) };
+}
+
+thread_local! {
+    /// The poses the shadow pass drew the scene's movers at in the frame of
+    /// the Present count, and in the last frame it drew one before.
+    static RIGID: RefCell<(u32, Vec<Instance>, Vec<Instance>)> = const { RefCell::new((0, Vec::new(), Vec::new())) };
+}
+
+/// Keeps `pose`, where renderer `r`'s shadow pass draws one of the scene's
+/// movers, for the passes of its frame and the next.
+pub(super) fn cast_rigid(r: usize, pose: Instance) {
+    let presents = unsafe { read::<u32>(r + PRESENTS) };
+    RIGID.with(|c| {
+        let (at, now, before) = &mut *c.borrow_mut();
+        if *at != presents {
+            std::mem::swap(now, before);
+            now.clear();
+            *at = presents;
+        }
+        now.push(pose);
+    });
 }
 
 /// Keeps `draw`, a skinned draw of renderer `r`'s shadow pass, for the
@@ -1009,33 +1029,55 @@ pub(super) fn release_characters() {
 
 /// The characters as a slot's pass traces them: the shadow pass's skinned
 /// draws, skinned into a bottom level of their own, and a top level holding
-/// it, built from the instance in `instance`. They are rebuilt once the
+/// it and the movers, built from the `count` instances in `instance`. They are rebuilt once the
 /// slot's pass that binds them is done.
 struct Posed {
     skins: Skins,
     tlas: TopLevel,
     instance: Buffer,
-    /// The box that holds their triangles, which their skinning widens: its
-    /// least and its greatest corner, four words each, in device memory.
+    count: u32,
+    /// The box that holds their triangles, which their skinning widens from
+    /// the movers' `least`: its least and its greatest corner, four words
+    /// each, in device memory.
     bounds: Buffer,
+    least: [[i32; 4]; 2],
 }
 
 impl Posed {
     fn new(d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties) -> Res<Self> {
         let mut skins = Skins::new(d, "shadow pass")?;
-        let tlas = TopLevel::new(d, accel, memory, 1, "create the characters' top level")?;
-        let instance = Buffer::new(d, memory, 64, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        let tlas = TopLevel::new(d, accel, memory, 1 + MAX_MOVERS as u32, "create the characters' top level")?;
+        let instance = Buffer::new(d, memory, 64 * (1 + MAX_MOVERS as u64), vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
         let bounds = Buffer::new(d, memory, 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         skins.bounds = bounds.address;
-        Ok(Posed { skins, tlas, instance, bounds })
+        Ok(Posed { skins, tlas, instance, count: 1, bounds, least: [[i32::MAX; 4], [i32::MIN; 4]] })
     }
 
-    /// Lays out `casters`, seen with `view`, for the slot's next pass: the
-    /// device address of their groups, 0 without any.
-    fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, view: &[f32; 16]) -> Res<vk::DeviceAddress> {
+    /// Lays out `casters`, seen with `view`, and the `movers`, as
+    /// [`super::tracer::Tracer::moved`] gives them, for the slot's next pass:
+    /// the device address of the casters' groups, 0 without any.
+    fn prepare(&mut self, d: &ash::Device, accel: &ash::khr::acceleration_structure::Device, memory: &vk::PhysicalDeviceMemoryProperties, casters: Vec<Draw>, movers: &[(vk::AccelerationStructureInstanceKHR, [f32; 6])], view: &[f32; 16]) -> Res<vk::DeviceAddress> {
         // Only the slot's own pass traces them, and the caller waited for it.
         let Some(address) = self.skins.prepare(d, accel, memory, casters, view, &|| Ok(()))? else { return Ok(0) };
-        unsafe { (self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR).write(skin::instance(address)) };
+        let out = self.instance.mapped as *mut vk::AccelerationStructureInstanceKHR;
+        unsafe { out.write(skin::instance(address)) };
+        self.count = 1;
+        self.least = [[i32::MAX; 4], [i32::MIN; 4]];
+        for (k, &(mut instance, bounds)) in movers.iter().take(MAX_MOVERS).enumerate() {
+            instance.instance_custom_index_and_mask = vk::Packed24_8::new(MOVERS + k as u32, SKINNED_MASK);
+            unsafe { out.add(1 + k).write(instance) };
+            self.count += 1;
+            for axis in 0..3 {
+                let row = &instance.transform.matrix[4 * axis..];
+                let [low, high] = [f32::min as fn(f32, f32) -> f32, f32::max].map(|end| {
+                    let at: f32 = row[3] + (0..3).map(|i| end(row[i] * bounds[i], row[i] * bounds[i + 3])).sum::<f32>();
+                    let bits = at.to_bits() as i32;
+                    bits ^ (bits >> 31) & i32::MAX
+                });
+                self.least[0][axis] = self.least[0][axis].min(low);
+                self.least[1][axis] = self.least[1][axis].max(high);
+            }
+        }
         Ok(self.skins.groups())
     }
 
@@ -1343,7 +1385,8 @@ impl Masker {
     /// filter's `pixels` and how far from a leaf no leaf blocks it (the
     /// fourth of `pixels`), and the shadow pass's skinned draws `casters`
     /// skinned into the scene's space, the view space of `view`, in a
-    /// submission of its own, after DXVK's work so far; with the sun,
+    /// submission of its own, after DXVK's work so far, with the `movers`
+    /// beside them; with the sun,
     /// reading its shadow map `sun.0` by the scene's space to the map's
     /// (`sun.1`) and the map's filter value and character lift (`sun.2`); by
     /// the pipelines of `family`: 0 every slot's, 1 the sun's alone, where
@@ -1362,6 +1405,7 @@ impl Masker {
         scene: vk::AccelerationStructureKHR,
         view: &[f32; 16],
         casters: Vec<Draw>,
+        movers: &[(vk::AccelerationStructureInstanceKHR, [f32; 6])],
         sun: Option<(&ID3D11Texture2D, [f32; 16], [f32; 4])>,
         family: usize,
         before: Option<([f32; 16], [f32; MAX_LIGHTS])>,
@@ -1369,7 +1413,7 @@ impl Masker {
         let i = self.next;
         self.next ^= 1;
         self.settle(i)?;
-        let groups = self.posed[i].prepare(&self.device, &self.accel, &self.memory, casters, view)?;
+        let groups = self.posed[i].prepare(&self.device, &self.accel, &self.memory, casters, movers, view)?;
         self.groups[i] = groups;
         let buffer = &self.lights[i];
         let n = lights.len().min(MAX_LIGHTS);
@@ -1461,14 +1505,13 @@ impl Masker {
             Interop::relayout(d, cmd, &lent, false);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first);
             // The characters, skinned and built before the rays meet them,
-            // their box empty before the skinning widens it: its corners'
-            // words order as the floats they hold.
+            // their box the movers' before the skinning widens it: its
+            // corners' words order as the floats they hold.
             if groups != 0 {
                 let barrier = |src, dst| gpu::barrier(d, cmd, src, dst);
-                d.cmd_fill_buffer(cmd, posed.bounds.buffer, 0, 16, i32::MAX as u32);
-                d.cmd_fill_buffer(cmd, posed.bounds.buffer, 16, 16, i32::MIN as u32);
+                d.cmd_update_buffer(cmd, posed.bounds.buffer, 0, bytes_of(&posed.least));
                 posed.skins.record(d, &self.accel, cmd, &barrier);
-                posed.tlas.build(&self.accel, cmd, posed.instance.address, 1);
+                posed.tlas.build(&self.accel, cmd, posed.instance.address, posed.count);
                 barrier(vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, compute);
             }
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, first + 1);
@@ -1859,6 +1902,13 @@ unsafe fn ensure_written(
             }
             let key = lights.map_or_else(|| if same { w.lights.clone() } else { vec![0; 4] }, |(count, list)| [count, list].concat());
             let list = &key[4..];
+            let movers = RIGID.with(|c| {
+                let (at, now, before) = &*c.borrow();
+                if *at != presents {
+                    return Vec::new();
+                }
+                TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.moved(before, now)))).unwrap_or_default()
+            });
             let Some((made, tlas, scene_view, records, came)) = TRACER.with(|t| {
                 t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address, t.came)))
             }) else {
@@ -1963,7 +2013,7 @@ unsafe fn ensure_written(
                 write_fields(context, mask, fields, foliage_off, foliage_ramp, flags as u32 & NEAREST != 0)?;
             }
             let casters = if own_surfaces() { casters(presents) } else { Vec::new() };
-            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, sun, family, before)?;
+            w.submit += masker.pass(vk_, params, &lights, &slots, [floor, refine, grid, leaf_reach], tlas, &posed_view, casters, &movers, sun, family, before)?;
             w.passes += 1;
             w.camera = Some((presents, camera));
             w.lights = key;

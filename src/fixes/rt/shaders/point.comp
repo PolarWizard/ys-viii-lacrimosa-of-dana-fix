@@ -147,7 +147,8 @@ layout(binding = 4, rgba32ui) uniform uimage2D eyes;
 // gives it, 0 where none was; the next pass's castPoint() reads them.
 layout(binding = 5, rgba32ui) uniform uimage2D soft;
 // The characters as the frame draws them, from the shadow pass's skinned
-// draws: one skinned instance, its geometries' groups in `posed` below.
+// draws: one skinned instance, its geometries' groups in `posed` below, and
+// the rigid meshes that move, from MOVERS on.
 layout(binding = 6) uniform accelerationStructureEXT characters;
 // Per traced texel, the first solid leaf texel the eye's ray meets before
 // the surface: its slot bits, view depth, slope as a half float with where
@@ -336,6 +337,10 @@ const uint NEW_INSTANCES = 0x08u;
 // The instance a surface on a character is given: this bit and its group;
 // and the bit a leaf's surface is given with its instance id.
 const uint CHARACTER = 0x8000u;
+// The custom index of the first of the rigid meshes that move among
+// `characters`, such as a weapon: a surface on one is given its index, and
+// shaded as a static mesh's.
+const uint MOVERS = 0x7f00u;
 const uint LEAF = 0x10000u;
 // The share of a texel the scene shadows from the sun.
 const float SCENE_SHADOWED = 2.0;
@@ -571,6 +576,18 @@ bool onCharacter(uint seen) {
     return seen != NONE && (seen & CHARACTER) != 0u;
 }
 
+// The group others() passes for a ray that leaves its own mesh `seen` out:
+// NONE for a mesh of the scene.
+uint groupOf(uint seen) {
+    return onCharacter(seen) ? seen & ~CHARACTER : (seen & ~0xffu) == MOVERS ? seen : NONE;
+}
+
+// The group of a hit among `characters` on the instance of custom index
+// `custom` and its geometry `geometry`: a mover's is its index.
+uint groupAt(int custom, int geometry) {
+    return (uint(custom) & SKINNED_INDEX) != 0u ? Words(groups()).w[geometry] : uint(custom);
+}
+
 // The distance from the eye to the near plane along the ray through point
 // `at` of the target, at whichever end of the depth range it is, and to
 // where the ray `dir` leaves the last sphere of a light in a slot.
@@ -622,7 +639,8 @@ bool characterHit(vec3 dir, float near, float far, inout float t, inout uint see
     }
     vec3 corner[3];
     t = rayQueryGetIntersectionTEXT(c, true);
-    seen = CHARACTER | Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(c, true)];
+    seen = groupAt(rayQueryGetIntersectionInstanceCustomIndexEXT(c, true), rayQueryGetIntersectionGeometryIndexEXT(c, true));
+    seen |= seen < MOVERS ? CHARACTER : 0u;
     triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(c, true));
     cornersOf(c, characters, eye.xyz, dir, corner);
     n = facet(rayQueryGetIntersectionObjectToWorldEXT(c, true), corner);
@@ -691,13 +709,13 @@ bool others(vec3 origin, vec3 dir, float tMin, float tMax, uint own, out uint gr
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             return false;
         }
-        group = Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(q, true)];
+        group = groupAt(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true), rayQueryGetIntersectionGeometryIndexEXT(q, true));
         t = rayQueryGetIntersectionTEXT(q, true);
         return true;
     }
     rayQueryInitializeEXT(q, characters, gl_RayFlagsNoOpaqueEXT, SKINNED_INSTANCES, origin, tMin, dir, tMax);
     while (rayQueryProceedEXT(q)) {
-        uint other = Words(groups()).w[rayQueryGetIntersectionGeometryIndexEXT(q, false)];
+        uint other = groupAt(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionGeometryIndexEXT(q, false));
         if (other != own) {
             group = other;
             t = rayQueryGetIntersectionTEXT(q, false);
@@ -832,7 +850,7 @@ float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from,
     vec3 start = from + aside + n * max(-dot(aside, n), 0.0);
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        (records != uvec2(0u) ? STATIC_INSTANCES | LEAF_INSTANCES : STATIC_INSTANCES) << SUN_SHIFT, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
+        (STATIC_INSTANCES | (records != uvec2(0u) ? LEAF_INSTANCES : 0u) | (groups() == uvec2(0u) ? SKINNED_INSTANCES : 0u)) << SUN_SHIFT, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
     while (rayQueryProceedEXT(q)) {}
     uint group;
     float unused;
@@ -1132,7 +1150,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
                     shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, (scenery | skinned) << (sun ? SUN_SHIFT : 0u), body, mine, leaf && !plain ? d.pixels.w : 0.0, sun, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
                 }
                 uint group;
-                if (!shadowed && others(from, ray / length_, tMin, length_ - tune.w, character ? seen & ~CHARACTER : NONE, group, tHit)) {
+                if (!shadowed && others(from, ray / length_, tMin, length_ - tune.w, character || skip ? groupOf(seen) : NONE, group, tHit)) {
                     shadowed = true;
                     hit = uvec4(group, 0u, 0u, 4u);
                 }

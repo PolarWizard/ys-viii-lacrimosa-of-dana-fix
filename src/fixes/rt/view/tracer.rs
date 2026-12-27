@@ -72,11 +72,16 @@ const CUT_GAP: Duration = Duration::from_secs(2);
 /// The most group-object instances one frame's scene holds, the nearest the
 /// eye: each costs the sun's rays and the top level's build.
 const MAX_GROUPED: usize = 4096;
+/// How many frames after it last moved a mesh is still a mover: more than lie
+/// between two of the game's steps, in which nothing moves.
+const MOVER_FRAMES: u32 = 120;
+/// The most movers one frame's scene marks as such; the rest stay static.
+pub(super) const MAX_MOVERS: usize = 64;
 /// The scene's instance mask bits: the static meshes, the skinned meshes'
-/// instance and the leaves. A ray that tests leaves adds their bit. A
-/// static mesh or leaf that stands where the frame before's scene held none
-/// of its mesh has the last bit as well, for the point lights' rays that
-/// were open there.
+/// instance with the movers, and the leaves. A ray that tests leaves adds
+/// their bit. A static mesh or leaf that stands where the frame before's
+/// scene held none of its mesh has the last bit as well, for the point
+/// lights' rays that were open there.
 const STATIC_MASK: u8 = 0x01;
 pub(super) const SKINNED_MASK: u8 = 0x02;
 const LEAF_MASK: u8 = 0x04;
@@ -504,6 +509,12 @@ pub(super) struct Tracer {
     /// and the ones drawn before that are not known to be gone, so meshes
     /// the game culls outside the view still block rays.
     pub(super) kept: HashMap<Instance, (Draw, u32, Duration, u32)>,
+    /// The rigid meshes a frame drew close by the pose the frame before had
+    /// them at, such as a sheathed or drawn weapon, with the last such frame.
+    pub(super) movers: HashMap<MeshKey, u32>,
+    /// The movers' instances in the last traced scene, each with its mesh's
+    /// bounds.
+    movable: Vec<(Instance, vk::AccelerationStructureInstanceKHR, [f32; 6])>,
     /// Whether the last traced scene holds an instance with [`NEW_MASK`].
     pub(super) came: bool,
     /// The meshes built by the frame in flight, whose bounds are read from
@@ -871,6 +882,8 @@ impl Tracer {
             memory,
             meshes: HashMap::new(),
             kept: HashMap::new(),
+            movers: HashMap::new(),
+            movable: Vec::new(),
             came: false,
             pending: Vec::new(),
             camera: None,
@@ -1115,6 +1128,7 @@ impl Tracer {
             #[cfg(feature = "autotest")]
             hidden.clear();
             self.kept.clear();
+            self.movers.clear();
             self.places = self.places.wrapping_add(1);
         }
         if cut {
@@ -1161,6 +1175,8 @@ impl Tracer {
         drawn.sort_unstable_by_key(|&(key, _)| key);
         let to_clip = multiply(&wide(view), &wide(projection));
         let meshes = &self.meshes;
+        let movers = &mut self.movers;
+        movers.retain(|_, last| frame.wrapping_sub(*last) < MOVER_FRAMES);
         let moving = self.moving;
         self.kept.retain(|_instance, (draw, last, moved, _)| {
             if *last == frame {
@@ -1175,6 +1191,9 @@ impl Tracer {
                     let key = draw.key();
                     let poses = &drawn[drawn.partition_point(|&(drawn, _)| drawn < key)..];
                     let moved = poses.iter().take_while(|&&(drawn, _)| drawn == key).any(|(_, at)| near(bounds, &world, at));
+                    if moved {
+                        movers.insert(key, frame);
+                    }
                     let out = outside(bounds, &multiply(&world, &to_clip));
                     #[cfg(feature = "autotest")]
                     if !moved && !out {
@@ -1239,6 +1258,47 @@ impl Tracer {
         self.recorded = placed.records;
         self.placed_meshes = placed.meshes;
         Ok(())
+    }
+
+    /// The movers' instances, each with its mesh's bounds, where the frame's
+    /// shadow pass draws them: one at a pose the shadow pass drew in the frame
+    /// before, `before`, and not in this one, `now`, takes the nearest pose of
+    /// its mesh that only this one drew.
+    ///
+    /// # How it was found
+    ///
+    /// Running in the sun, Adol had one shadow and his sheathed sword two
+    /// side by side, a frame's run apart. The sword is a rigid mesh of its
+    /// own, placed by a world matrix, so the light mask traced it in the
+    /// scene, which the last frame's HBAO+ command built, where the last frame
+    /// drew it. The other shadow was the shadow map's, which holds the sword
+    /// where this frame draws it: a ray that finds nothing in the scene there
+    /// takes it for a caster the scene lacks. The body has one shadow, as its
+    /// skinned meshes are traced at the pose this frame's shadow pass drew
+    /// them in.
+    ///
+    /// # Why it works
+    ///
+    /// The shadow pass is replayed before the main pass, whose first receiver
+    /// traces the mask, and draws a mesh with the same world matrix, bit for
+    /// bit. The mask traces the movers here with the characters, and passes
+    /// the scene's by the mask bit they share with its skinned instance, so
+    /// the ray meets the sword where the map holds it.
+    pub(super) fn moved(&self, before: &[Instance], now: &[Instance]) -> Vec<(vk::AccelerationStructureInstanceKHR, [f32; 6])> {
+        let Some(view) = self.camera.map(|c| wide(&c.0)) else { return Vec::new() };
+        let mut new: Vec<&Instance> = now.iter().filter(|pose| !before.contains(pose)).collect();
+        let place = |&(held, mut instance, bounds): &(Instance, vk::AccelerationStructureInstanceKHR, [f32; 6])| {
+            if before.contains(&held) && !now.contains(&held) {
+                let distance = |pose: &Instance| (12..15).map(|k| (f32::from_bits(pose.1[k]) - f32::from_bits(held.1[k])).powi(2)).sum::<f32>();
+                let nearest = (0..new.len()).filter(|&i| new[i].0 == held.0).min_by(|&a, &b| distance(new[a]).total_cmp(&distance(new[b])));
+                if let Some(i) = nearest {
+                    let world = new.swap_remove(i).1.map(|x| f64::from(f32::from_bits(x)));
+                    instance.transform = instance_transform(&multiply(&world, &view).map(|x| x as f32));
+                }
+            }
+            (instance, bounds)
+        };
+        self.movable.iter().map(place).collect()
     }
 
     /// The shading block's device address once a frame has filled it, else
@@ -1530,7 +1590,8 @@ impl Tracer {
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
-        for (draw, last, _, came) in self.kept.values() {
+        let mut movable = Vec::new();
+        for (held, (draw, last, _, came)) in &self.kept {
             #[cfg(not(feature = "autotest"))]
             let _ = last;
             let Some(mesh) = self.meshes.get(&draw.key()) else { continue };
@@ -1560,9 +1621,14 @@ impl Tracer {
                 // Its vertices could not be copied.
                 (Some(_), None) => continue,
             };
-            let new = *came == camera.frame;
+            // The shadow map takes the group objects whatever the caster mask.
+            let casts = draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
+            let mover = mesh.bounds.filter(|_| {
+                casts && draw.group.is_none() && draw.leaf.is_none() && draw.measuring.is_none() && self.movers.contains_key(&held.0) && movable.len() < MAX_MOVERS
+            });
+            let new = mover.is_none() && *came == camera.frame;
             self.came |= new;
-            let mask = if new { mask | NEW_MASK } else { mask };
+            let mask = if mover.is_some() { SKINNED_MASK } else if new { mask | NEW_MASK } else { mask };
             let record = &mut records[index as usize];
             let [first, second, normal, over] = draw.colours.map(|colour| self.cutouts.colour_entry(&colour));
             record.colours = [first, second];
@@ -1583,8 +1649,6 @@ impl Tracer {
                 }
                 kept += 1;
             }
-            // The shadow map takes the group objects whatever the caster mask.
-            let casts = draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
             let mask = if casts { mask | mask << SUN_SHIFT } else { mask };
             // A group object's instances share its record.
             let single = [std::array::from_fn(|i| draw.matrices[i])];
@@ -1602,6 +1666,7 @@ impl Tracer {
                     grouped.push((w[12] * w[12] + w[13] * w[13] + w[14] * w[14], instance));
                 } else {
                     unsafe { out.add(count as usize).write(instance) };
+                    movable.extend(mover.map(|bounds| (*held, instance, bounds)));
                     unmeasured.extend(draw.measuring.map(|slot| (self.instances.address + u64::from(count) * 64, slot, draw.leaf.is_some())));
                     count += 1;
                 }
@@ -1646,6 +1711,7 @@ impl Tracer {
             LAST_LEAVES.store(leaf_records, Relaxed);
             super::LAST_COLOURS[2].store(uncoloured, Relaxed);
         }
+        self.movable = movable;
         Ok(Placed { count, records, meshes, unmeasured })
     }
 

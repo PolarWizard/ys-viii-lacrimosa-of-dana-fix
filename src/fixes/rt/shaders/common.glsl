@@ -2,8 +2,9 @@
 // Included, not compiled alone.
 
 // The scene's instance mask bits: the static meshes, the skinned meshes'
-// instance and the leaves. The whole triangles of the first two block a
-// ray; a leaf's are candidates a shader tests by the leaf's alpha.
+// instance with the rigid meshes that move, and the leaves. The whole
+// triangles of the first two block a ray; a leaf's are candidates a shader
+// tests by the leaf's alpha.
 const uint STATIC_INSTANCES = 0x01u;
 const uint SKINNED_INSTANCES = 0x02u;
 const uint LEAF_INSTANCES = 0x04u;
