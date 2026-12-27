@@ -39,9 +39,18 @@ const SUPPLE: f32 = 1.3;
 /// The ground under a plant rises no steeper than this from its lowest
 /// point, in metres up per metre along.
 const SLOPE: f32 = 0.7;
-/// How far, in metres, a flower or a leaf may be from the top of the stem
-/// it goes with.
+/// How far, in metres, a flower or a leaf that touches no stem may be from
+/// the top of the one it goes with.
 const STEM: f32 = 1.0;
+/// Pieces nearer than this touch, in metres.
+const TOUCH: f32 = 0.02;
+/// A piece whose base is on another, further than this above the ground
+/// under that one, is carried by it, in metres.
+const CARRIED: f32 = 0.05;
+/// The side of the boxes the triangles are looked up by, in metres, and the
+/// most of them along a triangle: a longer one is a tree's.
+const BOX: f32 = 0.25;
+const LONGEST: i32 = 12;
 /// How far a plant's foot may be above or below what moves it, in metres:
 /// it leans in full to the first and not at all past the second.
 const FOOT: [f32; 2] = [1.2, 2.2];
@@ -215,7 +224,7 @@ fn pieces(at: &[[f32; 3]], swayed: &[bool], indices: &[u32]) -> Vec<Piece> {
     }
     let mut used = vec![false; at.len()];
     indices.iter().for_each(|&i| used[i as usize] = true);
-    let mut pieces: HashMap<u32, Piece> = HashMap::new();
+    let mut pieces: BTreeMap<u32, Piece> = BTreeMap::new();
     for i in (0..at.len() as u32).filter(|&i| used[i as usize]) {
         let piece = pieces.entry(root(&mut parent, i)).or_insert(Piece { vertices: Vec::new(), low: [f32::MAX; 3], high: [f32::MIN; 3], foot: None });
         let p = at[i as usize];
@@ -235,6 +244,142 @@ fn pieces(at: &[[f32; 3]], swayed: &[bool], indices: &[u32]) -> Vec<Piece> {
 
 fn centre(piece: &Piece) -> [f32; 2] {
     [0, 1].map(|i| (piece.low[i] + piece.high[i]) * 0.5)
+}
+
+fn small(piece: &Piece) -> bool {
+    piece.high[2] - piece.low[2] <= TALLEST && (0..2).all(|i| piece.high[i] - piece.low[i] <= WIDEST)
+}
+
+/// The height of the ground at `p` under the plant that stands on `stem`:
+/// the lowest of the cones that rise from the stem's vertices.
+fn ground(at: &[[f32; 3]], stem: &Piece, p: [f32; 3]) -> f32 {
+    stem.vertices.iter().map(|&j| at[j as usize]).map(|q| q[2] + SLOPE * (p[0] - q[0]).hypot(p[1] - q[1])).fold(f32::MAX, f32::min)
+}
+
+/// The distance from `p` to a triangle.
+fn distance(p: [f32; 3], triangle: [[f32; 3]; 3]) -> f32 {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let [a, b, c] = triangle;
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (bb, bc, cc, pb, pc) = (dot(ab, ab), dot(ab, ac), dot(ac, ac), dot(ap, ab), dot(ap, ac));
+    let area = bb * cc - bc * bc;
+    if area > 1e-12 {
+        let (v, w) = ((cc * pb - bc * pc) / area, (bb * pc - bc * pb) / area);
+        if v >= 0.0 && w >= 0.0 && v + w <= 1.0 {
+            let off: [f32; 3] = std::array::from_fn(|k| ap[k] - ab[k] * v - ac[k] * w);
+            return dot(off, off).sqrt();
+        }
+    }
+    let edge = |from: [f32; 3], to: [f32; 3]| {
+        let (way, off) = (sub(to, from), sub(p, from));
+        let t = (dot(way, off) / dot(way, way).max(1e-12)).clamp(0.0, 1.0);
+        let off: [f32; 3] = std::array::from_fn(|k| off[k] - way[k] * t);
+        dot(off, off).sqrt()
+    };
+    edge(a, b).min(edge(b, c)).min(edge(c, a))
+}
+
+/// The piece each of `pieces` moves with: itself where it stands on the
+/// ground, the plant that carries it, or the stem a flower or a leaf is of.
+fn roots(at: &[[f32; 3]], indices: &[u32], pieces: &[Piece]) -> Vec<Option<usize>> {
+    let mut owner = vec![0; at.len()];
+    for (i, piece) in pieces.iter().enumerate() {
+        piece.vertices.iter().for_each(|&v| owner[v as usize] = i);
+    }
+    let cell = |x: f32, y: f32| [x, y].map(|c| (c / BOX).floor() as i32);
+    let mut boxes: HashMap<[i32; 2], Vec<[u32; 3]>> = HashMap::new();
+    for triangle in indices.as_chunks::<3>().0 {
+        let corners = triangle.map(|i| at[i as usize]);
+        let [low, high] = [-TOUCH, TOUCH].map(|off| {
+            let end = |k: usize| corners.iter().map(|c| c[k] + off).reduce(if off < 0.0 { f32::min } else { f32::max }).unwrap_or(0.0);
+            cell(end(0), end(1))
+        });
+        if (0..2).any(|k| high[k] - low[k] > LONGEST) {
+            continue;
+        }
+        for x in low[0]..=high[0] {
+            for y in low[1]..=high[1] {
+                boxes.entry([x, y]).or_default().push(*triangle);
+            }
+        }
+    }
+    // The pieces some of `vertices` touch, with those vertices.
+    let touched = |vertices: &[u32]| {
+        let mut touched: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for &v in vertices {
+            let p = at[v as usize];
+            for triangle in boxes.get(&cell(p[0], p[1])).into_iter().flatten() {
+                let other = owner[triangle[0] as usize];
+                let corners = triangle.map(|i| at[i as usize]);
+                let level = corners.iter().any(|c| c[2] <= p[2] + TOUCH) && corners.iter().any(|c| c[2] >= p[2] - TOUCH);
+                if other != owner[v as usize] && level && distance(p, corners) <= TOUCH {
+                    let by = touched.entry(other).or_default();
+                    if by.last() != Some(&v) {
+                        by.push(v);
+                    }
+                }
+            }
+        }
+        touched
+    };
+    let base = |piece: &Piece| -> Vec<u32> {
+        let top = piece.low[2] + 0.05 * (piece.high[2] - piece.low[2]) + 0.001;
+        piece.vertices.iter().copied().filter(|&v| at[v as usize][2] <= top).collect()
+    };
+
+    let carrier: Vec<Option<usize>> = pieces
+        .iter()
+        .map(|piece| {
+            let foot = piece.foot?;
+            let base = base(piece);
+            let carried = touched(&base).into_iter().filter(|(other, by)| by.len() * 2 >= base.len() && pieces[*other].foot.is_some_and(|under| under < foot));
+            let height = |other: usize, by: &[u32]| by.iter().map(|&v| at[v as usize]).map(|p| p[2] - ground(at, &pieces[other], p)).fold(f32::MIN, f32::max);
+            carried.map(|(other, by)| (by.len(), height(other, &by), other)).filter(|c| c.1 > CARRIED).max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|c| c.2)
+        })
+        .collect();
+    let mut roots: Vec<Option<usize>> = (0..pieces.len())
+        .map(|i| {
+            pieces[i].foot?;
+            Some(std::iter::successors(Some(i), |&i| carrier[i]).last().unwrap_or(i))
+        })
+        .collect();
+
+    let off = |piece: &Piece, stem: &Piece| {
+        let ([x, y], [sx, sy]) = (centre(piece), centre(stem));
+        (x - sx).hypot(y - sy) + (piece.low[2] - stem.high[2]).abs()
+    };
+    let mut loose: Vec<(usize, BTreeMap<usize, Vec<u32>>)> =
+        (0..pieces.len()).filter(|&i| roots[i].is_none()).map(|i| (i, if small(&pieces[i]) { touched(&pieces[i].vertices) } else { touched(&base(&pieces[i])) })).collect();
+    for (i, touched) in &loose {
+        let stems = touched.keys().copied().filter(|&other| pieces[other].foot.is_some());
+        roots[*i] = stems.min_by(|&a, &b| off(&pieces[*i], &pieces[a]).total_cmp(&off(&pieces[*i], &pieces[b]))).and_then(|stem| roots[stem]);
+    }
+    loop {
+        loose.retain(|(i, _)| roots[*i].is_none());
+        let joined: Vec<(usize, usize)> = loose
+            .iter()
+            .filter_map(|(i, touched)| {
+                let [x, y] = centre(&pieces[*i]);
+                let near = touched.iter().filter_map(|(&other, by)| Some((by.len(), roots[other]?))).filter(|&(_, root)| {
+                    let [rx, ry] = centre(&pieces[root]);
+                    (x - rx).hypot(y - ry) <= STEM
+                });
+                Some((*i, near.max()?.1))
+            })
+            .collect();
+        if joined.is_empty() {
+            break;
+        }
+        joined.into_iter().for_each(|(i, root)| roots[i] = Some(root));
+    }
+    let standing: Vec<(usize, f32)> = (0..pieces.len()).filter(|&i| small(&pieces[i])).filter_map(|i| Some((i, pieces[i].foot?))).collect();
+    for (i, _) in loose.iter().filter(|(i, _)| small(&pieces[*i])) {
+        let piece = &pieces[*i];
+        let near = standing.iter().filter(|(stem, foot)| piece.low[2] >= foot - 0.1 && off(piece, &pieces[*stem]) <= STEM);
+        roots[*i] = near.min_by(|a, b| off(piece, &pieces[a.0]).total_cmp(&off(piece, &pieces[b.0]))).and_then(|&(stem, _)| roots[stem]);
+    }
+    roots
 }
 
 /// A mesh as the surveying thread keeps it: its vertices' places in the
@@ -275,23 +420,24 @@ fn layouts(meshes: &BTreeMap<u32, Mesh>) -> HashMap<u32, Layout> {
         owner.resize(at.len(), (key, first));
     }
     let pieces = pieces(&at, &swayed, &indices);
-    let small = |p: &Piece| p.high[2] - p.low[2] <= TALLEST && (0..2).all(|i| p.high[i] - p.low[i] <= WIDEST);
-    let standing: Vec<(&Piece, f32)> = pieces.iter().filter(|p| small(p)).filter_map(|p| p.foot.map(|foot| (p, foot))).collect();
+    let roots = roots(&at, &indices, &pieces);
+    // The top of each whole plant; past all bounds where a part of it is a tree's.
+    let mut tops: HashMap<usize, f32> = HashMap::new();
+    for (piece, root) in pieces.iter().zip(&roots) {
+        if let Some(root) = root {
+            let top = tops.entry(*root).or_insert(f32::MIN);
+            *top = top.max(if small(piece) { piece.high[2] } else { f32::MAX });
+        }
+    }
     let mut found: HashMap<u32, Layout> = HashMap::new();
-    for piece in pieces.iter().filter(|p| small(p)) {
-        // A flower or a leaf goes with the stem whose top is the nearest.
-        let stem = match piece.foot {
-            Some(foot) => Some((piece, foot)),
-            None => {
-                let [x, y] = centre(piece);
-                let off = |stem: &Piece| {
-                    let [sx, sy] = centre(stem);
-                    (x - sx).hypot(y - sy) + (piece.low[2] - stem.high[2]).abs()
-                };
-                standing.iter().filter(|(stem, foot)| piece.low[2] >= foot - 0.1 && off(stem) <= STEM).min_by(|a, b| off(a.0).total_cmp(&off(b.0))).copied()
-            }
-        };
-        let Some((stem, foot)) = stem else { continue };
+    for (piece, root) in pieces.iter().zip(&roots) {
+        let Some(root) = root else { continue };
+        let stem = &pieces[*root];
+        let Some(foot) = stem.foot else { continue };
+        let height = tops[root] - foot;
+        if height > TALLEST {
+            continue;
+        }
         let [x, y] = centre(stem);
         for part in piece.vertices.chunk_by(|&a, &b| owner[a as usize] == owner[b as usize]) {
             let (key, first) = owner[part[0] as usize];
@@ -299,7 +445,7 @@ fn layouts(meshes: &BTreeMap<u32, Mesh>) -> HashMap<u32, Layout> {
             let start = layout.tips.len();
             for &i in part {
                 let p = at[i as usize];
-                let ground = stem.vertices.iter().map(|&j| at[j as usize]).map(|q| q[2] + SLOPE * (p[0] - q[0]).hypot(p[1] - q[1])).fold(f32::MAX, f32::min);
+                let ground = ground(&at, stem, p);
                 if p[2] > ground {
                     layout.tips.push((i - first, p[2] - ground));
                 }
@@ -307,7 +453,7 @@ fn layouts(meshes: &BTreeMap<u32, Mesh>) -> HashMap<u32, Layout> {
             if layout.tips.len() > start {
                 layout.low = [layout.low[0].min(x), layout.low[1].min(y)];
                 layout.high = [layout.high[0].max(x), layout.high[1].max(y)];
-                layout.plants.push(Plant { foot: [x, y, foot], share: (SUPPLE / (stem.high[2] - foot)).min(1.0), tips: start..layout.tips.len() });
+                layout.plants.push(Plant { foot: [x, y, foot], share: (SUPPLE / height).min(1.0), tips: start..layout.tips.len() });
             }
         }
     }
@@ -551,31 +697,36 @@ fn draw(ctx: &mut Context) {
 /// 14001746c  CALL [R10+0x90]              ; IASetVertexBuffers
 /// ```
 ///
-/// In the meshes, the triangles of one tuft, stem or leaf card are joined
-/// to each other and to nothing else. Where one stands on the ground its
-/// lowest vertices have no sway weight; a canopy's pieces are 3 to 40 m
-/// tall and wide; a flower's head is a piece of its own, all of it with
-/// weight, at the top of its stem's; and ivy has its weightless end at the
-/// top.
+/// In the meshes, the triangles of one tuft, stem or leaf card are joined to
+/// each other and to nothing else. Where one stands on the ground its lowest
+/// vertices have no sway weight; a canopy's pieces are 3 to 40 m tall and wide;
+/// a flower's head is a piece of its own, all of it with weight, at the top of
+/// its stem's; a big plant's upper tufts, and some flowers' heads, are pieces
+/// without weight at their own base, which is on the stem; and ivy has its
+/// weightless end at the top.
 ///
 /// # Why it works
 ///
 /// The first time such a mesh is drawn, its vertices, indices and world matrix
 /// are copied for the CPU, and a thread splits all of the meshes together into
 /// those pieces, as a node's cut into vertex buffers runs through tufts and
-/// flowers: each has a foot, and each vertex a height above the ground under
-/// it, taken as the lowest of the cones that rise from the piece's vertices, so
-/// the uphill end of a tuft on a slope stays rooted. While the field is in
-/// motion at a plant, the mesh is drawn from a copy, and all the copies are
-/// written at the frame's first such draw, with the plants' vertices moved as
-/// the clumps' placements move theirs: sideways by the lean times the height,
-/// and down to keep the blade's length. Both passes bind the same copy, so the
-/// shadow in the shadow map leans too. A mesh with nothing leaning is drawn
-/// from the game's own buffer. A piece whose foot is over [`FOOT`] from the
-/// height of what moved the grass, as a crown's is over the head of who walks
-/// beneath, stays as it is. The key each buffer is tagged with goes with the
-/// buffer, so one the game makes at a freed one's address is read anew. The
-/// traced scene takes the payload's buffer, and holds these plants upright.
+/// flowers: a piece whose base lies on another one is carried by it, a flower's
+/// head goes with the stem it touches or else the nearest, and a plant that
+/// carries a tree's piece is the tree's. Each plant has a foot, and each vertex
+/// a height above the ground under it, taken as the lowest of the cones that
+/// rise from the standing piece's vertices, the same for all the plant's
+/// pieces, so what is joined stays joined and the uphill end of a tuft on a
+/// slope stays rooted. While the field is in motion at a plant, the mesh is
+/// drawn from a copy, and all the copies are written at the frame's first such
+/// draw, with the plants' vertices moved as the clumps' placements move theirs:
+/// sideways by the lean times the height, and down to keep the blade's length.
+/// Both passes bind the same copy, so the shadow in the shadow map leans too. A
+/// mesh with nothing leaning is drawn from the game's own buffer. A piece whose
+/// foot is over [`FOOT`] from the height of what moved the grass, as a crown's
+/// is over the head of who walks beneath, stays as it is. The key each buffer
+/// is tagged with goes with the buffer, so one the game makes at a freed one's
+/// address is read anew. The traced scene takes the payload's buffer, and holds
+/// these plants upright.
 pub(super) fn react(module: &ModuleInfo) -> bool {
     const DRAW_SIG: &str = "4C 8D 4E 18    48 89 54 24 20    33 D2    4C 8B 11    44 8D 42 01";
     grass_shadows::find_identity(module) && inject_hook(module, &SignatureHook { tag: "grass sway (map plants)", signature: DRAW_SIG, offset: 9 }, draw)
