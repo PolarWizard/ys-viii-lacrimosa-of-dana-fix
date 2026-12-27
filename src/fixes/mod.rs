@@ -58,6 +58,7 @@ pub mod fixed_step;
 pub mod full_map;
 pub mod gpu;
 pub mod grass_shadows;
+pub mod grass_sway;
 pub mod heap;
 pub mod hud;
 pub mod input;

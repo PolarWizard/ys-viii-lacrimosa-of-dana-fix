@@ -30,8 +30,7 @@ pub static FROZEN: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "autotest")]
 pub static TICK: AtomicU32 = AtomicU32::new(0);
 
-/// For the test harness: every object in the game's list.
-#[cfg(feature = "autotest")]
+/// Every object in the game's list.
 pub fn objects(cglobal: usize) -> Vec<usize> {
     interp::objects(cglobal)
 }
@@ -502,6 +501,10 @@ fn at_limiter(ctx: &mut Context) {
     #[cfg(feature = "autotest")]
     super::autotest::frame(cglobal);
     super::quickboot::frame(cglobal);
+    // The loading thread frees and makes the objects the grass reads.
+    if unsafe { read::<usize>(cglobal + LOADING_CALLBACK) } == 0 {
+        super::grass_sway::frame(cglobal);
+    }
     if !READY.load(Relaxed) {
         return;
     }
