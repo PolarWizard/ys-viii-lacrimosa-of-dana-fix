@@ -39,8 +39,8 @@ enable = true
 [quick_start]
 enable = false
 
-# If enabled grass bends away from characters who walk through it, land in it
-# or attack over it, and swings back.
+# If enabled grass, flowers and low plants bend away from characters who walk
+# through them, land in them or attack over them, and swing back.
 [reactive_grass]
 enable = true
 

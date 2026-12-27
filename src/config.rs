@@ -112,7 +112,7 @@ pub struct QuickStartConfig {
 #[derive(Deserialize, Debug)]
 #[serde(default)]
 pub struct ReactiveGrassConfig {
-    /// Grass bends away from characters, landings and attacks
+    /// Grass and low plants bend away from characters, landings and attacks
     /// ([`crate::fixes::grass_sway::react`]).
     pub enable: bool,
 }

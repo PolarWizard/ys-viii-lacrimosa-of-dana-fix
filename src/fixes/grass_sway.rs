@@ -1,6 +1,8 @@
 //! Grass leans away from characters who walk through it, land in it or
 //! attack over it, and swings back.
 
+mod plants;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 #[cfg(feature = "dev-keys")]
@@ -88,6 +90,8 @@ struct Field {
     bodies: Vec<([f32; 3], [f32; 2])>,
     known: HashMap<usize, Body>,
     leader: Option<[f32; 3]>,
+    /// The box round the cells in motion, in metres.
+    moving: Option<([f32; 2], [f32; 2])>,
     last: Option<Instant>,
 }
 
@@ -113,6 +117,7 @@ impl Field {
             bodies: Vec::new(),
             known: HashMap::new(),
             leader: None,
+            moving: None,
             last: None,
         }
     }
@@ -217,6 +222,7 @@ impl Field {
 
         let steps = (dt / MAX_STEP).ceil().max(1.0);
         let h = dt / steps;
+        self.moving = None;
         for cell in self.cells.iter_mut().filter(|c| c.lean != [0.0; 2] || c.speed != [0.0; 2]) {
             for _ in 0..steps as u32 {
                 for i in 0..2 {
@@ -227,18 +233,25 @@ impl Field {
             if cell.lean.iter().chain(&cell.speed).all(|v| v.abs() < 0.002) {
                 (cell.lean, cell.speed) = ([0.0; 2], [0.0; 2]);
             }
+            let (low, high) = self.moving.get_or_insert(([f32::MAX; 2], [f32::MIN; 2]));
+            for i in 0..2 {
+                low[i] = low[i].min((cell.at[i] - 1) as f32 * CELL);
+                high[i] = high[i].max((cell.at[i] + 1) as f32 * CELL);
+            }
         }
     }
 
-    /// The lean at a point, blended from the four cells around it.
-    fn lean(&self, at: [f32; 3]) -> [f32; 2] {
+    /// The lean at a point, blended from the four cells around it, each
+    /// taken by the `share` of its height off the point's.
+    fn lean(&self, at: [f32; 3], share: impl Fn(f32) -> f32) -> [f32; 2] {
         let (x, y) = (at[0] / CELL, at[1] / CELL);
         let (fx, fy) = (x - x.floor(), y - y.floor());
         let mut lean = [0.0; 2];
         for (dx, dy, weight) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
             let key = [x.floor() as i32 + dx, y.floor() as i32 + dy];
             let cell = &self.cells[slot(key)];
-            if cell.at == key && (cell.z - at[2]).abs() < LEVEL {
+            if cell.at == key {
+                let weight = weight * share((cell.z - at[2]).abs());
                 lean = [0, 1].map(|i| lean[i] + cell.lean[i] * weight);
             }
         }
@@ -269,6 +282,11 @@ pub fn frame(cglobal: usize) {
             if hits + landings + clumps > 0 {
                 log(&format!("grass sway: {hits} attack tests, {landings} landings, {clumps} clumps leaned in 10 s"));
             }
+            let [read, leaned, meshes, written] = [0, 1, 2, 3].map(|i| plants::COUNTS[i].swap(0, Relaxed));
+            let [all, most] = [0, 1].map(|i| plants::SPENT[i].swap(0, Relaxed) as f64 / 1e6);
+            if read + meshes > 0 {
+                log(&format!("grass sway: map meshes: {read} read, {leaned} plants leaned in {meshes} copies of {written} bytes, {all:.2} ms in 10 s, {most:.3} ms the longest draw"));
+            }
         }
     }
     let now = Instant::now();
@@ -296,7 +314,7 @@ unsafe fn bend(records: usize, count: usize) {
     let Some(field) = field.as_ref() else { return };
     for record in (0..count).map(|i| records + i * RECORD) {
         let mut rows = unsafe { read::<[[f32; 4]; 3]>(record) };
-        let lean = field.lean([rows[0][3], rows[1][3], rows[2][3]]);
+        let lean = field.lean([rows[0][3], rows[1][3], rows[2][3]], |off| f32::from(off < LEVEL));
         if lean == [0.0; 2] {
             continue;
         }
@@ -402,6 +420,7 @@ pub fn react(module: &ModuleInfo) -> bool {
         });
     if applied {
         *lock(&FIELD) = Some(Field::new());
+        plants::react(module);
     }
     applied
 }

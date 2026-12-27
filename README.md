@@ -14,7 +14,7 @@
 
 ### Graphics
 - Renders at the resolution set in the config, capped at D3D11's 16384 pixels a side so a high render scale works on very wide screens
-- Bends grass away from characters, enemies included, as they walk through it, land in it or attack over it; can be switched off in the config
+- Bends grass, flowers and low plants away from characters, enemies included, as they walk through it, land in it or attack over it; can be switched off in the config
 - Lets grass cast shadows and draws the sun's shadows sharper
 - Removes the round blob shadow under characters while the game draws their real shadows (Shadow Casters on)
 - Runs the game's SSAO at the render resolution, up to 2160 pixels high, instead of a fixed 1920x1080
