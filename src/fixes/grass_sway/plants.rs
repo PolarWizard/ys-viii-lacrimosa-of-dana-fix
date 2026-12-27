@@ -53,13 +53,17 @@ const ALOFT: [&str; 2] = ["100o62", "500o70"];
 const CLOTH: [&str; 5] = ["001n", "002", "040a", "120m15", "310m0"];
 /// The plants the game draws with the shaders of its walls and rocks, by the
 /// start of their texture's name.
-const PLANTS: [(&str, Kind); 6] = [
+const PLANTS: [(&str, Kind); 10] = [
     ("100o60c1", Kind::Rooted),
     ("200o60c1", Kind::Rooted),
     ("400o60c1", Kind::Rooted),
     ("700o60c1", Kind::Rooted),
     ("540m01", Kind::Rooted),
     ("500o82c2", Kind::Rooted),
+    ("100o80c3", Kind::Frond),
+    ("100o81c2", Kind::Frond),
+    ("200o80c2", Kind::Frond),
+    ("200o81c4", Kind::Frond),
 ];
 
 /// The tallest and widest piece of a mesh that is a plant to walk through,
