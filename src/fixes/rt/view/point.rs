@@ -1794,7 +1794,7 @@ pub(super) unsafe fn after_draw(r: usize) {
 }
 
 /// A point `p` times the row-vector matrix `m`.
-fn transform(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
+pub(super) fn transform(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
     std::array::from_fn(|j| (0..3).map(|i| p[i] * m[i * 4 + j]).sum::<f64>() + m[12 + j])
 }
 

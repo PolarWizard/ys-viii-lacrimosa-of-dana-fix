@@ -75,7 +75,8 @@ const MAX_GROUPED: usize = 4096;
 /// How many frames after it last moved a mesh is still a mover: more than lie
 /// between two of the game's steps, in which nothing moves.
 const MOVER_FRAMES: u32 = 120;
-/// The most movers one frame's scene marks as such; the rest stay static.
+/// The most movers one frame's scene marks as such, those nearest the eye;
+/// the rest stay static.
 pub(super) const MAX_MOVERS: usize = 64;
 /// The scene's instance mask bits: the static meshes, the skinned meshes'
 /// instance with the movers, and the leaves. A ray that tests leaves adds
@@ -1615,6 +1616,19 @@ impl Tracer {
         let casters = lock(&CASTERS);
         // The group objects' instances, with their squared distance from the eye.
         let mut grouped: Vec<(f64, vk::AccelerationStructureInstanceKHR)> = Vec::new();
+        // The shadow map takes the group objects whatever the caster mask.
+        let casts = |draw: &Draw| draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
+        let moves = |draw: &Draw| self.movers.contains_key(&draw.key()) && draw.group.is_none() && draw.leaf.is_none() && draw.measuring.is_none() && casts(draw);
+        let away = |held: &Instance| {
+            let at = super::point::transform(std::array::from_fn(|k| f64::from(f32::from_bits(held.1[12 + k]))), &wide_view);
+            at.iter().map(|x| x * x).sum::<f64>()
+        };
+        let mut moving: Vec<(f64, &Instance)> = self.kept.iter().filter(|(_, (draw, ..))| moves(draw)).map(|(held, _)| (away(held), held)).collect();
+        if moving.len() > MAX_MOVERS {
+            moving.select_nth_unstable_by(MAX_MOVERS, |a, b| a.0.total_cmp(&b.0));
+            moving.truncate(MAX_MOVERS);
+        }
+        let moving: HashSet<&Instance> = moving.into_iter().map(|(_, held)| held).collect();
         let mut movable = Vec::new();
         for (held, (draw, last, _, came)) in &self.kept {
             #[cfg(not(feature = "autotest"))]
@@ -1648,11 +1662,7 @@ impl Tracer {
             };
             // A leaning mesh moves, so the lights' rays never take it for the one before.
             let leaning = self.leans.of(&draw.key());
-            // The shadow map takes the group objects whatever the caster mask.
-            let casts = draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
-            let mover = mesh.bounds.filter(|_| {
-                casts && draw.group.is_none() && draw.leaf.is_none() && draw.measuring.is_none() && self.movers.contains_key(&held.0) && movable.len() < MAX_MOVERS
-            });
+            let mover = mesh.bounds.filter(|_| moving.contains(held));
             let new = mover.is_none() && (*came == camera.frame || leaning.is_some());
             self.came |= new;
             let mask = if mover.is_some() { SKINNED_MASK } else if new { mask | NEW_MASK } else { mask };
@@ -1676,7 +1686,7 @@ impl Tracer {
                 }
                 kept += 1;
             }
-            let mask = if casts { mask | mask << SUN_SHIFT } else { mask };
+            let mask = if casts(draw) { mask | mask << SUN_SHIFT } else { mask };
             // A group object's instances share its record.
             let single = [std::array::from_fn(|i| draw.matrices[i])];
             for world in draw.group.as_deref().unwrap_or(&single) {
