@@ -968,18 +968,17 @@ thread_local! {
 
 thread_local! {
     /// The poses the shadow pass drew the scene's movers at in the frame of
-    /// the Present count, and in the last frame it drew one before.
-    static RIGID: RefCell<(u32, Vec<Instance>, Vec<Instance>)> = const { RefCell::new((0, Vec::new(), Vec::new())) };
+    /// the Present count.
+    static RIGID: RefCell<(u32, Vec<Instance>)> = const { RefCell::new((0, Vec::new())) };
 }
 
 /// Keeps `pose`, where renderer `r`'s shadow pass draws one of the scene's
-/// movers, for the passes of its frame and the next.
+/// movers, for the passes of its frame.
 pub(super) fn cast_rigid(r: usize, pose: Instance) {
     let presents = unsafe { read::<u32>(r + PRESENTS) };
     RIGID.with(|c| {
-        let (at, now, before) = &mut *c.borrow_mut();
+        let (at, now) = &mut *c.borrow_mut();
         if *at != presents {
-            std::mem::swap(now, before);
             now.clear();
             *at = presents;
         }
@@ -1903,11 +1902,9 @@ unsafe fn ensure_written(
             let key = lights.map_or_else(|| if same { w.lights.clone() } else { vec![0; 4] }, |(count, list)| [count, list].concat());
             let list = &key[4..];
             let movers = RIGID.with(|c| {
-                let (at, now, before) = &*c.borrow();
-                if *at != presents {
-                    return Vec::new();
-                }
-                TRACER.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.moved(before, now)))).unwrap_or_default()
+                let (at, now) = &*c.borrow();
+                let now = if *at == presents { now.as_slice() } else { &[] };
+                TRACER.with(|t| t.try_borrow_mut().ok().and_then(|mut t| t.as_mut().map(|t| t.moved(now)))).unwrap_or_default()
             });
             let Some((made, tlas, scene_view, records, came)) = TRACER.with(|t| {
                 t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (slot.is_none().then(|| (t.device.clone(), t.accel.clone(), t.memory)), t.tlas.structure, t.camera.map(|c| c.0), t.records.address, t.came)))

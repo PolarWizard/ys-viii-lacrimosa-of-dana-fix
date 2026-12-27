@@ -510,8 +510,11 @@ pub(super) struct Tracer {
     /// the game culls outside the view still block rays.
     pub(super) kept: HashMap<Instance, (Draw, u32, Duration, u32)>,
     /// The rigid meshes a frame drew close by the pose the frame before had
-    /// them at, such as a sheathed or drawn weapon, with the last such frame.
+    /// them at, such as a sheathed or drawn weapon, with the last such frame,
+    /// or the last whose shadow pass moved one.
     pub(super) movers: HashMap<MeshKey, u32>,
+    /// The last traced frame's number.
+    frame: u32,
     /// The movers' instances in the last traced scene, each with its mesh's
     /// bounds.
     movable: Vec<(Instance, vk::AccelerationStructureInstanceKHR, [f32; 6])>,
@@ -883,6 +886,7 @@ impl Tracer {
             meshes: HashMap::new(),
             kept: HashMap::new(),
             movers: HashMap::new(),
+            frame: 0,
             movable: Vec::new(),
             came: false,
             pending: Vec::new(),
@@ -1104,6 +1108,7 @@ impl Tracer {
     /// dropped unless the frame drew it.
     fn keep(&mut self, frame: u32, draws: Vec<Draw>, view: &[f32; 16], projection: &[f32; 16]) {
         let position = |view: &[f32; 16]| invert(&wide(view)).map(|v| [v[12], v[13], v[14]]);
+        self.frame = frame;
         let now = Instant::now();
         let last = self.camera.replace((*view, now));
         self.projection = *projection;
@@ -1261,9 +1266,9 @@ impl Tracer {
     }
 
     /// The movers' instances, each with its mesh's bounds, where the frame's
-    /// shadow pass draws them: one at a pose the shadow pass drew in the frame
-    /// before, `before`, and not in this one, `now`, takes the nearest pose of
-    /// its mesh that only this one drew.
+    /// shadow pass draws them: each pose in `now`, the pass's, that the scene
+    /// does not hold goes to the nearest one of its mesh that the pass did
+    /// not draw where the scene holds it. The others stay.
     ///
     /// # How it was found
     ///
@@ -1284,21 +1289,19 @@ impl Tracer {
     /// bit. The mask traces the movers here with the characters, and passes
     /// the scene's by the mask bit they share with its skinned instance, so
     /// the ray meets the sword where the map holds it.
-    pub(super) fn moved(&self, before: &[Instance], now: &[Instance]) -> Vec<(vk::AccelerationStructureInstanceKHR, [f32; 6])> {
+    pub(super) fn moved(&mut self, now: &[Instance]) -> Vec<(vk::AccelerationStructureInstanceKHR, [f32; 6])> {
         let Some(view) = self.camera.map(|c| wide(&c.0)) else { return Vec::new() };
-        let mut new: Vec<&Instance> = now.iter().filter(|pose| !before.contains(pose)).collect();
-        let place = |&(held, mut instance, bounds): &(Instance, vk::AccelerationStructureInstanceKHR, [f32; 6])| {
-            if before.contains(&held) && !now.contains(&held) {
-                let distance = |pose: &Instance| (12..15).map(|k| (f32::from_bits(pose.1[k]) - f32::from_bits(held.1[k])).powi(2)).sum::<f32>();
-                let nearest = (0..new.len()).filter(|&i| new[i].0 == held.0).min_by(|&a, &b| distance(new[a]).total_cmp(&distance(new[b])));
-                if let Some(i) = nearest {
-                    let world = new.swap_remove(i).1.map(|x| f64::from(f32::from_bits(x)));
-                    instance.transform = instance_transform(&multiply(&world, &view).map(|x| x as f32));
-                }
-            }
-            (instance, bounds)
-        };
-        self.movable.iter().map(place).collect()
+        let mut placed: Vec<_> = self.movable.iter().map(|&(_, instance, bounds)| (instance, bounds)).collect();
+        let mut left: Vec<usize> = (0..placed.len()).filter(|&i| !now.contains(&self.movable[i].0)).collect();
+        for pose in now.iter().filter(|pose| !self.movable.iter().any(|(held, ..)| held == *pose)) {
+            let distance = |i: usize| (12..15).map(|k| (f32::from_bits(pose.1[k]) - f32::from_bits(self.movable[i].0.1[k])).powi(2)).sum::<f32>();
+            let nearest = (0..left.len()).filter(|&k| self.movable[left[k]].0.0 == pose.0).min_by(|&a, &b| distance(left[a]).total_cmp(&distance(left[b])));
+            let Some(k) = nearest else { continue };
+            self.movers.insert(pose.0, self.frame);
+            let world = pose.1.map(|x| f64::from(f32::from_bits(x)));
+            placed[left.swap_remove(k)].0.transform = instance_transform(&multiply(&world, &view).map(|x| x as f32));
+        }
+        placed
     }
 
     /// The shading block's device address once a frame has filled it, else
