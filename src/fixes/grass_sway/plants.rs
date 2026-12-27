@@ -2,15 +2,15 @@
 //! grass clumps.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(feature = "dev-keys")]
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU64;
 
 use grapnel::Context;
 use windows::Win32::Graphics::Direct3D11::{
@@ -22,12 +22,39 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::{GUID, Interface};
 
 use super::{FIELD, Field, REACTS};
-use crate::fixes::grass_shadows;
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook, lock, log_error, read};
 
-/// The grass shaders' vertex: its size, and where its four sway weights are.
+/// A plant mesh's vertex: its size, and where its texture coordinates and, in
+/// the grass shaders', its four sway weights are.
 const STRIDE: usize = 88;
+const UV: usize = 48;
 const WEIGHTS: usize = 64;
+
+/// How the parts of a mesh are held.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u32)]
+enum Kind {
+    /// By their sway weights.
+    Weighed,
+    /// By their sway weights, on no ground: ivy and a crown's fronds.
+    Aloft,
+    /// By the ground they stand on.
+    Rooted,
+    /// By the bottom of their picture, a frond's or a tree's.
+    Frond,
+    /// By the top of their picture.
+    Hanging,
+}
+
+/// The textures of the grass shaders' ivy and crown fronds.
+const ALOFT: [&str; 2] = ["100o62", "500o70"];
+/// The textures of the grass shaders' meshes that are sails, rags, ropes and the
+/// shells hung on them.
+const CLOTH: [&str; 5] = ["001n", "002", "040a", "120m15", "310m0"];
+/// The plants the game draws with the shaders of its walls and rocks, by the
+/// start of their texture's name.
+const PLANTS: [(&str, Kind); 0] = [
+];
 
 /// The tallest and widest piece of a mesh that is a plant to walk through,
 /// in metres; past it, it is a tree's.
@@ -54,13 +81,31 @@ const LONGEST: i32 = 12;
 /// How far a plant's foot may be above or below what moves it, in metres:
 /// it leans in full to the first and not at all past the second.
 const FOOT: [f32; 2] = [1.2, 2.2];
+/// A plant wider than this that sways in no wind leans where it is touched,
+/// not whole, in metres.
+const BROAD: f32 = 1.2;
+/// One as wide and taller than this lies on a wall and stays still, in metres.
+const WALL: f32 = 1.8;
+/// The sway weight of a leaf's end, and the most of a leaf that is held.
+const END: f32 = 0.4;
+const HELD: f32 = 0.05;
+/// How far a leaf's end is brushed aside, in metres for a lean of one, and the
+/// share of it for a leaf that no part of is held.
+const BRUSH: f32 = 0.35;
+const ADRIFT: f32 = 0.3;
+/// The most a point of a leaf is brushed aside, in metres for each metre it is
+/// from where the leaf is held.
+const GIVE: f32 = 0.5;
+/// How far the middle of a body's reach is above its feet, in metres.
+const CHEST: f32 = 0.6;
 
 /// How many meshes a frame are copied.
 const PER_FRAME: u32 = 2;
 /// A mesh not drawn for this many frames is forgotten.
 const KEEP: u32 = 2000;
 
-/// The tag a mesh's vertex buffer carries: its key in [`Meshes::known`].
+/// The tag a plant mesh's vertex buffer carries: its key in
+/// [`Meshes::known`] and its [`Kind`].
 const TAG: GUID = GUID::from_u128(0x6f1d_3c52_84ab_4e0f_9b7e_2a51_c0d4_7e18);
 
 /// One plant, or the part of it in one mesh: where its foot is, the share of
@@ -71,6 +116,27 @@ struct Plant {
     tips: Range<usize>,
 }
 
+/// A vertex that moves by itself: where its lean is taken from the field, its
+/// height over what it leans about, the share of the lean it takes and the
+/// share of a tremble.
+struct End {
+    vertex: u32,
+    at: [f32; 3],
+    height: f32,
+    share: f32,
+    tremble: f32,
+}
+
+/// A leaf, or a plant that is not leaned whole: its box, its vertices in
+/// [`Layout::ends`] and, for a leaf of a [`Plant`], that plant's foot: what
+/// leans the plant does not move the leaf.
+struct Leaf {
+    low: [f32; 3],
+    high: [f32; 3],
+    foot: f32,
+    ends: Range<usize>,
+}
+
 /// The plants of a mesh, as [`survey`] finds them.
 struct Layout {
     /// Takes a way in the world to one in the mesh (row vector).
@@ -78,8 +144,10 @@ struct Layout {
     plants: Vec<Plant>,
     /// Each moving vertex and its height above the plant's foot.
     tips: Vec<(u32, f32)>,
-    low: [f32; 2],
-    high: [f32; 2],
+    leaves: Vec<Leaf>,
+    ends: Vec<End>,
+    low: [f32; 3],
+    high: [f32; 3],
 }
 
 /// A mesh's vertices as the game made them, its plants once they are found,
@@ -92,10 +160,10 @@ struct Plants {
     leans: bool,
 }
 
-/// What the surveying thread is told of: a mesh by its key, its vertices,
-/// indices and world matrix, or one that is gone.
+/// What the surveying thread is told of: a mesh by its key, its kind, its
+/// vertices, indices and world matrix, or one that is gone.
 enum News {
-    Mesh(u32, Arc<Vec<u8>>, Vec<u8>, Vec<u8>),
+    Mesh(u32, Kind, Arc<Vec<u8>>, Vec<u8>, Vec<u8>),
     Gone(u32),
 }
 
@@ -113,15 +181,22 @@ enum State {
 
 struct Meshes {
     known: HashMap<u32, (State, u32)>,
-    next: u32,
+    /// [`TAGGED`] as of its change `tags`.
+    tagged: HashSet<usize>,
+    tags: u32,
     /// The frame, and the meshes copied in it.
     copied: (u32, u32),
     surveyor: Option<Sender<News>>,
 }
 
 thread_local! {
-    static MESHES: RefCell<Meshes> = RefCell::new(Meshes { known: HashMap::new(), next: 1, copied: (0, 0), surveyor: None });
+    static MESHES: RefCell<Meshes> = RefCell::new(Meshes { known: HashMap::new(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None });
 }
+
+/// The addresses of the vertex buffers tagged so far, and how often they
+/// changed.
+static TAGGED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static TAGS: AtomicU32 = AtomicU32::new(0);
 
 /// The buffer handed to `IASetVertexBuffers` in place of the game's.
 static LEANING: AtomicUsize = AtomicUsize::new(0);
@@ -202,7 +277,7 @@ struct Piece {
 /// The pieces of the mesh with vertices at `at` and triangles `indices`,
 /// joined where vertices share a place. One stands on its lowest vertex
 /// without sway weight, unless that is in its upper half, where it hangs.
-fn pieces(at: &[[f32; 3]], swayed: &[bool], indices: &[u32]) -> Vec<Piece> {
+fn pieces(at: &[[f32; 3]], sway: &[f32], indices: &[u32]) -> Vec<Piece> {
     fn root(parent: &mut [u32], mut i: u32) -> u32 {
         while parent[i as usize] != i {
             parent[i as usize] = parent[parent[i as usize] as usize];
@@ -231,7 +306,7 @@ fn pieces(at: &[[f32; 3]], swayed: &[bool], indices: &[u32]) -> Vec<Piece> {
         piece.vertices.push(i);
         piece.low = std::array::from_fn(|k| piece.low[k].min(p[k]));
         piece.high = std::array::from_fn(|k| piece.high[k].max(p[k]));
-        if !swayed[i as usize] {
+        if sway[i as usize] <= 0.02 {
             piece.foot = Some(piece.foot.map_or(p[2], |foot| foot.min(p[2])));
         }
     }
@@ -248,6 +323,12 @@ fn centre(piece: &Piece) -> [f32; 2] {
 
 fn small(piece: &Piece) -> bool {
     piece.high[2] - piece.low[2] <= TALLEST && (0..2).all(|i| piece.high[i] - piece.low[i] <= WIDEST)
+}
+
+/// The share of a lean that a plant takes with its foot `off` metres above or
+/// below what moved the field.
+fn rooted(off: f32) -> f32 {
+    ((FOOT[1] - off.abs()) / (FOOT[1] - FOOT[0])).clamp(0.0, 1.0)
 }
 
 /// The height of the ground at `p` under the plant that stands on `stem`:
@@ -383,17 +464,18 @@ fn roots(at: &[[f32; 3]], indices: &[u32], pieces: &[Piece]) -> Vec<Option<usize
 }
 
 /// A mesh as the surveying thread keeps it: its vertices' places in the
-/// world, whether each has sway weight, its indices and its
+/// world, how freely each sways, from 0 to 1, its indices and its
 /// [`Layout::to_mesh`].
 struct Mesh {
+    kind: Kind,
     at: Vec<[f32; 3]>,
-    swayed: Vec<bool>,
+    sway: Vec<f32>,
     indices: Vec<u32>,
     to_mesh: [[f32; 3]; 3],
 }
 
 /// A mesh from its copies' bytes; None when they are not one.
-fn mesh(vertices: &[u8], indices: &[u8], world: &[u8]) -> Option<Mesh> {
+fn mesh(kind: Kind, vertices: &[u8], indices: &[u8], world: &[u8]) -> Option<Mesh> {
     let world: [f32; 16] = std::array::from_fn(|i| float(world, i * 4));
     let records = vertices.as_chunks::<STRIDE>().0;
     let at: Vec<[f32; 3]> = records
@@ -403,60 +485,185 @@ fn mesh(vertices: &[u8], indices: &[u8], world: &[u8]) -> Option<Mesh> {
             std::array::from_fn(|k| p[0] * world[k] + p[1] * world[4 + k] + p[2] * world[8 + k] + world[12 + k])
         })
         .collect();
-    let swayed = records.iter().map(|v| (0..4).map(|k| float(v, WEIGHTS + k * 4).abs()).sum::<f32>() > 0.02).collect();
+    let sway = records.iter().map(|v| match kind {
+        Kind::Weighed | Kind::Aloft => (0..4).map(|k| float(v, WEIGHTS + k * 4).abs()).sum(),
+        Kind::Rooted => 0.0,
+        Kind::Frond => (1.0 - float(v, UV + 4)).clamp(0.0, 1.0).powi(2),
+        Kind::Hanging => float(v, UV + 4).clamp(0.0, 1.0).powi(2),
+    });
+    let sway = sway.map(|s: f32| if s.is_finite() { s } else { 0.0 }).collect();
     let indices: Vec<u32> = indices.as_chunks::<4>().0.iter().map(|&b| u32::from_le_bytes(b)).collect();
     let whole = indices.iter().all(|&i| (i as usize) < at.len()) && at.iter().flatten().all(|c| c.is_finite());
-    whole.then_some(Mesh { at, swayed, indices, to_mesh: inverse(&world)? })
+    whole.then_some(Mesh { kind, at, sway, indices, to_mesh: inverse(&world)? })
 }
 
-/// The plants of all of `meshes` together, by mesh.
+/// Adds the `part` of the leaf `piece` that is in the mesh of `layout`: each
+/// vertex moves as freely as it sways, and no further than its way from where
+/// the leaf is held allows. `first` is the mesh's first vertex and `foot` the
+/// foot of the plant the leaf is of.
+fn add_leaf(layout: &mut Layout, piece: &Piece, part: &[u32], first: u32, at: &[[f32; 3]], sway: &[f32], foot: f32) {
+    // As far from where it is held as a point is brushed aside in full.
+    const FAR: f32 = BRUSH / GIVE;
+    let mut held: Vec<[f32; 3]> = piece.vertices.iter().filter(|&&i| sway[i as usize] <= HELD).map(|&i| at[i as usize]).collect();
+    held.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let ends = part.iter().filter(|&&i| sway[i as usize] > 0.02).map(|&i| {
+        let p = at[i as usize];
+        let near = held[held.partition_point(|q| q[0] < p[0] - FAR)..].iter().take_while(|q| q[0] <= p[0] + FAR);
+        let way = near.map(|q| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>()).fold(FAR * FAR, f32::min).sqrt();
+        let free = (sway[i as usize] / END).min(if held.is_empty() { ADRIFT } else { way / FAR });
+        End { vertex: i - first, at: [p[0], p[1], p[2] - CHEST], height: BRUSH * free, share: 1.0, tremble: free }
+    });
+    let ends = ends.collect();
+    layout.add(ends, foot, CHEST);
+}
+
+impl Layout {
+    fn new(to_mesh: [[f32; 3]; 3]) -> Self {
+        Self { to_mesh, plants: Vec::new(), tips: Vec::new(), leaves: Vec::new(), ends: Vec::new(), low: [f32::MAX; 3], high: [f32::MIN; 3] }
+    }
+
+    fn widen(&mut self, p: [f32; 3]) {
+        self.low = std::array::from_fn(|k| self.low[k].min(p[k]));
+        self.high = std::array::from_fn(|k| self.high[k].max(p[k]));
+    }
+
+    /// Adds a leaf of `ends`, which are `above` the places they lean by.
+    fn add(&mut self, ends: Vec<End>, foot: f32, above: f32) {
+        if ends.is_empty() {
+            return;
+        }
+        let corner = |least: bool| std::array::from_fn(|k| ends.iter().map(|e| e.at[k] + if k == 2 { above } else { 0.0 }).reduce(if least { f32::min } else { f32::max }).unwrap_or(0.0));
+        let (low, high) = (corner(true), corner(false));
+        self.widen(low);
+        self.widen(high);
+        let start = self.ends.len();
+        self.ends.extend(ends);
+        self.leaves.push(Leaf { low, high, foot, ends: start..self.ends.len() });
+    }
+}
+
+impl Layout {
+    /// The way `field` moves each of the mesh's `vertices` that it moves, by
+    /// the vertex, in the mesh.
+    fn ways(&self, field: &Field, vertices: usize) -> Vec<(u32, [f32; 3])> {
+        if !field.touches(self.low, self.high) {
+            return Vec::new();
+        }
+        let to_mesh = |way: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| (0..3).map(|i| way[i] * self.to_mesh[i][k]).sum()) };
+        // The way a metre of height moves by a lean.
+        let bent = |lean: [f32; 2]| {
+            let upright = 1.0 / (1.0 + lean[0] * lean[0] + lean[1] * lean[1]).sqrt();
+            [lean[0] * upright, lean[1] * upright, upright - 1.0]
+        };
+        let mut ways = vec![[0.0f32; 3]; vertices];
+        let mut moved: Vec<u32> = Vec::new();
+        let mut shift = |vertex: u32, way: [f32; 3]| {
+            if let Some(sum) = ways.get_mut(vertex as usize) {
+                *sum = std::array::from_fn(|k| sum[k] + way[k]);
+                moved.push(vertex);
+            }
+        };
+        for plant in &self.plants {
+            if !field.touches(plant.foot, plant.foot) {
+                continue;
+            }
+            let lean = field.lean([plant.foot[0], plant.foot[1]], |z| rooted(z - plant.foot[2])).map(|l| l * plant.share);
+            if lean == [0.0; 2] {
+                continue;
+            }
+            #[cfg(feature = "dev-keys")]
+            COUNTS[1].fetch_add(1, Relaxed);
+            let way = to_mesh(bent(lean));
+            self.tips[plant.tips.clone()].iter().for_each(|&(i, height)| shift(i, way.map(|w| w * height)));
+        }
+        for leaf in &self.leaves {
+            let apart = |z: f32| 1.0 - rooted(z - leaf.foot);
+            let beside = |z: f32| 1.0 - rooted(((z - leaf.foot).abs() - CHEST).max(0.0));
+            let moves = field.moving.is_some_and(|(low, high)| apart(low[2]) + apart(high[2]) > 0.0) || field.trembles.iter().any(|t| beside(t.centre[2]) > 0.0);
+            if !moves || !field.touches(leaf.low, leaf.high) {
+                continue;
+            }
+            #[cfg(feature = "dev-keys")]
+            COUNTS[1].fetch_add(1, Relaxed);
+            for end in &self.ends[leaf.ends.clone()] {
+                let lean = field.lean([end.at[0], end.at[1]], |z| rooted(z - end.at[2]) * apart(z)).map(|l| l * end.share);
+                let off = if end.tremble > 0.0 { field.trembling([end.at[0], end.at[1], end.at[2] + CHEST], beside) } else { [0.0; 3] };
+                if lean != [0.0; 2] || off != [0.0; 3] {
+                    let bent = bent(lean);
+                    shift(end.vertex, to_mesh(std::array::from_fn(|k| bent[k] * end.height + off[k] * end.tremble)));
+                }
+            }
+        }
+        moved.sort_unstable();
+        moved.dedup();
+        moved.into_iter().map(|i| (i, ways[i as usize])).collect()
+    }
+}
+
+/// The plants of all of `meshes` together, by mesh; none for a mesh that has
+/// nothing to move.
 fn layouts(meshes: &BTreeMap<u32, Mesh>) -> HashMap<u32, Layout> {
-    let (mut at, mut swayed, mut indices, mut owner) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut found: HashMap<u32, Layout> = meshes.iter().map(|(&key, mesh)| (key, Layout::new(mesh.to_mesh))).collect();
+    let (mut at, mut sway, mut indices, mut owner) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (&key, mesh) in meshes {
+        if ![Kind::Weighed, Kind::Rooted].contains(&mesh.kind) {
+            for piece in pieces(&mesh.at, &mesh.sway, &mesh.indices) {
+                add_leaf(found.get_mut(&key).unwrap(), &piece, &piece.vertices, 0, &mesh.at, &mesh.sway, f32::NEG_INFINITY);
+            }
+            continue;
+        }
         let first = at.len() as u32;
         at.extend_from_slice(&mesh.at);
-        swayed.extend_from_slice(&mesh.swayed);
+        sway.extend_from_slice(&mesh.sway);
         indices.extend(mesh.indices.iter().map(|i| i + first));
         owner.resize(at.len(), (key, first));
     }
-    let pieces = pieces(&at, &swayed, &indices);
+    let pieces = pieces(&at, &sway, &indices);
     let roots = roots(&at, &indices, &pieces);
-    // The top of each whole plant; past all bounds where a part of it is a tree's.
-    let mut tops: HashMap<usize, f32> = HashMap::new();
+    // The top of each whole plant, and whether a part of it is a tree's.
+    let mut tops: HashMap<usize, (f32, bool)> = HashMap::new();
     for (piece, root) in pieces.iter().zip(&roots) {
         if let Some(root) = root {
-            let top = tops.entry(*root).or_insert(f32::MIN);
-            *top = top.max(if small(piece) { piece.high[2] } else { f32::MAX });
+            let (top, tree) = tops.entry(*root).or_insert((f32::MIN, false));
+            *top = top.max(piece.high[2]);
+            *tree |= !small(piece);
         }
     }
-    let mut found: HashMap<u32, Layout> = HashMap::new();
     for (piece, root) in pieces.iter().zip(&roots) {
-        let Some(root) = root else { continue };
-        let stem = &pieces[*root];
-        let Some(foot) = stem.foot else { continue };
-        let height = tops[root] - foot;
-        if height > TALLEST {
-            continue;
-        }
-        let [x, y] = centre(stem);
+        let stem = root.and_then(|root| Some((&pieces[root], pieces[root].foot?, tops[&root])));
         for part in piece.vertices.chunk_by(|&a, &b| owner[a as usize] == owner[b as usize]) {
             let (key, first) = owner[part[0] as usize];
-            let layout = found.entry(key).or_insert_with(|| Layout { to_mesh: meshes[&key].to_mesh, plants: Vec::new(), tips: Vec::new(), low: [f32::MAX; 2], high: [f32::MIN; 2] });
-            let start = layout.tips.len();
-            for &i in part {
-                let p = at[i as usize];
-                let ground = ground(&at, stem, p);
-                if p[2] > ground {
-                    layout.tips.push((i - first, p[2] - ground));
+            let layout = found.get_mut(&key).unwrap();
+            let still = meshes[&key].kind == Kind::Rooted;
+            let Some((stem, foot, (top, tree))) = stem else {
+                add_leaf(layout, piece, part, first, &at, &sway, f32::NEG_INFINITY);
+                continue;
+            };
+            let height = top - foot;
+            let share = (SUPPLE / height).min(1.0);
+            let heights = part.iter().map(|&i| (i, at[i as usize])).map(|(i, p)| (i, p, ground(&at, stem, p))).filter(|(_, p, ground)| p[2] > *ground);
+            if still && (0..2).any(|k| stem.high[k] - stem.low[k] > BROAD) {
+                if height > WALL {
+                    continue;
                 }
+                layout.add(heights.map(|(i, p, ground)| End { vertex: i - first, at: [p[0], p[1], ground], height: (p[2] - ground).min(height), share, tremble: 0.0 }).collect(), f32::NEG_INFINITY, 0.0);
+                continue;
             }
+            if tree || height > TALLEST {
+                add_leaf(layout, piece, part, first, &at, &sway, f32::NEG_INFINITY);
+                continue;
+            }
+            add_leaf(layout, piece, part, first, &at, &sway, foot);
+            let start = layout.tips.len();
+            layout.tips.extend(heights.map(|(i, p, ground)| (i - first, (p[2] - ground).min(height))));
             if layout.tips.len() > start {
-                layout.low = [layout.low[0].min(x), layout.low[1].min(y)];
-                layout.high = [layout.high[0].max(x), layout.high[1].max(y)];
-                layout.plants.push(Plant { foot: [x, y, foot], share: (SUPPLE / height).min(1.0), tips: start..layout.tips.len() });
+                let [x, y] = centre(stem);
+                layout.widen([x, y, foot]);
+                layout.plants.push(Plant { foot: [x, y, foot], share, tips: start..layout.tips.len() });
             }
         }
     }
+    found.retain(|_, layout| !layout.plants.is_empty() || !layout.leaves.is_empty());
     found
 }
 
@@ -468,8 +675,8 @@ fn survey(news: &Receiver<News>) {
         let mut fresh = false;
         for news in std::iter::once(first).chain(std::iter::from_fn(|| news.recv_timeout(Duration::from_millis(100)).ok())) {
             match news {
-                News::Mesh(key, vertices, indices, world) => {
-                    if let Some(mesh) = mesh(&vertices, &indices, &world) {
+                News::Mesh(key, kind, vertices, indices, world) => {
+                    if let Some(mesh) = mesh(kind, &vertices, &indices, &world) {
                         meshes.insert(key, mesh);
                         fresh = true;
                     }
@@ -485,11 +692,13 @@ fn survey(news: &Receiver<News>) {
             let found = layouts(&meshes);
             #[cfg(feature = "dev-keys")]
             crate::utils::log(&format!(
-                "grass sway: {} map meshes surveyed in {:.1} ms: {} plants, {} vertices",
+                "grass sway: {} map meshes surveyed in {:.1} ms: {} plants, {} vertices, {} leaves, {} vertices",
                 meshes.len(),
                 started.elapsed().as_secs_f64() * 1e3,
                 found.values().map(|l| l.plants.len()).sum::<usize>(),
-                found.values().map(|l| l.tips.len()).sum::<usize>()
+                found.values().map(|l| l.tips.len()).sum::<usize>(),
+                found.values().map(|l| l.leaves.len()).sum::<usize>(),
+                found.values().map(|l| l.ends.len()).sum::<usize>()
             ));
             *lock(&FOUND) = Some(found);
         }
@@ -500,29 +709,7 @@ impl Plants {
     /// Writes the mesh's leaning copy where `field` leans any of its plants.
     fn pose(&mut self, context: &ID3D11DeviceContext1, field: &Field) -> windows::core::Result<()> {
         self.leans = false;
-        let (Some((low, high)), Some(layout)) = (field.moving, &self.layout) else { return Ok(()) };
-        if (0..2).any(|i| layout.high[i] < low[i] || layout.low[i] > high[i]) {
-            return Ok(());
-        }
-        let mut moved: Vec<(usize, [f32; 3])> = Vec::new();
-        for plant in &layout.plants {
-            if (0..2).any(|i| plant.foot[i] < low[i] || plant.foot[i] > high[i]) {
-                continue;
-            }
-            let lean = field.lean(plant.foot, |off| ((FOOT[1] - off) / (FOOT[1] - FOOT[0])).clamp(0.0, 1.0)).map(|l| l * plant.share);
-            if lean == [0.0; 2] {
-                continue;
-            }
-            #[cfg(feature = "dev-keys")]
-            COUNTS[1].fetch_add(1, Relaxed);
-            let upright = 1.0 / (1.0 + lean[0] * lean[0] + lean[1] * lean[1]).sqrt();
-            let way = [lean[0] * upright, lean[1] * upright, upright - 1.0];
-            let way: [f32; 3] = std::array::from_fn(|k| (0..3).map(|i| way[i] * layout.to_mesh[i][k]).sum());
-            moved.extend(layout.tips[plant.tips.clone()].iter().map(|&(i, height)| (i as usize * STRIDE, way.map(|w| w * height))));
-        }
-        if moved.is_empty() {
-            return Ok(());
-        }
+        let Some(ways) = self.layout.as_ref().map(|layout| layout.ways(field, self.vertices.len() / STRIDE)).filter(|ways| !ways.is_empty()) else { return Ok(()) };
         let size = self.vertices.len();
         let copy = match &self.copy {
             Some(copy) => copy,
@@ -544,9 +731,9 @@ impl Plants {
         unsafe { context.Map(copy, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) }?;
         let to = unsafe { std::slice::from_raw_parts_mut(mapped.pData as *mut u8, size) };
         to.copy_from_slice(&self.vertices);
-        for (at, way) in moved {
+        for (i, way) in ways {
             for (k, w) in way.into_iter().enumerate() {
-                let at = at + k * 4;
+                let at = i as usize * STRIDE + k * 4;
                 to[at..at + 4].copy_from_slice(&(float(&self.vertices, at) + w).to_le_bytes());
             }
         }
@@ -564,28 +751,38 @@ impl Plants {
 /// The buffer to draw a mesh from in place of its own vertices, for the draw
 /// of renderer `r` with `payload`; None where the game's own is right.
 unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usize>> {
-    /// The renderer's device context, its bound instance stream and its
-    /// Present count.
+    /// The renderer's device context and its Present count.
     const CONTEXT: usize = 0x1cd8;
-    const STREAM: usize = 0x648f0;
     const PRESENTS: usize = 0x644fc;
 
-    let stream = unsafe { read::<usize>(r + STREAM) };
-    if stream == 0 || stream != grass_shadows::identity_buffer() || !REACTS.on() {
+    if !REACTS.on() {
         return Ok(None);
     }
     let [indices, primitive, stride, offset] = unsafe { read::<[u32; 4]>(payload) };
-    let [ib, vb] = unsafe { read::<[usize; 2]>(payload + 0x10) }.map(|b| b as *mut c_void);
-    let raw = unsafe { read::<usize>(r + CONTEXT) } as *mut c_void;
-    let (Some(context), Some(vb), Some(ib)) = (unsafe { (ID3D11DeviceContext1::from_raw_borrowed(&raw), ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) }) else {
-        return Ok(None);
-    };
-    if primitive & 0xff != 0 || stride as usize != STRIDE || offset != 0 || indices < 3 {
-        return Ok(None);
-    }
-    let now = unsafe { read::<u32>(r + PRESENTS) };
+    let [ib, vb] = unsafe { read::<[usize; 2]>(payload + 0x10) };
     MESHES.with(|meshes| {
         let meshes = &mut *meshes.borrow_mut();
+        let tags = TAGS.load(Relaxed);
+        if meshes.tags != tags {
+            meshes.tags = tags;
+            meshes.tagged = lock(&TAGGED).clone().unwrap_or_default();
+        }
+        if !meshes.tagged.contains(&vb) || primitive & 0xff != 0 || stride as usize != STRIDE || offset != 0 || indices < 3 {
+            return Ok(None);
+        }
+        let [context, vb, ib] = [unsafe { read::<usize>(r + CONTEXT) }, vb, ib].map(|p| p as *mut c_void);
+        let (Some(context), Some(vb), Some(ib)) = (unsafe { (ID3D11DeviceContext1::from_raw_borrowed(&context), ID3D11Buffer::from_raw_borrowed(&vb), ID3D11Buffer::from_raw_borrowed(&ib)) }) else {
+            return Ok(None);
+        };
+        let (mut tag, mut size) = ([0u32; 2], 8u32);
+        if unsafe { vb.GetPrivateData(&TAG, &mut size, Some(tag.as_mut_ptr().cast())) }.is_err() {
+            // Another buffer at a freed one's address.
+            meshes.tagged.remove(&(vb.as_raw() as usize));
+            return Ok(None);
+        }
+        let key = tag[0];
+        let Some(&kind) = [Kind::Weighed, Kind::Aloft, Kind::Rooted, Kind::Frond, Kind::Hanging].get(tag[1] as usize) else { return Ok(None) };
+        let now = unsafe { read::<u32>(r + PRESENTS) };
         if meshes.copied.0 != now {
             meshes.copied = (now, 0);
             let mut found = FOUND.try_lock().ok().and_then(|mut found| found.take());
@@ -605,14 +802,9 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
             std::thread::spawn(move || survey(&news));
             tell
         });
-        let (mut key, mut size) = (0u32, 4u32);
-        let tagged = unsafe { vb.GetPrivateData(&TAG, &mut size, Some((&raw mut key).cast())) }.is_ok();
-        let Some((state, seen)) = meshes.known.get_mut(&key).filter(|_| tagged) else {
+        let Some((state, seen)) = meshes.known.get_mut(&key) else {
             if meshes.copied.1 < PER_FRAME {
                 meshes.copied.1 += 1;
-                key = meshes.next;
-                meshes.next += 1;
-                unsafe { vb.SetPrivateData(&TAG, 4, Some((&raw const key).cast())) }?;
                 meshes.known.retain(|&key, (_, seen)| {
                     let kept = now.wrapping_sub(*seen) < KEEP;
                     if !kept {
@@ -640,12 +832,72 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
             #[cfg(feature = "dev-keys")]
             COUNTS[0].fetch_add(1, Relaxed);
             let vertices = Arc::new(vertices);
-            let _ = surveyor.send(News::Mesh(key, vertices.clone(), indices, world));
+            let _ = surveyor.send(News::Mesh(key, kind, vertices.clone(), indices, world));
             *state = State::Read(Plants { vertices, layout: None, copy: None, leans: false });
         }
         let State::Read(Plants { copy: Some(copy), leans: true, .. }) = state else { return Ok(None) };
         Ok(Some(copy.as_raw() as usize))
     })
+}
+
+/// The kind of plant a mesh of `render_type` with the texture `texture` is.
+fn kind(render_type: u8, texture: &str) -> Option<Kind> {
+    const GRASS: u8 = 45;
+    if render_type == GRASS {
+        return (!CLOTH.iter().any(|name| texture.starts_with(name))).then_some(if ALOFT.iter().any(|name| texture.starts_with(name)) { Kind::Aloft } else { Kind::Weighed });
+    }
+    PLANTS.iter().find(|(name, _)| texture.starts_with(name)).map(|&(_, kind)| kind)
+}
+
+/// Tags the new vertex buffers of the model's node `node` that are plants of a
+/// map.
+unsafe fn tag(node: usize) -> windows::core::Result<()> {
+    const RENDER_TYPE: usize = 0x113;
+    const MODEL: usize = 0xec;
+    const MATERIAL_COUNT: usize = 0x120;
+    const MATERIALS: usize = 0x198;
+    const MESH: usize = 0x348;
+    // Mesh fields: the count, the vertex buffers and the packs they are of.
+    const BUFFERS: usize = 0x8;
+    const PACKS: usize = 0x28;
+    const PACK: usize = 0x170;
+    const PACK_MATERIAL: usize = 0x14c;
+    // Material fields: the count and the start of the textures' names.
+    const MATERIAL: usize = 0x88;
+    const NAMES: usize = 0x78;
+    static KEYS: AtomicU32 = AtomicU32::new(1);
+
+    let mesh = unsafe { read::<usize>(node + MESH) };
+    let (count, materials) = unsafe { (read::<u16>(node + MATERIAL_COUNT), read::<usize>(node + MATERIALS)) };
+    if mesh == 0 || materials == 0 || unsafe { read::<[u8; 2]>(node + MODEL) } != *b"mp" {
+        return Ok(());
+    }
+    let [buffers, packs] = [BUFFERS, PACKS].map(|at| unsafe { read::<usize>(mesh + at) });
+    if buffers == 0 || packs == 0 {
+        return Ok(());
+    }
+    for i in 0..unsafe { read::<i32>(mesh + 4) }.max(0) as usize {
+        let index = unsafe { read::<u16>(packs + i * PACK + PACK_MATERIAL) };
+        if index >= count {
+            continue;
+        }
+        let material = materials + index as usize * MATERIAL;
+        let (names, name) = unsafe { (read::<i32>(material + NAMES), read::<usize>(material + NAMES + 8)) };
+        let raw = unsafe { read::<usize>(buffers + i * 8) };
+        let pointer = raw as *mut c_void;
+        let Some(buffer) = (unsafe { ID3D11Buffer::from_raw_borrowed(&pointer) }) else { continue };
+        if names < 1 || name == 0 {
+            continue;
+        }
+        let texture = unsafe { read::<[u8; 0x20]>(name) };
+        let texture = String::from_utf8_lossy(texture.split(|&c| c == 0).next().unwrap_or_default());
+        let Some(kind) = kind(unsafe { read::<u8>(node + RENDER_TYPE) }, &texture) else { continue };
+        let tag = [KEYS.fetch_add(1, Relaxed), kind as u32];
+        unsafe { buffer.SetPrivateData(&TAG, 8, Some(tag.as_ptr().cast())) }?;
+        lock(&TAGGED).get_or_insert_default().insert(raw);
+        TAGS.fetch_add(1, Relaxed);
+    }
+    Ok(())
 }
 
 /// Draws a map mesh's plants leaned by the field: `RBX` the renderer, `RSI`
@@ -673,17 +925,37 @@ fn draw(ctx: &mut Context) {
 }
 
 /// Leans the plants that are part of a map's meshes: tall grass, flowers,
-/// ferns and low bushes.
+/// ferns and bushes whole or where they are touched, and brushes aside and
+/// shakes the leaves of trees, palms and ivy.
 ///
 /// # How it was found
 ///
-/// Besides the `GROUPOBJ` clumps, a map's own model holds plants: nodes of
-/// render type 45, such as `o100a01_alpha` and `o100o60_alpha` of the
+/// Besides the `GROUPOBJ` clumps, a map's own model holds plants. Most are
+/// nodes of render type 45, such as `o100a01_alpha` and `o100o60_alpha` of the
 /// Nameless Coast, drawn with the grass shaders `45_vv` and, in the shadow
-/// pass, `shdg_vv`. A node is hundreds of plants in one vertex buffer, 88
-/// bytes a vertex (the position at +0, the four sway weights at +64), and
-/// has no placement of its own: the one-instance `g_IdentityInstanceVB` is
-/// bound for it. The same render type draws the trees' canopies.
+/// pass, `shdg_vv`. A node is hundreds of plants cut into vertex buffers of 88
+/// bytes a vertex: the position at +0, the texture coordinates at +48 and the
+/// four sway weights at +64. The same render type draws the trees' canopies,
+/// the palms and the ivy. Later maps draw some of their plants as they draw
+/// walls and rocks, with render types 8 (`04_vv`) and 23 (`23_vv`), whose
+/// vertices have the same size and no sway weights; what they are is only in
+/// the name of their texture. In every map model, a texture named in
+/// [`PLANTS`] is on plants and on nothing else.
+///
+/// `Node_CreateGpuBuffers_Recurse` (0x14039a8b0) makes the vertex buffers of
+/// each new node of a model, `RBX` the node:
+///
+/// ```text
+/// 14039aa57  CALL MeshSet_CreateGpuBuffers
+/// ...
+/// 14039aac6  MOV  EBP,0x1                 <- hook
+/// 14039aacb  MOV  byte ptr [RBX+0x11d],BPL
+/// ```
+///
+/// The node has its model's name at +0xec, its render type at +0x113, its
+/// materials at +0x198 (0x88 bytes each, the textures' names at +0x80) and its
+/// mesh at +0x348: the buffers at +8 and, at +0x28, the packs they are made
+/// from (0x170 bytes each, the material's index at +0x14c).
 ///
 /// `Cmd00_DrawIndexed` (0x1400173a0) binds the vertex buffer of every
 /// replayed draw, from the draw's payload:
@@ -699,35 +971,51 @@ fn draw(ctx: &mut Context) {
 ///
 /// In the meshes, the triangles of one tuft, stem or leaf card are joined to
 /// each other and to nothing else. Where one stands on the ground its lowest
-/// vertices have no sway weight; a canopy's pieces are 3 to 40 m tall and wide;
-/// a flower's head is a piece of its own, all of it with weight, at the top of
-/// its stem's; a big plant's upper tufts, and some flowers' heads, are pieces
-/// without weight at their own base, which is on the stem; and ivy has its
-/// weightless end at the top.
+/// vertices have no sway weight; a flower's head is a piece of its own, all of
+/// it with weight, at the top of its stem's; a big plant's upper tufts, and
+/// some flowers' heads, are pieces without weight at their own base, which is
+/// on the stem. A tree's or a palm's leaves have no weight where they leave
+/// the branch and hanging ivy none at its top; ivy on a wall has the same
+/// weight all over.
 ///
 /// # Why it works
 ///
-/// The first time such a mesh is drawn, its vertices, indices and world matrix
-/// are copied for the CPU, and a thread splits all of the meshes together into
-/// those pieces, as a node's cut into vertex buffers runs through tufts and
-/// flowers: a piece whose base lies on another one is carried by it, a flower's
-/// head goes with the stem it touches or else the nearest, and a plant that
-/// carries a tree's piece is the tree's. Each plant has a foot, and each vertex
-/// a height above the ground under it, taken as the lowest of the cones that
-/// rise from the standing piece's vertices, the same for all the plant's
-/// pieces, so what is joined stays joined and the uphill end of a tuft on a
-/// slope stays rooted. While the field is in motion at a plant, the mesh is
-/// drawn from a copy, and all the copies are written at the frame's first such
-/// draw, with the plants' vertices moved as the clumps' placements move theirs:
-/// sideways by the lean times the height, and down to keep the blade's length.
-/// Both passes bind the same copy, so the shadow in the shadow map leans too. A
-/// mesh with nothing leaning is drawn from the game's own buffer. A piece whose
-/// foot is over [`FOOT`] from the height of what moved the grass, as a crown's
-/// is over the head of who walks beneath, stays as it is. The key each buffer
-/// is tagged with goes with the buffer, so one the game makes at a freed one's
-/// address is read anew. The traced scene takes the payload's buffer, and holds
-/// these plants upright.
+/// A map's new vertex buffers that are plants' are tagged, with a key and with
+/// what holds their parts, and only draws from those are looked at. The tag
+/// goes with the buffer, so one the game makes at a freed one's address is not
+/// taken for it. The first time such a mesh is drawn, its vertices, indices and
+/// world matrix are copied for the CPU, and a thread splits all of the meshes
+/// together into those pieces, as a node's cut into vertex buffers runs through
+/// tufts and flowers: a piece whose base lies on another one is carried by it, a
+/// flower's head goes with the stem it touches or else the nearest, and a plant
+/// that carries a tree's piece is the tree's.
+///
+/// A plant leans about its foot: each vertex has a height above the ground
+/// under it, taken as the lowest of the cones that rise from the standing
+/// piece's vertices, the same for all the plant's pieces, so what is joined
+/// stays joined and the uphill end of a tuft on a slope stays rooted. A bush or
+/// a reed bed without sway weights that is [`BROAD`] takes the lean at each
+/// vertex instead of at its foot, so it opens where it is touched. A leaf moves
+/// by its sway weight, or by its place in the picture where it has none, and by
+/// no more than its distance from where it is held allows, so it stays on its
+/// branch, and the wood, which is in other meshes, never moves: it is brushed
+/// aside at the height of a body, and trembles where an attack or a heavy
+/// landing is near.
+///
+/// While something is in motion at a plant, the mesh is drawn from a copy, and
+/// all the copies are written at the frame's first such draw, with the plants'
+/// vertices moved as the clumps' placements move theirs: sideways by the lean
+/// times the height, and down to keep the blade's length. Both passes bind the
+/// same copy, so the shadow in the shadow map leans too. A mesh with nothing in
+/// motion is drawn from the game's own buffer. The traced scene takes the
+/// payload's buffer, and holds these plants upright.
 pub(super) fn react(module: &ModuleInfo) -> bool {
     const DRAW_SIG: &str = "4C 8D 4E 18    48 89 54 24 20    33 D2    4C 8B 11    44 8D 42 01";
-    grass_shadows::find_identity(module) && inject_hook(module, &SignatureHook { tag: "grass sway (map plants)", signature: DRAW_SIG, offset: 9 }, draw)
+    const MADE_SIG: &str = "BD 01 00 00 00    40 88 AB 1D 01 00 00";
+    inject_hook(module, &SignatureHook { tag: "grass sway (map plants)", signature: DRAW_SIG, offset: 9 }, draw)
+        && inject_hook(module, &SignatureHook { tag: "grass sway (new meshes)", signature: MADE_SIG, offset: 0 }, |ctx| {
+            if let Err(e) = unsafe { tag(ctx.rbx as usize) } {
+                log_error(&format!("grass sway: a map's plants stay still: {e}"));
+            }
+        })
 }

@@ -57,6 +57,17 @@ const AIR: [f32; 2] = [0.15, 0.6];
 const HIT_KICK: f32 = 11.0;
 const HIT_RADIUS: [f32; 2] = [1.8, 6.0];
 
+/// A tremble's reach, in metres, the time it dies down in and the time it
+/// builds up in, in seconds, how fast it runs out, in metres a second, and how
+/// far it moves a leaf's end, in metres.
+const TREMBLE: f32 = 12.0;
+const TREMBLE_FADE: f32 = 0.3;
+const TREMBLE_RISE: f32 = 0.05;
+const TREMBLE_SPEED: f32 = 25.0;
+const TREMBLE_SIZE: f32 = 0.12;
+/// The most trembles at once.
+const TREMBLES: usize = 6;
+
 /// One cell: which it is, the height of what moved it, its lean and the
 /// lean's speed.
 #[derive(Clone, Copy)]
@@ -75,6 +86,13 @@ struct Ring {
     strength: f32,
 }
 
+/// What an attack leaves in the leaves around it.
+struct Tremble {
+    centre: [f32; 3],
+    strength: f32,
+    age: f32,
+}
+
 /// A character as last seen to move: where, its velocity in runs, its time
 /// in the air and when.
 struct Body {
@@ -87,11 +105,12 @@ struct Body {
 struct Field {
     cells: Vec<Cell>,
     rings: Vec<Ring>,
+    trembles: Vec<Tremble>,
     bodies: Vec<([f32; 3], [f32; 2])>,
     known: HashMap<usize, Body>,
     leader: Option<[f32; 3]>,
     /// The box round the cells in motion, in metres.
-    moving: Option<([f32; 2], [f32; 2])>,
+    moving: Option<([f32; 3], [f32; 3])>,
     last: Option<Instant>,
 }
 
@@ -114,6 +133,7 @@ impl Field {
         Self {
             cells: vec![REST; (SIDE * SIDE) as usize],
             rings: Vec::new(),
+            trembles: Vec::new(),
             bodies: Vec::new(),
             known: HashMap::new(),
             leader: None,
@@ -190,8 +210,44 @@ impl Field {
         self.known.retain(|_, body| now.duration_since(body.seen).as_secs_f32() < 1.0);
     }
 
-    /// Moves the rings and the springs by `dt` seconds.
+    /// Starts a tremble at `centre`, unless one just did beside it.
+    fn tremble(&mut self, centre: [f32; 3], strength: f32) {
+        let near = |t: &Tremble| t.age < 0.25 && flat_distance(t.centre, centre) < 2.0;
+        if self.trembles.len() < TREMBLES && !self.trembles.iter().any(near) {
+            self.trembles.push(Tremble { centre, strength, age: 0.0 });
+        }
+    }
+
+    /// How far a leaf's end at `at` trembles off its place, in metres, each
+    /// tremble taken by the `share` of its height.
+    fn trembling(&self, at: [f32; 3], share: impl Fn(f32) -> f32) -> [f32; 3] {
+        let mut off = [0.0; 3];
+        for tremble in &self.trembles {
+            let way: [f32; 3] = std::array::from_fn(|i| at[i] - tremble.centre[i]);
+            let distance = way.iter().map(|w| w * w).sum::<f32>().sqrt();
+            let age = tremble.age - distance / TREMBLE_SPEED;
+            if distance >= TREMBLE || age <= 0.0 {
+                continue;
+            }
+            let size = TREMBLE_SIZE * tremble.strength * share(tremble.centre[2]) * (1.0 - distance / TREMBLE) * (1.0 - (-age / TREMBLE_RISE).exp()) * (-age / TREMBLE_FADE).exp();
+            // Leaves apart are out of step, each axis with the others.
+            let phase = 1.9 * at[0] + 2.3 * at[1] + 1.4 * at[2];
+            off = std::array::from_fn(|i| off[i] + size * ([31.0, 27.0, 37.0][i] * age + phase + 2.0 * i as f32).sin());
+        }
+        off
+    }
+
+    /// Whether anything in the box from `low` to `high`, which may be empty,
+    /// may move.
+    fn touches(&self, low: [f32; 3], high: [f32; 3]) -> bool {
+        let moving = self.moving.is_some_and(|(from, to)| (0..3).all(|i| low[i] <= to[i] + [0.0, 0.0, LEVEL][i] && high[i] >= from[i] - [0.0, 0.0, LEVEL][i]));
+        moving || self.trembles.iter().any(|t| (0..3).map(|i| (t.centre[i] - t.centre[i].max(low[i]).min(high[i])).powi(2)).sum::<f32>() < TREMBLE * TREMBLE)
+    }
+
+    /// Moves the rings, the trembles and the springs by `dt` seconds.
     fn advance(&mut self, dt: f32) {
+        self.trembles.iter_mut().for_each(|t| t.age += dt);
+        self.trembles.retain(|t| t.age < 6.0 * TREMBLE_FADE);
         let mut rings = std::mem::take(&mut self.rings);
         rings.retain_mut(|ring| {
             let front = ring.radius + RING_SPEED * dt;
@@ -233,17 +289,18 @@ impl Field {
             if cell.lean.iter().chain(&cell.speed).all(|v| v.abs() < 0.002) {
                 (cell.lean, cell.speed) = ([0.0; 2], [0.0; 2]);
             }
-            let (low, high) = self.moving.get_or_insert(([f32::MAX; 2], [f32::MIN; 2]));
+            let (low, high) = self.moving.get_or_insert(([f32::MAX; 3], [f32::MIN; 3]));
             for i in 0..2 {
                 low[i] = low[i].min((cell.at[i] - 1) as f32 * CELL);
                 high[i] = high[i].max((cell.at[i] + 1) as f32 * CELL);
             }
+            (low[2], high[2]) = (low[2].min(cell.z), high[2].max(cell.z));
         }
     }
 
     /// The lean at a point, blended from the four cells around it, each
-    /// taken by the `share` of its height off the point's.
-    fn lean(&self, at: [f32; 3], share: impl Fn(f32) -> f32) -> [f32; 2] {
+    /// taken by the `share` of the height of what moved it.
+    fn lean(&self, at: [f32; 2], share: impl Fn(f32) -> f32) -> [f32; 2] {
         let (x, y) = (at[0] / CELL, at[1] / CELL);
         let (fx, fy) = (x - x.floor(), y - y.floor());
         let mut lean = [0.0; 2];
@@ -251,7 +308,7 @@ impl Field {
             let key = [x.floor() as i32 + dx, y.floor() as i32 + dy];
             let cell = &self.cells[slot(key)];
             if cell.at == key {
-                let weight = weight * share((cell.z - at[2]).abs());
+                let weight = weight * share(cell.z);
                 lean = [0, 1].map(|i| lean[i] + cell.lean[i] * weight);
             }
         }
@@ -314,7 +371,7 @@ unsafe fn bend(records: usize, count: usize) {
     let Some(field) = field.as_ref() else { return };
     for record in (0..count).map(|i| records + i * RECORD) {
         let mut rows = unsafe { read::<[[f32; 4]; 3]>(record) };
-        let lean = field.lean([rows[0][3], rows[1][3], rows[2][3]], |off| f32::from(off < LEVEL));
+        let lean = field.lean([rows[0][3], rows[1][3]], |z| f32::from((z - rows[2][3]).abs() < LEVEL));
         if lean == [0.0; 2] {
             continue;
         }
@@ -348,6 +405,9 @@ unsafe fn strike(instance: usize, radius: f32) {
     #[cfg(feature = "dev-keys")]
     COUNTS[0].fetch_add(1, Relaxed);
     if let Some(field) = lock(&FIELD).as_mut() {
+        if field.leader.is_some_and(|leader| flat_distance(leader, centre) < REACH) {
+            field.tremble(centre, 1.0);
+        }
         field.around(centre, radius, |cell, way, distance| {
             let out = [way[0] + centre[0] - from[0], way[1] + centre[1] - from[1]];
             let length = out[0].hypot(out[1]).max(CELL);
