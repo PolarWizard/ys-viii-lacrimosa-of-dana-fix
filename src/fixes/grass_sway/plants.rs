@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -216,7 +217,9 @@ struct Meshes {
 }
 
 thread_local! {
-    static MESHES: RefCell<Meshes> = RefCell::new(Meshes { known: HashMap::new(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None });
+    /// The main thread's; never dropped, as at exit the D3D11 objects may
+    /// outlive DXVK's device.
+    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
     /// The frame's leaning meshes, for the traced scene to take.
     static LEANING_NOW: RefCell<Vec<Leaning>> = const { RefCell::new(Vec::new()) };
 }
