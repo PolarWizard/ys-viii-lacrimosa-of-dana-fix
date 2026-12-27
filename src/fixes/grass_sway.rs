@@ -202,6 +202,9 @@ impl Field {
                 continue;
             }
             let at = unsafe { read::<[f32; 3]>(object + POSITION) };
+            if !at.iter().all(|c| c.is_finite()) {
+                continue;
+            }
             let grounded = unsafe { read::<u8>(object + GROUNDED) } != 0;
             let (id, aloft) = unsafe { (read::<i32>(object + ID), read::<f32>(object + ALOFT)) };
             let body = self.known.entry((object, id)).or_insert(Body { at, speed: [0.0; 2], seen: now, air: 0.0, aloft, rose: now });
@@ -449,6 +452,9 @@ unsafe fn strike(instance: usize, radius: f32) {
     let centre = unsafe { read::<[f32; 3]>(instance + POSITION) };
     let owner = unsafe { read::<usize>(instance + OWNER) };
     let from = if owner == 0 { centre } else { unsafe { read::<[f32; 3]>(owner + OWNER_POSITION) } };
+    if !centre.iter().chain(&from).all(|c| c.is_finite()) {
+        return;
+    }
     let radius = (radius * 1.5).clamp(HIT_RADIUS[0], HIT_RADIUS[1]);
     #[cfg(feature = "dev-keys")]
     COUNTS[0].fetch_add(1, Relaxed);
