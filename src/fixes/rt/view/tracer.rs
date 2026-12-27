@@ -75,6 +75,10 @@ const MAX_GROUPED: usize = 4096;
 /// How many frames after it last moved a mesh is still a mover: more than lie
 /// between two of the game's steps, in which nothing moves.
 const MOVER_FRAMES: u32 = 120;
+/// How far a mover may go in a frame, in metres, and still be told for the
+/// same mesh when that is more than [`near`] allows: a sword in a dodge or a
+/// skill at 30 FPS goes further than half its length.
+const MOVER_STEP: f64 = 2.5;
 /// The most movers one frame's scene marks as such, those nearest the eye;
 /// the rest stay static.
 pub(super) const MAX_MOVERS: usize = 64;
@@ -1277,7 +1281,7 @@ impl Tracer {
     /// The movers' instances, each with its mesh's bounds, where the frame's
     /// shadow pass draws them. A pose in `now`, the pass's, that the scene does
     /// not hold is where one of its mesh moved to that the pass did not draw
-    /// where the scene holds it and [`near`] takes for the same object: the
+    /// where the scene holds it, [`near`] it or within [`MOVER_STEP`]: the
     /// closest two go together first, each once. The others stay.
     ///
     /// # How it was found
@@ -1308,8 +1312,9 @@ impl Tracer {
             let from = held.1.map(|x| f64::from(f32::from_bits(x)));
             for &pose in now.iter().filter(|pose| pose.0 == held.0 && !self.kept.contains_key(**pose)) {
                 let at = std::array::from_fn(|k| f64::from(f32::from_bits(pose.1[12 + k])));
-                if near(bounds, &from, &at) {
-                    pairs.push(((0..3).map(|k| (from[12 + k] - at[k]).powi(2)).sum(), i, pose));
+                let squared = (0..3).map(|k| (from[12 + k] - at[k]).powi(2)).sum();
+                if squared < MOVER_STEP * MOVER_STEP || near(bounds, &from, &at) {
+                    pairs.push((squared, i, pose));
                 }
             }
         }
