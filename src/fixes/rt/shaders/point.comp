@@ -648,14 +648,15 @@ float reachOf(vec3 dir) {
 }
 
 // Whether the ray `dir` from the eye meets a character between `near` and
-// `far`, through either face, as some of their meshes show both: then its
+// `far`, through either face, as some of their meshes show both (their
+// instance disables the culling), or a mover's front: then its
 // distance, CHARACTER and the group, triangle and facet normal, unturned.
 bool characterHit(vec3 dir, float near, float far, inout float t, inout uint seen, inout uint triangle, inout vec3 n) {
     if (groups() == uvec2(0u) || far <= near || !nearCharacters(eye.xyz, dir, near, far)) {
         return false;
     }
     rayQueryEXT c;
-    rayQueryInitializeEXT(c, characters, gl_RayFlagsOpaqueEXT, SKINNED_INSTANCES, eye.xyz, near, dir, far);
+    rayQueryInitializeEXT(c, characters, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, SKINNED_INSTANCES, eye.xyz, near, dir, far);
     while (rayQueryProceedEXT(c)) {}
     if (rayQueryGetIntersectionTypeEXT(c, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         return false;
@@ -690,8 +691,16 @@ bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, ou
     vec3 corner[3];
     bool hit = false;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES, eye.xyz, near, dir, reach);
-    while (rayQueryProceedEXT(q)) {}
+    // The movers stand in too, but the skinned instance's pose is of the
+    // frame before: a ray that meets it is cast again without either.
+    for (uint more = standIns();; more = 0u) {
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, STATIC_INSTANCES | more, eye.xyz, near, dir, reach);
+        while (rayQueryProceedEXT(q)) {}
+        if (more == 0u || rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT
+            || (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) & SKINNED_INDEX) == 0u) {
+            break;
+        }
+    }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
         hit = true;
         t = rayQueryGetIntersectionTEXT(q, true);
