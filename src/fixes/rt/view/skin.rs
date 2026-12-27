@@ -297,14 +297,14 @@ struct Job {
 }
 
 /// A buffer that only grows, and its size.
-struct Grown {
-    buffer: Buffer,
+pub(super) struct Grown {
+    pub(super) buffer: Buffer,
     size: u64,
 }
 
 /// Makes `slot` at least `size` bytes, with room to grow; the GPU must be
 /// done with the old buffer. Whether it made a new one.
-fn grow(d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, slot: &mut Option<Grown>, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Res<bool> {
+pub(super) fn grow(d: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, slot: &mut Option<Grown>, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Res<bool> {
     if slot.as_ref().is_some_and(|g| g.size >= size) {
         return Ok(false);
     }
@@ -748,10 +748,10 @@ pub(super) fn instance(address: vk::DeviceAddress) -> vk::AccelerationStructureI
     }
 }
 
-/// The skinned bottom level's build: built anew, fast to trace, its hit
-/// triangles' positions readable by the rays that hit it, updatable
-/// in place.
-fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
+/// The build of a bottom level that follows its vertices: built anew, fast
+/// to trace, its hit triangles' positions readable by the rays that hit it,
+/// updatable in place.
+pub(super) fn build_info<'a>(geometries: &'a [vk::AccelerationStructureGeometryKHR<'static>]) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     type F = vk::BuildAccelerationStructureFlagsKHR;
     vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)

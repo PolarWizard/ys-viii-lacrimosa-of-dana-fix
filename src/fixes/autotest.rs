@@ -126,6 +126,9 @@
 //! - `grass mode 0|2`: the grass shadows' mode (0 the game's picture, 2
 //!   cast). `grass filter|push|recv <value>`: the cast shadows' filter
 //!   value, push and receiver values.
+//!   `grasshold 0|1`: 1 holds the grass as it leans. `leantrace 0|1`: 0
+//!   leaves the plants of the map's meshes upright in the traced scene.
+//!   `leans`: logs what of them leaned there since the last `leans`.
 //! - `shchars 0|1`: 0 leaves the characters on the game's shadow map.
 //!   `skins`: logs the next frame's skinned draws with their groups.
 //!   `actors`: lists the character objects; `actors <i> x y z` moves one,
@@ -964,6 +967,19 @@ fn execute(line: &str, shots: &Path) {
         }
         "cap" => super::fixed_step::set_cap(arg(0, 0) as u32),
         "freeze" => super::fixed_step::FROZEN.store(arg(0, 1) == 1, Relaxed),
+        "grasshold" => super::grass_sway::TEST_HOLD.store(arg(0, 1) == 1, Relaxed),
+        "leantrace" => super::rt::view::lean::TEST_UPRIGHT.store(arg(0, 1) == 0, Relaxed),
+        "leans" => {
+            let [frames, meshes, triangles, vertices, built, most, bytes, ns, left] = super::rt::view::lean::TALLY.each_ref().map(|n| n.swap(0, Relaxed));
+            let mean = |n: u64| n as f64 / frames.max(1) as f64;
+            log(&format!(
+                "autotest: leans {frames} frames, a frame {:.1} meshes, {:.0} triangles, {:.0} vertices, {:.1} us; {built} built; most {most} triangles, {bytes} bytes; {left} left upright",
+                mean(meshes),
+                mean(triangles),
+                mean(vertices),
+                mean(ns) / 1e3
+            ));
+        }
         "nogroups" => super::rt::view::TEST_NO_GROUPS.store(arg(0, 0) == 1, Relaxed),
         "nokept" => super::rt::view::TEST_NO_KEPT.store(arg(0, 1) == 1, Relaxed),
         "late" => super::rt::view::TEST_LOG_LATE.store(true, Relaxed),

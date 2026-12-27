@@ -32,6 +32,7 @@ mod cutout;
 pub mod hitcheck;
 #[cfg(feature = "autotest")]
 pub mod lights;
+pub mod lean;
 mod math;
 pub mod point;
 pub mod shadow;
@@ -207,7 +208,7 @@ static HBAO_SETTINGS: [u32; 20] = {
 };
 
 /// Whether a ray-traced pass is on, so the draws are captured.
-fn tracing() -> bool {
+pub fn tracing() -> bool {
     VIEW.on() || water::reflecting() || point::on()
 }
 

@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::{GUID, Interface};
 
 use super::{FIELD, Field, REACTS};
+use crate::fixes::rt::view;
 use crate::utils::{ModuleInfo, SignatureHook, inject_hook, lock, log_error, read};
 
 /// A plant mesh's vertex: its size, and where its texture coordinates and, in
@@ -129,6 +130,16 @@ struct Plant {
     tips: Range<usize>,
 }
 
+/// A mesh with plants that lean this frame.
+pub(crate) struct Leaning {
+    /// Its vertex and index buffers' addresses and its index count, and the
+    /// key its vertex buffer is tagged with ([`key`]).
+    pub(crate) mesh: (usize, usize, u32),
+    pub(crate) key: u32,
+    /// Where all of its vertices are, in the mesh's space.
+    pub(crate) positions: Vec<[f32; 3]>,
+}
+
 /// A vertex that moves by itself: where its lean is taken from the field, its
 /// height over what it leans about, the share of the lean it takes and the
 /// share of a tremble.
@@ -166,6 +177,8 @@ struct Layout {
 /// A mesh's vertices as the game made them, its plants once they are found,
 /// and the buffer its leaning copy is drawn from.
 struct Plants {
+    /// [`Leaning::mesh`].
+    mesh: (usize, usize, u32),
     vertices: Arc<Vec<u8>>,
     layout: Option<Layout>,
     copy: Option<ID3D11Buffer>,
@@ -204,6 +217,19 @@ struct Meshes {
 
 thread_local! {
     static MESHES: RefCell<Meshes> = RefCell::new(Meshes { known: HashMap::new(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None });
+    /// The frame's leaning meshes, for the traced scene to take.
+    static LEANING_NOW: RefCell<Vec<Leaning>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The meshes with plants that lean in the frame being drawn, once.
+pub(crate) fn leaning_now() -> Vec<Leaning> {
+    LEANING_NOW.take()
+}
+
+/// The key the vertex buffer `vb` is tagged with.
+pub(crate) fn key(vb: &ID3D11Buffer) -> Option<u32> {
+    let (mut tag, mut size) = ([0u32; 2], 8u32);
+    unsafe { vb.GetPrivateData(&TAG, &mut size, Some(tag.as_mut_ptr().cast())) }.is_ok().then_some(tag[0])
 }
 
 /// The addresses of the vertex buffers tagged so far, and how often they
@@ -719,8 +745,9 @@ fn survey(news: &Receiver<News>) {
 }
 
 impl Plants {
-    /// Writes the mesh's leaning copy where `field` leans any of its plants.
-    fn pose(&mut self, context: &ID3D11DeviceContext1, field: &Field) -> windows::core::Result<()> {
+    /// Writes the leaning copy of the mesh with `key` where `field` leans any
+    /// of its plants, and tells the traced scene of it.
+    fn pose(&mut self, key: u32, context: &ID3D11DeviceContext1, field: &Field) -> windows::core::Result<()> {
         self.leans = false;
         let Some(ways) = self.layout.as_ref().map(|layout| layout.ways(field, self.vertices.len() / STRIDE)).filter(|ways| !ways.is_empty()) else { return Ok(()) };
         let size = self.vertices.len();
@@ -744,6 +771,14 @@ impl Plants {
         unsafe { context.Map(copy, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) }?;
         let to = unsafe { std::slice::from_raw_parts_mut(mapped.pData as *mut u8, size) };
         to.copy_from_slice(&self.vertices);
+        let mut positions = Vec::new();
+        if view::tracing() {
+            positions.extend(self.vertices.as_chunks::<STRIDE>().0.iter().map(|v| [0, 4, 8].map(|at| float(v, at))));
+            for &(i, way) in &ways {
+                let p = &mut positions[i as usize];
+                *p = [0, 1, 2].map(|k| p[k] + way[k]);
+            }
+        }
         for (i, way) in ways {
             for (k, w) in way.into_iter().enumerate() {
                 let at = i as usize * STRIDE + k * 4;
@@ -752,6 +787,9 @@ impl Plants {
         }
         unsafe { context.Unmap(copy, 0) };
         self.leans = true;
+        if !positions.is_empty() {
+            LEANING_NOW.with_borrow_mut(|now| now.push(Leaning { mesh: self.mesh, key, positions }));
+        }
         #[cfg(feature = "dev-keys")]
         {
             COUNTS[2].fetch_add(1, Relaxed);
@@ -801,12 +839,13 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
             let mut found = FOUND.try_lock().ok().and_then(|mut found| found.take());
             let field = lock(&FIELD);
             let Some(field) = field.as_ref() else { return Ok(None) };
+            LEANING_NOW.take();
             for (key, (state, _)) in &mut meshes.known {
                 if let State::Read(plants) = state {
                     if let Some(found) = &mut found {
                         plants.layout = found.remove(key);
                     }
-                    plants.pose(context, field)?;
+                    plants.pose(*key, context, field)?;
                 }
             }
         }
@@ -834,6 +873,7 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
         };
         *seen = now;
         if let State::Copied(copies) = state {
+            let mesh = (vb.as_raw() as usize, ib.as_raw() as usize, indices);
             let [vertices, indices, world] = match copies.each_ref().map(|copy| bytes(context, copy)) {
                 [Ok(Some(vertices)), Ok(Some(indices)), Ok(Some(world))] => [vertices, indices, world],
                 [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => {
@@ -846,7 +886,7 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
             COUNTS[0].fetch_add(1, Relaxed);
             let vertices = Arc::new(vertices);
             let _ = surveyor.send(News::Mesh(key, kind, vertices.clone(), indices, world));
-            *state = State::Read(Plants { vertices, layout: None, copy: None, leans: false });
+            *state = State::Read(Plants { mesh, vertices, layout: None, copy: None, leans: false });
         }
         let State::Read(Plants { copy: Some(copy), leans: true, .. }) = state else { return Ok(None) };
         Ok(Some(copy.as_raw() as usize))
@@ -1021,7 +1061,8 @@ fn draw(ctx: &mut Context) {
 /// times the height, and down to keep the blade's length. Both passes bind the
 /// same copy, so the shadow in the shadow map leans too. A mesh with nothing in
 /// motion is drawn from the game's own buffer. The traced scene takes the
-/// payload's buffer, and holds these plants upright.
+/// payload's buffer, whose plants stand upright, and where a mesh is drawn from
+/// its copy the vertices from [`leaning_now`].
 pub(super) fn react(module: &ModuleInfo) -> bool {
     const DRAW_SIG: &str = "4C 8D 4E 18    48 89 54 24 20    33 D2    4C 8B 11    44 8D 42 01";
     const MADE_SIG: &str = "BD 01 00 00 00    40 88 AB 1D 01 00 00";

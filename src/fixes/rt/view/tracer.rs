@@ -28,7 +28,7 @@ use super::capture::{self, CASTERS, Draw, FrameSource, GROUPS, Instance, LEAFY_S
 use super::math::{flips_facing, instance_transform, invert, multiply, near, outside, wide};
 #[cfg(feature = "autotest")]
 use super::{LAST_GROUPED, LAST_INSTANCES, LAST_KEPT, LAST_LATE, LAST_LEAVES, LAST_POOL, TEST_NO_KEPT};
-use super::{MAP_CHANGED, Pass, cutout, hits_shaded, shadow, skin, water};
+use super::{MAP_CHANGED, Pass, cutout, hits_shaded, lean, shadow, skin, water};
 use crate::utils::{lock, log, log_error, log_warn, read};
 
 const VIEW_SHADER: &[u8] = include_bytes!("../shaders/view.spv");
@@ -140,7 +140,7 @@ pub(super) struct Mesh {
     pub(super) bounds: Option<[f32; 6]>,
     /// Its vertex and index buffers, held so their addresses, the cache's
     /// key, cannot pass to new buffers while the mesh is cached.
-    buffers: [ID3D11Buffer; 2],
+    pub(super) buffers: [ID3D11Buffer; 2],
     /// Its vertices and indices, kept in device memory once it is drawn
     /// as a leaf or while a pass reads the surface at its rays' hits: the
     /// block of [`Tracer::leaf_blocks`] and the range of it that hold the
@@ -455,16 +455,20 @@ pub(super) struct Output {
 /// destroyed one traced frame after it is built, so at a map change a block
 /// holds both. The last blocks are freed once nothing is left in them, so
 /// the blocks a large map needed do not stay for the smaller ones after it.
-struct Block {
-    buffer: Buffer,
-    free: RangeAllocator<u64>,
+pub(super) struct Block {
+    pub(super) buffer: Buffer,
+    pub(super) free: RangeAllocator<u64>,
 }
+
+/// A bottom level to destroy, with its block and range, and its mesh's leaf
+/// block and range.
+pub(super) type Dead = (vk::AccelerationStructureKHR, usize, Range<u64>, Option<(usize, Range<u64>)>);
 
 /// Room for `size` bytes in `blocks`, whose buffers are made for `usage`
 /// with at least `least` bytes, a new one only if `grow`: the block and the
 /// range of it. Every range's length is a nonzero multiple of 256 and every
 /// block starts at 0, so every offset is aligned as a bottom level's must be.
-fn room(
+pub(super) fn room(
     blocks: &mut Vec<Block>,
     d: &ash::Device,
     memory: &vk::PhysicalDeviceMemoryProperties,
@@ -568,7 +572,7 @@ pub(super) struct Tracer {
     /// and their leaf block and range, destroyed at the next traced frame,
     /// after its wait for the last one: work submitted before that frame's
     /// may still reach them.
-    pub(super) dead: Vec<(vk::AccelerationStructureKHR, usize, Range<u64>, Option<(usize, Range<u64>)>)>,
+    pub(super) dead: Vec<Dead>,
     /// Whether `dead` holds bottom levels evicted on an untraced frame. The
     /// top level, not built again then, still holds them, and the water's
     /// passes since may still trace it.
@@ -595,6 +599,7 @@ pub(super) struct Tracer {
     pub(super) cutouts: cutout::Cutouts,
     pub(super) timing: Option<Timing>,
     pub(super) skins: skin::Skins,
+    leans: lean::Leans,
     /// For the test harness: the light census pass (`lights.comp`), made when
     /// first asked for.
     #[cfg(feature = "autotest")]
@@ -926,6 +931,7 @@ impl Tracer {
             cutouts,
             timing,
             skins,
+            leans: Default::default(),
             #[cfg(feature = "autotest")]
             lights: None,
             #[cfg(feature = "autotest")]
@@ -968,6 +974,7 @@ impl Tracer {
             }
             self.cutouts.release(&d);
             self.skins.destroy(&d, &self.accel);
+            self.leans.destroy(&d, &self.accel);
         }
     }
 
@@ -1241,6 +1248,7 @@ impl Tracer {
             Some(view) => self.keep(camera.frame, draws, view, &camera.projection),
             None => self.kept.clear(),
         }
+        self.leans.prepare(&self.device, &self.accel, &self.memory, &self.meshes, &mut self.blocks, &mut self.dead);
         let placed = self.place(camera, skinned)?;
         self.bind(&targets)?;
         self.record(camera, work, &targets, &staged, &leaf_copies, &placed)?;
@@ -1528,7 +1536,7 @@ impl Tracer {
             let vb_size = u64::from(buffer_desc.ByteWidth);
             let ib_at = vb_size.next_multiple_of(4);
             let ib_size = u64::from(draw.indices) * 4;
-            let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
+            let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
             // Without its copy a leaf is left out, and tried again at a later draw.
             let Ok((block, range)) = room(&mut self.leaf_blocks, &d, &self.memory, ib_at + ib_size, usage, 16 << 20, grow).map_err(|e| log_starved(&e)) else {
                 self.copies_starved = Some(Instant::now());
@@ -1624,12 +1632,14 @@ impl Tracer {
                 // Its vertices could not be copied.
                 (Some(_), None) => continue,
             };
+            // A leaning mesh moves, so the lights' rays never take it for the one before.
+            let leaning = self.leans.of(&draw.key());
             // The shadow map takes the group objects whatever the caster mask.
             let casts = draw.group.is_some() || casters.as_ref().is_none_or(|casters| casters.contains(&draw.key()));
             let mover = mesh.bounds.filter(|_| {
                 casts && draw.group.is_none() && draw.leaf.is_none() && draw.measuring.is_none() && self.movers.contains_key(&held.0) && movable.len() < MAX_MOVERS
             });
-            let new = mover.is_none() && *came == camera.frame;
+            let new = mover.is_none() && (*came == camera.frame || leaning.is_some());
             self.came |= new;
             let mask = if mover.is_some() { SKINNED_MASK } else if new { mask | NEW_MASK } else { mask };
             let record = &mut records[index as usize];
@@ -1663,7 +1673,7 @@ impl Tracer {
                     transform: instance_transform(&t),
                     instance_custom_index_and_mask: vk::Packed24_8::new(index, mask),
                     instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
-                    acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: mesh.address },
+                    acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: leaning.unwrap_or(mesh.address) },
                 };
                 if draw.group.is_some() {
                     grouped.push((w[12] * w[12] + w[13] * w[13] + w[14] * w[14], instance));
@@ -1877,6 +1887,7 @@ impl Tracer {
                 self.shaded = Some(shading);
             }
         }
+        self.leans.record(&accel, cmd, &barrier);
         // After every trace of the last top level (light mask, reflections)
         // submitted before this build.
         barrier(Stage::ALL_COMMANDS, build);

@@ -1,7 +1,7 @@
 //! Grass leans away from characters who walk through it, land in it or
 //! attack over it, and swings back.
 
-mod plants;
+pub(crate) mod plants;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -80,6 +80,10 @@ struct Cell {
 }
 
 const REST: Cell = Cell { at: [i32::MIN; 2], z: 0.0, lean: [0.0; 2], speed: [0.0; 2] };
+
+/// For the test harness: the grass stays as it leans, and nothing moves it.
+#[cfg(feature = "autotest")]
+pub static TEST_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Ring {
     centre: [f32; 3],
@@ -351,6 +355,10 @@ pub fn frame(cglobal: usize) {
                 log(&format!("grass sway: map meshes: {read} read, {leaned} plants leaned in {meshes} copies of {written} bytes, {all:.2} ms in 10 s, {most:.3} ms the longest draw"));
             }
         }
+    }
+    #[cfg(feature = "autotest")]
+    if TEST_HOLD.load(Relaxed) {
+        return;
     }
     let now = Instant::now();
     let dt = field.last.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32()).min(0.05);
