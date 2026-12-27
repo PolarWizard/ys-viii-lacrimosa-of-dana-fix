@@ -246,6 +246,39 @@ static LEANING: AtomicUsize = AtomicUsize::new(0);
 pub(super) static COUNTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 #[cfg(feature = "dev-keys")]
 pub(super) static SPENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// For the test harness: the time all of it took since the start.
+#[cfg(feature = "autotest")]
+pub static SPENT_IN_ALL: AtomicU64 = AtomicU64::new(0);
+/// For the test harness: the bytes held in the meshes' vertices, their
+/// layouts, the buffers their leaning copies are drawn from, the buffers
+/// being read and what the surveying thread keeps.
+#[cfg(feature = "autotest")]
+pub static HELD_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Sums up [`HELD_BYTES`] for `known`.
+#[cfg(feature = "autotest")]
+fn count_bytes(known: &HashMap<u32, (State, u32)>) {
+    let size = |buffer: &ID3D11Buffer| {
+        let mut desc = D3D11_BUFFER_DESC::default();
+        unsafe { buffer.GetDesc(&mut desc) };
+        desc.ByteWidth as usize
+    };
+    let mut sums = [0; 4];
+    for (state, _) in known.values() {
+        match state {
+            State::Read(plants) => {
+                sums[0] += plants.vertices.capacity();
+                sums[1] += plants.layout.as_ref().map_or(0, |l| {
+                    l.plants.capacity() * size_of::<Plant>() + l.tips.capacity() * size_of::<(u32, f32)>() + l.leaves.capacity() * size_of::<Leaf>() + l.ends.capacity() * size_of::<End>()
+                });
+                sums[2] += plants.copy.as_ref().map_or(0, size);
+            }
+            State::Copied(copies) => sums[3] += copies.iter().map(size).sum::<usize>(),
+            State::Still => {}
+        }
+    }
+    HELD_BYTES.iter().zip(sums).for_each(|(held, sum)| held.store(sum as u64, Relaxed));
+}
 
 fn buffer(device: &ID3D11Device, desc: D3D11_BUFFER_DESC) -> windows::core::Result<ID3D11Buffer> {
     let mut made = None;
@@ -729,6 +762,8 @@ fn survey(news: &Receiver<News>) {
             #[cfg(feature = "dev-keys")]
             let started = std::time::Instant::now();
             let found = layouts(&meshes);
+            #[cfg(feature = "autotest")]
+            HELD_BYTES[4].store(meshes.values().map(|m| (m.at.capacity() * 12 + m.sway.capacity() * 4 + m.indices.capacity() * 4) as u64).sum(), Relaxed);
             #[cfg(feature = "dev-keys")]
             crate::utils::log(&format!(
                 "grass sway: {} map meshes surveyed in {:.1} ms: {} plants, {} vertices, {} leaves, {} vertices",
@@ -840,6 +875,10 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
             let field = lock(&FIELD);
             let Some(field) = field.as_ref() else { return Ok(None) };
             LEANING_NOW.take();
+            #[cfg(feature = "autotest")]
+            if now.is_multiple_of(64) {
+                count_bytes(&meshes.known);
+            }
             for (key, (state, _)) in &mut meshes.known {
                 if let State::Read(plants) = state {
                     if let Some(found) = &mut found {
@@ -974,6 +1013,8 @@ fn draw(ctx: &mut Context) {
         let took = started.elapsed().as_nanos() as u64;
         SPENT[0].fetch_add(took, Relaxed);
         SPENT[1].fetch_max(took, Relaxed);
+        #[cfg(feature = "autotest")]
+        SPENT_IN_ALL.fetch_add(took, Relaxed);
     }
 }
 

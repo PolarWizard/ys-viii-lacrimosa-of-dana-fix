@@ -34,6 +34,10 @@
 //! - `shot <name> [frames] [x y w h]`: bitmaps of the back buffer;
 //!   `shadowmap <name> [side]`: the shadow map's 24-bit depth around Adol;
 //!   `dump <name>`: a minidump of every thread. Names are bare file names.
+//! - `times <name>`: from then on notes each frame, until `times` alone
+//!   writes them to `<name>.txt`: the milliseconds since the start, since
+//!   the frame before and in the map plants' draws, and the leaning meshes
+//!   traced, their triangles and the bottom levels built for them.
 //! - `state`: the scene state, Adol, the map, the camera's eye, look and
 //!   projection scales, and the ray tracer's last
 //!   counts and times. `mem`: GPU heap use and budget, private bytes and
@@ -875,6 +879,18 @@ fn execute(line: &str, shots: &Path) {
             super::fixed_step::TICK.store(frames.to_bits(), Relaxed);
             sleep(100);
         }
+        "times" => {
+            let ended = TIMES.lock().unwrap().take();
+            if let Some(times) = ended
+                && let Err(e) = std::fs::write(&times.path, times.lines)
+            {
+                log_error(&format!("autotest: times: {e}"));
+            }
+            if let Some(path) = args.first().and_then(|name| in_shots(shots, name)) {
+                let start = std::time::Instant::now();
+                *TIMES.lock().unwrap() = Some(Times { path: path.with_extension("txt"), start, last: (start, plant_totals()), lines: String::new() });
+            }
+        }
         "swing" => {
             let region = (args.len() >= 7).then(|| [3, 4, 5, 6].map(|i| arg(i, 0) as u32));
             let frames = args.get(2).and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
@@ -1269,6 +1285,10 @@ fn execute(line: &str, shots: &Path) {
             let buffers = super::rt::LIVE.each_ref().map(|v| v.load(Relaxed));
             let [meshes, blas, blocks, block_bytes, block_used, dead, copy_bytes, copy_used] = super::rt::view::LAST_POOL.each_ref().map(|v| v.load(Relaxed));
             let map = in_game(CGLOBAL.load(Relaxed)).map(|(_, game_main)| narrow((game_main + MAP_PATH) as *const u8)).unwrap_or_default();
+            let [vertices, layouts, drawn, reading, surveyor] = super::grass_sway::plants::HELD_BYTES.each_ref().map(|v| mb(v.load(Relaxed)));
+            log(&format!(
+                "autotest: plants hold vertices {vertices:.1} MB, layouts {layouts:.1} MB, drawn copies {drawn:.1} MB, buffers being read {reading:.1} MB, the surveyor {surveyor:.1} MB"
+            ));
             log(&format!(
                 "autotest: mem map {map}, vram {vram}, private {:.1} MB, working set {:.1} MB, rt buffers {} ({:.1} MB), \
                  bottom levels {meshes} ({:.1} MB), blocks {blocks} ({:.1} MB, {:.1} MB handed out), dead {dead}, kept vertices {:.1} MB ({:.1} MB handed out)",
@@ -1377,9 +1397,40 @@ fn warp(args: &[&str]) {
     ));
 }
 
+/// The frames noted by `times`: when it started, the last frame and its totals,
+/// and a line for each.
+struct Times {
+    path: PathBuf,
+    start: std::time::Instant,
+    last: (std::time::Instant, [u64; 4]),
+    lines: String,
+}
+
+static TIMES: Mutex<Option<Times>> = Mutex::new(None);
+
+/// The totals of the plants' draws' nanoseconds, the leaning meshes, their
+/// triangles and the bottom levels built.
+fn plant_totals() -> [u64; 4] {
+    let tally = |i: usize| super::rt::view::lean::TALLY[i].load(Relaxed);
+    [super::grass_sway::plants::SPENT_IN_ALL.load(Relaxed), tally(1), tally(2), tally(4)]
+}
+
+/// Notes the frame for `times`.
+fn note_time() {
+    use std::fmt::Write;
+    if let Some(times) = TIMES.lock().unwrap().as_mut() {
+        let (now, totals) = (std::time::Instant::now(), plant_totals());
+        let [spent, meshes, triangles, built]: [u64; 4] = std::array::from_fn(|i| totals[i].saturating_sub(times.last.1[i]));
+        let ms = |from| now.duration_since(from).as_secs_f64() * 1e3;
+        let _ = writeln!(times.lines, "{:.3} {:.3} {:.4} {meshes} {triangles} {built}", ms(times.start), ms(times.last.0), spent as f64 / 1e6);
+        times.last = (now, totals);
+    }
+}
+
 /// Before `IDXGISwapChain::Present`: copies the back buffer for a pending
 /// burst, and once it has every frame, maps them into bitmaps.
 pub fn present(chain: *mut c_void) {
+    note_time();
     if let Some((path, side)) = SHADOW_DUMP.lock().unwrap().take() {
         match dump_shadow_map(&path, side) {
             Ok(line) => log(&format!("autotest: {line}")),
