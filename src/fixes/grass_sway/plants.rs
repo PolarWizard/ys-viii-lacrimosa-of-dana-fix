@@ -560,23 +560,22 @@ fn draw(ctx: &mut Context) {
 ///
 /// # Why it works
 ///
-/// The first time such a mesh is drawn, its vertices, indices and world
-/// matrix are copied for the CPU, and a thread splits all of the meshes
-/// together into those pieces, as a node's cut into vertex buffers runs
-/// through tufts and flowers: each has a
-/// foot, and each vertex a height above the ground under it, taken as the
-/// lowest of the cones that rise from the piece's vertices, so the uphill
-/// end of a tuft on a slope stays rooted. While the field is in motion at a
-/// plant, the mesh is drawn from a copy, and all the copies are
-/// written at the frame's first such draw, with the plants' vertices moved as the clumps' placements move theirs: sideways
-/// by the lean times the height, and down to keep the blade's length. Both
-/// passes bind the same copy, so the shadow in the shadow map leans too. A
-/// mesh with nothing leaning is drawn from the game's own buffer. A piece
-/// whose foot is over [`FOOT`] from the height of what moved the grass, as
-/// a crown's is over the head of who walks beneath, stays as it is. The
-/// key each buffer is tagged with goes with the buffer, so one the game
-/// makes at a freed one's address is read anew. The traced scene takes the
-/// payload's buffer, and holds these plants upright.
+/// The first time such a mesh is drawn, its vertices, indices and world matrix
+/// are copied for the CPU, and a thread splits all of the meshes together into
+/// those pieces, as a node's cut into vertex buffers runs through tufts and
+/// flowers: each has a foot, and each vertex a height above the ground under
+/// it, taken as the lowest of the cones that rise from the piece's vertices, so
+/// the uphill end of a tuft on a slope stays rooted. While the field is in
+/// motion at a plant, the mesh is drawn from a copy, and all the copies are
+/// written at the frame's first such draw, with the plants' vertices moved as
+/// the clumps' placements move theirs: sideways by the lean times the height,
+/// and down to keep the blade's length. Both passes bind the same copy, so the
+/// shadow in the shadow map leans too. A mesh with nothing leaning is drawn
+/// from the game's own buffer. A piece whose foot is over [`FOOT`] from the
+/// height of what moved the grass, as a crown's is over the head of who walks
+/// beneath, stays as it is. The key each buffer is tagged with goes with the
+/// buffer, so one the game makes at a freed one's address is read anew. The
+/// traced scene takes the payload's buffer, and holds these plants upright.
 pub(super) fn react(module: &ModuleInfo) -> bool {
     const DRAW_SIG: &str = "4C 8D 4E 18    48 89 54 24 20    33 D2    4C 8B 11    44 8D 42 01";
     grass_shadows::find_identity(module) && inject_hook(module, &SignatureHook { tag: "grass sway (map plants)", signature: DRAW_SIG, offset: 9 }, draw)
