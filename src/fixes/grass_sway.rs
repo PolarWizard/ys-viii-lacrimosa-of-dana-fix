@@ -98,13 +98,16 @@ struct Tremble {
     age: f32,
 }
 
-/// A character as last seen to move: where, its velocity in runs, its time
-/// in the air and when.
+/// A character as last seen to move: where, its velocity in runs and when.
 struct Body {
     at: [f32; 3],
     speed: [f32; 2],
-    air: f32,
     seen: Instant,
+    /// Its time in the air, in seconds of game time, the game's own count of
+    /// it and when that last went up.
+    air: f32,
+    aloft: f32,
+    rose: Instant,
 }
 
 struct Field {
@@ -112,7 +115,8 @@ struct Field {
     rings: Vec<Ring>,
     trembles: Vec<Tremble>,
     bodies: Vec<([f32; 3], [f32; 2])>,
-    known: HashMap<usize, Body>,
+    /// By address and id, as a new object may be made at a freed one's address.
+    known: HashMap<(usize, i32), Body>,
     leader: Option<[f32; 3]>,
     /// The box round the cells in motion, in metres.
     moving: Option<([f32; 3], [f32; 3])>,
@@ -175,9 +179,17 @@ impl Field {
 
     /// Reads the characters in `objects`: where each is and how it moves,
     /// and starts a ring where one lands.
-    fn watch(&mut self, objects: &[usize], now: Instant, dt: f32) {
-        // Object fields: the kind's bits, the position and the on-ground flag.
+    fn watch(&mut self, objects: &[usize], now: Instant) {
+        // Object fields: the kind's bits, the id, the position, the time in the
+        // air in steps of 1/30 s, the on-ground flag, the flags with the one for
+        // under water and, a party member's, whether it climbs.
         const KIND: usize = 0x78;
+        const ID: usize = 0xf0;
+        const ALOFT: usize = 0x778;
+        const FLAGS: usize = 0x9b8;
+        const UNDER_WATER: u32 = 0x400_0000;
+        const CLIMBS: usize = 0x373d;
+        const PARTY: u32 = 1;
         const CHARACTER: u32 = 1 | 2 | 4;
         const POSITION: usize = 0x400;
         const GROUNDED: usize = 0xef4;
@@ -185,19 +197,25 @@ impl Field {
         let mut heavy = Vec::new();
         self.bodies.clear();
         for &object in objects {
-            if unsafe { read::<u32>(object + KIND) } & CHARACTER == 0 {
+            let kind = unsafe { read::<u32>(object + KIND) };
+            if kind & CHARACTER == 0 {
                 continue;
             }
             let at = unsafe { read::<[f32; 3]>(object + POSITION) };
             let grounded = unsafe { read::<u8>(object + GROUNDED) } != 0;
-            let body = self.known.entry(object).or_insert(Body { at, speed: [0.0; 2], air: 0.0, seen: now });
+            let (id, aloft) = unsafe { (read::<i32>(object + ID), read::<f32>(object + ALOFT)) };
+            let body = self.known.entry((object, id)).or_insert(Body { at, speed: [0.0; 2], seen: now, air: 0.0, aloft, rose: now });
             let step = [at[0] - body.at[0], at[1] - body.at[1]];
             // The position moves once a game step, not every frame.
             let elapsed = now.duration_since(body.seen).as_secs_f32();
             if step != [0.0; 2] || elapsed > 0.1 {
                 let length = step[0].hypot(step[1]);
                 // A longer step is a warp.
-                let speed = if elapsed > 0.0 && length < 3.0 { step.map(|s| s / elapsed / RUN) } else { [0.0; 2] };
+                let warped = length >= 3.0;
+                let speed = if elapsed > 0.0 && !warped { step.map(|s| s / elapsed / RUN) } else { [0.0; 2] };
+                if warped {
+                    body.air = 0.0;
+                }
                 let over = speed[0].hypot(speed[1]).max(1.0);
                 body.speed = speed.map(|s| s / over);
                 body.at = at;
@@ -215,8 +233,15 @@ impl Field {
                 }
                 body.air = 0.0;
                 self.bodies.push((at, body.speed));
-            } else {
-                body.air += dt;
+            } else if unsafe { read::<u32>(object + FLAGS) } & UNDER_WATER != 0 || kind & PARTY != 0 && unsafe { read::<u8>(object + CLIMBS) } != 0 {
+                body.air = 0.0;
+            } else if aloft > body.aloft {
+                // The count starts at 5 with a jump, so no more than went by, to
+                // the step.
+                body.air += ((aloft - body.aloft) / 30.0).min(now.duration_since(body.rose).as_secs_f32() + 1.0 / 60.0);
+            }
+            if grounded || aloft != body.aloft {
+                (body.aloft, body.rose) = (aloft, now);
             }
         }
         heavy.into_iter().for_each(|(at, strength)| self.tremble(at, strength));
@@ -380,7 +405,7 @@ pub fn frame(cglobal: usize) {
     }
     let at = unsafe { read::<[f32; 3]>(leader + POSITION) };
     field.leader = Some(at);
-    field.watch(&fixed_step::objects(cglobal), now, dt);
+    field.watch(&fixed_step::objects(cglobal), now);
     field.advance(dt);
 }
 
