@@ -21,6 +21,7 @@ pub struct Config {
     pub decoupled_rendering: DecoupledRenderingConfig,
     pub run_in_background: RunInBackgroundConfig,
     pub quick_start: QuickStartConfig,
+    pub reactive_grass: ReactiveGrassConfig,
     pub ray_tracing: RayTracingConfig,
 }
 
@@ -33,6 +34,7 @@ impl Default for Config {
             decoupled_rendering: DecoupledRenderingConfig::default(),
             run_in_background: RunInBackgroundConfig::default(),
             quick_start: QuickStartConfig::default(),
+            reactive_grass: ReactiveGrassConfig::default(),
             ray_tracing: RayTracingConfig::default(),
         }
     }
@@ -105,6 +107,20 @@ pub struct QuickStartConfig {
     /// Skips the DLC check's screen, the logos and the title menu at launch
     /// and loads the autosave ([`crate::fixes::quickboot::install`]).
     pub enable: bool,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default)]
+pub struct ReactiveGrassConfig {
+    /// Grass bends away from characters, landings and attacks
+    /// ([`crate::fixes::grass_sway::react`]).
+    pub enable: bool,
+}
+
+impl Default for ReactiveGrassConfig {
+    fn default() -> Self {
+        Self { enable: true }
+    }
 }
 
 /// Effects traced on DXVK's Vulkan device ([`crate::fixes::rt::enable`]);

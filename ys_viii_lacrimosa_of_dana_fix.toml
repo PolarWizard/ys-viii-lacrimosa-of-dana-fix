@@ -39,6 +39,11 @@ enable = true
 [quick_start]
 enable = false
 
+# If enabled grass bends away from characters who walk through it, land in it
+# or attack over it, and swings back.
+[reactive_grass]
+enable = true
+
 # If true each effect below is ray traced.
 # sun_shadows - traced sun shadows in place of the game's. They need the
 # game's shadow casters on (ShadowCasters above 0 in settings.ini), and the

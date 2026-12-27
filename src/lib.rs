@@ -117,7 +117,9 @@ fn main(this_module: HMODULE) {
         report("shadows (blobs)", fixes::shadows::remove_blob_shadows(&module));
         report("characters (near fade)", fixes::characters::keep_near_characters(&module));
         report("grass shadows", fixes::grass_shadows::cast_grass_shadows(&module));
-        report("grass sway", fixes::grass_sway::react(&module));
+        if config.reactive_grass.enable {
+            report("grass sway", fixes::grass_sway::react(&module));
+        }
         if config.run_in_background.enable || cfg!(feature = "autotest") {
             report("window (background pause)", fixes::window::keep_running_unfocused(&module));
         }
