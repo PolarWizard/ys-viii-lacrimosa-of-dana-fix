@@ -123,6 +123,11 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 | ![Campfire shadows demo](images/ys-viii-lacrimosa-of-dana-fix-4.gif) |
 | Off → Ray traced |
 
+| Reactive grass |
+| :---: |
+| ![Reactive grass demo](images/ys-viii-lacrimosa-of-dana-fix-6.gif) |
+| Grass and flowers bend as Adol runs and attacks |
+
 | Castaway Village at night |
 | :---: |
 | ![Castaway Village at night in 32:9](images/ys-viii-lacrimosa-of-dana-fix-5.jpg) |
