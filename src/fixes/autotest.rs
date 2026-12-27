@@ -28,8 +28,8 @@
 //!   z [yaw]`: the same travel, landing on the given map and spot. Only
 //!   ground up to 1.5 below z catches the party; from higher it falls, and a
 //!   long fall kills it.
-//! - `map`, `worldmap`: ask the field to open the area map or the world map;
-//!   `key 0x1b 50` closes either. `fish`: asks the field to start fishing;
+//! - `camp`, `map`, `worldmap`: ask the field to open the camp menu, the area
+//!   map or the world map; `key 0x1b 50` closes each. `fish`: asks the field to start fishing;
 //!   `fish rays <alpha per step>` fades the fishing speed lines in or out.
 //! - `shot <name> [frames] [x y w h]`: bitmaps of the back buffer;
 //!   `shadowmap <name> [side]`: the shadow map's 24-bit depth around Adol;
@@ -233,8 +233,9 @@ const YAW_GOAL: usize = CAMERA + 0xb7c;
 const PITCH_GOAL: usize = CAMERA + 0xb80;
 const LEADER: usize = 0x2e61f8;
 /// GameMain's open requests, which the field update (`GameMain_Update`,
-/// 0x140288610) takes like the bound key and then clears: the area map and
-/// the world map.
+/// 0x140288610) takes like the bound key and then clears: the camp menu,
+/// the area map and the world map.
+const CAMP_REQUEST: usize = 0x1815fc;
 const AREA_MAP_REQUEST: usize = 0x181600;
 const WORLD_MAP_REQUEST: usize = 0x181610;
 /// GameMain's fishing request, taken like the fishing key when fishing can
@@ -1152,8 +1153,12 @@ fn execute(line: &str, shots: &Path) {
             });
         }
         "warp" => warp(&args),
-        "map" | "worldmap" => {
-            let request = if command == "map" { AREA_MAP_REQUEST } else { WORLD_MAP_REQUEST };
+        "camp" | "map" | "worldmap" => {
+            let request = match command {
+                "camp" => CAMP_REQUEST,
+                "map" => AREA_MAP_REQUEST,
+                _ => WORLD_MAP_REQUEST,
+            };
             on_main(move |cglobal| match in_game(cglobal) {
                 Some((_, game_main)) => unsafe { write(game_main + request, 1i32) },
                 None => log_error("autotest: not in gameplay"),
