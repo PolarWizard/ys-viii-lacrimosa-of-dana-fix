@@ -88,10 +88,10 @@
 // gaussian along each axis of the target of deviation(), rounded to
 // fifteenths.
 // PROBE: one work group per light casts PROBE_RAYS rays out of it, one per
-// invocation, at the static meshes: a light whose rays meet ENCLOSED back
-// faces or more within PROBE_LENGTH sits inside a mesh, such as a brazier's
-// flame inside its bowl or a fill behind a wall, and is left untraced. The
-// mesh met nearest is the light's body if within tune.w of it.
+// invocation, at the static meshes and the movers: a light whose rays meet
+// ENCLOSED back faces or more within PROBE_LENGTH sits inside a mesh, such
+// as a brazier's flame inside its bowl or a fill behind a wall, and is left
+// untraced. The mesh met nearest is the light's body if within tune.w of it.
 //
 // The sun (SUN) also takes the share of it the game's shadow map leaves at
 // each traced texel (`share`): the map filtered as the receivers' pixel
@@ -469,6 +469,41 @@ bool blocked(vec3 origin, vec3 dir, float tMin, float tMax, uint instances, uint
     return false;
 }
 
+// The groups of the characters' geometries, zero where none are traced.
+uvec2 groups() {
+    return Lights(lights).posed.xy;
+}
+
+// The scene's instances that stand for the posed characters and movers
+// where none are traced, and others() casts nothing: the skinned one and
+// the movers', of the frame before.
+uint standIns() {
+    return groups() == uvec2(0u) ? SKINNED_INSTANCES : 0u;
+}
+
+// The characters' box: its least and its greatest corner, each coordinate a
+// float's bits with the low 31 flipped where it is negative, so that the
+// words order as the floats do.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Box { ivec4 corner[2]; };
+
+// Whether the ray from `origin` along `dir` between `tMin` and `tMax` meets
+// the characters' box, a centimetre wider each way: a ray that does not
+// meets none of them, and casts no query at them.
+bool nearCharacters(vec3 origin, vec3 dir, float tMin, float tMax) {
+    Box box = Box(Lights(lights).posed.zw);
+    ivec3 l = box.corner[0].xyz;
+    ivec3 h = box.corner[1].xyz;
+    vec3 low = intBitsToFloat(mix(l, l ^ 0x7fffffff, lessThan(l, ivec3(0)))) - 0.01;
+    vec3 high = intBitsToFloat(mix(h, h ^ 0x7fffffff, lessThan(h, ivec3(0)))) + 0.01;
+    // No coordinate of the direction is 0, so none of the products is 0 times infinity.
+    vec3 per = 1.0 / mix(dir, vec3(1.0e-30), equal(dir, vec3(0.0)));
+    vec3 a = (low - origin) * per;
+    vec3 b = (high - origin) * per;
+    vec3 enters = min(a, b);
+    vec3 leaves = max(a, b);
+    return max(max(enters.x, enters.y), max(enters.z, tMin)) <= min(min(leaves.x, leaves.y), min(leaves.z, tMax));
+}
+
 void probe() {
     Lights d = Lights(lights);
     uint i = gl_WorkGroupID.x;
@@ -483,7 +518,23 @@ void probe() {
     vec3 centre = d.light[2u * i].xyz;
     uvec4 hit;
     float t;
-    bool hits = blocked(centre, probeRay(k), 0.0, PROBE_LENGTH, STATIC_INSTANCES, NONE, NONE, 0.0, false, false, hit, t);
+    vec3 dir = probeRay(k);
+    // The skinned instance that stands in with the movers is no light's body.
+    bool hits = blocked(centre, dir, 0.0, PROBE_LENGTH, STATIC_INSTANCES | standIns(), NONE, NONE, 0.0, false, false, hit, t) && (hit.z & SKINNED_INDEX) == 0u;
+    if (groups() != uvec2(0u) && nearCharacters(centre, dir, 0.0, PROBE_LENGTH)) {
+        // A mover's index stands for its instance, which no mesh of the scene has.
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, characters, gl_RayFlagsNoOpaqueEXT, SKINNED_INSTANCES, centre, 0.0, dir, PROBE_LENGTH);
+        while (rayQueryProceedEXT(q)) {
+            uint custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+            float at = rayQueryGetIntersectionTEXT(q, false);
+            if ((custom & SKINNED_INDEX) == 0u && (!hits || at < t)) {
+                hits = true;
+                t = at;
+                hit = uvec4(custom, 0u, custom, rayQueryGetIntersectionFrontFaceEXT(q, false) ? 1u : 0u);
+            }
+        }
+    }
     wide[k] = hits ? uvec4(hit.x + 1u, hit.z, floatBitsToUint(t), hit.w & 1u) : uvec4(0u);
     barrier();
     if (k != 0u) {
@@ -542,34 +593,6 @@ vec3 unpackNormal(uint w) {
         n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     }
     return normalize(n);
-}
-
-// The groups of the characters' geometries, zero where none are traced.
-uvec2 groups() {
-    return Lights(lights).posed.xy;
-}
-
-// The characters' box: its least and its greatest corner, each coordinate a
-// float's bits with the low 31 flipped where it is negative, so that the
-// words order as the floats do.
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Box { ivec4 corner[2]; };
-
-// Whether the ray from `origin` along `dir` between `tMin` and `tMax` meets
-// the characters' box, a centimetre wider each way: a ray that does not
-// meets none of them, and casts no query at them.
-bool nearCharacters(vec3 origin, vec3 dir, float tMin, float tMax) {
-    Box box = Box(Lights(lights).posed.zw);
-    ivec3 l = box.corner[0].xyz;
-    ivec3 h = box.corner[1].xyz;
-    vec3 low = intBitsToFloat(mix(l, l ^ 0x7fffffff, lessThan(l, ivec3(0)))) - 0.01;
-    vec3 high = intBitsToFloat(mix(h, h ^ 0x7fffffff, lessThan(h, ivec3(0)))) + 0.01;
-    // No coordinate of the direction is 0, so none of the products is 0 times infinity.
-    vec3 per = 1.0 / mix(dir, vec3(1.0e-30), equal(dir, vec3(0.0)));
-    vec3 a = (low - origin) * per;
-    vec3 b = (high - origin) * per;
-    vec3 enters = min(a, b);
-    vec3 leaves = max(a, b);
-    return max(max(enters.x, enters.y), max(enters.z, tMin)) <= min(min(leaves.x, leaves.y), min(leaves.z, tMax));
 }
 
 bool onCharacter(uint seen) {
@@ -690,20 +713,20 @@ bool eyeHit(vec2 at, vec3 dir, out float t, out uint seen, out uint triangle, ou
     return true;
 }
 
-// Whether a character other than group `own` (NONE: any) blocks the ray
-// from `origin` along `dir` between `tMin` and `tMax`: the blocker's group
-// and distance. With `own` set every skinned triangle the ray crosses is a
-// candidate, and the answer is kept from the candidates themselves: the
-// opaque skinned triangles leave no committed hit under
+// Whether a character or mover other than groups `own` and `body` (NONE:
+// any) blocks the ray from `origin` along `dir` between `tMin` and `tMax`:
+// the blocker's group and distance. With either set every triangle the ray
+// crosses is a candidate, and the answer is kept from the candidates
+// themselves: the opaque triangles leave no committed hit under
 // gl_RayFlagsNoOpaqueEXT on this driver.
-bool others(vec3 origin, vec3 dir, float tMin, float tMax, uint own, out uint group, out float t) {
+bool others(vec3 origin, vec3 dir, float tMin, float tMax, uint own, uint body, out uint group, out float t) {
     group = NONE;
     t = 0.0;
     if (groups() == uvec2(0u) || tMax <= tMin || !nearCharacters(origin, dir, tMin, tMax)) {
         return false;
     }
     rayQueryEXT q;
-    if (own == NONE) {
+    if (own == NONE && body == NONE) {
         rayQueryInitializeEXT(q, characters, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, SKINNED_INSTANCES, origin, tMin, dir, tMax);
         while (rayQueryProceedEXT(q)) {}
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -716,7 +739,7 @@ bool others(vec3 origin, vec3 dir, float tMin, float tMax, uint own, out uint gr
     rayQueryInitializeEXT(q, characters, gl_RayFlagsNoOpaqueEXT, SKINNED_INSTANCES, origin, tMin, dir, tMax);
     while (rayQueryProceedEXT(q)) {
         uint other = groupAt(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionGeometryIndexEXT(q, false));
-        if (other != own) {
+        if (other != own && other != body) {
             group = other;
             t = rayQueryGetIntersectionTEXT(q, false);
             rayQueryTerminateEXT(q);
@@ -850,12 +873,12 @@ float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from,
     vec3 start = from + aside + n * max(-dot(aside, n), 0.0);
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        (STATIC_INSTANCES | (records != uvec2(0u) ? LEAF_INSTANCES : 0u) | (groups() == uvec2(0u) ? SKINNED_INSTANCES : 0u)) << SUN_SHIFT, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
+        (STATIC_INSTANCES | (records != uvec2(0u) ? LEAF_INSTANCES : 0u) | standIns()) << SUN_SHIFT, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
     while (rayQueryProceedEXT(q)) {}
     uint group;
     float unused;
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT
-        || others(start, toward, max(tOcc - margin, 0.0), tOcc + margin, character ? seen & ~CHARACTER : NONE, group, unused)) {
+        || others(start, toward, max(tOcc - margin, 0.0), tOcc + margin, character ? seen & ~CHARACTER : NONE, NONE, group, unused)) {
         mapFlags |= 2u;
         return 1.0;
     }
@@ -1124,8 +1147,9 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             vec3 from = character && turned ? surface + axis * (0.02 + 0.002 * t) : origin;
             vec3 ray = centre - from;
             float length_ = length(ray);
-            // The light's body: the static mesh it stands just off for its
-            // glow, such as a crystal, which does not shadow its own light.
+            // The light's body: the static mesh or mover it stands just off
+            // for its glow, such as a crystal, which does not shadow its own
+            // light.
             uvec4 near = d.probed[i];
             uint body = near.x != 0u && uintBitsToFloat(near.z) < tune.w ? near.x - 1u : NONE;
             // A static facet turned from the light is lit only through the
@@ -1140,9 +1164,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
             bool skip = turned && !character && (!leaf || plain);
             uint mine = skip || (leaf && plain) ? seen & ~LEAF : NONE;
             float tMin = skip ? tune.w : 0.0;
-            // Without posed characters others() casts nothing, and the
-            // scene's skinned instance stands for them.
-            uint skinned = groups() != uvec2(0u) ? 0u : SKINNED_INSTANCES;
+            uint skinned = standIns();
             if (length_ > (skip ? 2.0 : 1.0) * tune.w) {
                 bool holds = ((held >> slot) & 1u) != 0u && distance < d.within[i >> 2u][i & 3u];
                 uint scenery = holds ? ((info.z & CAME) != 0u ? NEW_INSTANCES : 0u) : STATIC_INSTANCES | LEAF_INSTANCES;
@@ -1150,7 +1172,7 @@ uint shade(vec3 surface, float t, uint seen, vec3 n, float noise, int record, ui
                     shadowed = blocked(from, ray / length_, tMin, length_ - tune.w, (scenery | skinned) << (sun ? SUN_SHIFT : 0u), body, mine, leaf && !plain ? d.pixels.w : 0.0, sun, (info.z & (RECORDS | NEAREST)) == 0u, hit, tHit);
                 }
                 uint group;
-                if (!shadowed && others(from, ray / length_, tMin, length_ - tune.w, character || skip ? groupOf(seen) : NONE, group, tHit)) {
+                if (!shadowed && others(from, ray / length_, tMin, length_ - tune.w, character || skip ? groupOf(seen) : NONE, groupOf(body), group, tHit)) {
                     shadowed = true;
                     hit = uvec4(group, 0u, 0u, 4u);
                 }
