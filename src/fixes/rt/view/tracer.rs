@@ -2,7 +2,7 @@
 //! built each frame from the kept instances, and the debug view's pass over
 //! it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::mem::offset_of;
@@ -1274,9 +1274,10 @@ impl Tracer {
     }
 
     /// The movers' instances, each with its mesh's bounds, where the frame's
-    /// shadow pass draws them: each pose in `now`, the pass's, that the scene
-    /// does not hold goes to the nearest one of its mesh that the pass did
-    /// not draw where the scene holds it. The others stay.
+    /// shadow pass draws them. A pose in `now`, the pass's, that the scene does
+    /// not hold is where one of its mesh moved to that the pass did not draw
+    /// where the scene holds it and [`near`] takes for the same object: the
+    /// closest two go together first, each once. The others stay.
     ///
     /// # How it was found
     ///
@@ -1300,14 +1301,27 @@ impl Tracer {
     pub(super) fn moved(&mut self, now: &[Instance]) -> Vec<(vk::AccelerationStructureInstanceKHR, [f32; 6])> {
         let Some(view) = self.camera.map(|c| wide(&c.0)) else { return Vec::new() };
         let mut placed: Vec<_> = self.movable.iter().map(|&(_, instance, bounds)| (instance, bounds)).collect();
-        let mut left: Vec<usize> = (0..placed.len()).filter(|&i| !now.contains(&self.movable[i].0)).collect();
-        for pose in now.iter().filter(|pose| !self.movable.iter().any(|(held, ..)| held == *pose)) {
-            let distance = |i: usize| (12..15).map(|k| (f32::from_bits(pose.1[k]) - f32::from_bits(self.movable[i].0.1[k])).powi(2)).sum::<f32>();
-            let nearest = (0..left.len()).filter(|&k| self.movable[left[k]].0.0 == pose.0).min_by(|&a, &b| distance(left[a]).total_cmp(&distance(left[b])));
-            let Some(k) = nearest else { continue };
+        let now: HashSet<&Instance> = now.iter().collect();
+        let mut pairs: Vec<(f64, usize, &Instance)> = Vec::new();
+        for (i, (held, _, bounds)) in self.movable.iter().enumerate().filter(|(_, (held, ..))| !now.contains(held)) {
+            let from = held.1.map(|x| f64::from(f32::from_bits(x)));
+            for &pose in now.iter().filter(|pose| pose.0 == held.0 && !self.kept.contains_key(**pose)) {
+                let at = std::array::from_fn(|k| f64::from(f32::from_bits(pose.1[12 + k])));
+                if near(bounds, &from, &at) {
+                    pairs.push(((0..3).map(|k| (from[12 + k] - at[k]).powi(2)).sum(), i, pose));
+                }
+            }
+        }
+        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut given, mut taken) = (HashSet::new(), HashSet::new());
+        for (_, i, pose) in pairs {
+            if given.contains(&i) || !taken.insert(pose) {
+                continue;
+            }
+            given.insert(i);
             self.movers.insert(pose.0, self.frame);
             let world = pose.1.map(|x| f64::from(f32::from_bits(x)));
-            placed[left.swap_remove(k)].0.transform = instance_transform(&multiply(&world, &view).map(|x| x as f32));
+            placed[i].0.transform = instance_transform(&multiply(&world, &view).map(|x| x as f32));
         }
         placed
     }
