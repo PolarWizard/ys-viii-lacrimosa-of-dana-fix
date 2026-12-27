@@ -200,6 +200,7 @@ fn main(this_module: HMODULE) {
         };
         unclamp_render_size();
         fix_camera_aspect();
+        report("scene (haze height)", fixes::scene::fix_haze_height(&module));
 
         if !config.hud.enable {
             report("scene (title aspect)", fixes::scene::fix_title_aspect(&module, aspect));

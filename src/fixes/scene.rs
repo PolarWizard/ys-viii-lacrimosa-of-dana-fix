@@ -98,8 +98,10 @@ pub fn unclamp_render_size(module: &ModuleInfo) -> Option<impl FnOnce() + '_> {
 /// A larger aspect lowers `m00` and widens the horizontal FOV at the same
 /// vertical FOV. Culling reads the same field, so geometry at the sides is not
 /// culled, and world-anchored 2D (damage numbers, enemy gauges) is projected
-/// through the same camera matrices. The imm32 at +6 is patched in place; the
-/// ModRM byte is wildcarded since the two sites use different base registers.
+/// through the same camera matrices. The haze takes a vertical scale from the
+/// field and is given 16/9 by [`fix_haze_height`]. The imm32 at +6 is patched
+/// in place; the ModRM byte is wildcarded since the two sites use different
+/// base registers.
 pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce() + '_> {
     const ASPECT_STORE_SIG: &str = "C7 ?? 30 08 00 00    39 8E E3 3F";
     const IMM_OFFSET: usize = 6;
@@ -115,6 +117,46 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce
             log(&format!("scene (camera aspect): 16/9 -> {aspect:.4} @ {}+{:x}", module.name, module.rva(hit)));
         }
     })
+}
+
+/// Keeps the haze over the scene at the height it has at 16:9.
+///
+/// # How it was found
+///
+/// `Gradation_Draw` (0x140282000) fills a half-size target with the haze, a
+/// horizontal band of the map's haze colour (map slot +0x284, half height
+/// +0x290) and a halo around the sun, and the composite screen-blends it over
+/// the scene. The `grad` pixel shader fades the band by its distance in rows
+/// from `sunpos.z`, which the function computes from the sun's direction in the
+/// view and a scale taken from the camera's aspect, camera+0x830:
+///
+/// ```text
+/// 1402823fe  MOVSS XMM8,[R14+0x2648]   ; GameMain+0x1e18 is the camera
+/// 140282407  LEA   RCX,[R14+0x1e18]    <- hook
+/// 14028240e  MULSS XMM8,[1.333333]
+/// 14028241b  CALL  Camera_GetFov       ; vertical
+/// 140282430  DIVSS XMM8,XMM0
+/// ...                                  ; angles * XMM8, then
+/// 1402824fa  ADDSS XMM10,XMM13         ; row = (y * 0.5 + 0.5) * height
+/// ```
+///
+/// The signature matches once in `.text`.
+///
+/// # Why it works
+///
+/// The row is vertical and the vertical FOV does not depend on the aspect, so
+/// 16/9 is a constant of the scale, not a property of the output. A wider
+/// aspect multiplies the band's offset from the middle of the image and moves
+/// it off the screen. With 16/9 in the register the band has its 16:9 height
+/// at any width, and as the shader reads only the row for it, it runs across
+/// the whole image. The halo is placed from the projected sun and needs no
+/// change.
+pub fn fix_haze_height(module: &ModuleInfo) -> bool {
+    const ASPECT_LOAD_SIG: &str = "F3 45 0F 10 86 ?? ?? ?? ??    49 8D 8E ?? ?? ?? ??    F3 44 0F 59 05";
+    const AFTER_LOAD: usize = 9;
+
+    let sig = SignatureHook { tag: "scene (haze height)", signature: ASPECT_LOAD_SIG, offset: AFTER_LOAD };
+    inject_hook(module, &sig, |ctx| ctx.xmm8.f32()[0] = 16.0 / 9.0)
 }
 
 /// Sets the title backdrop's projection aspect to the output aspect (`[hud]
