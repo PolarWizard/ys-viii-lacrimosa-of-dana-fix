@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(feature = "dev-keys")]
 use std::sync::atomic::AtomicU64;
 
@@ -116,8 +116,9 @@ const CHEST: f32 = 0.6;
 
 /// How many meshes a frame are copied.
 const PER_FRAME: u32 = 2;
-/// A mesh not drawn for this many frames is forgotten.
-const KEEP: u32 = 2000;
+/// How long a mesh is kept that is not drawn, and how long at a change of map.
+const KEEP: Duration = Duration::from_secs(30);
+pub(super) const KEEP_AT_CHANGE: Duration = Duration::from_millis(250);
 
 /// The tag a plant mesh's vertex buffer carries: its key in
 /// [`Meshes::known`] and its [`Kind`].
@@ -207,7 +208,10 @@ enum State {
 }
 
 struct Meshes {
-    known: HashMap<u32, (State, u32)>,
+    /// The meshes drawn so far and when they last were.
+    known: HashMap<u32, (State, Instant)>,
+    /// When the frame began.
+    now: Instant,
     /// [`TAGGED`] as of its change `tags`.
     tagged: HashSet<usize>,
     tags: u32,
@@ -219,9 +223,27 @@ struct Meshes {
 thread_local! {
     /// The main thread's; never dropped, as at exit the D3D11 objects may
     /// outlive DXVK's device.
-    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
+    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), now: Instant::now(), tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
     /// The frame's leaning meshes, for the traced scene to take.
     static LEANING_NOW: RefCell<Vec<Leaning>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Starts a frame, before its draws: forgets the meshes that are no longer
+/// drawn. `changed` is whether the map may be another than the last frame's. A
+/// mesh that both maps draw is read anew.
+pub(super) fn begin(now: Instant, changed: bool) {
+    let keep = if changed { KEEP_AT_CHANGE } else { KEEP };
+    MESHES.with(|meshes| {
+        let meshes = &mut *meshes.borrow_mut();
+        meshes.now = now;
+        meshes.known.retain(|&key, (_, seen)| {
+            let kept = now.duration_since(*seen) < keep;
+            if !kept && let Some(surveyor) = &meshes.surveyor {
+                let _ = surveyor.send(News::Gone(key));
+            }
+            kept
+        });
+    });
 }
 
 /// The meshes with plants that lean in the frame being drawn, once.
@@ -260,7 +282,7 @@ pub static HELD_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Sums up [`HELD_BYTES`] for `known`.
 #[cfg(feature = "autotest")]
-fn count_bytes(known: &HashMap<u32, (State, u32)>) {
+fn count_bytes(known: &HashMap<u32, (State, Instant)>) {
     let size = |buffer: &ID3D11Buffer| {
         let mut desc = D3D11_BUFFER_DESC::default();
         unsafe { buffer.GetDesc(&mut desc) };
@@ -763,7 +785,7 @@ fn survey(news: &Receiver<News>) {
         }
         if fresh {
             #[cfg(feature = "dev-keys")]
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let found = layouts(&meshes);
             #[cfg(feature = "autotest")]
             HELD_BYTES[4].store(meshes.values().map(|m| (m.at.capacity() * 12 + m.sway.capacity() * 4 + m.indices.capacity() * 4) as u64).sum(), Relaxed);
@@ -899,21 +921,14 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
         let Some((state, seen)) = meshes.known.get_mut(&key) else {
             if meshes.copied.1 < PER_FRAME {
                 meshes.copied.1 += 1;
-                meshes.known.retain(|&key, (_, seen)| {
-                    let kept = now.wrapping_sub(*seen) < KEEP;
-                    if !kept {
-                        let _ = surveyor.send(News::Gone(key));
-                    }
-                    kept
-                });
-                meshes.known.insert(key, (State::Still, now));
+                meshes.known.insert(key, (State::Still, meshes.now));
                 if let Some(copies) = copies(context, vb, ib, indices)? {
-                    meshes.known.insert(key, (State::Copied(copies), now));
+                    meshes.known.insert(key, (State::Copied(copies), meshes.now));
                 }
             }
             return Ok(None);
         };
-        *seen = now;
+        *seen = meshes.now;
         if let State::Copied(copies) = state {
             let mesh = (vb.as_raw() as usize, ib.as_raw() as usize, indices);
             let [vertices, indices, world] = match copies.each_ref().map(|copy| bytes(context, copy)) {
@@ -999,7 +1014,7 @@ unsafe fn tag(node: usize) -> windows::core::Result<()> {
 /// the draw's payload, `R9` where the vertex buffer to bind is.
 fn draw(ctx: &mut Context) {
     #[cfg(feature = "dev-keys")]
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     match unsafe { leaning(ctx.rbx as usize, ctx.rsi as usize) } {
         Ok(Some(buffer)) => {
             LEANING.store(buffer, Relaxed);

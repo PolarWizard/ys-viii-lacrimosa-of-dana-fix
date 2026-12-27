@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 #[cfg(feature = "dev-keys")]
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD7;
 
@@ -117,6 +117,8 @@ struct Field {
     /// The box round the cells in motion, in metres.
     moving: Option<([f32; 3], [f32; 3])>,
     last: Option<Instant>,
+    /// The start of the map's path.
+    map: [u8; 32],
 }
 
 static FIELD: Mutex<Option<Field>> = Mutex::new(None);
@@ -144,6 +146,7 @@ impl Field {
             leader: None,
             moving: None,
             last: None,
+            map: [0; 32],
         }
     }
 
@@ -330,9 +333,11 @@ impl Field {
 /// Once a drawn frame, before its steps: reads the characters and moves the
 /// field on.
 pub fn frame(cglobal: usize) {
-    use crate::fixes::commands::CGAME;
+    use crate::fixes::commands::{CGAME, GAME_MAIN};
     const LEADER: usize = 0x2e61f8;
     const POSITION: usize = 0x400;
+    /// GameMain's path of the map's `.arg` file.
+    const MAP_PATH: usize = 0x22920;
 
     let mut field = lock(&FIELD);
     let Some(field) = field.as_mut() else { return };
@@ -356,17 +361,21 @@ pub fn frame(cglobal: usize) {
             }
         }
     }
+    let now = Instant::now();
+    let since = field.last.replace(now).map_or(Duration::ZERO, |last| now.duration_since(last));
+    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+    let game_main = if cgame == 0 { 0 } else { unsafe { read::<usize>(cgame + GAME_MAIN) } };
+    let map = if game_main == 0 { [0; 32] } else { unsafe { read::<[u8; 32]>(game_main + MAP_PATH) } };
+    // No frame comes here during a load, which may be of the same map again.
+    plants::begin(now, std::mem::replace(&mut field.map, map) != map || since > plants::KEEP_AT_CHANGE);
     #[cfg(feature = "autotest")]
     if TEST_HOLD.load(Relaxed) {
         return;
     }
-    let now = Instant::now();
-    let dt = field.last.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32()).min(0.05);
-    let cgame = unsafe { read::<usize>(cglobal + CGAME) };
+    let dt = since.as_secs_f32().min(0.05);
     let leader = if cgame == 0 { 0 } else { unsafe { read::<usize>(cgame + LEADER) } };
     if leader == 0 {
-        let last = field.last;
-        *field = Field { last, ..Field::new() };
+        *field = Field { last: field.last, map: field.map, ..Field::new() };
         return;
     }
     let at = unsafe { read::<[f32; 3]>(leader + POSITION) };
