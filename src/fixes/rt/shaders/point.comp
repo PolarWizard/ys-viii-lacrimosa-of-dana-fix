@@ -201,8 +201,9 @@ layout(binding = 15, rg32ui) uniform uimage2D leafySun;
 // deviation a hard edge already shows on the target, all in pixels, and
 // the distance from a leaf within which no leaf blocks it; in
 // posed.xy the device address of the characters' geometries' groups, the
-// character each is part of, 0 where none are traced (the scene's skinned
-// instance, of the frame before, then stands for them), and in posed.zw
+// character each is part of, 0 where neither they nor movers are traced (the
+// scene's skinned instance and movers, of the frame before, then stand for
+// them) and an address nothing reads where movers alone are, and in posed.zw
 // that of the box that holds their triangles, which their skinning writes;
 // the scene's space
 // to the shadow map's UV and depth (the game's row-vector matrix), and in
