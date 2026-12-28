@@ -1269,6 +1269,16 @@ pub fn after_main_pass(renderer: usize) {
 /// mask is not of the receiver's frame and camera, the receiver keeps the
 /// game's shadow map.
 ///
+/// A leaf at the map's occluder depth counts as that occluder only where its
+/// alpha is solid, or solid over enough of the map's filter round it. In Pangaia (mp6112) at (-28.9,
+/// 1045.7, 47.6) the scene lacks part of the cliff behind the camera, which
+/// the map holds. Along its rim hangs a sheet of turf, 82 triangles of the
+/// shader `00r` with a clear border metres wide, 60 to 75 m up the sun's
+/// rays. The rays' records show them pass the border at alpha 0 with every
+/// tap of the map occluded: a border taken whole for the occluder drops the
+/// map's share there and draws the border on the shaded ground as strips of
+/// sun, which move with what the camera has seen of the cliff.
+///
 /// A leaf the game draws with its back faces culled blocks the sun ray only
 /// where the ray meets its back, the face turned from the sun being its
 /// front then. The shadow pass draws the map's nodes with each material's

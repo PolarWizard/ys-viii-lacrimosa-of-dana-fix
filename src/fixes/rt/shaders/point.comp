@@ -102,8 +102,9 @@
 // it counts only for casters the scene lacks and a character's body on
 // itself: a ray toward the sun from under the map's occluders' centre, over
 // the stretch where their depth puts them, that meets a static mesh, a
-// leaf's triangle whole or another character, or one over the stretch just
-// before it that meets a leaf, where the game pushes grass, makes it 1.
+// leaf solid there or in enough of the map's filter round it, or another
+// character, or one over the stretch just before it that meets a leaf,
+// where the game pushes grass, makes it 1.
 //
 // SPREAD_X, then SPREAD_Y, averages each slot's occlusion along the
 // target's rows, then its columns, over the texels at the texel's depth,
@@ -851,6 +852,46 @@ float mapLit(vec3 p, float lift, out vec3 s, out float w, out vec4 held) {
     return 1.0 - occluded * fade.x * fade.y;
 }
 
+// Whether the scene holds the map's occluder on the ray from `start` toward
+// the sun between `tMin` and `tMax`: a static mesh, or a leaf as the shadow
+// pass draws it, by its alpha and not where it culls the face. A leaf's gap
+// narrower than the map's filter, which the map shades, also counts: where
+// the ray passes a leaf's cut-out part, of four more on the filter's
+// corners, `u` and `v` off, enough meet a leaf solid to make up more than
+// half of what the map shades, all but `lit`. In a wider cut-out part,
+// such as the clear border of the sheet of turf along a cliff's rim, the
+// map's occluder is another mesh, which the scene may lack until the camera
+// has seen it: the map's share stands there, or the sun would shine through
+// the cliff in the shape of that border.
+bool castsAt(vec3 start, vec3 toward, float tMin, float tMax, vec3 u, vec3 v, float lit) {
+    int solid = 0;
+    uint leaves = records != uvec2(0u) ? LEAF_INSTANCES : 0u;
+    bool cut = false;
+    for (int k = 0; k < 5 && (k == 0 || cut); k++) {
+        vec3 off = k == 0 ? vec3(0.0) : ((k & 1) != 0 ? u : -u) + ((k & 2) != 0 ? v : -v);
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, (k == 0 ? STATIC_INSTANCES | leaves | standIns() : leaves) << SUN_SHIFT, start + off, tMin, toward, tMax);
+        while (rayQueryProceedEXT(q)) {
+            int custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            if (Leaves(records).l[custom].oneSided != 0u && rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+                continue;
+            }
+            if (leafAlpha(records, custom, rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false)) >= LEAF_SOLID) {
+                rayQueryConfirmIntersectionEXT(q);
+            } else {
+                cut = true;
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            solid++;
+            if (k == 0 || float(solid) > 2.0 * (1.0 - lit)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // The sun's share of the shadow map at `surface`, `t` from the eye, of
 // instance `seen` with facet normal `n` facing the eye, whose sun ray along
 // `toward` leaves from `from`: the map's answer at a `grazing` static
@@ -880,14 +921,12 @@ float mapShare(vec3 surface, float t, uint seen, vec3 n, vec3 toward, vec3 from,
     }
     float margin = 0.1 * tOcc + 0.05 + 0.002 * t;
     vec3 aside = inverse(m) * vec3(held.xy * w, 0.0);
+    // How far the filter's taps reach in the map.
+    float reach = max(1.5 / size, 0.0001 * Lights(lights).sunMap.x);
     vec3 start = from + aside + n * max(-dot(aside, n), 0.0);
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        (STATIC_INSTANCES | (records != uvec2(0u) ? LEAF_INSTANCES : 0u) | standIns()) << SUN_SHIFT, start, max(tOcc - margin, 0.0), toward, tOcc + margin);
-    while (rayQueryProceedEXT(q)) {}
     uint group;
     float unused;
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT
+    if (castsAt(start, toward, max(tOcc - margin, 0.0), tOcc + margin, inverse(m) * vec3(reach * w, 0.0, 0.0), inverse(m) * vec3(0.0, reach * w, 0.0), lit)
         || others(start, toward, max(tOcc - margin, 0.0), tOcc + margin, character ? seen & ~CHARACTER : NONE, NONE, group, unused)) {
         mapFlags |= 2u;
         return 1.0;
