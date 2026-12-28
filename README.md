@@ -22,7 +22,7 @@
 Each of these can be turned off in the config.
 - **Sun shadows:** sharp close to the object that casts them, softer farther away
 - **Fires, torches and lamps:** they cast shadows, which they never do in the original game
-- **Water:** reflects the scenery and the sky, including what is off the screen
+- **Water:** reflects the scenery and the sky, including nearby scenery that is off the screen
 
 What it needs:
 - A graphics card with ray tracing and an up-to-date driver. Without one, you get the game's own shadows and reflections
@@ -121,13 +121,8 @@ If you're using VS Code, the same steps are wired up as tasks in `.vscode/tasks.
 
 | Reactive grass |
 | :---: |
-| ![Reactive grass demo](images/ys-viii-lacrimosa-of-dana-fix-6.gif) |
-| Grass and flowers bend as Adol runs and attacks |
-
-| Castaway Village at night |
-| :---: |
-| ![Castaway Village at night in 32:9](images/ys-viii-lacrimosa-of-dana-fix-5.jpg) |
-| 32:9 with the fix |
+| ![Reactive grass demo](images/ys-viii-lacrimosa-of-dana-fix-6.webp) |
+| Off (left) and on (right): an attack bends the plants around it, then they rise again |
 
 ## License
 Distributed under the MIT License. See [LICENSE](LICENSE) for more information. Third-party license text for every dependency can be generated with `python scripts/licenses.py`, which writes it out to `LICENSES`. The release's `LICENSES` also holds the licenses of DXVK (zlib), the libraries built into DXVK's DLLs (MIT, with a BSD-3-Clause part in winpthreads) and Ultimate ASI Loader (MIT, with MinHook under BSD-2-Clause and miniz under MIT built in), which ship in its zip.
