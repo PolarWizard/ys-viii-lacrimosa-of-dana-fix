@@ -18,7 +18,7 @@
 - Characters no longer have a round dark spot under them on top of their real shadow
 - Renders at any resolution you set, up to 16384 pixels wide or high
 - Lets you set the field of view during gameplay in the config. Cutscenes, conversations, fishing and some boss fights keep their own view
-- Loading screens close as soon as loading is done. To save about 1.5 seconds more per area change, set Loading Screen Tips to Remove in the game's options
+- Loading screens show no tips and close as soon as loading is done (optional)
 
 ### Ray tracing
 Each of these can be turned off in the config.

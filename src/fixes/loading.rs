@@ -112,6 +112,42 @@ pub fn wait_for_loading_thread(module: &ModuleInfo) -> bool {
     })
 }
 
+/// Shows no tip on loading screens, as if the game's "Loading Screen Tips"
+/// option were set to Remove.
+///
+/// # How it was found
+///
+/// `Loading_Start` (`FUN_1401c0830`) takes its tip from `FUN_1402e8dc0`,
+/// called nowhere else, which returns -1 for none before it looks at the list:
+///
+/// ```text
+///         CMP  dword [RAX+0x2c6a80],0   ; tips ruled out, RAX = CGame
+///         JNZ  none
+///         CMP  dword [RAX+0x2c7244],0   ; a tip whatever the option says
+///         JNZ  pick
+///         CMP  byte [RAX+0x250168],0    ; the option
+///         JZ   none                     <- patched (0x1402e8de9)
+/// pick:   MOVSXD RAX,[RCX+0x1c]
+/// ```
+///
+/// # Why it works
+///
+/// The jump becomes unconditional, so the option reads as Remove. The option
+/// itself is part of the save and is not written. A screen without a tip has
+/// no tip to fade in or to hold for reading, and `Loading_Stop` takes its
+/// short path ([`drop_minimum_time`]).
+pub fn skip_tips(module: &ModuleInfo) -> bool {
+    const TIPS_OPTION_SIG: &str = "80 B8 ?? ?? ?? 00 00    0F 84 ?? ?? ?? ??    48 63 41 1C";
+    /// Past the compare, the jump: `JZ rel32` to `NOP; JMP rel32`, which end
+    /// at the same address.
+    const JUMP: usize = 7;
+
+    let sig = SignatureHook { tag: "loading (tips)", signature: TIPS_OPTION_SIG, offset: JUMP };
+    let Some(at) = find(module, &sig) else { return false };
+    write_code(at, &[0x90, 0xE9]);
+    true
+}
+
 /// Ends a loading screen without a tip as soon as the load is done, instead
 /// of holding it until 300 ms have passed.
 ///
