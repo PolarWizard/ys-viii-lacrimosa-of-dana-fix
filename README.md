@@ -17,6 +17,7 @@
 - Characters no longer disappear when the camera gets close, except some large monsters and bosses
 - Characters no longer have a round dark spot under them on top of their real shadow
 - Renders at any resolution you set, up to 16384 pixels wide or high
+- Lets you set the field of view during gameplay in the config. Cutscenes, conversations, fishing and some boss fights keep their own view
 
 ### Ray tracing
 Each of these can be turned off in the config.

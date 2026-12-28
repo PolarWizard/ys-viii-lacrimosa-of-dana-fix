@@ -11,6 +11,11 @@ super_enable = true
 width = 0
 height = 0
 
+# Field of view during gameplay. Cutscenes are not affected.
+# 75 is the default. Lower shows less, higher shows more.
+[field_of_view]
+degrees = 75
+
 # If enabled constrains the HUD, menus and dialogue to a centered 16:9 region.
 # If disabled they are stretched across the screen.
 [hud]

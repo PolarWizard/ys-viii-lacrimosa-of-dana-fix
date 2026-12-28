@@ -17,6 +17,7 @@ const FILE_NAME: &str = "ys_viii_lacrimosa_of_dana_fix.toml";
 pub struct Config {
     pub super_enable: bool,
     pub resolution: ResolutionConfig,
+    pub field_of_view: FieldOfViewConfig,
     pub hud: HudConfig,
     pub decoupled_rendering: DecoupledRenderingConfig,
     pub run_in_background: RunInBackgroundConfig,
@@ -30,6 +31,7 @@ impl Default for Config {
         Self {
             super_enable: true,
             resolution: ResolutionConfig::default(),
+            field_of_view: FieldOfViewConfig::default(),
             hud: HudConfig::default(),
             decoupled_rendering: DecoupledRenderingConfig::default(),
             run_in_background: RunInBackgroundConfig::default(),
@@ -48,6 +50,21 @@ pub struct ResolutionConfig {
     /// auto-detects the primary display's current mode.
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default)]
+pub struct FieldOfViewConfig {
+    /// Degrees across at 16:9 while the camera follows the player
+    /// ([`crate::fixes::scene::set_field_of_view`]); 75 is the game's own
+    /// view, and nothing is hooked then.
+    pub degrees: f32,
+}
+
+impl Default for FieldOfViewConfig {
+    fn default() -> Self {
+        Self { degrees: 75.0 }
+    }
 }
 
 #[derive(Deserialize, Debug)]

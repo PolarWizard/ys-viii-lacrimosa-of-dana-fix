@@ -116,6 +116,9 @@ fn main(this_module: HMODULE) {
         report("prompts", fixes::prompts::match_controller(&module));
         report("shadows (blobs)", fixes::shadows::remove_blob_shadows(&module));
         report("characters (near fade)", fixes::characters::keep_near_characters(&module));
+        if config.field_of_view.degrees != 75.0 {
+            report("scene (field of view)", fixes::scene::set_field_of_view(&module, config.field_of_view.degrees));
+        }
         report("grass shadows", fixes::grass_shadows::cast_grass_shadows(&module));
         if config.reactive_grass.enable {
             report("grass sway", fixes::grass_sway::react(&module));

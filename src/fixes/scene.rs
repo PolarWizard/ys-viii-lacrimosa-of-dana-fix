@@ -119,6 +119,84 @@ pub fn fix_camera_aspect(module: &ModuleInfo, aspect: f32) -> Option<impl FnOnce
     })
 }
 
+/// Sets the field camera's FOV while it follows the player, as `degrees`
+/// across at 16:9.
+///
+/// # How it was found
+///
+/// `Camera_GetFov` 0x140205cf0 returns `(+0x840 * +0x73c * +0x918 + +0x820) *
+/// +0x828` of the camera GameMain+0x1e18, or under a PreSCam (+0x938 > 0)
+/// `state+0x20 * +0x840 * +0x918`. +0x73c is the orbit's angle, 60 degrees in
+/// the field, and +0x840 a multiplier that is 1 outside conversations.
+/// `FUN_1401fef60`, the matrix build that `Camera_UpdateFollow` 0x1402005b0,
+/// the event camera and the PreSCam share, eases +0x840 a quarter of the way
+/// toward its goal +0x83c per update, or sets it at once when its fifth
+/// argument is not 0:
+///
+/// ```text
+/// 1401ff169  MOVSS  XMM4,[RSI+0x840]     ; RSI = camera
+/// 1401ff171  MOVSS  XMM3,[RSI+0x83c]
+/// 1401ff179  MOVUPS XMM0,[RAX]           <- hook
+/// ...                                    ; XMM3 = XMM3 * 0.25 + XMM4 * 0.75
+/// 1401ff1cd  MOVSS  [RSI+0x840],XMM3
+/// ```
+///
+/// `Camera_UpdateFrame` 0x1401f9670 takes the follow path when +0x938 is 0
+/// and the script's stop flags CGame+0x2ebbb0 have neither bit of 0x400004.
+/// `inc/def.h` in the game folder names them: 0x4 `STOPFLAG_CAMERA`, which the
+/// event and conversation masks include, and 0x400000 `STOPFLAG_BTLCAMERA`,
+/// the EX skills' camera. A PreSCam runs in boss fights that frame the boss and
+/// while fishing. The fishing manager CGame+0x2ec588 has its state at +0x2958,
+/// 0 when nobody fishes (`FUN_140164930`).
+///
+/// The signature matches once in `.text`.
+///
+/// # Why it works
+///
+/// The goal is scaled in XMM3 only, so +0x83c stays the game's and the scale
+/// lives in +0x840. The projection, the backdrop's second one,
+/// `Camera_GetFov` (culling planes, shadow camera, point lights, haze,
+/// lock-on) and the inlined copies in the follow camera and in the matrix
+/// build while the camera is stopped (0x1401fbac0) all multiply by that, so
+/// they see one angle, and what works from the projection matrix follows it.
+/// `Camera_GetBaseFov` 0x140205cc0 returns +0x73c alone, so its callers (the
+/// view cones of debris, `CFlashObj` and `CHagitoriObj_BreakVer`, the lock-on
+/// sight's size) keep the game's angle.
+///
+/// When an event, a conversation, an EX skill, a PreSCam or fishing takes the
+/// camera, the goal is the game's again and the view eases to it; it eases
+/// back afterwards. The functions that place the camera after a load or a warp
+/// run several updates at once with the fifth argument set, so they end on the
+/// scaled value.
+///
+/// The projection's vertical scale is `1.3333 / tan(angle / 2)`, so at 16:9
+/// the view is `2 * atan(4/3 * tan(angle / 2))` across: 75 degrees for the
+/// field's 60. The scale is the angle that shows `degrees` over those 60. The
+/// limits only keep the angle where its tangent is positive and finite.
+pub fn set_field_of_view(module: &ModuleInfo, degrees: f32) -> bool {
+    const GOAL_LOAD_SIG: &str = "F3 0F 10 ?? 40 08 00 00    F3 0F 10 ?? 3C 08 00 00    0F 10 00";
+    const AFTER_LOAD: usize = 16;
+    const PRESCAM_MODE: usize = 0x938;
+    const CAM_GAME_MAIN: usize = 0x8d8;
+    const STOP_FLAGS: usize = 0x2ebbb0;
+    const STOPFLAG_ANY_CAMERA: u32 = 0x400004;
+    const FISHING_STATE: usize = 0x2ec588 + 0x2958;
+
+    let half = degrees.clamp(1.0, 170.0).to_radians() / 2.0;
+    let multiplier = (0.75 * half.tan()).atan() / 30f32.to_radians();
+    let sig = SignatureHook { tag: "scene (field of view)", signature: GOAL_LOAD_SIG, offset: AFTER_LOAD };
+    inject_hook(module, &sig, move |ctx| unsafe {
+        let camera = ctx.rsi as usize;
+        let cgame = read::<usize>(read::<usize>(camera + CAM_GAME_MAIN) + GM_CGAME);
+        if read::<i32>(camera + PRESCAM_MODE) <= 0
+            && read::<u32>(cgame + STOP_FLAGS) & STOPFLAG_ANY_CAMERA == 0
+            && read::<i32>(cgame + FISHING_STATE) == 0
+        {
+            ctx.xmm3.f32()[0] *= multiplier;
+        }
+    })
+}
+
 /// Keeps the haze over the scene at the height it has at 16:9.
 ///
 /// # How it was found
