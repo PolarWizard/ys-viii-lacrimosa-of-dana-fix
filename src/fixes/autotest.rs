@@ -158,6 +158,8 @@
 //!   frames, and a `shot` burst whose frame 0 is the first of them. Each
 //!   frame logs how much of the traced scene lags it, as `swing` does. The
 //!   next step poses the actor where it stands.
+//! - `leasttime <ms>`: the least time of a loading screen without a tip, 300
+//!   in the game. `tips <0|1>`: the game's "Loading Screen Tips" option.
 //! - `log <text>`: only logged. `quit`: ends the process at once.
 
 use std::ffi::c_void;
@@ -1313,6 +1315,12 @@ fn execute(line: &str, shots: &Path) {
             match super::diagnostics::write_dump(&path) {
                 Ok(()) => log(&format!("autotest: wrote {}", path.display())),
                 Err(e) => log_error(&format!("autotest: dump failed: {e}")),
+            }
+        }
+        "leasttime" => super::loading::probe::set_least_time(arg(0, 0) as u32),
+        "tips" => {
+            if let Some((cgame, _)) = in_game(CGLOBAL.load(Relaxed)) {
+                unsafe { write::<u8>(cgame + 0x250168, (arg(0, 0) == 1) as u8) };
             }
         }
         "log" => {}

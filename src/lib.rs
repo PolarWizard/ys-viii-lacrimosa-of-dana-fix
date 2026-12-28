@@ -144,6 +144,7 @@ fn main(this_module: HMODULE) {
         report("fishing (prompt time)", fixes::fishing::hold_prompts(&module));
         report("events (pending map entry)", fixes::events::reset_entry_on_load(&module));
         report("loading (thread stop)", fixes::loading::wait_for_loading_thread(&module));
+        report("loading (minimum time)", fixes::loading::drop_minimum_time(&module));
         report("events (queue overflow)", fixes::events::refuse_full_queue(&module));
         report("active voice (pause)", fixes::active_voice::resume_after_pause(&module));
         report("diagnostics (engine log)", fixes::diagnostics::log_engine_messages(&module));
