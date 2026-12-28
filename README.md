@@ -24,6 +24,7 @@
 - Ray traces sun shadows, water reflections and point-light shadows through DXVK (included); each can be switched off in the config
 - Sun shadows soften the farther their caster is and stay sharp where it touches; grass, bushes and leaves cast them through their cut-outs
 - Characters receive the traced sun shadows too, from the scene and from each other, as they move in that frame
+- The traced shadows and reflections of plants follow them as they bend
 - Campfires, torches and lamps cast shadows of the map, its foliage and the characters; the game gives them none
 - Water reflects the scenery and the sky; so does the sea beyond a zone's own water, except on maps that cover it with a sea of their own
 - Reflections show the scenery that is off the screen too, in its own colours and light
