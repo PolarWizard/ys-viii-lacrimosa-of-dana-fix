@@ -116,7 +116,8 @@ const CHEST: f32 = 0.6;
 
 /// How many meshes a frame are copied.
 const PER_FRAME: u32 = 2;
-/// How long a mesh is kept that is not drawn, and how long at a change of map.
+/// How long a mesh is kept that is not drawn while others are, and how long at
+/// a change of map.
 const KEEP: Duration = Duration::from_secs(30);
 pub(super) const KEEP_AT_CHANGE: Duration = Duration::from_millis(250);
 
@@ -212,6 +213,8 @@ struct Meshes {
     known: HashMap<u32, (State, Instant)>,
     /// When the frame began.
     now: Instant,
+    /// When the last frame that drew a known mesh began.
+    drawn: Instant,
     /// When the first frame after a pause began, until the meshes not drawn
     /// since are forgotten.
     resumed: Option<Instant>,
@@ -226,7 +229,7 @@ struct Meshes {
 thread_local! {
     /// The main thread's; never dropped, as at exit the D3D11 objects may
     /// outlive DXVK's device.
-    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), now: Instant::now(), resumed: None, tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
+    static MESHES: ManuallyDrop<RefCell<Meshes>> = ManuallyDrop::new(RefCell::new(Meshes { known: HashMap::new(), now: Instant::now(), drawn: Instant::now(), resumed: None, tagged: HashSet::new(), tags: 0, copied: (0, 0), surveyor: None }));
     /// The frame's leaning meshes, for the traced scene to take.
     static LEANING_NOW: RefCell<Vec<Leaning>> = const { RefCell::new(Vec::new()) };
 }
@@ -237,16 +240,16 @@ thread_local! {
 /// before this one, as while the same map loads again: the meshes that are
 /// still drawn stay.
 pub(super) fn begin(now: Instant, changed: bool, paused: bool) {
-    let keep = if changed { KEEP_AT_CHANGE } else { KEEP };
     MESHES.with(|meshes| {
         let meshes = &mut *meshes.borrow_mut();
         meshes.now = now;
         if paused {
             meshes.resumed = Some(now);
         }
-        let resumed = meshes.resumed.take_if(|at| now.duration_since(*at) > KEEP_AT_CHANGE);
+        let resumed = meshes.resumed.take_if(|at| meshes.drawn.duration_since(*at) > KEEP_AT_CHANGE);
+        let (until, keep) = if changed { (now, KEEP_AT_CHANGE) } else { (meshes.drawn, KEEP) };
         meshes.known.retain(|&key, (_, seen)| {
-            let kept = now.duration_since(*seen) < keep && resumed.is_none_or(|at| *seen >= at);
+            let kept = until.duration_since(*seen) < keep && resumed.is_none_or(|at| *seen >= at);
             if !kept && let Some(surveyor) = &meshes.surveyor {
                 let _ = surveyor.send(News::Gone(key));
             }
@@ -938,6 +941,7 @@ unsafe fn leaning(r: usize, payload: usize) -> windows::core::Result<Option<usiz
             return Ok(None);
         };
         *seen = meshes.now;
+        meshes.drawn = meshes.now;
         if let State::Copied(copies) = state {
             let mesh = (vb.as_raw() as usize, ib.as_raw() as usize, indices);
             let [vertices, indices, world] = match copies.each_ref().map(|copy| bytes(context, copy)) {
