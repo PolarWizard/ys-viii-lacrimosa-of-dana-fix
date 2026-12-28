@@ -4,71 +4,66 @@
 ***This project is designed exclusively for Windows due to its reliance on Windows-specific APIs.***
 
 ## Fixes
-### Ultrawide and HUD
-- Removes the pillarboxing on screens wider than 16:9: the 3D fills the screen (Hor+)
-- Constrains the HUD, menus and dialogue to a centered 16:9 region
-- Places speech bubbles, damage numbers, enemy gauges and lock-on sights over their characters, in the side areas too
-- Draws fades, dims, loading screens, the subtitle band, the camera-cut crossfade, the fishing speed lines and the scene behind the full-screen map across the whole screen
-- Shows the area map across the whole screen and the world map up to 4.3:1, with their panels and buttons in the 16:9 region
-- Fixes the journal's page turn showing the page squashed and repeated
+### Ultrawide
+- Removes the black bars: the game fills the whole screen and shows more at the sides
+- Keeps the HUD, menus and dialogue in the middle of the screen, in their normal 16:9 shape
+- Keeps speech bubbles, damage numbers, health bars and lock-on markers on their characters, at the sides too
+- Fills the whole screen with maps, loading screens, fades and other full-screen effects
 
 ### Graphics
-- Renders at the resolution set in the config, capped at D3D11's 16384 pixels a side so a high render scale works on very wide screens
-- Bends grass, flowers, bushes and low leaves away from characters, enemies included, as they walk through them, land in them or attack over them, and shakes the leaves of trees and palms close to an attack or a heavy landing; can be switched off in the config
-- Lets grass cast shadows and draws the sun's shadows sharper
-- Removes the round blob shadow under characters while the game draws their real shadows (Shadow Casters on)
-- Runs the game's SSAO at the render resolution, up to 2160 pixels high, instead of a fixed 1920x1080
-- Keeps characters, most enemies and party members drawn when the camera comes near them (some large monsters and bosses still fade while the camera is in or against their body), and a party member drawn when it stands between the camera and the leader
+- Plants move: grass, bushes and leaves bend when someone walks through them, lands in them or attacks (optional)
+- Grass casts shadows, and sun shadows are sharper
+- Ambient occlusion, the soft shading in corners, is sharper at high resolutions
+- Characters no longer disappear when the camera gets close, except some large monsters and bosses
+- Characters no longer have a round dark spot under them on top of their real shadow
+- Renders at any resolution you set, up to 16384 pixels wide or high
 
 ### Ray tracing
-- Ray traces sun shadows, water reflections and point-light shadows through DXVK (included); each can be switched off in the config
-- Sun shadows soften the farther their caster is and stay sharp where it touches; grass, bushes and leaves cast them through their cut-outs
-- Characters receive the traced sun shadows too, from the scene and from each other, as they move in that frame
-- The traced shadows and reflections of plants follow them as they bend
-- Campfires, torches and lamps cast shadows of the map, its foliage and the characters; the game gives them none
-- Water reflects the scenery and the sky; so does the sea beyond a zone's own water, except on maps that cover it with a sea of their own
-- Reflections show the scenery that is off the screen too, in its own colours and light
-- Needs a GPU whose Vulkan driver offers ray queries (`VK_KHR_ray_query` and `VK_KHR_ray_tracing_position_fetch`); on any other GPU that DXVK supports (Vulkan 1.4) the game draws its own; if the game does not start, delete `d3d11.dll` and `dxgi.dll`
-- DXVK 3 can run slowly on Radeon RX 5000 and 6000 cards on Windows; if the game does, delete `d3d11.dll` and `dxgi.dll`. On integrated graphics, switch the ray tracing off in the config if the game is slow
-- The traced sun shadows, and the point-light shadows on characters, need the game's shadow casters on (`ShadowCasters` above 0 in `settings.ini`)
-- The traced shadows' images take about 280 MiB of video memory at 3840x2160 and 470 MiB at 7680x2160, and up to about 470 and 850 MiB while a fire, torch or lamp is near; `point_light_shadows = false` keeps them at the lower figures
-- The water reflections take about 125 MiB of video memory and, once a far sea has been in view, about 70 MiB more at 3840x2160 and 145 MiB more at 7680x2160
+Each of these can be turned off in the config.
+- **Sun shadows:** sharp close to the object that casts them, softer farther away
+- **Fires, torches and lamps:** they cast shadows, which they never do in the original game
+- **Water:** reflects the scenery and the sky, including what is off the screen
 
-### Frame rate and performance
-- Runs the game logic on a fixed 60 Hz step at any frame rate, so combat, physics, menus and play time keep their speed above 60 FPS
-- Blends the camera, characters, effects, weather, sword trails, the HUD and the maps between steps for smooth motion up to the display's refresh rate
-- Draws the shadow map depth-only and the minimap only when the game updates, for higher frame rates in busy areas
-- Reads the sun's occlusion queries a frame late instead of stalling every frame
-- Uses a flip-model swap chain; with VSync off and no G-SYNC or FreeSync display this allows tearing
-- Skips zero-filling the 3 GB heap at startup: about 2 GB less memory in use
+What it needs:
+- A graphics card with ray tracing and an up-to-date driver. Without one, you get the game's own shadows and reflections
+- The game's Shadow Casters option turned on, for the sun shadows and for fire and lamp shadows on characters
+- Up to about 0.7 GB more video memory at 3840x2160, or 1.1 GB at 7680x2160
 
-### Input
-- Ignores the keyboard, pads and mouse buttons while another window is in front
-- Shows Xbox or PlayStation button prompts to match the connected controller
-- Sends controller rumble at the strength the game asks for, and ignores a light trigger touch
-- Gives the second co-op player's sticks the standard dead zone and nearly full range, and ignores that pad while another window is in front
-- Picks a DirectInput gamepad over a wheel, flight stick or virtual joystick that Windows lists first
-- Asks about empty controller slots once a second instead of on every read
-- Keeps an action bound to a mouse button down while the button is held, as with a key
-- Stops a button that was already held when a map change, load or save began from counting as pressed again afterwards
-- Turns off the leftover debug keys F7, \ and Right Ctrl
+If the game does not start, or runs slowly on a Radeon RX 5000 or 6000 card, delete `d3d11.dll` and `dxgi.dll` from the game folder. This removes only the ray tracing.
 
-### Gameplay and audio
-- Fixes the original game's multi-hit lockout glitch, the Void State loading-zone glitch and an event queue overflow
-- Makes fleeing monsters run straight away from the player, and lets the Earth Orb block the Savage Wristband's poison and the Bravery Bracelet's blindness
-- Fixes the original game's button prompts vanishing too fast to follow on the first try at the Ancient Abyss, which made that fish impossible to catch until the second
-- Resumes a voiced party chatter line where it stopped after a menu or a loading screen, instead of showing the rest of it in silence
+### Frame rate
+- Decouples the game logic from rendering for a truly uncapped frame rate: the logic always runs at 60 updates a second, while your PC draws as many frames as it can
+- Fills the extra frames with real motion: the camera, characters, effects and HUD move smoothly between updates instead of repeating the same picture
+- Removes the game's own limits of 60 FPS in menus, 72 while climbing and 200 in the field, and the bugs it has above 60. Videos stay at 60, and you can set your own cap in the config
+- Draws shadows and the minimap with less work, for more FPS in busy areas
+- Uses about 2 GB less memory
 
-### Window, startup and saves
-- Keeps the game running and audible when its window loses focus
-- Opens the window on the main monitor when its saved position is off-screen, and starts borderless when a window that was never moved does not fit the screen
-- Uses the high-performance GPU on laptops
-- Falls back to windowed mode instead of crashing, then and at every later start, when a switch to fullscreen or borderless fails
-- Optionally skips the downloadable content check's screen, the logos and the title menu at launch and loads the autosave
-- Keeps settings.ini beside the game's exe when a launcher or shortcut starts the game from another folder
-- Saves options with every system save, so changes survive a crash
-- Fixes the original game's crash a few seconds after launch
-- Logs the engine's warnings and writes fuller crash dumps
+### Controls
+- Shows Xbox or PlayStation buttons to match your controller
+- Fixes the strength of the controller's rumble
+- Fixes the second co-op player's analog sticks
+- Uses your gamepad even when a wheel or flight stick is also plugged in
+- Lets you hold an action that is set to a mouse button, as you can with a key
+- Ignores your keyboard, mouse buttons and controller while you are in another window
+- No longer counts a button you hold during a loading screen as a new press
+- Turns off debug keys left in the game: F7, \ and Right Ctrl
+
+### Bug fixes
+- Fixes a crash a few seconds after launch
+- Fixes a crash when switching to fullscreen or borderless fails
+- Fixes attacks that could hit a large boss far too many times
+- Fixes a glitch where loading a save just as you enter a new area put you in the wrong place and left every area exit dead
+- Fixes the Ancient Abyss fish that was impossible to catch on the first try, because its button prompts vanished too fast
+- Fixes fleeing monsters, which now run straight away from you
+- Fixes the Earth Orb, which now blocks the poison from the Savage Wristband and the blindness from the Bravery Bracelet
+- Fixes party chatter going silent after a menu or a loading screen
+- Fixes the window opening off the screen
+- Saves your options whenever the game saves, so a crash does not lose them
+
+### Extras
+- Keeps the game running, with sound, while you are in another window (optional)
+- Can skip the logos and the title screen and load your autosave (off by default)
+- Uses the faster graphics card on laptops that have two
 
 ## Download
 - Get the zip from [Releases](https://github.com/PolarWizard/ys-viii-lacrimosa-of-dana-fix/releases/latest) and follow its `README.txt`
