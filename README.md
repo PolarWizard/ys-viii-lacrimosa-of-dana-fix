@@ -36,7 +36,7 @@ If the game does not start, or runs slowly on a Radeon RX 5000 or 6000 card, del
 ### Frame rate
 - Decouples the game logic from rendering for a truly uncapped frame rate: the logic always runs at 60 updates a second, while your PC draws as many frames as it can
 - Fills the extra frames with real motion: the camera, characters, effects and HUD move smoothly between updates instead of repeating the same picture
-- Removes the game's own limits of 60 FPS in menus, 72 while climbing and 200 in the field, and the bugs it has above 60. Videos stay at 60, and you can set your own cap in the config
+- Removes the game's own limits of 60 FPS in menus, 72 while climbing and 200 in the field, and the bugs it has above 60, such as the damage glitch that wipes out bosses. Videos stay at 60, and you can set your own cap in the config
 - Draws shadows and the minimap with less work, for more FPS in busy areas
 - Uses about 2 GB less memory
 
